@@ -130,6 +130,7 @@ pub fn is_ghost_stmt(stmt: &TypedStmt) -> bool {
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::ConstructorDivider
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => true,

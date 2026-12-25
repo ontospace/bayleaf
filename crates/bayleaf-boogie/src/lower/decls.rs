@@ -798,6 +798,7 @@ impl<'a> ReachBuilder<'a> {
             }
             TypedStmtKind::Return { values }
             | TypedStmtKind::Print(values)
+            | TypedStmtKind::Modify { frames: values, .. }
             | TypedStmtKind::Yield(values) => {
                 for v in values {
                     self.visit_expr(v);
@@ -1760,6 +1761,7 @@ fn stmt_uses_heap(
         }),
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => values
             .iter()
             .any(|v| expr_uses_heap(v, heap_funcs, heap_methods)),
@@ -1872,6 +1874,15 @@ fn emit_field_decls(
             ),
             uses: uses.clone(),
         });
+        if !fld.is_ghost && ctx.has_ghost_frames {
+            ctx.decls.push(BoogieDecl::Axiom {
+                expr: BoogieExpr::not(BoogieExpr::app(
+                    "$IsGhostField",
+                    vec![BoogieExpr::var(&fname)],
+                )),
+                uses: uses.clone(),
+            });
+        }
 
         if owner_ids.is_none_or(<[DefId]>::is_empty) {
             continue;
@@ -5377,6 +5388,7 @@ fn stmt_uses_any_local(stmt: &TypedStmt, set: &HashSet<LocalId>) -> bool {
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => any_expr_uses_local(values, set),
         TypedStmtKind::Label { stmt: inner, .. } => stmt_uses_any_local(inner, set),
         TypedStmtKind::Reveal { .. }

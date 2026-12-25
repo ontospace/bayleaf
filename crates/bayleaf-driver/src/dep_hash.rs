@@ -1125,6 +1125,14 @@ impl<'a> HashCtx<'a> {
                     self.def_ref(t);
                 }
             }
+            TypedStmtKind::Modify {
+                frames,
+                is_block_start,
+            } => {
+                self.h.update_u8(27);
+                self.h.update_bool(*is_block_start);
+                self.hash_exprs(frames);
+            }
             TypedStmtKind::Opaque { ensures, body } => {
                 self.h.update_u8(26);
                 self.hash_specs(ensures);
@@ -1290,6 +1298,7 @@ fn compute_ambient_hash(
         ctx.hash_ty(&s.base);
         ctx.hash_expr(&s.constraint);
         ctx.hash_witness(&s.witness);
+        ctx.h.update_bool(prog.ghost_witnesses.contains(&s.id));
     }
 
     // Newtypes sorted by boogie_name.
@@ -1303,6 +1312,7 @@ fn compute_ambient_hash(
         ctx.opt(n.binder.as_ref(), HashCtx::hash_var_decl);
         ctx.hash_opt_expr(n.constraint.as_ref());
         ctx.hash_witness(&n.witness);
+        ctx.h.update_bool(prog.ghost_witnesses.contains(&n.id));
     }
 
     // Classes sorted by boogie_name.

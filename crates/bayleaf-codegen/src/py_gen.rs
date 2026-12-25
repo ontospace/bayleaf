@@ -1311,6 +1311,7 @@ fn emit_stmt_inner(
         | TypedStmtKind::AssumeWf { .. }
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::ConstructorDivider
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Opaque { .. } => Ok(()),

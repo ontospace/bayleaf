@@ -7216,6 +7216,7 @@ fn collect_stmt_calls(
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             collect_expr_slice_calls(values, funcs, methods);
         }

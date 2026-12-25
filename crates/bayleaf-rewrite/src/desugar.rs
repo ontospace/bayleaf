@@ -601,6 +601,7 @@ fn stmt_modifies_local(stmt: &TypedStmt, target: LocalId) -> bool {
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
         | TypedStmtKind::Print(_)
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Yield(_) => false,
     }
 }
@@ -1207,6 +1208,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 desugar_expr(ctx, v);

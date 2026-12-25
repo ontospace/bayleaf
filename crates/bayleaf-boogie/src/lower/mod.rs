@@ -98,6 +98,8 @@ pub struct LowerCtx<'a> {
     pub(super) ctor_defass_fields: BTreeMap<String, String>,
     /// The types of these fields, which hold after the checks of the trackers.
     pub(super) ctor_type_facts: Vec<BoogieExpr>,
+    /// A ghost method, loop or `modify` statement of the program can change the heap.
+    pub(super) has_ghost_frames: bool,
     pub in_old_wf: bool,
     pub alloc_datatypes: HashSet<DefId>,
     pub type_tags: std::cell::RefCell<HashMap<String, i64>>,
@@ -590,6 +592,12 @@ impl<'a> LowerCtx<'a> {
             has_call: false,
             ctor_defass_fields: BTreeMap::new(),
             ctor_type_facts: Vec::new(),
+            has_ghost_frames: !prog.program.ghost_frames.is_empty()
+                || prog
+                    .program
+                    .methods
+                    .iter()
+                    .any(|m| m.is_ghost && !m.modifies.is_empty()),
             in_old_wf: false,
             alloc_datatypes: HashSet::new(),
             type_tags: std::cell::RefCell::new(HashMap::new()),

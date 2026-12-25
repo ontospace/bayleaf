@@ -707,6 +707,7 @@ impl<'u> Finalizer<'u> {
             }
             TypedStmtKind::Return { values: xs }
             | TypedStmtKind::Print(xs)
+            | TypedStmtKind::Modify { frames: xs, .. }
             | TypedStmtKind::Yield(xs) => self.exprs(xs),
             TypedStmtKind::Label { stmt: inner, .. } => self.stmt(inner),
             TypedStmtKind::Reveal { consts, .. } => self.exprs(consts),

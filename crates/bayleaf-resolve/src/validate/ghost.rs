@@ -1043,6 +1043,16 @@ fn check_stmt_sem(
     stmt: &TypedStmt,
     diags: &mut Vec<(Span, String)>,
 ) {
+    let is_ghost_frame = match &stmt.kind {
+        TypedStmtKind::Modify { .. } => sc.in_ghost || sc.in_ghost_block,
+        TypedStmtKind::While { .. } | TypedStmtKind::For { .. } => {
+            sc.in_ghost || sc.in_ghost_block || stmts_are_erased(ctx, meta, ghosts, from_ref(stmt))
+        }
+        _ => false,
+    };
+    if is_ghost_frame {
+        meta.ghost_frames.borrow_mut().insert(stmt.span);
+    }
     match &stmt.kind {
         TypedStmtKind::Block(stmts) => {
             for s in stmts {
@@ -1323,9 +1333,11 @@ fn check_stmt_sem(
             let is_erased = cases
                 .iter()
                 .all(|(_, body, _)| stmts_are_erased(ctx, meta, ghosts, body));
+            let has_ghost_guard = cases
+                .iter()
+                .any(|(g, ..)| expr_references_ghost(ctx, meta, ghosts, g));
             for (g, body, _) in cases {
-                let ghost_body = expr_references_ghost(ctx, meta, ghosts, g)
-                    && stmts_are_ghost_only(ctx, meta, ghosts, body);
+                let ghost_body = has_ghost_guard && stmts_are_ghost_only(ctx, meta, ghosts, body);
                 let eff_sc = if ghost_body {
                     SemCtx {
                         in_ghost: true,
@@ -1354,6 +1366,9 @@ fn check_stmt_sem(
                 && body
                     .as_ref()
                     .is_none_or(|b| !b.is_empty() && stmts_are_ghost_only(ctx, meta, ghosts, b));
+            if ghost_loop {
+                meta.ghost_frames.borrow_mut().insert(stmt.span);
+            }
             let eff_sc = if ghost_loop {
                 SemCtx {
                     in_ghost: true,
@@ -1635,6 +1650,7 @@ fn check_stmt_sem(
             }
         }
         TypedStmtKind::Reveal { .. }
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::ConstructorDivider
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Break { .. }
@@ -1791,6 +1807,7 @@ fn stmts_are_erased(
 fn has_compiled_part(stmts: &[TypedStmt]) -> bool {
     stmts.iter().enumerate().any(|(i, stmt)| match &stmt.kind {
         TypedStmtKind::Break { .. } | TypedStmtKind::Continue { .. } => true,
+        TypedStmtKind::Modify { is_block_start, .. } => !is_block_start,
         TypedStmtKind::VarDecl { vars, .. } => {
             // A variable that gets the result of a lemma is ghost.
             let is_result = |id: LocalId| {
@@ -1877,6 +1894,7 @@ fn stmt_is_ghost_only_with_locals(
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Reveal { .. }
         | TypedStmtKind::ConstructorDivider
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::While { body: None, .. }
         | TypedStmtKind::For { body: None, .. } => true,
@@ -1931,7 +1949,7 @@ fn stmt_is_ghost_only_with_locals(
     }
 }
 
-fn assign_lhs_is_ghost(
+pub(super) fn assign_lhs_is_ghost(
     ctx: &ResolverCtx,
     meta: &ValidationMeta,
     ghosts: &HashSet<LocalId>,
@@ -2826,7 +2844,7 @@ fn check_reads_clauses(ctx: &ResolverCtx, pending: &PendingUnits, diags: &mut Ve
     }
 }
 
-fn is_valid_reads_ty(ty: &Ty, referrers: bool) -> bool {
+pub(super) fn is_valid_reads_ty(ty: &Ty, referrers: bool) -> bool {
     match ty.unwrap_newtype_and_subset_base() {
         Ty::Class { .. }
         | Ty::Trait { .. }

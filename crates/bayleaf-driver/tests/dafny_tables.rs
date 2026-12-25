@@ -1,9 +1,12 @@
-//! Tables of small programs with the exit code and the number of errors of `dafny verify` 4.11.0. The second
-//! review of the verifier found most of the wrong results in near variants of a fixed program, so
-//! each table covers one rule with many variants.
+//! Tables of small programs with the exit code and the number of errors of `dafny verify` 4.11.0.
+//! The second review of the verifier found most of the wrong results in near variants of a fixed
+//! program, so each table covers one rule with many variants.
 
 use bayleaf_core::parse_cli_args;
 use bayleaf_driver::run_with_options;
+
+/// The number of errors of a program with an error before the verifier.
+const NOT_VERIFIED: usize = usize::MAX;
 
 /// Each row has the exit code, the number of errors, and a program.
 fn same_as_dafny(prelude: &str, rows: &[(i32, usize, &str)]) {
@@ -12,7 +15,12 @@ fn same_as_dafny(prelude: &str, rows: &[(i32, usize, &str)]) {
         let (got, out) = verify(&format!("{prelude}\n{program}"));
         let noun = if *errors == 1 { "error" } else { "errors" };
         let count = format!(" verified, {errors} {noun}");
-        if got != *exit || !out.contains(&count) {
+        let is_same = if *errors == NOT_VERIFIED {
+            !out.contains(" verified, ")
+        } else {
+            out.contains(&count)
+        };
+        if got != *exit || !is_same {
             different.push(format!(
                 "{program}\n  Dafny: exit {exit}, {count}\n  exit {got}: {out}"
             ));
@@ -128,6 +136,11 @@ fn fields_have_their_type_after_the_assignment_checks() {
                 0,
                 0,
                 r#"class D { const k: Empty constructor K(e: Empty) ensures false { k := e; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"class D { const k: Empty constructor K(e: Empty) { k := e; } } method B() ensures false { var d := new D.K(*); }"#,
             ),
             (
                 0,
@@ -420,6 +433,73 @@ fn locals_have_their_type_only_when_assigned() {
         ],
     );
     same_as_dafny(
+        r#"type G = x: int | x > 3 ghost witness 5 type Ow = x: int | x > 3 witness * class C { var x: int }"#,
+        &[
+            (
+                4,
+                1,
+                r#"method M() returns (r: nat) ensures r >= 0 { r := *; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() returns (r: nat) { r := *; assert r >= 0; }"#,
+            ),
+            (4, 1, r#"method M() { var r: nat; r := *; assert r >= 0; }"#),
+            (4, 1, r#"method M() { var r: nat := *; assert r >= 0; }"#),
+            (
+                0,
+                0,
+                r#"method M() returns (r: nat, s: nat) { r, s := *, *; assert r >= 0; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M() returns (r: nat) ensures r >= 0 { r := 4; r := *; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() returns (r: nat) ensures r >= 0 { while true { r := *; break; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() { var x: G; x := *; ghost var y := x; }"#,
+            ),
+            (4, 1, r#"method M() { var x: G; x := *; print x; }"#),
+            (4, 1, r#"method M() { var x: G; assert x > 3; }"#),
+            (0, 0, r#"method M() { var x: G; }"#),
+            (4, 1, r#"method M() { var x: G; ghost var z; z := x; }"#),
+            (4, 1, r#"method M() { var x: G := *; assert x > 3; }"#),
+            (
+                4,
+                2,
+                r#"method M() { var x: G; var y: G; y := 5; assert y == x; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c ensures c.x == 1 ==> 10 / c.x == 10 { c.x := 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c ensures old(10 / c.x) == 10 { c.x := 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C, d: C) requires d.x == 1 modifies c ensures d != c ==> 10 / d.x == 10 { c.x := 1; }"#,
+            ),
+        ],
+    );
+}
+
+/// The same for `return *`, opaque blocks and postconditions.
+#[test]
+fn returns_have_their_type_only_when_assigned() {
+    same_as_dafny(
         r#"type Empty = x: int | false witness * type Ow = x: int | x > 3 witness * type G = x: int | x > 3 ghost witness 5 type A = x: nat | x < 9 trait Tr extends object { var q: int } class C { var x: int }"#,
         &[
             (
@@ -595,68 +675,6 @@ fn locals_have_their_type_only_when_assigned() {
                 0,
                 0,
                 r#"method M(c: C) requires c.x == 1 ensures 10 / c.x == 10 { }"#,
-            ),
-        ],
-    );
-    same_as_dafny(
-        r#"type G = x: int | x > 3 ghost witness 5 type Ow = x: int | x > 3 witness * class C { var x: int }"#,
-        &[
-            (
-                4,
-                1,
-                r#"method M() returns (r: nat) ensures r >= 0 { r := *; }"#,
-            ),
-            (
-                4,
-                1,
-                r#"method M() returns (r: nat) { r := *; assert r >= 0; }"#,
-            ),
-            (4, 1, r#"method M() { var r: nat; r := *; assert r >= 0; }"#),
-            (4, 1, r#"method M() { var r: nat := *; assert r >= 0; }"#),
-            (
-                0,
-                0,
-                r#"method M() returns (r: nat, s: nat) { r, s := *, *; assert r >= 0; }"#,
-            ),
-            (
-                0,
-                0,
-                r#"method M() returns (r: nat) ensures r >= 0 { r := 4; r := *; }"#,
-            ),
-            (
-                4,
-                1,
-                r#"method M() returns (r: nat) ensures r >= 0 { while true { r := *; break; } }"#,
-            ),
-            (
-                4,
-                1,
-                r#"method M() { var x: G; x := *; ghost var y := x; }"#,
-            ),
-            (4, 1, r#"method M() { var x: G; x := *; print x; }"#),
-            (4, 1, r#"method M() { var x: G; assert x > 3; }"#),
-            (0, 0, r#"method M() { var x: G; }"#),
-            (4, 1, r#"method M() { var x: G; ghost var z; z := x; }"#),
-            (4, 1, r#"method M() { var x: G := *; assert x > 3; }"#),
-            (
-                4,
-                2,
-                r#"method M() { var x: G; var y: G; y := 5; assert y == x; }"#,
-            ),
-            (
-                0,
-                0,
-                r#"method M(c: C) requires c.x == 1 modifies c ensures c.x == 1 ==> 10 / c.x == 10 { c.x := 1; }"#,
-            ),
-            (
-                0,
-                0,
-                r#"method M(c: C) requires c.x == 1 modifies c ensures old(10 / c.x) == 10 { c.x := 1; }"#,
-            ),
-            (
-                0,
-                0,
-                r#"method M(c: C, d: C) requires d.x == 1 modifies c ensures d != c ==> 10 / d.x == 10 { c.x := 1; }"#,
             ),
         ],
     );
@@ -1061,6 +1079,1343 @@ fn match_with_one_case_uses_the_scrutinee_with_the_variable() {
                 0,
                 0,
                 r#"lemma F(n: int) { match 1 / n case _ => assert n == n; }"#,
+            ),
+        ],
+    );
+}
+
+/// A `modify` statement is checked against the frame of its context, and changes its own frame.
+#[test]
+fn modify_statements_change_their_frame() {
+    same_as_dafny(
+        r#"class C { var x: int var y: int const k: int var n: C? } trait T extends object { var t: int } class CT extends T { }"#,
+        &[
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c ensures c.x == old(c.x) { modify c; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C, d: C) requires c != d modifies c ensures d.x == old(d.x) { modify c; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C, d: C) modifies c, d ensures d.x == old(d.x) { modify c; }"#,
+            ),
+            (4, 1, r#"method M(c: C, d: C) modifies c { modify c, d; }"#),
+            (
+                0,
+                0,
+                r#"method M(c: C, d: C) modifies c, d { modify c, d; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.x := 3; modify c; assert c.x == 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.x := 3; modify c`x; assert c.x == 3; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { c.x := 3; modify c`y; assert c.x == 3; }"#,
+            ),
+            (0, 0, r#"method M(c: C) modifies c`x { modify c`x; }"#),
+            (4, 1, r#"method M(c: C) modifies c`x { modify c`y; }"#),
+            (4, 1, r#"method M(c: C) modifies c`x { modify c; }"#),
+            (0, 0, r#"method M(c: C) modifies c { modify c`x; }"#),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { c.x := 3; modify {}; assert c.x == 3; }"#,
+            ),
+            (0, 0, r#"method M(c: C) { modify {}; }"#),
+            (0, 0, r#"method M(s: set<C>) modifies s { modify s; }"#),
+            (
+                4,
+                1,
+                r#"method M(s: set<C>, c: C) requires c in s modifies s { c.x := 2; modify s; assert c.x == 2; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(s: set<C>, c: C) requires c !in s modifies s, c { c.x := 2; modify s; assert c.x == 2; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(s: seq<C>, c: C) requires c in s modifies s { c.x := 2; modify s; assert c.x == 2; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(s: set<C>, c: C) requires c in s modifies s { modify c; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { c.x := 3; modify c { c.x := 4; } assert c.x == 4; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { c.x := 3; modify c { c.y := 4; } assert c.x == 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C, d: C) modifies c, d { modify c { d.x := 4; } }"#,
+            ),
+            (4, 1, r#"method M(c: C, d: C) modifies c { modify d { } }"#),
+            (
+                4,
+                1,
+                r#"method M(c: C, d: C) modifies c, d { modify c { modify d; } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C, d: C) modifies c, d { modify c { modify c; } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C, d: C) modifies c, d { modify c { modify c`x; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C, d: C) modifies c, d { modify c`x { c.y := 3; } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C, d: C) modifies c, d { modify c`x { c.x := 3; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.x := 3; for i := 0 to 5 { modify c; } assert c.x == 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.x := 3; for i := 0 to 5 modifies {} { modify c; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C, d: C) modifies c, d { for i := 0 to 5 modifies d { modify c; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C, d: C) modifies c, d { for i := 0 to 5 modifies d { modify d; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C, d: C) requires c != d modifies c, d { c.x := 3; for i := 0 to 5 { modify d; } assert c.x == 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.x := 3; for i := 0 to 5 { if i == 2 { modify c; } } assert c.x == 3; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { c.x := 3; for i := 0 to 5 { modify c { } } assert c.x == 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.x := 3; for i := 0 to 5 { modify c { c.x := i; } } assert c.x == 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.x := 3; var i := 0; while i < 5 modifies c { modify c; i := i + 1; } assert c.x == 3; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { var i := 0; modify c { i := 5; } assert i == 5; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { var i := 0; for j := 0 to 3 { modify c { i := 5; } } assert i == 0; }"#,
+            ),
+            (0, 0, r#"method M(c: C?) modifies c { modify c; }"#),
+            (
+                4,
+                1,
+                r#"method M(a: array<int>) requires a.Length > 2 modifies a { a[0] := 3; modify a; assert a[0] == 3; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: array<int>, c: C) requires a.Length > 2 modifies a, c { a[0] := 3; modify c; assert a[0] == 3; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: array<int>) requires a.Length > 2 modifies a { var l := a.Length; modify a; assert a.Length == l; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M() { var c := new C; modify c; assert c.x == 0; }"#,
+            ),
+            (0, 0, r#"method M() { var c := new C; modify c; }"#),
+            (4, 1, r#"method M(c: C) modifies c { modify c.n; }"#),
+            (0, 0, r#"method M(c: C) modifies c, c.n { modify c.n; }"#),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c requires c.n != null && c.n != c { var v := c.n.x; modify c; assert c.n == old(c.n); }"#,
+            ),
+            (4, 2, r#"method M(c: C) modifies c { modify c.n`x; }"#),
+            (
+                4,
+                1,
+                r#"method M(i: int) modifies if i == 0 then {} else {} { modify if 1 / i == 0 then {} else {}; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(t: T) modifies t ensures t.t == old(t.t) { modify t; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(t: T) modifies t ensures t.t == old(t.t) { modify t`t; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { ghost var v := c.x; modify c; assert v == old(c.x); }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { label L: modify c; assert old@L(c.x) == old(c.x); }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { modify c; assert allocated(c); assert c.n == null || c.n is C; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) requires c.n == null modifies c { modify c; assert c.n == null; }"#,
+            ),
+            (2, NOT_VERIFIED, r#"lemma M(c: C) { modify c; }"#),
+            (2, NOT_VERIFIED, r#"twostate lemma M(c: C) { modify c; }"#),
+            (
+                4,
+                1,
+                r#"class D { var j: int constructor () ensures j == 0 { j := 0; new; modify this; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"class D { var j: int constructor () { j := 0; new; modify this; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"class D { var j: int constructor () { j := 0; new; modify this`j; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class D { var j: int method M() modifies this { j := 0; modify `j; assert j == 0; } }"#,
+            ),
+            (4, 1, r#"class D { var j: int method M() { modify `j; } }"#),
+            (
+                4,
+                1,
+                r#"class D { var j: int method M() { modify this; } }"#,
+            ),
+            (0, 0, r#"iterator It(c: C) modifies c { modify c; }"#),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { assert true by { modify c; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { forall i: int ensures i == i { modify c; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { opaque ensures true { modify c; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.x := 3; opaque modifies c { modify c; } assert c.x == 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C, b: bool) modifies c { c.x := 3; if b { modify c; } else { } assert c.x == 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C, b: bool) modifies c { c.x := 3; match b { case true => modify c; case _ => } assert c.x == 3; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { ghost var i := 3; if i == 3 { modify c; } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { modify c { return; } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { for i := 0 to 5 { modify c { break; } } }"#,
+            ),
+            (0, 0, r#"method M(o: object) modifies o { modify o; }"#),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies {c} + {c} { modify c; modify c; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies {c}, c { c.x := 1; modify c, {}; assert c.x == 1; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies *  decreases * { modify c; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { modify *; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { modify 3; }"#,
+            ),
+        ],
+    );
+}
+
+/// A frame can have only one field of an object. Proofs cannot have a frame.
+#[test]
+fn frames_can_have_only_one_field() {
+    same_as_dafny(
+        r#"class C { var x: int var y: int ghost var g: int }"#,
+        &[
+            (
+                2,
+                NOT_VERIFIED,
+                r#"lemma M(c: C) { while false modifies c { } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { forall i: int ensures i == i { while false modifies c { } } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { assert true by { while false modifies c { } } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { calc { 1; { modify c; } 1; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { ghost var b := true; if b { modify c; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { ghost var b := true; if b { modify c`g; } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { ghost var b := true; if b { modify c { } } }"#,
+            ),
+            (0, 0, r#"ghost method M(c: C) modifies c { modify c; }"#),
+            (
+                4,
+                1,
+                r#"function F(c: C): int { 3 } by method { modify c; return 3; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C, ghost d: C) modifies c, d { modify d; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { modify c, 3; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { modify c`z; }"#,
+            ),
+            (0, 0, r#"method M(c: C) modifies c { modify c, null; }"#),
+            (4, 1, r#"method M(c: C?) modifies c { modify c`x; }"#),
+            (0, 0, r#"method M(s: seq<C?>) modifies s { modify s; }"#),
+            (
+                4,
+                1,
+                r#"method M(s: seq<C>, i: int) modifies s { modify s[i]; }"#,
+            ),
+            (0, 0, r#"method M(s: multiset<C>) modifies s { modify s; }"#),
+            (0, 0, r#"method M(s: iset<C>) modifies s { modify s; }"#),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { c.x := 1; modify {c}`y; assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.x := 1; modify {c}`y; assert c.y == old(c.y); }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.x := 1; modify c`y, c`x; assert c.x == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C, d: C) requires c != d modifies c, d { c.x := 1; modify c`y, d; assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C, d: C) requires c != d modifies c, d { d.x := 1; modify c`y, d; assert d.x == 1; }"#,
+            ),
+            (4, 1, r#"method M(c: C) modifies c`x { c.y := 1; }"#),
+            (0, 0, r#"method M(c: C) modifies c`x { c.x := 1; }"#),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { while true modifies c`x { c.y := 1; break; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method N(c: C) modifies c`x method M(c: C) modifies c`x { N(c); }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method N(c: C) modifies c`x method M(c: C) modifies c`y { N(c); }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method N(c: C) modifies c method M(c: C) modifies c`y { N(c); }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method N(c: C) modifies c`x method M(c: C) modifies c { c.y := 1; N(c); assert c.y == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method N(c: C) modifies c`x method M(c: C) modifies c { c.x := 1; N(c); assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c`x { while true modifies c`y { break; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c`x { while true modifies c { break; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.y := 1; while * modifies c`x { c.x := 1; } assert c.y == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { modify c { while * modifies c { c.x := 3; } } }"#,
+            ),
+            (
+                4,
+                2,
+                r#"method M(c: C, d: C) modifies c, d { modify c { while * modifies d { d.x := 3; } } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method N(c: C) modifies c method M(c: C, d: C) modifies c, d { modify c { N(c); N(d); } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C, d: C) modifies c, d { modify c { } d.x := 4; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { modify c { var d := new C; d.x := 4; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { var d := new C; modify c { d.x := 4; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { modify { var d := c; } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { for i := 0 to 3 { modify {} { var d := new C; } } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { modify c { c.x := 3; return; } }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C, d: C) modifies c, d { for i := 0 to 3 { modify c { break; } d.x := 4; } d.x := 4; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c ensures unchanged(c) { modify c; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c ensures unchanged(c`y) { modify c`x; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c ensures allocated(c) { modify c; var d := new C; assert d != c; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { var d := new C; modify c; assert fresh(d) && allocated(d); }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { modify c; ghost var a := c.x; modify c; assert a == c.x; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"class E { var j: int const k: int method M() modifies this { ghost var a := k; j := 1; modify this`j; assert k == a; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"class E { var j: int var i: int method M() modifies this { j := 1; modify `i; assert j == 1; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"class E { var j: int var i: int method M() modifies `i { modify `i; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class E { var j: int var i: int method M() modifies `i { modify `j; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"class E { var j: int var i: int method M() modifies `i { i := 3; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class E { var j: int var i: int method M() modifies `i { j := 3; } }"#,
+            ),
+        ],
+    );
+    same_as_dafny(
+        r#"class C { var x: int var a: array<int> }"#,
+        &[
+            (
+                2,
+                NOT_VERIFIED,
+                r#"lemma M(c: C) { calc { 1; { modify c; } 1; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"lemma M(c: C) { assert true by { modify c; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"lemma M(c: C) { forall i: int ensures i == i { modify c; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { assert true by { calc { 1; { modify c; } 1; } } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { forall i: int ensures i == i { assert true by { modify c; } } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { calc { 1; { while false modifies c { } } 1; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"lemma M(c: C) { while false modifies {} { } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"lemma M(c: C) { while false modifies c, c { } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"lemma M(c: C) { for i := 0 to 3 modifies c { } }"#,
+            ),
+            (2, NOT_VERIFIED, r#"lemma M(c: C) { modify {}; }"#),
+            (2, NOT_VERIFIED, r#"lemma M(c: C) { modify c { } }"#),
+            (2, NOT_VERIFIED, r#"method M(c: C) { modify c.x; }"#),
+            (2, NOT_VERIFIED, r#"method M(c: C) { modify true, 3; }"#),
+            (2, NOT_VERIFIED, r#"method M(c: C) { modify {1}; }"#),
+            (
+                4,
+                1,
+                r#"method M(c: C) { modify {c}, [c], multiset{c}, iset{c}, null, {}; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C, m: map<int, C>) { modify m; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C, f: C -> set<C>) { modify f; }"#,
+            ),
+            (4, 1, r#"method M(c: C) { modify c.a; }"#),
+            (2, NOT_VERIFIED, r#"method M<T>(c: T) { modify c; }"#),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) { while false modifies 3 { } }"#,
+            ),
+            (2, NOT_VERIFIED, r#"method M(c: C) modifies 3 { }"#),
+            (2, NOT_VERIFIED, r#"method M(c: C) modifies {1} { }"#),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost function F(c: C): int { var x := (modify c; 3); x }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost function F(c: C): int { assert true by { modify c; } 3 }"#,
+            ),
+            (2, NOT_VERIFIED, r#"least lemma M(c: C) { modify c; }"#),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { modify c; } ghost method N(c: C) modifies c { modify c; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c { ghost var b := true; if b { modify c { c.x := 1; } } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c { ghost var b := c; modify b; }"#,
+            ),
+            (
+                2,
+                0,
+                r#"method M(c: C) modifies c { ghost var b := c; modify b { } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(s: seq<C>) modifies s { modify s; modify set x | x in s; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) { while false modifies c.x { } }"#,
+            ),
+        ],
+    );
+    same_as_dafny(
+        r#"class C { var x: int var y: int const k: int }"#,
+        &[
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c ensures unchanged(c`y) { c.x := 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c ensures unchanged(c`y) { modify c`x; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c ensures unchanged(c`y) { c.y := 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method N(c: C) modifies c`x method M(c: C) modifies c ensures unchanged(c`y) { N(c); }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method N(c: C) modifies c`x method M(c: C) modifies c ensures c.y == old(c.y) { N(c); }"#,
+            ),
+            (2, NOT_VERIFIED, r#"method M(c: C) modifies c`z { }"#),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c ensures unchanged(c`z) { }"#,
+            ),
+            (2, NOT_VERIFIED, r#"method M(c: C) modifies {c}`z { }"#),
+            (2, NOT_VERIFIED, r#"method M(c: C) modifies c`k { }"#),
+            (2, NOT_VERIFIED, r#"function F(c: C): int reads c`z { 3 }"#),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c decreases * { c.x := 1; while * modifies c`x decreases * { c.x := 1; } assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c decreases * { c.x := 1; while * modifies c decreases * { c.x := 1; } assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) modifies c { c.x := 1; var i := 0; while i < 3 modifies c`x { c.x := 1; i := i + 1; } assert c.x == 1; }"#,
+            ),
+            (0, 0, r#"method M(c: C) modifies {c}`x { c.x := 1; }"#),
+            (4, 1, r#"method M(c: C) modifies {c}`x { c.y := 1; }"#),
+            (
+                0,
+                0,
+                r#"method M(s: seq<C>) requires |s| > 0 modifies s`x { s[0].x := 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(s: seq<C>) requires |s| > 0 modifies s`x { s[0].y := 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(s: set<C>) modifies s`x { while true modifies s`x decreases 3 { break; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(s: multiset<C>) modifies s { while true modifies s decreases 3 { break; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(s: multiset<C>) modifies s { N(s); } method N(s: multiset<C>) modifies s"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(s: multiset<C>) { N(s); } method N(s: multiset<C>) modifies s"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(s: iset<C>) modifies s { N(s); } method N(s: iset<C>) modifies s"#,
+            ),
+        ],
+    );
+    same_as_dafny(
+        r#"class C { var x: int const k: int static const s: int function F(): int { 3 } method P() ensures unchanged(`x) { } }"#,
+        &[
+            (
+                2,
+                NOT_VERIFIED,
+                r#"class D { var x: int const k: int method P() modifies `k { } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"class D { var x: int const k: int method P() modifies `z { } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"class D { var x: int const k: int function P(): int reads `k { 3 } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"class D { var x: int const k: int method P() ensures unchanged(`k) { } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class D { var x: int const k: int method P() modifies this ensures unchanged(`x) { this.x := 1; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"class D { var x: int var y: int method P() modifies this ensures unchanged(`x) { this.y := 1; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class D { var x: int var y: int method P() modifies this ensures unchanged(`x, `y) { this.y := 1; } }"#,
+            ),
+            (2, NOT_VERIFIED, r#"method M(c: C) modifies c`s { }"#),
+            (2, NOT_VERIFIED, r#"method M(c: C) modifies c`F { }"#),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) ensures unchanged(c`k) { }"#,
+            ),
+            (2, NOT_VERIFIED, r#"method M(s: seq<C>) modifies s`k { }"#),
+            (
+                4,
+                1,
+                r#"method M(s: seq<C>) modifies s`x ensures unchanged(s`x) { if |s| > 0 { s[0].x := 1; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(s: seq<C>) modifies s ensures unchanged(s`x) { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(s: set<C>, c: C) requires c in s modifies s ensures unchanged(s`x) { c.x := 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(s: set<C>, c: C) requires c !in s modifies s, c ensures unchanged(s`x) { c.x := 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"trait T extends object { var t: int } class E extends T { } method M(e: E) modifies e`t { e.t := 3; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"trait T extends object { var t: int } class E extends T { } method M(e: E) modifies e ensures unchanged(e`t) { e.t := 3; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"trait T extends object { var t: int method P() modifies `t } class E extends T { var u: int method P() modifies `t { t := 1; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"trait T extends object { var t: int method P() modifies `t } class E extends T { var u: int method P() modifies `t { u := 1; } }"#,
+            ),
+            (0, 0, r#"method M(a: array<int>) modifies a`Length { }"#),
+            (2, NOT_VERIFIED, r#"method M(o: object) modifies o`x { }"#),
+            (0, 0, r#"method M(c: C) modifies c, c`x { c.x := 1; }"#),
+        ],
+    );
+}
+
+/// Ghost methods, loops and `modify` statements do not change compiled fields.
+#[test]
+fn ghost_code_changes_only_ghost_fields() {
+    same_as_dafny(
+        r#"class C { var x: int ghost var g: int const k: int }"#,
+        &[
+            (
+                4,
+                1,
+                r#"ghost method M(c: C) requires c.g == 1 modifies c ensures 1 / c.g == 1 { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"ghost method M(c: C) requires c.x == 1 modifies c ensures 1 / c.x == 1 { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"ghost method N(c: C) modifies c method M(c: C) requires c.x == 1 && c.g == 1 modifies c { N(c); assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost method N(c: C) modifies c method M(c: C) requires c.x == 1 && c.g == 1 modifies c { N(c); assert c.g == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"ghost method M(c: C) requires c.x == 1 modifies c { modify c; assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost method M(c: C) requires c.g == 1 modifies c { modify c; assert c.g == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c { ghost var b := true; if b { modify c; } assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) requires c.g == 1 modifies c { ghost var b := true; if b { modify c; } assert c.g == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) requires c.x == 1 modifies c { modify c; assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost method M(c: C) requires c.x == 1 modifies c { while * modifies c { c.g := 1; } assert c.x == 1; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(c: C) requires c.x == 1 modifies c { while * decreases * modifies c assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost method M(c: C) requires c.x == 1 modifies c { opaque ensures true { c.g := 1; } assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) requires c.x == 1 modifies c { ghost var b := *; while b modifies c { c.g := 1; } assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                2,
+                r#"twostate lemma L(c: C) requires old(c.x) == 1 ensures 1 / c.x == 1 { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"lemma L(c: C) requires c.x == 1 ensures 1 / c.x == 1 { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 ensures 1 / c.x == 1 { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) returns (r: C) ensures fresh(r) && 1 / r.x == 1 { r := new C; assume {:axiom} false; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) modifies c ensures c.x != 0 ensures 1 / c.x == 1 || true { c.x := 1; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) modifies c ensures c.x != 0 && 1 / c.x == 1 || true { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c ensures 1 / old(c.x) == 1 { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(a: array<int>, i: int) requires 0 <= i < a.Length modifies a ensures a[i] == a[i] { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class D { var j: int var c: C constructor (c: C) requires c.x == 1 ensures 1 / this.c.x == 1 { this.c := c; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class D { var j: int constructor () ensures 1 / j == 1 { j := 1; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"class D { var j: int constructor () ensures j == 1 ensures 1 / j == 1 { j := 1; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"class D { ghost var R: set<object> method M() requires this in R modifies R ensures this in R { } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"class D { ghost var R: set<object> var n: int method M() requires n == 1 && this !in R modifies R ensures 1 / n == 1 { } }"#,
+            ),
+        ],
+    );
+    same_as_dafny(
+        r#"class C { var x: int ghost var g: int ghost const k: int var a: array<int> ghost var a2: array<int> }"#,
+        &[
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method M(c: C) requires c.x == 1 modifies c { while * modifies c decreases * { } assert c.x == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c decreases * { while * modifies c decreases * { } assert c.x == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c { var i := 0; while i < 3 modifies c { i := i + 1; } assert c.x == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c { ghost var i := 0; while i < 3 modifies c { i := i + 1; } assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) requires c.x == 1 modifies c { var i := 0; while i < 3 modifies c { } assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) requires c.x == 1 modifies c { var i := 0; while i < 3 invariant true modifies c { c.g := 1; } assert c.x == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c { for i := 0 to 3 modifies c { c.g := 1; } assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) requires c.g == 1 modifies c { for i := 0 to 3 modifies c { c.g := 1; } assert c.g == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c { for i := 0 to 3 modifies c { } assert c.x == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c { for i := 0 to 3 { c.g := 1; } assert c.x == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c { for i := 0 to 3 { } assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) requires c.x == 1 modifies c { for i := 0 to 3 { c.x := 1; } assert c.x == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c { ghost var b := 1; for i := 0 to 3 { for j := 0 to b modifies c { } } assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost method N(a: array<int>) modifies a method M(a: array<int>) requires a.Length > 1 && a[0] == 1 modifies a { N(a); assert a[0] == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost method M(a: array<int>) requires a.Length > 1 && a[0] == 1 modifies a { modify a; assert a[0] == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost method M(a: array<int>) requires a.Length > 1 && a[0] == 1 modifies a ensures 1 / a[0] == 1 { }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method N(c: C) modifies c returns (r: C) method M(c: C) modifies c { ghost var r := N(c); assert !fresh(r); }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost method N(c: C) returns (r: C) ensures fresh(r) method M(c: C) { ghost var r := N(c); assert false; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"ghost method N(c: C) returns (r: C) ensures fresh(r) { r := new C; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"trait T extends object { ghost var q: int var r: int ghost method N() modifies this } method M(t: T) requires t.r == 1 modifies t { t.N(); assert t.r == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"trait T extends object { ghost var q: int var r: int ghost method N() modifies this } method M(t: T) requires t.q == 1 modifies t { t.N(); assert t.q == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost method N(c: C) modifies c, c.a method M(c: C) requires c.a.Length == 1 && c.a[0] == 1 modifies c, c.a { var a := c.a; N(c); assert c.a == a; assert c.a[0] == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"ghost method N(a: array2<int>) modifies a method M(a: array2<int>) requires a.Length0 > 1 && a.Length1 > 1 && a[0,0] == 1 modifies a { N(a); assert a[0,0] == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c { if c.g == 1 { modify c; } else { modify c; } assert c.x == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c { if case c.g == 1 => modify c; case true => modify c; assert c.x == 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) requires c.x == 1 modifies c { ghost var b := 0; while b < 3 { modify c; b := b + 1; } assert c.x == 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) requires c.x == 1 modifies c { if c.x == 1 { modify c; } assert c.x == 1; }"#,
+            ),
+        ],
+    );
+}
+
+/// The resolver rejects a ghost method that changes compiled state.
+#[test]
+fn ghost_methods_cannot_change_compiled_state() {
+    same_as_dafny(
+        r#"class C { var x: int ghost var g: int method N() modifies this ghost method GN() modifies this constructor () { } constructor K() ensures true } class P { var x: int }"#,
+        &[
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(c: C) modifies c { c.x := 1; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(a: array<int>) requires a.Length > 1 modifies a { a[0] := 1; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(a: array2<int>) requires a.Length0 > 1 && a.Length1 > 1 modifies a { a[0, 0] := 1; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(c: C) modifies c { c.N(); }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(c: C) modifies c { c.x, c.g := 1, 2; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(c: C) modifies c { c.x := *; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(c: set<C>) modifies c { forall d | d in c { d.x := 1; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(a: array<int>) modifies a { forall i | 0 <= i < a.Length { a[i] := 1; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(c: C) modifies c { if * { c.x := 1; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(c: C) returns (r: int) modifies c { r := 1; c.x := r; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"class D { var x: int ghost method M() modifies this { x := 1; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"class D { var x: int ghost method M() modifies this { this.x := 1; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"class D { var x: int method M() modifies this { ghost var b := true; if b { x := 1; } } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"class D { var x: int var a: array<int> method M() requires a.Length > 1 modifies a { ghost var b := true; if b { a[0] := 1; } } }"#,
+            ),
+            (2, NOT_VERIFIED, r#"lemma M(c: C) { c.x := 1; }"#),
+            (2, NOT_VERIFIED, r#"lemma M(c: C) { c.g := 1; }"#),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"trait T extends object { var x: int ghost method M() modifies this { x := 1; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method H() returns (r: int) ghost method M() { var r := H(); }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method H() returns (r: int) ghost method M() { var r := H(); print r; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M(c: C) modifies c { while * decreases 3 { c.x := 1; } }"#,
+            ),
+        ],
+    );
+    same_as_dafny(
+        r#"class C { var x: int ghost var g: int constructor () { } constructor K() }"#,
+        &[
+            (2, NOT_VERIFIED, r#"ghost method M() { expect 1 == 1; }"#),
+            (2, NOT_VERIFIED, r#"lemma M() { expect 1 == 1; }"#),
+            (2, NOT_VERIFIED, r#"lemma M() { print 3; }"#),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"lemma M(a: array<int>) requires a.Length > 1 { a[0] := 1; }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"lemma M(c: C) { var d := c; d.x := 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"ghost method M() returns (c: C) { c := new C.K(); }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"ghost method M() { var c := new C(); c.x := 1; }"#,
+            ),
+            (2, NOT_VERIFIED, r#"lemma M() { var c := new C(); }"#),
+            (2, NOT_VERIFIED, r#"lemma M() { var a := new int[3]; }"#),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method H() ensures true { } lemma M() { H(); }"#,
+            ),
+            (
+                0,
+                0,
+                r#"ghost function F(): int { var x := (assert 1 == 1; 3); x } ghost method M() { var y := F(); }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"method N(c: C) modifies c { c.x := 1; assert true by { c.x := 2; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"trait T extends object { var x: int ghost method M() modifies this } class D extends T { ghost method M() modifies this { x := 3; } }"#,
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                r#"abstract module A { class E { ghost var g: int ghost method M() modifies this { g := 1; } } } module B refines A { class E ... { ghost method M() { ... } } }"#,
+            ),
+            (2, NOT_VERIFIED, r#"twostate lemma L(c: C) { c.g := 1; }"#),
+            (2, NOT_VERIFIED, r#"least lemma L(c: C) { c.g := 1; }"#),
+            (
+                0,
+                0,
+                r#"ghost method M(a: array<int>) returns (r: int) { r := 0; var b := a; for i := 0 to a.Length { r := r + a[i]; } }"#,
             ),
         ],
     );

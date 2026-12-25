@@ -1005,7 +1005,14 @@ fn lower_unchanged_expr<S: BuildHasher + Clone>(
     let mut acc = BoogieExpr::BoolLit(true);
     for e in exprs {
         let le = lower_expr(ctx, e, env, fuel.cloned());
+        let field = crate::lower::stmt::frame_field(ctx, None, e);
         let eq_ref = |r: BoogieExpr| {
+            if let Some(f) = &field {
+                let read = |h: &BoogieExpr| {
+                    BoogieExpr::app("read", vec![h.clone(), r.clone(), BoogieExpr::var(f)])
+                };
+                return BoogieExpr::eq(read(&cur_h), read(&target_heap));
+            }
             BoogieExpr::eq(
                 BoogieExpr::Select(Box::new(cur_h.clone()), Box::new(r.clone())),
                 BoogieExpr::Select(Box::new(target_heap.clone()), Box::new(r)),
@@ -3684,7 +3691,9 @@ fn stmt_any_expr_ctrl(stmt: &TypedStmt, pred: &mut impl FnMut(&TypedExpr) -> boo
                 || outs.iter().any(|o| lhs_any_expr(o, pred))
         }
         TypedStmtKind::ExprStmt(e) => expr_any(e, pred),
-        TypedStmtKind::Print(es) | TypedStmtKind::Yield(es) => es.iter().any(|e| expr_any(e, pred)),
+        TypedStmtKind::Print(es)
+        | TypedStmtKind::Yield(es)
+        | TypedStmtKind::Modify { frames: es, .. } => es.iter().any(|e| expr_any(e, pred)),
         TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
         | TypedStmtKind::Reveal { .. }
@@ -6018,6 +6027,7 @@ fn collect_free_env_refs_stmt<S2: BuildHasher>(
         | TypedStmtKind::MethodCall { .. }
         | TypedStmtKind::ExprStmt(_)
         | TypedStmtKind::Print(_)
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Yield(_)
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
@@ -6140,6 +6150,7 @@ fn collect_free_env_refs_stmt_ctrl<S2: BuildHasher>(
         | TypedStmtKind::MethodCall { .. }
         | TypedStmtKind::ExprStmt(_)
         | TypedStmtKind::Print(_)
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Yield(_) => {
             collect_free_env_refs_stmt_spec(stmt, bound, env, out);
         }
@@ -6221,7 +6232,9 @@ fn collect_free_env_refs_stmt_spec<S2: BuildHasher>(
             }
         }
         TypedStmtKind::ExprStmt(e) => collect_free_env_refs(e, bound, env, out),
-        TypedStmtKind::Print(es) | TypedStmtKind::Yield(es) => {
+        TypedStmtKind::Print(es)
+        | TypedStmtKind::Yield(es)
+        | TypedStmtKind::Modify { frames: es, .. } => {
             for e in es {
                 collect_free_env_refs(e, bound, env, out);
             }
@@ -6814,6 +6827,7 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
         | TypedStmtKind::IfCase { .. }
         | TypedStmtKind::Return { .. }
         | TypedStmtKind::Print(_)
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Yield(_)
         | TypedStmtKind::Match { .. }
         | TypedStmtKind::While { .. }
@@ -6957,6 +6971,7 @@ fn wf_stmt_ctrl_in_expr<S: BuildHasher + Clone>(
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for e in values {
                 wf_expr_inner(ctx, e, env, current_fn, fuel, out);
@@ -8864,9 +8879,15 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
             ..
         } => {
             wf_expr_inner(ctx, rec, env, current_fn, fuel, out);
-            let lr = lower_expr(ctx, rec, env, None);
-            let lr = ctx.coerce_to_ref(lr, &rec.ty);
-            wf_non_null_assert(rec.span, lr, out);
+            if ctx.is_ref_ty(&rec.ty) {
+                let lr = lower_expr(ctx, rec, env, None);
+                let lr = ctx.coerce_to_ref(lr, &rec.ty);
+                out.push(WfItem::Assert(
+                    sp,
+                    "frame expression might dereference null".to_owned(),
+                    BoogieExpr::neq(lr, BoogieExpr::var("null")),
+                ));
+            }
         }
         TypedExprKind::Unary { op, expr: e } => {
             wf_expr_inner(ctx, e, env, current_fn, fuel, out);

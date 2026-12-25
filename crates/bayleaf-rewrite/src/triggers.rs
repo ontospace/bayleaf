@@ -371,6 +371,7 @@ fn rewrite_stmt(stmt: &mut TypedStmt, ctx: &mut TriggerCtx<'_>) {
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 rewrite_expr_quantifiers(v, ctx);
@@ -1865,6 +1866,7 @@ fn collect_free_locals_stmt(
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 collect_free_locals(v, target, out);
@@ -3018,6 +3020,14 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
                 }
                 write_assign_lhs_key(out, o, binders);
             }
+            out.push(')');
+        }
+        TypedStmtKind::Modify {
+            frames,
+            is_block_start,
+        } => {
+            let _ = write!(out, "modify({is_block_start};");
+            write_comma_exprs_key(out, frames, binders);
             out.push(')');
         }
         TypedStmtKind::ExprStmt(e) => {

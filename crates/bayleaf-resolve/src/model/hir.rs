@@ -677,6 +677,12 @@ pub enum TypedStmtKind {
     IfCase {
         cases: Vec<(TypedExpr, Vec<TypedStmt>, Span)>,
     },
+    /// `modify frames;`. With `is_block_start`, it is the head of `modify frames { .. }`: it is then
+    /// the first statement of the block, and the frame is that of the rest of the block.
+    Modify {
+        frames: Vec<TypedExpr>,
+        is_block_start: bool,
+    },
     While {
         cond: Option<TypedExpr>,
         invariants: Vec<SpecClauseHir>,
@@ -810,6 +816,9 @@ pub struct ResolvedProgram {
     pub ghost_locals: std::collections::HashSet<LocalId>,
     /// The subset types and newtypes with `ghost witness`: compiled code has no default for them.
     pub ghost_witnesses: std::collections::HashSet<DefId>,
+    /// The `modify` statements and loops in compiled methods that are ghost: they can change only
+    /// ghost fields.
+    pub ghost_frames: std::collections::HashSet<Span>,
     /// The positions of the patterns with a constructor. The fields that they read have the same
     /// position.
     pub ctor_patterns: std::collections::HashSet<Span>,

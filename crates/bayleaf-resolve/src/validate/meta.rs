@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, FunctionSyntax, Span};
@@ -98,6 +99,8 @@ pub(super) struct ValidationMeta {
     pub(super) tp_chars: HashMap<u32, TypeCharReq>,
     pub(super) opaque_chars: HashMap<DefId, TypeCharReq>,
     pub(super) subset_witness: HashMap<DefId, WitnessKind>,
+    /// Filled by the ghost checks, see `ResolvedProgram::ghost_frames`.
+    pub(super) ghost_frames: RefCell<HashSet<Span>>,
     pub(super) datatype_rules: DatatypeRules,
     pub(super) newtype_witness: HashMap<DefId, WitnessKind>,
     /// Subset/Newtype `(has_lower_bound, has_upper_bound)` inferred from constraint.
@@ -745,6 +748,7 @@ impl ValidationMeta {
                 )
             }),
             subset_witness,
+            ghost_frames: RefCell::default(),
             newtype_witness,
             subset_bounds,
             newtype_bounds,

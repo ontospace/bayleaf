@@ -1022,9 +1022,7 @@ fn resolve_spec_expr(
         } => {
             let mut exprs = Vec::new();
             for fr in frames {
-                if let bayleaf_syntax::FrameExpr::Expr(e) = fr {
-                    exprs.push(resolve_expr(ctx, scope, e, None));
-                }
+                exprs.extend(super::stmt_resolve::resolve_modified_frame(ctx, scope, fr));
             }
             TypedExpr {
                 kind: TypedExprKind::Unchanged {
@@ -4285,6 +4283,16 @@ fn resolve_memloc_on_resolved_rec(
 ) -> TypedExpr {
     let rec_ty = ctx.unifier.resolve(&r_rec.ty);
     if !ctx.referrers {
+        if let Some(fid) = field {
+            let object_ty = match rec_ty.unwrap_newtype_and_subset_base() {
+                Ty::Set(e) | Ty::ISet(e) | Ty::Seq(e) | Ty::MultiSet(e) => ctx.unifier.resolve(e),
+                _ => rec_ty.clone(),
+            };
+            if let Some(err) = check_frame_field(ctx, &object_ty, &fid.name) {
+                ctx.error(span, err);
+                return err_expr(span);
+            }
+        }
         return TypedExpr {
             kind: TypedExprKind::MemLoc {
                 receiver: Some(Box::new(r_rec)),
@@ -4330,14 +4338,46 @@ fn resolve_memloc_expr(
     indices: &[Expr],
     span: Span,
 ) -> TypedExpr {
-    let Some(rec) = receiver else {
-        return resolve_memloc_bare_field(ctx, scope, field, span);
+    let this = Expr::This(span);
+    let rec = match receiver {
+        Some(rec) => rec,
+        None if !ctx.referrers && scope.this_binding.is_some() => &this,
+        None => return resolve_memloc_bare_field(ctx, scope, field, span),
     };
     if let Some(special) = resolve_memloc_locals_or_method(ctx, scope, rec, field, span) {
         return special;
     }
     let r_rec = resolve_expr(ctx, scope, rec, None);
     resolve_memloc_on_resolved_rec(ctx, scope, r_rec, field, indices, span)
+}
+
+/// Checks the field in a frame expression ``x`f``: it must be a mutable field of `x`.
+pub(super) fn check_frame_field(ctx: &ResolverCtx, ty: &Ty, name: &str) -> Option<String> {
+    let (consts, extends) = match ty.unwrap_newtype_and_subset_base() {
+        Ty::Class { id, .. } => {
+            let c = ctx.class_decl(*id)?;
+            (&c.consts, &c.extends)
+        }
+        Ty::Trait { id, .. } => {
+            let t = ctx.trait_decl(*id)?;
+            (&t.consts, &t.extends)
+        }
+        Ty::Object { .. } => {
+            return Some(format!("member '{name}' does not exist in trait 'object'"));
+        }
+        _ => return None,
+    };
+    let const_error = || format!("expression is not allowed to refer to constant field {name}");
+    let mut consts = consts.iter().filter_map(|id| ctx.const_decl(*id));
+    if consts.any(|c| c.name == name) {
+        return Some(const_error());
+    }
+    let error = check_memloc_field_on_ty(ctx, ty, name);
+    let is_in_parent = |t: &Ty| check_frame_field(ctx, t, name) == Some(const_error());
+    if error.is_none() && extends.iter().any(is_in_parent) {
+        return Some(const_error());
+    }
+    error
 }
 
 fn check_memloc_field_on_ty(ctx: &ResolverCtx, ty: &Ty, name: &str) -> Option<String> {

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 
@@ -2717,6 +2718,7 @@ fn collect_modified_this_fields(
             | TypedStmtKind::Break { .. }
             | TypedStmtKind::Continue { .. }
             | TypedStmtKind::Print(_)
+            | TypedStmtKind::Modify { .. }
             | TypedStmtKind::Yield(_) => {}
         }
     }
@@ -3466,10 +3468,91 @@ pub(crate) fn obj_in_frame_expr<S: BuildHasher + Clone>(
     crate::lower::expr::obj_in_lowered_frames(ctx, obj, &lowered)
 }
 
-/// The `modifies` clause of a loop, with its values at the entry of the loop.
+/// The `modifies` clause of a loop, or the frame of a `modify` statement with a block, with its
+/// values at the entry.
 struct LoopModifies {
     entry_heap: BoogieExpr,
-    objects: Vec<(BoogieExpr, Ty)>,
+    objects: Vec<FrameItem>,
+}
+
+/// An expression of a frame: an object or a collection of objects, or only one field of them.
+struct FrameItem {
+    value: BoogieExpr,
+    ty: Ty,
+    field: Option<String>,
+}
+
+/// The part of an object that a question about a frame is about.
+#[derive(Clone, Copy)]
+enum FrameTarget<'a> {
+    SomeField,
+    WholeObject,
+    Field(&'a str),
+}
+
+impl FrameTarget<'_> {
+    /// An item of a frame for `field`, or for the whole object without it, includes the target.
+    fn is_in(self, field: Option<&str>) -> bool {
+        match self {
+            Self::SomeField => true,
+            Self::WholeObject => field.is_none(),
+            Self::Field(f) => field.is_none_or(|g| f == g),
+        }
+    }
+}
+
+/// The Boogie name of the field in the frame expression ``x`f``. `owner` is the type of `this`.
+pub(super) fn frame_field(
+    ctx: &LowerCtx<'_>,
+    owner: Option<DefId>,
+    frame: &TypedExpr,
+) -> Option<String> {
+    let TypedExprKind::MemLoc {
+        receiver,
+        field: Some(field),
+        ..
+    } = &frame.kind
+    else {
+        return None;
+    };
+    Some(match receiver {
+        None => ctx.resolve_field_boogie_name(owner, &Ty::Int, field),
+        Some(r) => {
+            let ty = match r.ty.unwrap_subset_base() {
+                Ty::Set(e) | Ty::ISet(e) | Ty::Seq(e) | Ty::MultiSet(e) => e,
+                ty => ty,
+            };
+            ctx.resolve_field_boogie_name(None, ty, field)
+        }
+    })
+}
+
+/// The frame expressions of `m` that include `target`.
+fn frames_with<'a>(
+    ctx: &LowerCtx<'_>,
+    m: &'a MethodHir,
+    target: FrameTarget<'_>,
+) -> Cow<'a, [TypedExpr]> {
+    let includes =
+        |e: &TypedExpr| target.is_in(frame_field(ctx, m.enclosing_datatype, e).as_deref());
+    if m.modifies.iter().all(includes) {
+        return Cow::Borrowed(&m.modifies);
+    }
+    Cow::Owned(m.modifies.iter().filter(|e| includes(e)).cloned().collect())
+}
+
+fn obj_in_items(
+    ctx: &LowerCtx<'_>,
+    obj: &BoogieExpr,
+    items: &[FrameItem],
+    target: FrameTarget<'_>,
+) -> BoogieExpr {
+    let items: Vec<(BoogieExpr, Ty)> = items
+        .iter()
+        .filter(|i| target.is_in(i.field.as_deref()))
+        .map(|i| (i.value.clone(), i.ty.clone()))
+        .collect();
+    crate::lower::expr::obj_in_lowered_frames(ctx, obj, &items)
 }
 
 /// The current frame permits a change of `obj`. The frame is the `modifies` clause of the
@@ -3478,12 +3561,13 @@ struct LoopModifies {
 fn obj_modifiable(
     pb: &mut ProcBuilder<'_, '_>,
     obj: &BoogieExpr,
+    target: FrameTarget<'_>,
     fuel: Option<&BoogieExpr>,
 ) -> BoogieExpr {
     if let Some(frame) = &pb.loop_modifies {
         return BoogieExpr::or(
             BoogieExpr::not(is_allocated(&frame.entry_heap, obj)),
-            crate::lower::expr::obj_in_lowered_frames(pb.ctx, obj, &frame.objects),
+            obj_in_items(pb.ctx, obj, &frame.objects, target),
         );
     }
     let mut cond = BoogieExpr::not(is_allocated(&pb.ctx.old_heap, obj));
@@ -3493,17 +3577,51 @@ fn obj_modifiable(
         cond = BoogieExpr::or(cond, BoogieExpr::eq(obj.clone(), this_e));
     }
     if !pb.method.modifies.is_empty() {
-        let in_mod = obj_in_frame_expr(
-            pb.ctx,
-            obj,
-            &pb.method.modifies,
-            &pb.env,
-            pb.ctx.old_heap.clone(),
-            fuel,
-        );
+        let frames = frames_with(pb.ctx, pb.method, target);
+        let in_mod =
+            obj_in_frame_expr(pb.ctx, obj, &frames, &pb.env, pb.ctx.old_heap.clone(), fuel);
         cond = BoogieExpr::or(cond, in_mod);
     }
     cond
+}
+
+/// Gives the heap a new value that can follow `pre_heap`.
+fn havoc_heap(ctx: &LowerCtx<'_>, pre_heap: &BoogieExpr, out: &mut Vec<BoogieCmd>) {
+    let cur_heap = ctx.cur_heap.clone();
+    out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
+    out.push(BoogieCmd::Assume(BoogieExpr::and(
+        BoogieExpr::app("$IsGoodHeap", vec![cur_heap.clone()]),
+        BoogieExpr::app("$HeapSucc", vec![pre_heap.clone(), cur_heap.clone()]),
+    )));
+    out.push(assume_heap_pred("$IsHeapAnchor", &cur_heap));
+}
+
+/// Ghost code changed the heap: the compiled fields have their old values. As in Dafny, this fact is
+/// not there for the elements of arrays.
+fn assume_only_ghost_fields_change(
+    pre_heap: &BoogieExpr,
+    cur_heap: &BoogieExpr,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let o = BoogieExpr::var("$o");
+    let f = BoogieExpr::var("$f");
+    let read = |h: &BoogieExpr| BoogieExpr::app("read", vec![h.clone(), o.clone(), f.clone()]);
+    out.push(BoogieCmd::Assume(BoogieExpr::forall(
+        vec![
+            ("$o".to_owned(), BoogieSort::Ref),
+            ("$f".to_owned(), BoogieSort::Field),
+        ],
+        vec![vec![read(cur_heap)]],
+        None,
+        BoogieExpr::implies(
+            BoogieExpr::not(BoogieExpr::app("$IsGhostField", vec![f.clone()])),
+            BoogieExpr::eq(read(cur_heap), read(pre_heap)),
+        ),
+    )));
+}
+
+fn is_ghost_frame(pb: &ProcBuilder<'_, '_>, span: Span) -> bool {
+    pb.method.is_ghost || pb.ctx.prog.program.ghost_frames.contains(&span)
 }
 
 fn emit_heap_frame_preservation(
@@ -3531,6 +3649,66 @@ fn emit_heap_frame_preservation(
         vec![vec![cur_sel.clone()]],
         None,
         BoogieExpr::implies(guard, BoogieExpr::eq(cur_sel, pre_sel)),
+    )));
+}
+
+/// The fields in the current frame that are there without the rest of their object.
+fn fields_in_frame(pb: &ProcBuilder<'_, '_>) -> BTreeSet<String> {
+    if let Some(frame) = &pb.loop_modifies {
+        return frame
+            .objects
+            .iter()
+            .filter_map(|i| i.field.clone())
+            .collect();
+    }
+    fields_in_modifies(pb.ctx, pb.method)
+}
+
+fn fields_in_modifies(ctx: &LowerCtx<'_>, m: &MethodHir) -> BTreeSet<String> {
+    let owner = m.enclosing_datatype;
+    m.modifies
+        .iter()
+        .filter_map(|e| frame_field(ctx, owner, e))
+        .collect()
+}
+
+/// The heap can change only in a frame. `is_in_frame` says if the frame includes a target in `$o`;
+/// `fields` has the fields that are in the frame without the rest of their object.
+fn assume_frame_preservation(
+    pre_heap: &BoogieExpr,
+    cur_heap: &BoogieExpr,
+    fields: &BTreeSet<String>,
+    mut is_in_frame: impl FnMut(FrameTarget<'_>) -> BoogieExpr,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let some_field = is_in_frame(FrameTarget::SomeField);
+    emit_heap_frame_preservation(pre_heap, cur_heap, some_field, out);
+    if fields.is_empty() {
+        return;
+    }
+    let o = BoogieExpr::var("$o");
+    let f = BoogieExpr::var("$f");
+    let read = |h: &BoogieExpr| BoogieExpr::app("read", vec![h.clone(), o.clone(), f.clone()]);
+    let mut can_change = is_in_frame(FrameTarget::WholeObject);
+    for field in fields {
+        let is_field = BoogieExpr::eq(f.clone(), BoogieExpr::var(field));
+        let in_frame = is_in_frame(FrameTarget::Field(field));
+        can_change = BoogieExpr::or(can_change, BoogieExpr::and(is_field, in_frame));
+    }
+    let guards = [
+        BoogieExpr::neq(o.clone(), BoogieExpr::var("null")),
+        is_allocated(pre_heap, &o),
+        BoogieExpr::not(can_change),
+    ];
+    let is_same = BoogieExpr::eq(read(cur_heap), read(pre_heap));
+    out.push(BoogieCmd::Assume(BoogieExpr::forall(
+        vec![
+            ("$o".to_owned(), BoogieSort::Ref),
+            ("$f".to_owned(), BoogieSort::Field),
+        ],
+        vec![vec![read(cur_heap)]],
+        None,
+        BoogieExpr::implies(crate::lower::conjunction(guards), is_same),
     )));
 }
 
@@ -3905,6 +4083,7 @@ fn stmt_mutates_heap(loops: &LoopFrames, stmt: &TypedStmt) -> bool {
             )
         }),
         TypedStmtKind::MethodCall { .. } => true,
+        TypedStmtKind::Modify { is_block_start, .. } => !is_block_start,
         TypedStmtKind::If {
             then_branch,
             else_branch,
@@ -3986,7 +4165,7 @@ fn emit_array_write_checks(
             ),
         ));
     }
-    let mod_cond = obj_modifiable(pb, lr, fuel);
+    let mod_cond = obj_modifiable(pb, lr, FrameTarget::WholeObject, fuel);
     let meta_mod = pb.ctx.alloc_assert(
         stmt_span,
         None,
@@ -4034,6 +4213,7 @@ fn emit_lowered_array_write(
 fn emit_field_write_checks(
     pb: &mut ProcBuilder<'_, '_>,
     lr: &BoogieExpr,
+    field: &str,
     rec_span: Span,
     stmt_span: Span,
     fuel: Option<&BoogieExpr>,
@@ -4049,7 +4229,7 @@ fn emit_field_write_checks(
         meta_null,
         BoogieExpr::neq(lr.clone(), BoogieExpr::var("null")),
     ));
-    let mod_cond = obj_modifiable(pb, lr, fuel);
+    let mod_cond = obj_modifiable(pb, lr, FrameTarget::Field(field), fuel);
     let meta_mod = pb.ctx.alloc_assert(
         stmt_span,
         None,
@@ -4071,7 +4251,7 @@ fn emit_lowered_field_write(
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) {
-    emit_field_write_checks(pb, &lr, rec_span, stmt_span, fuel, out);
+    emit_field_write_checks(pb, &lr, &fname, rec_span, stmt_span, fuel, out);
     let boxed = pb.ctx.box_expr(lv, ty);
     out.push(assign_heap(
         &pb.ctx.cur_heap,
@@ -4959,6 +5139,7 @@ fn find_implicit_k_in_stmt(stmt: &TypedStmt, out: &mut BTreeMap<u32, Ty>) {
         TypedStmtKind::Label { stmt, .. } => find_implicit_k_in_stmt(stmt, out),
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 find_implicit_k_in_expr(v, out);
@@ -5379,8 +5560,13 @@ fn emit_such_that_pre_checks(
 ) {
     for prep in prepared {
         match prep {
-            PreparedLhs::Field { rec, rec_span, .. } => {
-                emit_field_write_checks(pb, rec, *rec_span, sp, Some(fuel), out);
+            PreparedLhs::Field {
+                rec,
+                rec_span,
+                field_bname,
+                ..
+            } => {
+                emit_field_write_checks(pb, rec, field_bname, *rec_span, sp, Some(fuel), out);
             }
             PreparedLhs::Index {
                 rec,
@@ -5773,6 +5959,7 @@ fn collect_direct_fn_callees_stmt(stmt: &TypedStmt, out: &mut HashSet<DefId>) {
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 collect_direct_fn_callees_expr(v, out);
@@ -6377,10 +6564,18 @@ fn bind_method_call_inputs(
 /// The current frame permits a change of each object in `item`, a part of a `modifies` clause.
 fn frame_item_modifiable(
     pb: &mut ProcBuilder<'_, '_>,
-    item: BoogieExpr,
-    ty: &Ty,
+    item: FrameItem,
     fuel: Option<&BoogieExpr>,
 ) -> BoogieExpr {
+    let FrameItem {
+        value: item,
+        ty,
+        field,
+    } = item;
+    let ty = &ty;
+    let target = field
+        .as_deref()
+        .map_or(FrameTarget::WholeObject, FrameTarget::Field);
     match ty.unwrap_subset_base() {
         Ty::Set(_) | Ty::ISet(_) => {
             let o = BoogieExpr::var("$o");
@@ -6388,10 +6583,28 @@ fn frame_item_modifiable(
                 Box::new(item),
                 Box::new(BoogieExpr::app("Box_Ref", vec![o.clone()])),
             );
-            let mod_o = obj_modifiable(pb, &o, fuel);
+            let mod_o = obj_modifiable(pb, &o, target, fuel);
             BoogieExpr::forall(
                 vec![("$o".to_owned(), BoogieSort::Ref)],
                 vec![vec![mem.clone()]],
+                None,
+                BoogieExpr::implies(
+                    BoogieExpr::and(mem, BoogieExpr::neq(o, BoogieExpr::var("null"))),
+                    mod_o,
+                ),
+            )
+        }
+        Ty::MultiSet(_) => {
+            let o = BoogieExpr::var("$o");
+            let count = BoogieExpr::Select(
+                Box::new(item),
+                Box::new(BoogieExpr::app("Box_Ref", vec![o.clone()])),
+            );
+            let mem = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), count.clone());
+            let mod_o = obj_modifiable(pb, &o, target, fuel);
+            BoogieExpr::forall(
+                vec![("$o".to_owned(), BoogieSort::Ref)],
+                vec![vec![count]],
                 None,
                 BoogieExpr::implies(
                     BoogieExpr::and(mem, BoogieExpr::neq(o, BoogieExpr::var("null"))),
@@ -6409,7 +6622,7 @@ fn frame_item_modifiable(
                 BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), i.clone()),
                 BoogieExpr::bin(BBinOp::Lt, i, BoogieExpr::app("Seq#Length", vec![item])),
             );
-            let mod_e = obj_modifiable(pb, &elem, fuel);
+            let mod_e = obj_modifiable(pb, &elem, target, fuel);
             BoogieExpr::forall(
                 vec![("$i".to_owned(), BoogieSort::Int)],
                 vec![vec![elem.clone()]],
@@ -6424,7 +6637,7 @@ fn frame_item_modifiable(
             let lref = pb.ctx.coerce_to_ref(item, ty);
             BoogieExpr::or(
                 BoogieExpr::eq(lref.clone(), BoogieExpr::var("null")),
-                obj_modifiable(pb, &lref, fuel),
+                obj_modifiable(pb, &lref, target, fuel),
             )
         }
     }
@@ -6440,18 +6653,22 @@ fn assert_callee_modifies(
     out: &mut Vec<BoogieCmd>,
 ) {
     for me in &callee.modifies {
-        let lme = lower_expr(pb.ctx, me, c_env, fuel.cloned());
+        let item = FrameItem {
+            value: lower_expr(pb.ctx, me, c_env, fuel.cloned()),
+            ty: frame_lowered_ty(me),
+            field: frame_field(pb.ctx, callee.enclosing_datatype, me),
+        };
         let callee_this = pb.ctx.cur_this.clone();
         let callee_this_sort = pb.ctx.cur_this_sort.clone();
         pb.ctx.cur_this.clone_from(&saved.this);
         pb.ctx.cur_this_sort.clone_from(&saved.this_sort);
-        let cond = frame_item_modifiable(pb, lme, &me.ty, fuel);
+        let cond = frame_item_modifiable(pb, item, fuel);
         pb.ctx.cur_this = callee_this;
         pb.ctx.cur_this_sort = callee_this_sort;
         let meta = pb.ctx.alloc_assert(
             sp,
             Some(me.span),
-            "call might modify an object not in the enclosing context's modifies clause",
+            "call might violate context's modifies clause",
             "modifies violation",
         );
         out.push(BoogieCmd::Assert(meta, cond));
@@ -6488,20 +6705,17 @@ fn prepare_and_havoc_call_heap(
         BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
     )));
     out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
-    let skip = if callee.modifies.is_empty() {
-        BoogieExpr::BoolLit(false)
-    } else {
-        obj_in_frame_expr(
-            pb.ctx,
-            &BoogieExpr::var("$o"),
-            &callee.modifies,
-            c_env,
-            pre_h_e.clone(),
-            fuel.as_ref(),
-        )
-    };
     let cur_h = pb.ctx.cur_heap.clone();
-    emit_heap_frame_preservation(&pre_h_e, &cur_h, skip, out);
+    let fields = fields_in_modifies(pb.ctx, callee);
+    let o = BoogieExpr::var("$o");
+    let is_in_frame = |target: FrameTarget<'_>| {
+        let frames = frames_with(pb.ctx, callee, target);
+        obj_in_frame_expr(pb.ctx, &o, &frames, c_env, pre_h_e.clone(), fuel.as_ref())
+    };
+    assume_frame_preservation(&pre_h_e, &cur_h, &fields, is_in_frame, out);
+    if callee.is_ghost && !callee.modifies.is_empty() {
+        assume_only_ghost_fields_change(&pre_h_e, &cur_h, out);
+    }
     Some(std::mem::replace(&mut pb.ctx.old_heap, pre_h_e))
 }
 
@@ -6790,9 +7004,7 @@ fn lower_opaque_stmt(
             BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
             BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
         )));
-        let skip = obj_modifiable(pb, &BoogieExpr::var("$o"), Some(&fuel));
-        let cur_h = pb.ctx.cur_heap.clone();
-        emit_heap_frame_preservation(&pre_h_e, &cur_h, skip, out);
+        assume_current_frame_preservation(pb, &pre_h_e, out);
     }
     for (vname, vty) in assume_vars {
         pb.assume_type_if_assigned(&vname, &vty, out);
@@ -8060,10 +8272,20 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
     let sp = stmt.span;
     match &stmt.kind {
         TypedStmtKind::Block(stmts) => {
+            if let [head, body @ ..] = stmts.as_slice()
+                && let TypedStmtKind::Modify {
+                    frames,
+                    is_block_start: true,
+                } = &head.kind
+            {
+                lower_modify_block(pb, frames, head.span, body, out);
+                return;
+            }
             for s in stmts {
                 lower_stmt(pb, s, out);
             }
         }
+        TypedStmtKind::Modify { frames, .. } => lower_modify_stmt(pb, frames, sp, out),
         TypedStmtKind::VarDecl { vars, init } => {
             lower_var_decl_stmt(pb, vars, init.as_ref(), sp, out);
         }
@@ -8442,6 +8664,79 @@ fn for_step<'a>(spec: &WhileSpec<'a>) -> Option<&'a TypedStmt> {
     is_step(spec, last).then_some(last)
 }
 
+/// Since `pre_heap`, the heap changed only in the current frame.
+fn assume_current_frame_preservation(
+    pb: &mut ProcBuilder<'_, '_>,
+    pre_heap: &BoogieExpr,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let fuel = default_fuel();
+    let cur_heap = pb.ctx.cur_heap.clone();
+    let fields = fields_in_frame(pb);
+    let o = BoogieExpr::var("$o");
+    let is_in_frame = |target: FrameTarget<'_>| obj_modifiable(pb, &o, target, Some(&fuel));
+    assume_frame_preservation(pre_heap, &cur_heap, &fields, is_in_frame, out);
+}
+
+/// `modify frames;` gives arbitrary values to the fields in `frames`. The statement with a block
+/// has only the check of the frame, which [`lower_modify_block`] uses.
+fn lower_modify_stmt(
+    pb: &mut ProcBuilder<'_, '_>,
+    frames: &[TypedExpr],
+    span: Span,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let frame = modify_frame(pb, frames, span, out);
+    let pre_heap = frame.entry_heap;
+    havoc_heap(pb.ctx, &pre_heap, out);
+    let cur_heap = pb.ctx.cur_heap.clone();
+    let fields = frame
+        .objects
+        .iter()
+        .filter_map(|i| i.field.clone())
+        .collect();
+    let o = BoogieExpr::var("$o");
+    let is_in_frame = |target: FrameTarget<'_>| obj_in_items(pb.ctx, &o, &frame.objects, target);
+    assume_frame_preservation(&pre_heap, &cur_heap, &fields, is_in_frame, out);
+    if is_ghost_frame(pb, span) {
+        assume_only_ghost_fields_change(&pre_heap, &cur_heap, out);
+    }
+}
+
+/// `modify frames { body }`: the body can change only `frames`.
+fn lower_modify_block(
+    pb: &mut ProcBuilder<'_, '_>,
+    frames: &[TypedExpr],
+    span: Span,
+    body: &[TypedStmt],
+    out: &mut Vec<BoogieCmd>,
+) {
+    let frame = modify_frame(pb, frames, span, out);
+    let outer = pb.loop_modifies.replace(frame);
+    for s in body {
+        lower_stmt(pb, s, out);
+    }
+    pb.loop_modifies = outer;
+}
+
+/// Checks the frame of a `modify` statement against the current frame.
+fn modify_frame(
+    pb: &mut ProcBuilder<'_, '_>,
+    frames: &[TypedExpr],
+    span: Span,
+    out: &mut Vec<BoogieCmd>,
+) -> LoopModifies {
+    let (frame, checks) = lower_frame(pb, frames, out);
+    let meta = pb.ctx.alloc_assert(
+        span,
+        None,
+        "modify statement might violate context's modifies clause",
+        "modifies violation",
+    );
+    out.push(BoogieCmd::Assert(meta, crate::lower::conjunction(checks)));
+    frame
+}
+
 /// Checks the `modifies` clause of a loop against the current frame, and returns the frame that it
 /// makes for the loop.
 fn loop_modifies(
@@ -8449,44 +8744,69 @@ fn loop_modifies(
     spec: &WhileSpec<'_>,
     out: &mut Vec<BoogieCmd>,
 ) -> LoopModifies {
+    let (frame, checks) = lower_frame(pb, spec.modifies, out);
+    if !is_inherited_span(pb.refined_own_body_span, spec.span) {
+        let meta = pb.ctx.alloc_assert(
+            spec.span,
+            None,
+            "loop modifies clause might violate context's modifies clause",
+            "modifies violation",
+        );
+        out.push(BoogieCmd::Assert(meta, crate::lower::conjunction(checks)));
+    }
+    frame
+}
+
+/// The current values of `frames`, and for each one the condition that the current frame has it.
+fn lower_frame(
+    pb: &mut ProcBuilder<'_, '_>,
+    frames: &[TypedExpr],
+    out: &mut Vec<BoogieCmd>,
+) -> (LoopModifies, Vec<BoogieExpr>) {
     let fuel = Some(default_fuel());
     let heap = pb.ctx.cur_heap.clone();
     let entry_heap = BoogieExpr::var(pb.bind_local("loop_frame_h", BoogieSort::Heap, heap, out));
-    let mut objects = Vec::with_capacity(spec.modifies.len());
-    for item in spec.modifies {
+    let owner = pb.method.enclosing_datatype;
+    let mut objects = Vec::with_capacity(frames.len());
+    let mut checks = Vec::with_capacity(frames.len());
+    for item in frames {
         pb.emit_wf(item, out);
         let value = lower_expr(pb.ctx, item, &pb.env, fuel.clone());
         let ty = frame_lowered_ty(item);
         let sort = pb.ctx.sort_of_ty(&ty);
         let value = BoogieExpr::var(pb.bind_local("loop_frame", sort, value, out));
-        let check = frame_item_modifiable(pb, value.clone(), &ty, fuel.as_ref());
-        emit_loop_check(
-            pb,
-            spec.span,
-            "loop modifies clause might violate context's modifies clause",
-            "modifies violation",
-            check,
-            out,
-        );
-        objects.push((value, ty));
+        let field = frame_field(pb.ctx, owner, item);
+        let item = || FrameItem {
+            value: value.clone(),
+            ty: ty.clone(),
+            field: field.clone(),
+        };
+        checks.push(frame_item_modifiable(pb, item(), fuel.as_ref()));
+        objects.push(item());
     }
-    LoopModifies {
+    let frame = LoopModifies {
         entry_heap,
         objects,
-    }
+    };
+    (frame, checks)
 }
 
-fn havoc_while_heap(pb: &mut ProcBuilder<'_, '_>, loop_h0: &str, out: &mut Vec<BoogieCmd>) {
-    let fuel = Some(default_fuel());
+fn havoc_while_heap(
+    pb: &mut ProcBuilder<'_, '_>,
+    loop_h0: &str,
+    span: Span,
+    out: &mut Vec<BoogieCmd>,
+) {
     let lh0_e = BoogieExpr::var(loop_h0);
     out.push(BoogieCmd::Assume(BoogieExpr::and(
         BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
         BoogieExpr::app("$HeapSucc", vec![lh0_e.clone(), pb.ctx.cur_heap.clone()]),
     )));
     out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
-    let skip = obj_modifiable(pb, &BoogieExpr::var("$o"), fuel.as_ref());
-    let cur_h = pb.ctx.cur_heap.clone();
-    emit_heap_frame_preservation(&lh0_e, &cur_h, skip, out);
+    assume_current_frame_preservation(pb, &lh0_e, out);
+    if pb.ctx.has_ghost_frames && is_ghost_frame(pb, span) {
+        assume_only_ghost_fields_change(&lh0_e, &pb.ctx.cur_heap, out);
+    }
 }
 
 /// Saves values before the loop in `out`, writes what holds for each iteration to `head`, and
@@ -8539,12 +8859,12 @@ fn havoc_while_state(
         },
         |stmts| stmts_mutate_heap(pb.ctx.bodyless_loops, stmts),
     );
-    let loop_mutates_heap = caller_uses_heap && (!spec.modifies.is_empty() || changes_heap);
+    let loop_mutates_heap = caller_uses_heap && changes_heap;
     if loop_mutates_heap {
         let before = pb.ctx.cur_heap.clone();
         let lh0 = pb.bind_local("loop_h0", BoogieSort::Heap, before, out);
         havoc_vars.push("$Heap".to_owned());
-        havoc_while_heap(pb, &lh0, head);
+        havoc_while_heap(pb, &lh0, spec.span, head);
     }
     if let Some(BoogieExpr::Var(count)) = yield_count(pb) {
         havoc_vars.push(count);
@@ -8965,6 +9285,7 @@ fn collect_loop_carried_stmt(
         | TypedStmtKind::Hide { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Print(_)
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Yield(_) => true,
     }
 }
@@ -9059,6 +9380,7 @@ fn collect_modified_locals(loops: &LoopFrames, stmt: &TypedStmt, out: &mut BTree
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
         | TypedStmtKind::Print(_)
+        | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Yield(_) => {}
     }
 }

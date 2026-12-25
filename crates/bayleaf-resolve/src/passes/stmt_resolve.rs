@@ -1985,6 +1985,11 @@ pub fn resolve_reads_clauses(
                     FrameExpr::Star(_) => reads_star = true,
                     FrameExpr::Backtick(id) => {
                         if let Some((this_ty, _)) = &scope.this_binding {
+                            if let Some(error) =
+                                super::expr_resolve::check_frame_field(ctx, this_ty, &id.name)
+                            {
+                                ctx.error(id.span, error);
+                            }
                             reads.push(TypedExpr {
                                 kind: TypedExprKind::This,
                                 ty: this_ty.clone(),
@@ -2015,6 +2020,29 @@ fn bind_arrow_read_elem_proxies(ctx: &mut ResolverCtx, ty: &Ty) {
     }
 }
 
+/// Resolves a frame of a `modifies` clause or a `modify` statement; the frame `*` has no expression.
+pub(super) fn resolve_modified_frame(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    frame: &FrameExpr,
+) -> Option<TypedExpr> {
+    let field_of_this;
+    let expr = match frame {
+        FrameExpr::Expr(e) => e,
+        FrameExpr::Star(_) => return None,
+        FrameExpr::Backtick(field) => {
+            field_of_this = Expr::MemLoc {
+                receiver: Some(Box::new(Expr::This(field.span))),
+                field: Some(field.clone()),
+                indices: Vec::new(),
+                span: field.span,
+            };
+            &field_of_this
+        }
+    };
+    Some(resolve_expr(ctx, scope, expr, None))
+}
+
 pub fn resolve_modifies_clauses(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -2026,10 +2054,7 @@ pub fn resolve_modifies_clauses(
     for sp in specs {
         if let SpecClause::Modifies { frames, .. } = sp {
             for fr in frames {
-                match fr {
-                    FrameExpr::Expr(e) => modifies.push(resolve_expr(ctx, scope, e, None)),
-                    FrameExpr::Star(_) | FrameExpr::Backtick(_) => {}
-                }
+                modifies.extend(resolve_modified_frame(ctx, scope, fr));
             }
         }
     }
@@ -2452,6 +2477,7 @@ fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<Loca
             }
             TypedStmtKind::Return { values }
             | TypedStmtKind::Print(values)
+            | TypedStmtKind::Modify { frames: values, .. }
             | TypedStmtKind::Yield(values) => {
                 for v in values {
                     apply_widened_local_tys_expr(v, widened);
@@ -3996,13 +4022,23 @@ fn resolve_modify_stmt(
 ) -> TypedStmt {
     let prev_ghost = scope.in_ghost_or_spec;
     scope.in_ghost_or_spec = true;
-    for fr in frames {
-        if let FrameExpr::Expr(e) = fr {
-            let _ = resolve_expr(ctx, scope, e, None);
-        }
-    }
+    let frames = frames
+        .iter()
+        .filter_map(|fr| resolve_modified_frame(ctx, scope, fr))
+        .collect();
     scope.in_ghost_or_spec = prev_ghost;
-    let stmts = body.map_or_else(Vec::new, |b| resolve_stmts(ctx, scope, &b.stmts));
+    let modify = TypedStmt {
+        kind: TypedStmtKind::Modify {
+            frames,
+            is_block_start: body.is_some(),
+        },
+        span,
+    };
+    let Some(body) = body else {
+        return modify;
+    };
+    let mut stmts = vec![modify];
+    stmts.extend(resolve_block(ctx, scope, body));
     TypedStmt {
         kind: TypedStmtKind::Block(stmts),
         span,

@@ -773,6 +773,7 @@ fn visit_stmt_parts(stmt: &TypedStmt, f: &mut impl FnMut(StmtPart<'_>)) {
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 f(StmtPart::Expr(v));
@@ -2079,6 +2080,7 @@ fn subst_local_stmt(stmt: &mut TypedStmt, target: LocalId, rep: &TypedExpr) -> b
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
+        | TypedStmtKind::Modify { frames: values, .. }
         | TypedStmtKind::Yield(values) => {
             for v in values {
                 *v = subst_local(v, target, rep);
