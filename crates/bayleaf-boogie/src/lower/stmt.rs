@@ -17,7 +17,7 @@ use crate::lower::expr::{
     wf_expr_with_callee_decreases,
 };
 use crate::lower::loop_measure::{
-    MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases, origin,
+    MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
     sequence_rank_fact,
 };
 
@@ -8191,7 +8191,7 @@ fn loop_measure(
     if has_for_bound {
         return None;
     }
-    // Resolution permits `for i := a to *` without a measure only in a method that has
+    // Resolution permits `for i := a to *` without a `decreases` clause only in a method that has
     // `decreases *`.
     let is_for = is_for_loop(spec);
     if is_for && spec.decreases.is_empty() {
@@ -8213,7 +8213,7 @@ fn loop_measure(
     let exprs = guard.map_or(explicit, guess_loop_measure);
     let spans = exprs
         .iter()
-        .map(|e| if inferred { e.span } else { origin(e) })
+        .map(|e| if inferred { e.span } else { e.origin() })
         .collect();
     let yields = if is_for { None } else { yield_count(pb) };
     Some(LoopMeasure {

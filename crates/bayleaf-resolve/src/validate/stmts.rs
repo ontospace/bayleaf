@@ -1443,8 +1443,23 @@ fn validate_skeleton_and_loop_decreases(
             .decreases
             .iter()
             .any(|d| matches!(d, TypedDecreases::Star(_)));
-        if !method_has_star && let Some(body) = &m.body {
-            check_loop_decreases_star(body, diags);
+        if let Some(body) = &m.body {
+            check_loop_decreases(body, method_has_star, diags);
+        }
+    }
+    for f in &ctx.program.functions {
+        if !f.is_included
+            && !is_inc(pending, f.span)
+            && let Some(body) = &f.by_method
+        {
+            check_loop_decreases(body, false, diags);
+        }
+    }
+    for c in &ctx.program.classes {
+        if !is_inc(pending, c.span)
+            && let Some(body) = &c.iterator_body
+        {
+            check_loop_decreases(body, false, diags);
         }
     }
 }
@@ -1478,8 +1493,9 @@ fn check_unmerged_skeletons(stmts: &[Stmt], diags: &mut Vec<(Span, String)>) {
     }
 }
 
-fn check_loop_decreases_star(stmts: &[TypedStmt], diags: &mut Vec<(Span, String)>) {
+fn check_loop_decreases(stmts: &[TypedStmt], may_diverge: bool, diags: &mut Vec<(Span, String)>) {
     struct LoopDecreasesChecker<'a> {
+        may_diverge: bool,
         diags: &'a mut Vec<(Span, String)>,
     }
     impl HirVisitor for LoopDecreasesChecker<'_> {
@@ -1487,10 +1503,30 @@ fn check_loop_decreases_star(stmts: &[TypedStmt], diags: &mut Vec<(Span, String)
             if let TypedStmtKind::While { decreases, .. } | TypedStmtKind::For { decreases, .. } =
                 &stmt.kind
             {
-                for d in decreases {
-                    if let TypedDecreases::Star(sp) = d {
+                if let TypedStmtKind::For { end: Some(_), .. } = &stmt.kind
+                    && let Some(first) = decreases.first()
+                {
+                    let sp = match first {
+                        TypedDecreases::Star(sp) => *sp,
+                        TypedDecreases::Expr(e) => e.origin(),
+                    };
+                    self.diags.push((
+                        sp,
+                        "a 'for' loop is allowed an explicit 'decreases' clause only if the end-expression is '*'".to_owned(),
+                    ));
+                }
+                let endless_for = match &stmt.kind {
+                    TypedStmtKind::For { end: None, .. } if decreases.is_empty() => Some(stmt.span),
+                    _ => None,
+                };
+                let stars = decreases.iter().filter_map(|d| match d {
+                    TypedDecreases::Star(sp) => Some(*sp),
+                    TypedDecreases::Expr(_) => None,
+                });
+                if !self.may_diverge {
+                    for sp in stars.chain(endless_for) {
                         self.diags.push((
-                            *sp,
+                            sp,
                             "a possibly infinite loop is allowed only if the enclosing method is declared (with 'decreases *') to be possibly non-terminating".to_owned(),
                         ));
                     }
@@ -1499,7 +1535,7 @@ fn check_loop_decreases_star(stmts: &[TypedStmt], diags: &mut Vec<(Span, String)
             walk_stmt(self, stmt);
         }
     }
-    let mut checker = LoopDecreasesChecker { diags };
+    let mut checker = LoopDecreasesChecker { may_diverge, diags };
     for s in stmts {
         checker.visit_stmt(s);
     }

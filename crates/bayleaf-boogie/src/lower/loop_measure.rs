@@ -2,34 +2,16 @@
 //! clause (`FillInDefaultLoopDecreasesVisitor`), and the comparison of two values of a measure
 //! (`BoogieGenerator.Decreases`).
 
-use bayleaf_core::Span;
 use bayleaf_resolve::{Ty, TypedExpr, TypedExprKind};
 use bayleaf_syntax::{BinOp, UnOp};
 
 use crate::ir::ast::{BBinOp, BoogieExpr, BoogieSort};
 use crate::lower::LowerCtx;
 
-/// The position that Dafny gives to `expr`: a binary expression has the position of its operator.
-///
-/// The operator is not in the HIR. It is found if at most one space is on each side of it;
-/// if not, the position is the start of the expression.
-pub(super) fn origin(expr: &TypedExpr) -> Span {
-    if let TypedExprKind::Binary { left, right, .. } = &expr.kind {
-        let offset = match right.span.start.checked_sub(left.span.end) {
-            Some(1) => 0,
-            Some(3) => 1,
-            _ => return expr.span,
-        };
-        let start = left.span.end + offset;
-        return Span::new(expr.span.file, start, start + 1);
-    }
-    expr.span
-}
-
 fn binary(op: BinOp, left: TypedExpr, right: TypedExpr, ty: Ty) -> TypedExpr {
     TypedExpr {
         // Dafny gives a guessed expression the position of its first operand.
-        span: origin(&left),
+        span: left.origin(),
         kind: TypedExprKind::Binary {
             op,
             left: Box::new(left),

@@ -458,7 +458,9 @@ pub fn is_compiled_noop<S: std::hash::BuildHasher>(
                     .as_deref()
                     .is_none_or(|e| is_compiled_noop(cp, ghost_locals, e))
         }
-        TypedStmtKind::While { body, .. } | TypedStmtKind::Forall { body, .. } => body
+        TypedStmtKind::While { body, .. }
+        | TypedStmtKind::For { body, .. }
+        | TypedStmtKind::Forall { body, .. } => body
             .as_deref()
             .is_none_or(|b| b.iter().all(|s| is_compiled_noop(cp, ghost_locals, s))),
         TypedStmtKind::Label { stmt: inner, .. } => is_compiled_noop(cp, ghost_locals, inner),

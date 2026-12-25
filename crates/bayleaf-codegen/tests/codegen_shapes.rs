@@ -424,7 +424,7 @@ method Main() {
     }
 
     let unbounded = r"
-method Main() {
+method Main() decreases * {
   var i := 0;
   for k := 0 to * {
     i := i + 1;
@@ -922,5 +922,31 @@ method Main() {
     ] {
         let code = compile_src(src, target).expect("compile");
         assert!(!code.contains(rebuilds), "{target:?} still has {rebuilds}");
+    }
+}
+
+/// A `for` loop with only ghost statements is ghost. Its bounds can be ghost variables, which do not
+/// exist in the compiled program.
+#[test]
+fn a_ghost_for_loop_is_not_compiled() {
+    let src = r"
+method Main() {
+  ghost var ghostEnd := 3;
+  ghost var last := 0;
+  for i := 0 to ghostEnd { last := i; }
+  for i := 0 to ghostEnd { }
+  print 1;
+}
+";
+    for target in [
+        Target::Rs,
+        Target::Py,
+        Target::Js,
+        Target::Go,
+        Target::Java,
+        Target::Cs,
+    ] {
+        let code = compile_src(src, target).expect("compile ghost for");
+        assert!(!code.contains("ghostEnd"), "{code}");
     }
 }

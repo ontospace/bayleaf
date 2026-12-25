@@ -805,3 +805,84 @@ method L15(c: C, d: C) modifies c, d requires c != d { d.f := 7; var i := 0; whi
         &[3, 5, 6, 7, 9, 10, 11, 12, 14, 17],
     );
 }
+
+/// A loop that possibly does not end is an error, also a `for` loop to `*` and a loop in an iterator
+/// or in a `by method` body.
+#[test]
+fn bug_a_001_a_for_loop_without_an_end_needs_a_measure() {
+    const ENDLESS: &str = "a possibly infinite loop is allowed only if the enclosing method is declared (with 'decreases *') to be possibly non-terminating";
+    const BOUNDED: &str =
+        "a 'for' loop is allowed an explicit 'decreases' clause only if the end-expression is '*'";
+    const GHOST_STAR: &str = "'decreases *' is not allowed on ghost loops";
+    const GHOST_END: &str = "a ghost loop must be terminating; make the end-expression specific or add a 'decreases' clause";
+    for (src, column, message) in [
+        ("method M() { for i := 0 to * { } }", 13, ENDLESS),
+        (
+            "method M() { for i := 0 to * invariant i < 3 { break; } }",
+            13,
+            ENDLESS,
+        ),
+        (
+            "method M() { for i := 0 to * decreases * { } }",
+            39,
+            ENDLESS,
+        ),
+        ("lemma M() { for i := 0 to * { } }", 12, ENDLESS),
+        (
+            "class C { constructor () { for i := 0 to * { } } }",
+            27,
+            ENDLESS,
+        ),
+        (
+            "function F(): int { 3 } by method { for i := 0 to * { } return 3; }",
+            36,
+            ENDLESS,
+        ),
+        (
+            "function F(): int { 3 } by method { while true decreases * { } return 3; }",
+            57,
+            ENDLESS,
+        ),
+        ("iterator I() { for i := 0 to * { } }", 15, ENDLESS),
+        ("iterator I() { while true decreases * { } }", 36, ENDLESS),
+        (
+            "method M() { for i := 0 to 3 decreases 3 - i { } }",
+            41,
+            BOUNDED,
+        ),
+        (
+            "method M() decreases * { ghost var x := 3; for i := 0 to x decreases * { } }",
+            69,
+            BOUNDED,
+        ),
+        (
+            "method M() decreases * { ghost var x := 3; for i := x to * { } }",
+            43,
+            GHOST_END,
+        ),
+        (
+            "method M() decreases * { ghost var x := 3; if x == 3 { for i := 0 to * { } } }",
+            55,
+            GHOST_END,
+        ),
+        (
+            "method M() decreases * { ghost var x := 3; while x == 3 decreases * { x := 4; } }",
+            43,
+            GHOST_STAR,
+        ),
+    ] {
+        let (exit, out) = verify_src(src);
+        assert_eq!(positions(&out, "): Error"), [(1, column)], "{src}\n{out}");
+        assert!(out.contains(message), "{src}\n{out}");
+        assert_eq!(exit, ExitValue::DafnyError, "{src}\n{out}");
+    }
+    for src in [
+        "method M() decreases * { for i := 0 to * { } assert false; }",
+        "method M() decreases * { if true { for i := 0 downto * decreases * { } } }",
+        "method M() { ghost var x := 3; for i := 0 to 10 { ghost var z := i; x := i; } }",
+        "method M() { ghost var x := 3; for i := 0 to x { ghost var z := i; } }",
+    ] {
+        let (exit, out) = verify_src(src);
+        assert_eq!(exit, ExitValue::Success, "{src}\n{out}");
+    }
+}

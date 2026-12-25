@@ -300,6 +300,27 @@ pub struct TypedExpr {
     pub span: Span,
 }
 
+impl TypedExpr {
+    /// The position that Dafny gives to this expression: a binary expression has the position of
+    /// its operator.
+    ///
+    /// The operator is not in the HIR. It is found if at most one space is on each side of it;
+    /// if not, the position is the start of the expression.
+    #[must_use]
+    pub fn origin(&self) -> Span {
+        if let TypedExprKind::Binary { left, right, .. } = &self.kind {
+            let offset = match right.span.start.checked_sub(left.span.end) {
+                Some(1) => 0,
+                Some(3) => 1,
+                _ => return self.span,
+            };
+            let start = left.span.end + offset;
+            return Span::new(self.span.file, start, start + 1);
+        }
+        self.span
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedExprKind {
     BoolLit(bool),
