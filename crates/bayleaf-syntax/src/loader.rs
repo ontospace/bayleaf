@@ -189,7 +189,7 @@ pub fn load_program_with_includes(
                     loader.exit_override = Some(ExitValue::PreprocessingError);
                     loader
                         .diagnostics
-                        .push(Diagnostic::error(Span::dummy(), err.message));
+                        .push(Diagnostic::error(Span::dummy(), err.error.message));
                 }
             }
         } else {

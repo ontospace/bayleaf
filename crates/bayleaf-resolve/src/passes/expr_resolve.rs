@@ -47,6 +47,18 @@ pub fn resolve_expr(
     expr: &Expr,
     expected: Option<&Ty>,
 ) -> TypedExpr {
+    resolve_assigned_expr(ctx, scope, expr, expected, None)
+}
+
+/// Resolves an expression. With `assign_span`, the value goes to a variable, and a type error is one
+/// of the assignment at that location.
+pub(crate) fn resolve_assigned_expr(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    expr: &Expr,
+    expected: Option<&Ty>,
+    assign_span: Option<Span>,
+) -> TypedExpr {
     let mut resolved = resolve_expr_inner(ctx, scope, expr, expected);
     let has_opaque = !ctx.modules[scope.mod_idx].opaque_subst.is_empty()
         || !ctx.modules[scope.mod_idx].param_opaque_subst.is_empty();
@@ -68,10 +80,16 @@ pub fn resolve_expr(
                 && !matches!(want, Ty::Error | Ty::Proxy(_))
                 && !is_assignable_subtype_opts(ctx.type_system_refresh, &ctx.program, &got, &want)
             {
-                ctx.error(
-                    resolved.span,
-                    format!("type mismatch: expected '{want}', got '{got}'"),
-                );
+                match assign_span {
+                    Some(span) => ctx.error(
+                        span,
+                        format!("RHS (of type {got}) not assignable to LHS (of type {want})"),
+                    ),
+                    None => ctx.error(
+                        resolved.span,
+                        format!("type mismatch: expected '{want}', got '{got}'"),
+                    ),
+                }
                 if ctx.unifier.resolve(exp_subst) != want {
                     // The caller compares the types again.
                     resolved.ty = Ty::Error;
@@ -2666,6 +2684,7 @@ fn resolve_bind_let_expr(
         "IsFailure",
         Some(&Ty::Bool),
         spec.span,
+        None,
     ) {
         crate::passes::stmt_resolve::TmpMemberResolved::Expr(e) => e,
         crate::passes::stmt_resolve::TmpMemberResolved::Method(..) => err_expr(Ty::Bool),
@@ -2678,6 +2697,7 @@ fn resolve_bind_let_expr(
         "PropagateFailure",
         expected,
         spec.span,
+        None,
     ) {
         crate::passes::stmt_resolve::TmpMemberResolved::Expr(e) => e,
         crate::passes::stmt_resolve::TmpMemberResolved::Method(..) => {
@@ -2686,7 +2706,7 @@ fn resolve_bind_let_expr(
     };
     let else_expr = if crate::passes::stmt_resolve::has_failure_member(ctx, &tmp_ty, "Extract") {
         let ext_expr = match crate::passes::stmt_resolve::resolve_tmp_member(
-            ctx, scope, &tmp_name, &tmp_ty, "Extract", None, spec.span,
+            ctx, scope, &tmp_name, &tmp_ty, "Extract", None, spec.span, None,
         ) {
             crate::passes::stmt_resolve::TmpMemberResolved::Expr(e) => e,
             crate::passes::stmt_resolve::TmpMemberResolved::Method(..) => err_expr(Ty::Error),

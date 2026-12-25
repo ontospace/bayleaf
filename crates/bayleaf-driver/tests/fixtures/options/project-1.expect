@@ -1,0 +1,3 @@
+resolve q1/dfyconfig.toml
+Dafny program verifier did not attempt verification
+[exit 0]

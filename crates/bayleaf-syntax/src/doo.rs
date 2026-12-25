@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use bayleaf_core::{DafnyOptions, FunctionSyntax, ProjectValue, QuantifierSyntax};
 
@@ -63,6 +63,10 @@ pub struct DooFile {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectConfigFile {
+    /// Another project file. Its values apply where this file has none.
+    pub base: Option<String>,
+    /// Does the file have the key `includes`? Without it, all source files are part of the project.
+    pub has_includes: bool,
     pub includes: Vec<String>,
     pub excludes: Vec<String>,
     /// The options in the order of the file.
@@ -319,17 +323,91 @@ pub fn check_doo_compatibility(
 /// Parse a `dfyconfig.toml` project configuration file.
 ///
 /// # Errors
-/// Returns [`DooError`] if the file cannot be read, or contains an unknown top-level key or section,
+/// Returns [`ProjectError`] if the file or its base cannot be read, or contains an unknown top-level key or section,
 /// an unterminated array, a non-array `includes`/`excludes` value, or a word that is no value.
 /// Unknown `[options]` keys are not rejected; the driver warns about them.
-pub fn load_project_config(path: &Path) -> Result<ProjectConfigFile, DooError> {
-    let text = fs::read_to_string(path).map_err(|err| {
-        DooError::new(format!(
-            "Project file '{}' not found: {err}",
+pub fn load_project_config(path: &Path) -> Result<ProjectConfigFile, ProjectError> {
+    load_project(path, &mut Vec::new())
+}
+
+/// An error in a project file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectError {
+    pub path: PathBuf,
+    pub error: DooError,
+}
+
+/// `opened` has the files whose base this file is.
+fn load_project(path: &Path, opened: &mut Vec<PathBuf>) -> Result<ProjectConfigFile, ProjectError> {
+    let fail = |error| ProjectError {
+        path: path.to_path_buf(),
+        error,
+    };
+    let text = fs::read_to_string(path).map_err(|_| {
+        fail(DooError::new(format!(
+            "Could not find file '{}'.",
             path.display()
-        ))
+        )))
     })?;
-    parse_project_config(&text)
+    let mut project = parse_project_config(&text).map_err(fail)?;
+    let folder = path.parent().unwrap_or_else(|| Path::new(""));
+    for pattern in project.includes.iter_mut().chain(&mut project.excludes) {
+        *pattern = join_path(folder, pattern);
+    }
+    let Some(base) = project.base.clone() else {
+        return Ok(project);
+    };
+    let base = PathBuf::from(join_path(folder, &base));
+    opened.push(path.to_path_buf());
+    if opened.contains(&base) {
+        return Err(fail(DooError::new(format!(
+            "The project file '{}' is its own base.",
+            base.display()
+        ))));
+    }
+    if !base.is_file() {
+        return Err(fail(DooError::new(format!(
+            "Could not find file '{}'.",
+            base.display()
+        ))));
+    }
+    let base = load_project(&base, opened)?;
+    for include in base.includes {
+        if !project.excludes.contains(&include) {
+            project.includes.push(include);
+        }
+    }
+    for exclude in base.excludes {
+        if !project.includes.contains(&exclude) {
+            project.excludes.push(exclude);
+        }
+    }
+    for (name, value) in base.options {
+        if !project.options.iter().any(|(own, _)| *own == name) {
+            project.options.push((name, value));
+        }
+    }
+    Ok(project)
+}
+
+/// The full path of `path`, which starts at `folder`.
+fn join_path(folder: &Path, path: &str) -> String {
+    let current = std::env::current_dir().unwrap_or_default();
+    let mut full = PathBuf::new();
+    for part in current
+        .join(folder)
+        .join(path.replace('\\', "/"))
+        .components()
+    {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                full.pop();
+            }
+            other => full.push(other),
+        }
+    }
+    full.to_string_lossy().into_owned()
 }
 
 /// Parse the text of a `dfyconfig.toml` project configuration file.
@@ -353,8 +431,15 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfigFile, DooError> {
                 cfg.options.push((unquote_toml_scalar(key), value));
                 return Ok(());
             }
+            if key == "base" {
+                cfg.base = Some(unquote_toml_scalar(entry.value));
+                return Ok(());
+            }
             let list = match key {
-                "includes" => &mut cfg.includes,
+                "includes" => {
+                    cfg.has_includes = true;
+                    &mut cfg.includes
+                }
                 "excludes" => &mut cfg.excludes,
                 _ => {
                     return Err(DooError::at(
@@ -418,27 +503,36 @@ fn net_scalar_text(raw: &str) -> Option<String> {
     )
 }
 
-/// Expand `includes`/`excludes` relative to a `dfyconfig.toml` directory into sorted `.dfy` files.
+/// The `.dfy` files of a project that [`load_project_config`] gave, sorted.
 #[must_use]
-pub fn expand_project_includes(project_dir: &Path, cfg: &ProjectConfigFile) -> Vec<PathBuf> {
-    let mut all_dfy = Vec::new();
-    collect_dfy_recursive(project_dir, &mut all_dfy);
-    all_dfy.sort();
-
-    all_dfy
-        .into_iter()
-        .filter(|p| {
-            let rel = p
-                .strip_prefix(project_dir)
-                .unwrap_or(p)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let included = cfg.includes.is_empty()
-                || cfg.includes.iter().any(|pat| simple_glob_match(pat, &rel));
-            let excluded = cfg.excludes.iter().any(|pat| simple_glob_match(pat, &rel));
-            included && !excluded
-        })
-        .collect()
+pub fn expand_project_includes(project_dir: &Path, project: &ProjectConfigFile) -> Vec<PathBuf> {
+    let everything = [join_path(project_dir, "**/*.dfy")];
+    let includes = if project.has_includes || !project.includes.is_empty() {
+        &project.includes[..]
+    } else {
+        &everything[..]
+    };
+    let mut files = Vec::new();
+    for include in includes {
+        // The search starts at the last folder without a wildcard.
+        let folder: PathBuf = Path::new(include)
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+            .take_while(|part| !part.as_os_str().to_string_lossy().contains(['*', '?']))
+            .collect();
+        collect_dfy_recursive(&folder, &mut files);
+    }
+    files.sort();
+    files.dedup();
+    let matches = |patterns: &[String], file: &str| {
+        (patterns.iter()).any(|pattern| simple_glob_match(pattern, file))
+    };
+    files.retain(|file| {
+        let file = file.to_string_lossy();
+        matches(includes, &file) && !matches(&project.excludes, &file)
+    });
+    files
 }
 
 fn collect_dfy_recursive(dir: &Path, out: &mut Vec<PathBuf>) {

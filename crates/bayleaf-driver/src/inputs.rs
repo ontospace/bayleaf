@@ -7,7 +7,7 @@ use bayleaf_core::options::option_kind;
 use bayleaf_core::{
     Command, DafnyOptions, Diagnostic, ExitValue, SourceFile, SourceMap, Span, is_dafny_option,
 };
-use bayleaf_syntax::{expand_project_includes, parse_project_config, read_source_text};
+use bayleaf_syntax::{expand_project_includes, load_project_config, read_source_text};
 
 use crate::pipeline::write_diagnostic;
 
@@ -18,6 +18,7 @@ const PROJECT_FILE_NAME: &str = "dfyconfig.toml";
 /// replace the project file, and the options have the values of the project.
 pub fn prepare_inputs(
     opts: &DafnyOptions,
+    has_stdin: bool,
     stdout: &mut impl io::Write,
 ) -> Result<DafnyOptions, ExitValue> {
     let mut opts = opts.clone();
@@ -50,17 +51,42 @@ pub fn prepare_inputs(
         return Err(ExitValue::PreprocessingError);
     }
     if let Some(path) = &opts.project_file
-        && let Ok(text) = read_source_text(path)
-        && let Ok(config) = parse_project_config(&text)
+        && let Ok(config) = load_project_config(path)
     {
         for file in expand_project_includes(folder_of(path), &config) {
             if !inputs.iter().any(|input| is_same_file(input, &file)) {
-                inputs.push(file);
+                inputs.push(PathBuf::from(relative_path(&file)));
             }
         }
     }
     opts.inputs = inputs;
+    if opts.inputs.is_empty() && !opts.stdin && !has_stdin {
+        report_no_inputs(&opts, stdout);
+        return Err(ExitValue::PreprocessingError);
+    }
     Ok(opts)
+}
+
+fn report_no_inputs(opts: &DafnyOptions, stdout: &mut impl io::Write) {
+    if !uses_new_pipeline(opts.command) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        eprintln!(
+            "*** Error: No input files were specified in command-line. Command-line arguments: {}",
+            args.join(" ")
+        );
+        return;
+    }
+    let message = "no Dafny source files were specified as input";
+    let project =
+        (opts.project_file.as_ref()).and_then(|path| Some((path, read_source_text(path).ok()?)));
+    if let Some((path, text)) = project {
+        let mut sources = SourceMap::new();
+        let file = sources.add_file(path, false, text);
+        let error = Diagnostic::error(Span::new(file, 0, 0), message);
+        write_diagnostic(&error, &sources, opts, stdout);
+    } else {
+        let _ = writeln!(stdout, "CLI: Error: {message}");
+    }
 }
 
 fn has_extension(path: &Path, extension: &str) -> bool {
@@ -144,7 +170,7 @@ fn apply_project(
     });
     let mut diagnostics = Vec::new();
     let mut is_ok = true;
-    match parse_project_config(&text) {
+    match load_project_config(path) {
         Ok(config) => {
             diagnostics.extend(name_warning);
             for (name, _) in &config.options {
@@ -164,8 +190,17 @@ fn apply_project(
             }
         }
         Err(err) => {
-            let at = err.at.and_then(|at| u32::try_from(at).ok()).unwrap_or(0);
-            diagnostics.push(Diagnostic::error(Span::new(file, at, at), err.message));
+            let mut file = file;
+            if err.path != path
+                && let Ok(text) = read_source_text(&err.path)
+            {
+                file = sources.add_file(&err.path, false, text);
+            }
+            let at = (err.error.at)
+                .and_then(|at| u32::try_from(at).ok())
+                .unwrap_or(0);
+            let place = Span::new(file, at, at);
+            diagnostics.push(Diagnostic::error(place, err.error.message));
             diagnostics.extend(name_warning);
             is_ok = false;
         }
@@ -261,7 +296,7 @@ fn auxiliary_extensions(opts: &DafnyOptions) -> &'static [&'static str] {
 }
 
 /// The full path without `.` and `..`, or the file name with `--use-basename-for-filename`.
-fn print_path(path: &Path, opts: &DafnyOptions) -> String {
+pub fn print_path(path: &Path, opts: &DafnyOptions) -> String {
     let full = full_path(path);
     let shown = if opts.use_basename_for_filename {
         full.file_name().map(PathBuf::from).unwrap_or(full)

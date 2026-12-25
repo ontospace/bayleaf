@@ -1,0 +1,6 @@
+includes = ["*.dfy"]
+excludes = ["c.dfy"]
+[options]
+warn-shadowing = true
+zz = 1
+enforce-determinism = "maybe"

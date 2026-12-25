@@ -1,0 +1,5 @@
+resolve --warn-shadowing --allow-warnings b1d/warn/dfyconfig.toml
+a.dfy(1,23): Warning: Shadowed local-variable name: x
+a.dfy(1,37): Warning: Shadowed local-variable name: x
+Dafny program verifier did not attempt verification
+[exit 0]

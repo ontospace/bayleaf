@@ -50,7 +50,14 @@ method Main() {
             None,
         );
         assert_eq!(exit, ExitValue::Success, "translate {target} failed: {out}");
-        let code = fs::read_to_string(&out_file).expect("read translated code");
+        let code_file = match target {
+            "rs" => dir.join("out_rs-rust/src/out_rs.rs"),
+            "py" => dir.join("out_py-py/__main__.py"),
+            "go" => dir.join("out_go-go/src/out_go.go"),
+            "java" => dir.join("out_java-java/out_java.java"),
+            _ => out_file,
+        };
+        let code = fs::read_to_string(&code_file).expect("read translated code");
         assert!(
             code.contains(marker),
             "target {target} missing '{marker}' in:\n{code}"

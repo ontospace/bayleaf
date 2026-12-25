@@ -525,7 +525,7 @@ impl Parser<'_> {
                 attrs,
                 assume,
                 predicate,
-                op_span: op_span.merge(self.prev_span()),
+                op_span,
                 span: start.merge(self.prev_span()),
             };
         }

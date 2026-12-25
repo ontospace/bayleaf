@@ -131,10 +131,6 @@ pub fn compile_with_sources(
     compiled.unicode_char = opts.unicode_char;
     let file_stem = if opts.target == Target::Java {
         let mut class_name = sanitize_ident(&opts.stem, common::JAVA_RESERVED);
-        if let Some(first) = class_name.get_mut(..1) {
-            first.make_ascii_uppercase();
-        }
-        // All emitted types and the runtime are nested in this class, so its name must be unused.
         while java_gen::is_name_used(&compiled, &class_name) {
             class_name.push('_');
         }

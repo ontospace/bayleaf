@@ -58,7 +58,14 @@ pub fn check_stmt(ctx: &mut ResolverCtx, scope: &LocalScope, stmt: &Stmt) {
         Stmt::While { span, .. } if is_case_loop(stmt) => forbid(*span, "case-based loop"),
         Stmt::While {
             cond: None, span, ..
-        } => forbid(*span, "nondeterministic loop"),
+        } => {
+            // Dafny underlines only the keyword.
+            let keyword = Span {
+                end: span.start + 5,
+                ..*span
+            };
+            forbid(keyword, "nondeterministic loop");
+        }
         Stmt::Modify {
             body: None, span, ..
         } => forbid(*span, "modify statement without a body"),

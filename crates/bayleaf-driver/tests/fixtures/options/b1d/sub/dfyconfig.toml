@@ -1,0 +1,4 @@
+includes = ["../shared/b.dfy"]
+base = "../shared/base.toml"
+[options]
+warn-shadowing = false

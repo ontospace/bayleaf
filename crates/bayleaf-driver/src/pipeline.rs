@@ -60,11 +60,6 @@ pub fn load_and_parse(
 ) -> Result<LoadedProgram, ExitValue> {
     validate_options(opts, stdout)?;
 
-    if opts.inputs.is_empty() && !opts.stdin && stdin_override.is_none() {
-        let _ = writeln!(stdout, "CLI: Error: No input files were specified.");
-        return Err(ExitValue::PreprocessingError);
-    }
-
     let stdin_text = read_stdin_if_requested(opts, stdin_override, stdout)?;
 
     let mut sources = SourceMap::new();

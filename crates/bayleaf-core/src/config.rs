@@ -270,13 +270,6 @@ impl DafnyOptions {
                     .to_owned(),
             ));
         }
-        if !self.cli_warnings.is_empty() && !self.allow_warnings {
-            let mut msg = self.cli_warnings.join("\n");
-            msg.push_str(
-                "\nCompilation failed because warnings were found and --allow-warnings is false\n",
-            );
-            return Err(dafny_error(msg));
-        }
         Ok(())
     }
 
@@ -327,14 +320,19 @@ impl DafnyOptions {
             }
             "general-traits" => opts.general_traits = parse_general_traits(&flag.value()?)?,
             "verification-time-limit" | "time-limit" => {
-                opts.verification_time_limit = Some(flag.int()?);
+                opts.verification_time_limit = Some(flag.uint()?);
             }
             "resource-limit" | "rlimit" => {
                 let v = flag.value()?;
-                let parsed = parse_resource_limit(&v).ok_or_else(|| flag.invalid_integer(&v))?;
+                let parsed = parse_resource_limit(&v)
+                    .ok_or_else(|| usage_error(format!("Cannot parse resource limit: {v}\n")))?;
                 opts.resource_limit = Some(parsed);
             }
-            "cores" => opts.cores = Some(flag.value()?),
+            "cores" => {
+                let cores = flag.value()?;
+                check_cores(&cores)?;
+                opts.cores = Some(cores);
+            }
             "filter-symbol" => opts.filter_symbol.push(flag.value()?),
             "filter-position" => opts.filter_position.push(flag.value()?),
             "log-format" => opts.log_format.push(parse_log_format(&flag.value()?)?),
@@ -623,9 +621,15 @@ where
         ));
     }
 
+    if opts.command == Command::Translate && opts.translate_target.is_none() {
+        return Err(usage_error(
+            "Required command was not provided.\n".to_owned(),
+        ));
+    }
+
     if opts.unicode_char_explicit_false
         && !opts.allow_deprecation
-        && opts.command != Command::Resolve
+        && opts.command == Command::Verify
     {
         opts.cli_warnings
             .push("CLI: Warning: the option unicode-char has been deprecated.".to_owned());
@@ -799,12 +803,17 @@ impl<'a> Flag<'a> {
 
     fn int<T: std::str::FromStr>(&mut self) -> Result<T, CliError> {
         let v = self.value()?;
-        v.parse().map_err(|_| self.invalid_integer(&v))
+        v.parse().map_err(|_| self.invalid(&v, "System.Int32"))
     }
 
-    fn invalid_integer(&self, v: &str) -> CliError {
+    fn uint<T: std::str::FromStr>(&mut self) -> Result<T, CliError> {
+        let v = self.value()?;
+        v.parse().map_err(|_| self.invalid(&v, "System.UInt32"))
+    }
+
+    fn invalid(&self, v: &str, type_name: &str) -> CliError {
         usage_error(format!(
-            "Cannot parse argument '{v}' for option '--{}' as expected type 'System.Int32'.\n",
+            "Cannot parse argument '{v}' for option '--{}' as expected type '{type_name}'.\n",
             self.name
         ))
     }
@@ -924,10 +933,24 @@ fn parse_general_traits(val: &str) -> Result<GeneralTraits, CliError> {
         "legacy" => Ok(GeneralTraits::Legacy),
         "datatype" => Ok(GeneralTraits::Datatype),
         "full" => Ok(GeneralTraits::Full),
-        _ => Err(dafny_error(format!(
-            "Invalid --general-traits value '{val}'\n"
+        _ => Err(usage_error(format!(
+            "Cannot parse argument '{val}' for option '--general-traits' as expected type 'Microsoft.Dafny.CommonOptionBag+GeneralTraitsOptions'. Did you mean one of the following?\nDatatype\nFull\nLegacy\n"
         ))),
     }
+}
+
+/// `--cores` has a number or a percentage.
+fn check_cores(text: &str) -> Result<(), CliError> {
+    let message = match text.strip_suffix('%') {
+        Some(number) if number.trim().parse::<f64>().is_ok() => return Ok(()),
+        Some(_) => format!("Could not parse percentage {text}\n"),
+        None => match text.trim().parse::<u32>() {
+            Ok(0) => "Number of cores to use must be greater than 0\n".to_owned(),
+            Ok(_) => return Ok(()),
+            Err(_) => format!("Could not parse number {text}\n"),
+        },
+    };
+    Err(usage_error(message))
 }
 
 fn parse_log_format(val: &str) -> Result<LogFormatSpec, CliError> {
@@ -961,19 +984,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unicode_char_false_triggers_warning_as_error_by_default() {
+    fn unicode_char_false_is_deprecated_for_verify() {
         let opts = parse_cli_args(["verify", "--unicode-char:false", "foo.dfy"])
             .expect("parse must succeed");
-        let err = opts
-            .validate()
-            .expect_err("must fail without --allow-deprecation");
-        assert_eq!(err.exit, ExitValue::DafnyError);
-        assert!(err.message.contains("unicode-char has been deprecated"));
-        assert!(err.message.contains("--allow-warnings is false"));
+        assert_eq!(
+            opts.cli_warnings,
+            ["CLI: Warning: the option unicode-char has been deprecated."]
+        );
 
         let res_opts = parse_cli_args(["resolve", "--unicode-char:false", "foo.dfy"])
             .expect("resolve parse must succeed");
-        assert!(res_opts.validate().is_ok());
+        assert!(res_opts.cli_warnings.is_empty());
     }
 
     #[test]
@@ -985,7 +1006,7 @@ mod tests {
             "foo.dfy",
         ])
         .expect("parse must succeed");
-        assert!(opts.validate().is_ok());
+        assert!(opts.cli_warnings.is_empty());
     }
 
     #[test]

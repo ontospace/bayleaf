@@ -2802,6 +2802,13 @@ fn resolve_assign_such_that_stmt(
     }
 }
 
+fn bind_op_span(rhs: &AssignRhs) -> Option<Span> {
+    match rhs {
+        AssignRhs::BindOrReturn(_, op_span) | AssignRhs::Expect { op_span, .. } => Some(*op_span),
+        _ => None,
+    }
+}
+
 fn expect_info(rhs: &AssignRhs) -> (Option<(ExpectKind, Span)>, Option<&Expr>) {
     match rhs {
         AssignRhs::Expect {
@@ -2966,6 +2973,7 @@ fn resolve_var_decl_method_call(
         let (expect_kind, expect_msg) = expect_info(rhs0);
         let spec = BindCheckSpec {
             is_ghost,
+            op_span: bind_op_span(rhs0),
             expect_kind,
             expect_msg,
             span,
@@ -3054,7 +3062,8 @@ fn resolve_var_decl_rhs_list(
     pre_exps: &[Option<Ty>],
     init: Option<&VarInit>,
     span: Span,
-) -> (Vec<TypedAssignRhs>, bool, bool) {
+) -> (Vec<TypedAssignRhs>, bool, bool, bool) {
+    let mut is_ok = true;
     let mut pre_rhs = Vec::new();
     let mut is_bind0 = false;
     if let Some(VarInit::Assign(rhs_list)) = init {
@@ -3070,7 +3079,7 @@ fn resolve_var_decl_rhs_list(
         {
             let ty = ctx.unifier.resolve(&e0.ty);
             let values = BoundValues::Exprs(rhs_list.len());
-            check_bind_stmt(ctx, scope, rhs0, vars_len, Some(&ty), values);
+            is_ok = check_bind_stmt(ctx, scope, rhs0, vars_len, Some(&ty), values);
             if matches!(rhs0, AssignRhs::BindOrReturn(..)) {
                 ctx.bind_or_return_info.insert(span, (ty, true));
             }
@@ -3084,7 +3093,7 @@ fn resolve_var_decl_rhs_list(
             }
             TypedAssignRhs::Havoc(_) => false,
         });
-    (pre_rhs, is_bind0, shift_void)
+    (pre_rhs, is_bind0, shift_void, is_ok)
 }
 
 struct VarDeclRhsState<'a> {
@@ -3177,7 +3186,7 @@ fn resolve_var_decl_exprs(
                 .map(|t| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
         })
         .collect();
-    let (pre_rhs, is_bind0, shift_void) =
+    let (pre_rhs, is_bind0, shift_void, is_ok) =
         resolve_var_decl_rhs_list(ctx, scope, vars.len(), &pre_exps, init, span);
 
     let rhs_state = VarDeclRhsState {
@@ -3212,6 +3221,16 @@ fn resolve_var_decl_exprs(
     for v in &mut r_vars {
         v.ty = ctx.unifier.resolve(&v.ty);
     }
+    if !is_ok {
+        scope.in_ghost_or_spec = prev_ghost;
+        return TypedStmt {
+            kind: TypedStmtKind::VarDecl {
+                vars: r_vars,
+                init: None,
+            },
+            span,
+        };
+    }
     if let Some(VarInit::Assign(rhs_list)) = init
         && let Some(first_rhs) = rhs_list.first()
         && matches!(
@@ -3224,6 +3243,7 @@ fn resolve_var_decl_exprs(
         let (expect_kind, expect_msg) = expect_info(first_rhs);
         let spec = BindCheckSpec {
             is_ghost,
+            op_span: bind_op_span(first_rhs),
             expect_kind,
             expect_msg,
             span,
@@ -3426,6 +3446,7 @@ fn resolve_assign_method_call(
         let (expect_kind, expect_msg) = expect_info(rhs0);
         let spec = BindCheckSpec {
             is_ghost: scope.in_ghost_or_spec,
+            op_span: bind_op_span(rhs0),
             expect_kind,
             expect_msg,
             span,
@@ -3618,7 +3639,12 @@ fn resolve_assign_exprs(
     {
         let ty = ctx.unifier.resolve(&e0.ty);
         let values = BoundValues::Exprs(rhs.len());
-        check_bind_stmt(ctx, scope, rhs0, r_lhs.len(), Some(&ty), values);
+        if !check_bind_stmt(ctx, scope, rhs0, r_lhs.len(), Some(&ty), values) {
+            return TypedStmt {
+                kind: TypedStmtKind::Block(Vec::new()),
+                span,
+            };
+        }
         if matches!(rhs0, AssignRhs::BindOrReturn(..)) {
             ctx.bind_or_return_info.insert(span, (ty, false));
         }
@@ -3633,6 +3659,7 @@ fn resolve_assign_exprs(
         let (expect_kind, expect_msg) = expect_info(first_rhs);
         let spec = BindCheckSpec {
             is_ghost: scope.in_ghost_or_spec,
+            op_span: bind_op_span(first_rhs),
             expect_kind,
             expect_msg,
             span,
@@ -4457,6 +4484,7 @@ pub(crate) fn resolve_tmp_member(
     member: &str,
     expected: Option<&Ty>,
     span: Span,
+    op_span: Option<Span>,
 ) -> TmpMemberResolved {
     let tmp_ident = Expr::Ident(Ident {
         name: tmp_name.to_owned(),
@@ -4487,9 +4515,17 @@ pub(crate) fn resolve_tmp_member(
         crate::passes::pretype::lookup_member_type_on_ty(ctx, tmp_ty.unwrap_subset_base(), member),
         Some(Ty::Arrow { .. })
     ) {
-        TmpMemberResolved::Expr(resolve_expr(ctx, scope, &call_ast, expected))
+        TmpMemberResolved::Expr(super::expr_resolve::resolve_assigned_expr(
+            ctx, scope, &call_ast, expected, op_span,
+        ))
     } else {
-        TmpMemberResolved::Expr(resolve_expr(ctx, scope, &member_ast, expected))
+        TmpMemberResolved::Expr(super::expr_resolve::resolve_assigned_expr(
+            ctx,
+            scope,
+            &member_ast,
+            expected,
+            op_span,
+        ))
     }
 }
 
@@ -4499,6 +4535,8 @@ struct BindTmp<'a> {
     ty: &'a Ty,
     is_ghost: bool,
     span: Span,
+    /// The statement from `:-` to its end.
+    op_span: Option<Span>,
 }
 
 /// Declares the resolver temporary `{prefix}_{id}`.
@@ -4580,6 +4618,7 @@ fn resolve_is_failure_expr(
         "IsFailure",
         Some(&Ty::Bool),
         tmp.span,
+        tmp.op_span,
     );
     member_value(ctx, member, "$bind_fail", Some(&Ty::Bool), tmp, stmts)
 }
@@ -4649,6 +4688,7 @@ fn append_bind_check_stmts(
             "PropagateFailure",
             Some(&ret0.ty),
             tmp.span,
+            tmp.op_span,
         );
         then_branch.push(store_member_stmt(member, ret0_lhs, tmp.span));
     }
@@ -4673,7 +4713,16 @@ fn resolve_extract_into_expr(
     expected: Option<&Ty>,
     stmts: &mut Vec<TypedStmt>,
 ) -> TypedExpr {
-    let member = resolve_tmp_member(ctx, scope, tmp.name, tmp.ty, "Extract", expected, tmp.span);
+    let member = resolve_tmp_member(
+        ctx,
+        scope,
+        tmp.name,
+        tmp.ty,
+        "Extract",
+        expected,
+        tmp.span,
+        tmp.op_span,
+    );
     member_value(ctx, member, "$bind_ext", expected, tmp, stmts)
 }
 
@@ -4768,6 +4817,7 @@ fn hoist_bind_lhs(
 #[derive(Clone, Copy)]
 struct BindCheckSpec<'a> {
     is_ghost: bool,
+    op_span: Option<Span>,
     expect_kind: Option<(ExpectKind, Span)>,
     expect_msg: Option<&'a Expr>,
     span: Span,
@@ -4779,6 +4829,7 @@ struct OwnedBindTmp {
     ty: Ty,
     is_ghost: bool,
     span: Span,
+    op_span: Option<Span>,
 }
 
 impl OwnedBindTmp {
@@ -4788,6 +4839,7 @@ impl OwnedBindTmp {
             ty: &self.ty,
             is_ghost: self.is_ghost,
             span: self.span,
+            op_span: self.op_span,
         }
     }
 
@@ -4799,11 +4851,11 @@ impl OwnedBindTmp {
 fn alloc_bind_tmp(
     ctx: &mut ResolverCtx,
     tmp_ty: Ty,
-    is_ghost: bool,
+    spec: BindCheckSpec<'_>,
     init: Option<TypedVarInit>,
-    span: Span,
     stmts: &mut Vec<TypedStmt>,
 ) -> OwnedBindTmp {
+    let BindCheckSpec { is_ghost, span, .. } = spec;
     let (id, name) = push_temp_decl(
         ctx,
         "$bind_tmp",
@@ -4819,6 +4871,7 @@ fn alloc_bind_tmp(
         ty: tmp_ty,
         is_ghost,
         span,
+        op_span: spec.op_span,
     }
 }
 
@@ -4916,8 +4969,16 @@ fn append_bind_method_assign_stmts(
         && has_failure_member(ctx, &tmp.ty, "Extract")
     {
         let exp0 = lhs0.ty().clone();
-        let member =
-            resolve_tmp_member(ctx, scope, &tmp.name, &tmp.ty, "Extract", Some(&exp0), span);
+        let member = resolve_tmp_member(
+            ctx,
+            scope,
+            &tmp.name,
+            &tmp.ty,
+            "Extract",
+            Some(&exp0),
+            span,
+            tmp.op_span,
+        );
         stmts.push(store_member_stmt(member, lhs0, span));
     }
 }
@@ -4944,7 +5005,7 @@ fn build_bind_or_return_method_stmts(
         });
     }
     let hoisted_outs = hoist_bind_lhs(ctx, outs, spec.is_ghost, &mut stmts);
-    let tmp = alloc_bind_tmp(ctx, tmp_ty, spec.is_ghost, None, span, &mut stmts);
+    let tmp = alloc_bind_tmp(ctx, tmp_ty, spec, None, &mut stmts);
 
     let use_parallel = hoisted_outs.len() >= 2 || (shift_void && !hoisted_outs.is_empty());
     let mut mc_outs = Vec::with_capacity(hoisted_outs.len() + 1);
@@ -5004,9 +5065,8 @@ fn build_bind_or_return_vardecl_expr_stmts(
     let tmp = alloc_bind_tmp(
         ctx,
         tmp_ty,
-        spec.is_ghost,
+        spec,
         Some(TypedVarInit::Assign(vec![TypedAssignRhs::Expr(rhs0_expr)])),
-        spec.span,
         &mut stmts,
     );
     push_bind_tmp_check(ctx, scope, &tmp, spec, &mut stmts);
@@ -5060,9 +5120,8 @@ fn build_bind_or_return_assign_expr_stmts(
     let tmp = alloc_bind_tmp(
         ctx,
         tmp_ty,
-        spec.is_ghost,
+        spec,
         Some(TypedVarInit::Assign(vec![TypedAssignRhs::Expr(rhs0_expr)])),
-        spec.span,
         &mut stmts,
     );
     push_bind_tmp_check(ctx, scope, &tmp, spec, &mut stmts);

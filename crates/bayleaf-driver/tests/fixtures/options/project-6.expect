@@ -1,0 +1,4 @@
+resolve b1d/sub/empty.toml
+empty.toml(1,0): Warning: only Dafny project files named dfyconfig.toml are recognised by the Dafny IDE.
+empty.toml(1,0): Error: no Dafny source files were specified as input
+[exit 1]

@@ -1,0 +1,6 @@
+format --print f2/a.dfy --check
+method M() {
+  var x := 1;
+}
+Error: 1 file needs formatting.
+[exit 5]

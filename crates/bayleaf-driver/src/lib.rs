@@ -122,7 +122,7 @@ pub fn run_with_options(
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
-    let opts = &match inputs::prepare_inputs(opts, stdout) {
+    let opts = &match inputs::prepare_inputs(opts, stdin_override.is_some(), stdout) {
         Ok(opts) => opts,
         Err(exit) => return exit,
     };
@@ -226,6 +226,9 @@ fn run_resolve_or_verify(
             let load_parse_us = elapsed_us(t_total);
             let t_resolve = Instant::now();
             let resolved = resolve_loaded(&program, opts, &mut sink)?;
+            for warning in &opts.cli_warnings {
+                let _ = writeln!(sink, "{warning}");
+            }
             Ok((program, resolved, load_parse_us, elapsed_us(t_resolve)))
         })
     };
@@ -235,7 +238,8 @@ fn run_resolve_or_verify(
         Err(exit) => return exit,
     };
 
-    let has_warnings = opts.has_project_warning || !resolved.warnings.is_empty();
+    let has_warnings =
+        opts.has_project_warning || !opts.cli_warnings.is_empty() || !resolved.warnings.is_empty();
 
     if opts.command == Command::Resolve {
         if has_warnings && !opts.allow_warnings {

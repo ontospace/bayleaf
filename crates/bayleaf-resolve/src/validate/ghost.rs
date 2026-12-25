@@ -1512,11 +1512,15 @@ fn check_stmt_sem(
         TypedStmtKind::Expect { .. } | TypedStmtKind::Print { .. }
             if sc.in_ghost || sc.in_ghost_block =>
         {
-            let name = match stmt.kind {
-                TypedStmtKind::Print { .. } => "print",
-                _ => "expect",
+            let mut span = stmt.span;
+            let name = if matches!(stmt.kind, TypedStmtKind::Print { .. }) {
+                "print"
+            } else {
+                // Dafny underlines only the keyword.
+                span.end = span.start + 6;
+                "expect"
             };
-            diags.push((stmt.span, format!("{name} statement is not allowed in this context (because this is a ghost method or because the statement is guarded by a specification-only expression)")));
+            diags.push((span, format!("{name} statement is not allowed in this context (because this is a ghost method or because the statement is guarded by a specification-only expression)")));
         }
         TypedStmtKind::Expect { expr, msg } => {
             check_expr_sem(ctx, meta, sc, ghosts, expr, diags);
@@ -1701,7 +1705,10 @@ fn stmts_are_erased(
 
 fn has_compiled_part(stmts: &[TypedStmt]) -> bool {
     stmts.iter().enumerate().any(|(i, stmt)| match &stmt.kind {
-        TypedStmtKind::Break { .. } | TypedStmtKind::Continue { .. } => true,
+        TypedStmtKind::Break { .. }
+        | TypedStmtKind::Continue { .. }
+        | TypedStmtKind::Expect { .. }
+        | TypedStmtKind::Print { .. } => true,
         TypedStmtKind::VarDecl { vars, .. } => {
             // A variable that gets the result of a lemma is ghost.
             let is_result = |id: LocalId| {
@@ -1784,6 +1791,9 @@ fn stmt_is_ghost_only_with_locals(
         TypedStmtKind::Assert { .. }
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
+        // `check_stmt_sem` reports these two in a ghost statement.
+        | TypedStmtKind::Expect { .. }
+        | TypedStmtKind::Print { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Reveal { .. }
