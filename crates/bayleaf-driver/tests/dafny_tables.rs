@@ -2913,3 +2913,53 @@ datatype L = N | Co(h: int, t: L)"#,
         ],
     );
 }
+
+/// An inherited const uses the value that a refinement gives to another const.
+#[test]
+fn inherited_consts_use_the_values_of_a_refinement() {
+    same_as_dafny(
+        r#""#,
+        &[
+            (
+                0,
+                0,
+                r#"abstract module A { const k: int const m: int := k + 1 method P() ensures true { } } module B refines A { const k := 5 method Q() ensures m == 6 { } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"abstract module A { const k: int const m: int := k + 1 const n := m + k } module B refines A { const k := 5 lemma Q() ensures n == 11 { } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"abstract module A { const k: int const m: int := k + 1 } module B refines A { const k := 5 lemma Q() ensures m == 7 { } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"abstract module A { const k: int function F(): int { k + 1 } } module B refines A { const k := 5 lemma Q() ensures F() == 6 { } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"abstract module A { const k: int const m: int := k + 1 function F(): int { m } } module B refines A { const k := 5 lemma Q() ensures F() == 6 { } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"abstract module A { const k: int class C { method M() returns (r: int) ensures r == k { r := k; } } } module B refines A { const k := 5 method Q(c: C) { var r := c.M(); assert r == 6; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"abstract module A { const k: nat const m: int := k + 1 } module B refines A { const k := 5 class E { const z: int := m } lemma Q(e: E) ensures e.z == 6 { } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"abstract module A { const k: int const m: int := k + 1 } module B refines A { const k := 5 } module U { import B lemma Q() ensures B.m == 6 { } }"#,
+            ),
+        ],
+    );
+}

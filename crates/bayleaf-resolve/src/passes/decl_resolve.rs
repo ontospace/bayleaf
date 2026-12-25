@@ -130,7 +130,7 @@ pub struct PendingSubset {
     pub decl: TypeDecl,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PendingConst {
     pub id: DefId,
     pub mod_idx: usize,
@@ -2314,8 +2314,55 @@ fn clone_inherited_module_members(
     ancestor_mods: &[usize],
 ) {
     let child_mod_path = ctx.modules[child_mod_idx].path.clone();
+    clone_inherited_module_consts(ctx, pending, child_mod_idx, ancestor_mods, &child_mod_path);
     clone_inherited_module_functions(ctx, pending, child_mod_idx, ancestor_mods, &child_mod_path);
     clone_inherited_module_methods(ctx, pending, child_mod_idx, ancestor_mods, &child_mod_path);
+}
+
+fn clone_inherited_module_consts(
+    ctx: &mut ResolverCtx,
+    pending: &mut PendingUnits,
+    child_mod_idx: usize,
+    ancestor_mods: &[usize],
+    child_mod_path: &[String],
+) {
+    let existing: HashSet<String> = pending
+        .consts
+        .iter()
+        .filter(|c| c.mod_idx == child_mod_idx && c.enclosing_type.is_none())
+        .map(|c| c.decl.name.name.clone())
+        .collect();
+    let inherited = inherited_by_key(
+        &pending.consts,
+        ancestor_mods,
+        |c| c.mod_idx,
+        |c| {
+            let name = &c.decl.name.name;
+            (c.enclosing_type.is_none() && !existing.contains(name))
+                .then(|| (name.clone(), c.clone()))
+        },
+    );
+    for original in in_source_order(inherited, |c| c.id) {
+        let Some(hir) = ctx.const_decl(original.id).cloned() else {
+            continue;
+        };
+        let id = ctx.alloc_def();
+        let name = hir.name.clone();
+        ctx.push_const(ConstHir {
+            id,
+            module_path: child_mod_path.to_vec(),
+            boogie_name: make_boogie_name(child_mod_path, None, &name),
+            ..hir
+        });
+        pending.consts.push(PendingConst {
+            id,
+            mod_idx: child_mod_idx,
+            ..original
+        });
+        ctx.modules[child_mod_idx]
+            .values
+            .insert(name, ValueDef::Const(id));
+    }
 }
 
 fn clone_inherited_module_functions(
