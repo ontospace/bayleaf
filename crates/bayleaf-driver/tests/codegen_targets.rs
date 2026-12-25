@@ -108,9 +108,11 @@ fn unknown_targets() {
 /// The default target is C#. If `dotnet` is not installed, the error names it.
 #[test]
 fn the_default_target_is_cs() {
-    let (exit, out) = run_in_folder(&["run", "--no-verify"], &[("ok.dfy", HELLO)]);
+    // Only C# prints this: in Java the number has a sign, and the other targets reduce the real.
+    let program = r#"method Main() { print {1.0, 2.0 / 2.0}, [255 as bv8], "\n"; }"#;
+    let (exit, out) = run_in_folder(&["run", "--no-verify"], &[("ok.dfy", program)]);
     match exit {
-        ExitValue::Success => assert_eq!(out, "1\n"),
+        ExitValue::Success => assert_eq!(out, "{1.0, 1.0}[255]\n"),
         _ => assert!(out.contains("C#") || out.contains("dotnet"), "{out}"),
     }
 }
