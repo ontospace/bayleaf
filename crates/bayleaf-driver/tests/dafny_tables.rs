@@ -672,6 +672,16 @@ fn returns_have_their_type_only_when_assigned() {
                 r#"class D { var c: C const n: nat constructor K(x: C) { c := x; n := 1; new; c := new C; assert n == 1; c.x := 4; } }"#,
             ),
             (
+                4,
+                1,
+                r#"method M(c: C) requires c.x == 1 modifies c ensures 10 / c.x == 10 { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) requires c.x == 1 modifies c ensures 10 / c.x == 10 { c.x := 1; }"#,
+            ),
+            (
                 0,
                 0,
                 r#"method M(c: C) requires c.x == 1 ensures 10 / c.x == 10 { }"#,
@@ -2416,6 +2426,86 @@ fn ghost_methods_cannot_change_compiled_state() {
                 0,
                 0,
                 r#"ghost method M(a: array<int>) returns (r: int) { r := 0; var b := a; for i := 0 to a.Length { r := r + a[i]; } }"#,
+            ),
+        ],
+    );
+}
+
+/// The well-formedness of `ensures` is checked in the heap after the body.
+#[test]
+fn postconditions_are_well_formed_in_the_final_state() {
+    same_as_dafny(
+        r#"type G = x: int | x > 3 ghost witness 5 type Ow = x: int | x > 3 witness * class C { var x: int }"#,
+        &[
+            (
+                4,
+                1,
+                r#"method M(c: C, d: C) requires d.x == 1 modifies c ensures 10 / d.x == 10 { c.x := 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) requires c.x == 1 modifies c`x ensures 10 / c.x == 10 { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C, a: array<int>) requires a.Length == 1 && a[0] == 1 modifies a ensures 10 / a[0] == 10 { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C, a: array<int>) requires a.Length == 1 && a[0] == 1 modifies a ensures a[0] == 1 { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"ghost method M(c: C) requires c.x == 1 modifies c ensures 10 / c.x == 10 { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"lemma M(c: C) requires c.x == 1 ensures 10 / c.x == 10 { }"#,
+            ),
+            (
+                4,
+                2,
+                r#"twostate lemma M(c: C) requires old(c.x) == 1 ensures 10 / c.x == 10 { }"#,
+            ),
+            (
+                0,
+                0,
+                r#"twostate lemma M(c: C) requires c.x == 1 ensures 10 / c.x == 10 { }"#,
+            ),
+            (
+                4,
+                1,
+                r#"method M(c: C) returns (r: C) requires c.x == 1 ensures fresh(r) ensures 10 / r.x == 10 ensures 10 / c.x == 10 { r := new C; r.x := 1; }"#,
+            ),
+            (
+                0,
+                0,
+                r#"method M(c: C) returns (r: C) requires c.x == 1 ensures fresh(r) && r.x == 1 ensures 10 / r.x == 10 { r := new C; r.x := 1; }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class D { var k: int constructor () ensures 1 / k == 0 { k := 5; } }"#,
+            ),
+            (
+                0,
+                0,
+                r#"class D { var k: int constructor (c: C) requires c.x == 1 ensures k == 1 && 1 / k == 1 && 1 / c.x == 1 { k := 1; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class D { var k: int constructor (c: C) requires c.x == 1 modifies c ensures 1 / c.x == 1 { k := 1; } }"#,
+            ),
+            (
+                4,
+                1,
+                r#"class D { var k: int method U() requires k == 1 modifies this ensures 1 / k == 1 { } }"#,
             ),
         ],
     );

@@ -3190,6 +3190,9 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     let mut ensures_list = Vec::with_capacity(m.ensures.len());
     if !m.ensures.is_empty() {
         let mut wf_branch = Vec::new();
+        if uses_heap {
+            havoc_heap_for_ensures(ctx, m, &env, fuel.as_ref(), &mut wf_branch);
+        }
         wf_branch.extend(ctx.ctor_type_facts.iter().cloned().map(BoogieCmd::Assume));
         for r in &m.returns {
             assume_var_and_alloc_constraints(
@@ -3583,6 +3586,38 @@ fn obj_modifiable(
         cond = BoogieExpr::or(cond, in_mod);
     }
     cond
+}
+
+/// Makes the final heap of `m`, in which its `ensures` clauses must be well-formed: the body can
+/// change only the `modifies` clause. A lemma does not change the heap.
+fn havoc_heap_for_ensures(
+    ctx: &mut LowerCtx<'_>,
+    m: &MethodHir,
+    env: &HashMap<LocalId, BoogieExpr>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let is_ctor = matches!(m.kind, bayleaf_syntax::MethodKind::Constructor);
+    if !is_ctor && !matches!(m.kind, bayleaf_syntax::MethodKind::Method) {
+        return;
+    }
+    let pre_heap = ctx.old_heap.clone();
+    havoc_heap(ctx, &pre_heap, out);
+    if is_ctor && let Some(this) = &m.this_param {
+        let this = BoogieExpr::var(format!("v_{}", this.id.0));
+        out.push(BoogieCmd::Assume(is_allocated(&ctx.cur_heap, &this)));
+    }
+    let cur_heap = ctx.cur_heap.clone();
+    let fields = fields_in_modifies(ctx, m);
+    let o = BoogieExpr::var("$o");
+    let is_in_frame = |target: FrameTarget<'_>| {
+        let frames = frames_with(ctx, m, target);
+        obj_in_frame_expr(ctx, &o, &frames, env, pre_heap.clone(), fuel)
+    };
+    assume_frame_preservation(&pre_heap, &cur_heap, &fields, is_in_frame, out);
+    if m.is_ghost && !m.modifies.is_empty() {
+        assume_only_ghost_fields_change(&pre_heap, &cur_heap, out);
+    }
 }
 
 /// Gives the heap a new value that can follow `pre_heap`.
