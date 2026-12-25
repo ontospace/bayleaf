@@ -1268,8 +1268,14 @@ func DafnyToString(v any) string {
 	case DafnyReal:
 		return x.String()
 	case DafnyChar:
+		if !_unicodeChar {
+			return x.Val()
+		}
 		return x.String()
 	case DafnyStr:
+		if !_unicodeChar {
+			return x.RawString()
+		}
 		return x.SeqString()
 	case string:
 		return DafnyStrFromString(x).SeqString()
@@ -1308,7 +1314,7 @@ func DafnyToString(v any) string {
 		fnames := x.DafnyFieldNames()
 		parts := make([]string, len(vals))
 		for i, val := range vals {
-			if strFields[fnames[i]] {
+			if _unicodeChar && strFields[fnames[i]] {
 				parts[i] = DafnyAsStr(val).EscapedString()
 			} else {
 				parts[i] = DafnyToString(val)
@@ -1366,9 +1372,6 @@ func DafnyStrRaw(v any) string {
 	if !_unicodeChar {
 		if c, ok := v.(DafnyChar); ok {
 			return c.Val()
-		}
-		if s, ok := v.(DafnyStr); ok {
-			return s.RawString()
 		}
 	}
 	return DafnyToString(v)

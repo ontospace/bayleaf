@@ -5,9 +5,9 @@ use bayleaf_resolve::types::{LocalId, Ty};
 use bayleaf_syntax::{CompKind, QuantKind};
 
 use crate::dast::{
-    BinderDomain, binders_type_constraints, collect_conjuncts, empty_collection_quantifier,
-    extract_binder_domain, quantifier_domain_parts, search_needs_limit, split_binder_guards,
-    split_type_guards, unwrap_single_assign,
+    BinderDomain, SearchLimit, binders_type_constraints, collect_conjuncts,
+    empty_collection_quantifier, extract_binder_domain, quantifier_domain_parts,
+    search_needs_limit, split_binder_guards, split_type_guards, unwrap_single_assign,
 };
 use crate::py_gen::{
     PyGen, emit_py_block_body, emit_py_except, py_bool, py_default, py_expr, py_exprs,
@@ -91,6 +91,7 @@ fn py_domain_iter(
             Ok((format!("_dafny_int_down({end_s})"), Vec::new()))
         }
         BinderDomain::IntUnbounded => Ok(("_dafny_int_all()".to_owned(), Vec::new())),
+        BinderDomain::Exact(value) => Ok((format!("[{}]", py_expr(g, value)?), Vec::new())),
         BinderDomain::Bool => Ok(("(False, True)".to_owned(), Vec::new())),
         BinderDomain::Char => {
             let iter_e = if g.unicode_char {
@@ -154,6 +155,7 @@ fn build_py_domain_steps(
     let limit = (is_search && search_needs_limit(g.ctx.cp, binders, &rem, &extra))
         .then(|| g.ctx.fresh_tmp("_limit"));
     if let Some(limit) = &limit {
+        SearchLimit::order_conjuncts(&mut rem, &extra);
         steps.push(DomainStep {
             var: limit.clone(),
             iter_expr: "_dafny_search_limits()".to_owned(),

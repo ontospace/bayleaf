@@ -114,6 +114,10 @@ fn emit_go_domain_step(
         | BinderDomain::IntFrom { .. }
         | BinderDomain::IntUpTo { .. }
         | BinderDomain::IntUnbounded => emit_go_int_domain_step(g, dom, cand_var, opens)?,
+        BinderDomain::Exact(value) => {
+            let vs = go_expr(g, value)?;
+            opens.push(format!("for _, {cand_var} := range []any{{ {vs} }} {{"));
+        }
         BinderDomain::Bool => {
             opens.push(format!(
                 "for _, {cand_var} := range []any{{ false, true }} {{"
@@ -202,6 +206,10 @@ fn emit_go_domain_loops(
     let mut opens: Vec<String> = Vec::new();
     let limit = (assign_existing && search_needs_limit(g.ctx.cp, binders, &rem, &extra))
         .then(|| SearchLimit::start(g.ctx.fresh_tmp("_limit"), &GO_SEARCH, &mut opens));
+
+    if limit.is_some() {
+        SearchLimit::order_conjuncts(&mut rem, &extra);
+    }
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound = binder_ids(&binders[idx..]);

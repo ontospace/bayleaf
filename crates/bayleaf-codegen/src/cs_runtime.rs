@@ -779,8 +779,10 @@ pub const CS_PRELUDE: &str = r#"
         if (v is int i) return i.ToString();
         if (v is long l) return l.ToString();
         if (v is DafnyReal r) return r.ToString();
-        if (v is DafnyChar c) return c.ToString();
-        if (v is DafnyStr s) return s.SeqString();
+        if (v is DafnyChar c) return _unicodeChar ? c.ToString() : c.Val;
+        if (v is DafnyStr s) return _unicodeChar ? s.SeqString() : s.RawString();
+        // Without Unicode characters a sequence of characters prints as a string, as in Dafny.
+        if (!_unicodeChar && v is DafnySeq q && q.Elems.Any() && q.Elems.All(e => e is DafnyChar)) return DafnyStr.FromSeq(q.Elems).RawString();
         if (v is string st) return DafnyStr.FromString(st).SeqString();
         if (v is DafnySet ds) {
             return "{" + string.Join(", ", DafnyHashOrder(ds.Elems, x => x).Select(DafnyToString)) + "}";
@@ -804,7 +806,7 @@ pub const CS_PRELUDE: &str = r#"
             if (dt._isCo || vals.Length == 0) return dt._display;
             var parts = new string[vals.Length];
             for (int k = 0; k < vals.Length; k++) {
-                parts[k] = dt._strFields.Contains(dt._fieldNames[k]) ? DafnyAsStr(vals[k]).EscapedString() : DafnyToString(vals[k]);
+                parts[k] = _unicodeChar && dt._strFields.Contains(dt._fieldNames[k]) ? DafnyAsStr(vals[k]).EscapedString() : DafnyToString(vals[k]);
             }
             return dt._display + "(" + string.Join(", ", parts) + ")";
         }
@@ -838,7 +840,6 @@ pub const CS_PRELUDE: &str = r#"
         v = _dafnyUnwrap(v);
         if (v is string st) return st;
         if (!_unicodeChar && v is DafnyChar c) return c.Val;
-        if (!_unicodeChar && v is DafnyStr s) return s.RawString();
         return DafnyToString(v);
     }
 

@@ -1449,7 +1449,7 @@ fn emit_datatype_print(
             .iter()
             .map(|p| sanitize_ident(&p.name, RUST_RESERVED))
             .collect();
-        let raw_cname = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), true);
+        let raw_cname = escape_string_lit(&dt_ctor_display_name(dt, ctor), true);
         if non_ghost.is_empty() {
             g.ctx.line(&format!(
                 "Self::{cname} => _dafny_fmt.write_str(\"{raw_cname}\"),"
@@ -4683,7 +4683,7 @@ fn rust_datatype_destructor(
         {
             let cname = sanitize_ident(&ctor.name, RUST_RESERVED);
             let ret_expr = if is_boxed_field(g.ctx.cp, datatype, &fld.ty) {
-                format!("*{f_ident}")
+                format!("std::rc::Rc::unwrap_or_clone({f_ident})")
             } else {
                 f_ident.clone()
             };
@@ -6058,6 +6058,11 @@ fn emit_rust_domain_step(
         | BinderDomain::IntFrom { .. }
         | BinderDomain::IntUpTo { .. }
         | BinderDomain::IntUnbounded => emit_rust_int_domain_step(g, dom, cand_var, opens),
+        BinderDomain::Exact(value) => {
+            let vs = rust_expr(g, value)?;
+            opens.push(format!("for {cand_var} in [{vs}] {{"));
+            Ok(Some(1))
+        }
         BinderDomain::Bool => {
             opens.push(format!("for {cand_var} in [false, true] {{"));
             Ok(Some(1))
@@ -6129,6 +6134,10 @@ fn emit_rust_domain_loops(
     let limit = (assign_existing && search_needs_limit(g.ctx.cp, binders, &rem, &extra))
         .then(|| SearchLimit::start(g.ctx.fresh_tmp("_limit"), &RUST_SEARCH, &mut opens));
     let mut closes = usize::from(limit.is_some());
+
+    if limit.is_some() {
+        SearchLimit::order_conjuncts(&mut rem, &extra);
+    }
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();

@@ -357,7 +357,10 @@ fn execute_java(
         let _ = writeln!(stdout, "Error preparing classes dir: {err}");
         return ExitValue::PreprocessingError;
     }
+    // Without a source path, `javac` also reads `Arrays.java` or `Set.java` in the user's folder.
     let compile_out = ProcessCommand::new("javac")
+        .arg("-sourcepath")
+        .arg(&classes_dir)
         .arg("-d")
         .arg(&classes_dir)
         .arg(entry_src)
@@ -532,7 +535,12 @@ fn compile_java(src: &Path, dest: &Path) -> Result<(), String> {
     let out_dir = non_empty_parent(dest).unwrap_or_else(|| Path::new("."));
     create_dir(out_dir)?;
     run_compiler(
-        ProcessCommand::new("javac").arg("-d").arg(out_dir).arg(src),
+        ProcessCommand::new("javac")
+            .arg("-sourcepath")
+            .arg(non_empty_parent(src).unwrap_or_else(|| Path::new(".")))
+            .arg("-d")
+            .arg(out_dir)
+            .arg(src),
         "javac",
         "Java",
     )

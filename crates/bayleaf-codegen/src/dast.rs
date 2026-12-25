@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
@@ -700,23 +701,25 @@ pub fn expr_mentions_any_local<S: std::hash::BuildHasher>(
 }
 
 pub enum BinderDomain<'a> {
+    /// The one value that an equality permits.
+    Exact(Cow<'a, TypedExpr>),
     Collection(&'a TypedExpr),
     Subsets {
         superset: &'a TypedExpr,
         strict: bool,
     },
     IntRange {
-        lo: &'a TypedExpr,
+        lo: Cow<'a, TypedExpr>,
         lo_inc: bool,
-        hi: &'a TypedExpr,
+        hi: Cow<'a, TypedExpr>,
         hi_inc: bool,
     },
     IntFrom {
-        lo: &'a TypedExpr,
+        lo: Cow<'a, TypedExpr>,
         lo_inc: bool,
     },
     IntUpTo {
-        hi: &'a TypedExpr,
+        hi: Cow<'a, TypedExpr>,
         hi_inc: bool,
     },
     IntUnbounded,
@@ -798,6 +801,16 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
     }
 
     let unwrapped = cp.unwrap_ty(var_ty);
+    let is_integer = |ty: &Ty| matches!(cp.unwrap_ty(ty), Ty::Int | Ty::Nat);
+    for (op, lhs, rhs) in &atoms {
+        if *op == BinOp::Eq
+            && let Some((value, _)) = solve_for(cp, lhs, rhs, var_id, unbound)
+            && (cp.unwrap_ty(&value.ty) == unwrapped
+                || is_integer(&value.ty) && is_integer(unwrapped))
+        {
+            return Some((BinderDomain::Exact(value), conjuncts.to_vec()));
+        }
+    }
     if matches!(unwrapped, Ty::Set(_) | Ty::ISet(_)) {
         for (op, lhs, rhs) in &atoms {
             let candidate = match op {
@@ -845,15 +858,21 @@ pub fn extract_binder_domain<'a, S: std::hash::BuildHasher>(
         return Some((BinderDomain::NullaryDatatype(*id), conjuncts.to_vec()));
     }
     if matches!(unwrapped, Ty::Int | Ty::Nat | Ty::Ordinal | Ty::BitVec(_)) {
-        let mut edges: Vec<(&'a TypedExpr, bool, &'a TypedExpr)> = Vec::new();
+        let mut edges: Vec<BoundEdge<'a>> = Vec::new();
         for (op, l, r) in atoms {
-            match op {
-                BinOp::Lt => edges.push((l, true, r)),
-                BinOp::Le => edges.push((l, false, r)),
-                BinOp::Gt => edges.push((r, true, l)),
-                BinOp::Ge => edges.push((r, false, l)),
-                _ => {}
-            }
+            let (strict, small, large) = match op {
+                BinOp::Lt => (true, l, r),
+                BinOp::Le => (false, l, r),
+                BinOp::Gt => (true, r, l),
+                BinOp::Ge => (false, r, l),
+                _ => continue,
+            };
+            // `x + 1 < y` is a bound of `x` too.
+            edges.push(match solve_for(cp, small, large, var_id, unbound) {
+                Some((value, true)) => (Cow::Borrowed(binder_side(small, var_id)), strict, value),
+                Some((value, false)) => (value, strict, Cow::Borrowed(binder_side(large, var_id))),
+                None => (Cow::Borrowed(small), strict, Cow::Borrowed(large)),
+            });
         }
         let lo = find_bound(&edges, var_id, unbound, true);
         let hi = find_bound(&edges, var_id, unbound, false);
@@ -945,6 +964,14 @@ impl SearchLimit {
         Self { var, syntax }
     }
 
+    /// Puts the type constraints first, because Dafny takes a bound from the type if there is one.
+    pub fn order_conjuncts<'a>(
+        conjuncts: &mut Vec<&'a TypedExpr>,
+        type_constraints: &'a [TypedExpr],
+    ) {
+        conjuncts.rotate_right(type_constraints.len());
+    }
+
     /// `loop_start` is the index in `opens` of the loop to limit, and `opens` ends in its body.
     pub fn count(&self, counter: &str, loop_start: usize, opens: &mut Vec<String>) {
         let text = |template: &str| template.replace("$l", &self.var).replace("$c", counter);
@@ -961,6 +988,9 @@ pub fn search_needs_limit(
     conjuncts: &[&TypedExpr],
     type_constraints: &[TypedExpr],
 ) -> bool {
+    if binders.len() < 2 {
+        return false;
+    }
     let mut rem = conjuncts.to_vec();
     let mut unbounded = false;
     for (idx, (id, _, ty)) in binders.iter().enumerate() {
@@ -977,7 +1007,7 @@ pub fn search_needs_limit(
         );
         rem = split_binder_guards(next, type_constraints, &later).1;
     }
-    unbounded && binders.len() > 1
+    unbounded
 }
 
 /// Splits `guards` into type constraints, which Dafny tests before it counts a value, and others.
@@ -991,48 +1021,137 @@ pub fn split_type_guards<'a>(
         .partition(|c| type_constraints.iter().any(|t| std::ptr::eq(t, *c)))
 }
 
+type BoundEdge<'a> = (Cow<'a, TypedExpr>, bool, Cow<'a, TypedExpr>);
+
+/// Removes the terms that Dafny moves to the other side of a comparison, down to the binder.
+fn binder_side(mut expr: &TypedExpr, var_id: LocalId) -> &TypedExpr {
+    let only_var = HashSet::from([var_id]);
+    while let TypedExprKind::Binary {
+        op: op @ (BinOp::Add | BinOp::Sub),
+        left,
+        right,
+    } = &expr.kind
+    {
+        expr = match (op, expr_mentions_any_local(left, &only_var)) {
+            (_, true) => left,
+            (BinOp::Add, false) => right,
+            _ => break,
+        };
+    }
+    expr
+}
+
+/// Solves a comparison of `left` and `right` for the binder: `x + a == b` gives `b - a`.
+///
+/// The flag tells whether the binder is in `left`. There is no solution if the binder is on both
+/// sides, or if the result needs a variable that has no value yet.
+fn solve_for<'a, S: std::hash::BuildHasher>(
+    cp: &CompiledProgram<'_>,
+    left: &'a TypedExpr,
+    right: &'a TypedExpr,
+    var_id: LocalId,
+    unbound: &HashSet<LocalId, S>,
+) -> Option<(Cow<'a, TypedExpr>, bool)> {
+    let only_var = HashSet::from([var_id]);
+    let in_left = expr_mentions_any_local(left, &only_var);
+    if in_left == expr_mentions_any_local(right, &only_var) {
+        return None;
+    }
+    let (mut side, other) = if in_left {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let mut value = Cow::Borrowed(other);
+    while let TypedExprKind::Binary {
+        op: op @ (BinOp::Add | BinOp::Sub),
+        left: a,
+        right: b,
+    } = &side.kind
+    {
+        // Integers only: the result of a subtraction can be outside of a `newtype`.
+        if !matches!(cp.unwrap_ty(&side.ty), Ty::Int | Ty::Nat) {
+            return None;
+        }
+        let in_a = expr_mentions_any_local(a, &only_var);
+        let (rest, term, inverse) = match op {
+            _ if in_a && expr_mentions_any_local(b, &only_var) => return None,
+            BinOp::Add if in_a => (a, b, BinOp::Sub),
+            BinOp::Add => (b, a, BinOp::Sub),
+            _ if in_a => (a, b, BinOp::Add),
+            _ => return None,
+        };
+        value = Cow::Owned(TypedExpr {
+            span: side.span,
+            ty: Ty::Int,
+            kind: TypedExprKind::Binary {
+                op: inverse,
+                left: Box::new(value.into_owned()),
+                right: term.clone(),
+            },
+        });
+        side = rest;
+    }
+    let is_binder = matches!(side.kind, TypedExprKind::Local(id, _) if id == var_id);
+    (is_binder && !expr_mentions_any_local(&value, unbound)).then_some((value, in_left))
+}
+
+/// The value of an integer literal.
+fn literal_value(expr: &TypedExpr) -> Option<i128> {
+    match &expr.kind {
+        TypedExprKind::IntLit(text) => text.replace('_', "").parse().ok(),
+        TypedExprKind::Cast { expr, .. } => literal_value(expr),
+        _ => None,
+    }
+}
+
+/// Finds the bound that Dafny uses: the first one, or the tightest one if all are literals.
 fn find_bound<'a, S: std::hash::BuildHasher>(
-    edges: &[(&'a TypedExpr, bool, &'a TypedExpr)],
+    edges: &[BoundEdge<'a>],
     var_id: LocalId,
     unbound: &HashSet<LocalId, S>,
     find_lower: bool,
-) -> Option<(&'a TypedExpr, bool)> {
+) -> Option<(Cow<'a, TypedExpr>, bool)> {
     // Prefer a direct 1-hop bound, falling back to <= 4 hops across other locals.
-    for &(l, strict, r) in edges {
-        if find_lower {
-            if is_binder_local(r, var_id) && !expr_mentions_any_local(l, unbound) {
-                return Some((l, strict));
-            }
-        } else if is_binder_local(l, var_id) && !expr_mentions_any_local(r, unbound) {
-            return Some((r, strict));
+    let mut best: Option<(&Cow<'a, TypedExpr>, bool)> = None;
+    for (l, strict, r) in edges {
+        let (binder, bound) = if find_lower { (r, l) } else { (l, r) };
+        if !is_binder_local(binder, var_id) || expr_mentions_any_local(bound, unbound) {
+            continue;
         }
+        // Dafny writes `x > 3` as `x >= 3 + 1` and `x <= 3` as `x < 3 + 1`: not literals.
+        let literal = |e: &TypedExpr, strict: bool| {
+            (strict != find_lower).then(|| literal_value(e)).flatten()
+        };
+        let is_better = best.is_none_or(|(old, old_strict)| {
+            let values = (literal(old, old_strict), literal(bound, *strict));
+            matches!(values, (Some(old), Some(new)) if if find_lower { new > old } else { new < old })
+        });
+        if is_better {
+            best = Some((bound, *strict));
+        }
+    }
+    if let Some((bound, strict)) = best {
+        return Some((bound.clone(), strict));
     }
     let mut visited = HashSet::from([var_id]);
     let mut frontier = vec![(var_id, false)];
     for _ in 0..4 {
         let mut next = Vec::new();
         for (cur_id, cur_strict) in frontier {
-            for &(l, strict, r) in edges {
-                if find_lower {
-                    if matches!(r.kind, TypedExprKind::Local(id, _) if id == cur_id) {
-                        if !expr_mentions_any_local(l, unbound) {
-                            return Some((l, cur_strict || strict));
-                        }
-                        if let TypedExprKind::Local(lid, _) = l.kind
-                            && visited.insert(lid)
-                        {
-                            next.push((lid, cur_strict || strict));
-                        }
-                    }
-                } else if matches!(l.kind, TypedExprKind::Local(id, _) if id == cur_id) {
-                    if !expr_mentions_any_local(r, unbound) {
-                        return Some((r, cur_strict || strict));
-                    }
-                    if let TypedExprKind::Local(rid, _) = r.kind
-                        && visited.insert(rid)
-                    {
-                        next.push((rid, cur_strict || strict));
-                    }
+            for (l, strict, r) in edges {
+                let (end, bound) = if find_lower { (r, l) } else { (l, r) };
+                if !matches!(end.kind, TypedExprKind::Local(id, _) if id == cur_id) {
+                    continue;
+                }
+                let strict = cur_strict || *strict;
+                if !expr_mentions_any_local(bound, unbound) {
+                    return Some((bound.clone(), strict));
+                }
+                if let TypedExprKind::Local(id, _) = bound.kind
+                    && visited.insert(id)
+                {
+                    next.push((id, strict));
                 }
             }
         }
@@ -1494,7 +1613,12 @@ pub fn tail_fn_assign_call<'a, S: std::hash::BuildHasher>(
 
 /// Formats the Dafny display label for a datatype constructor (`Module.Dt.Ctor` or `Dt.Ctor`).
 #[must_use]
-pub fn dt_ctor_display_name(dt: &DatatypeHir, ctor_name: &str) -> String {
+pub fn dt_ctor_display_name(dt: &DatatypeHir, ctor: &DatatypeCtorHir) -> String {
+    if ctor.is_ghost {
+        // Such a value exists only as the default value, which is `null` in Dafny's code.
+        return "null".to_owned();
+    }
+    let ctor_name = &ctor.name;
     dt.module_path.last().map_or_else(
         || format!("{}.{ctor_name}", dt.name),
         |last| format!("{last}.{}.{ctor_name}", dt.name),
@@ -1544,14 +1668,25 @@ fn compute_overrides(cp: &CompiledProgram<'_>) -> HashMap<DefId, Vec<DefId>> {
 
 /// The compiled constructor that Dafny uses for the default value of `dt`.
 ///
-/// There is none if Dafny uses a ghost constructor. A program cannot read such a default value.
+/// There is none if Dafny uses a ghost constructor.
 #[must_use]
 pub fn choose_grounding_ctor<'a>(
     cp: &CompiledProgram<'_>,
     dt: &'a DatatypeHir,
 ) -> Option<&'a DatatypeCtorHir> {
-    let ctor = cp.datatype_rules.usable_grounding_ctor(dt);
-    ctor.filter(|c| !c.is_ghost)
+    grounding_ctor(cp, dt).filter(|c| !c.is_ghost)
+}
+
+/// The constructor that Dafny uses for the default value of `dt`.
+///
+/// A ghost constructor has no compiled fields. Dafny's default is `null` then, but a program can
+/// still call the members of that value. The generated code uses an instance that prints as `null`.
+#[must_use]
+pub fn grounding_ctor<'a>(
+    cp: &CompiledProgram<'_>,
+    dt: &'a DatatypeHir,
+) -> Option<&'a DatatypeCtorHir> {
+    cp.datatype_rules.usable_grounding_ctor(dt)
 }
 
 fn collect_pat_bound_locals(pat: &TypedPattern, out: &mut HashSet<LocalId>) {

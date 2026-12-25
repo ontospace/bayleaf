@@ -23,13 +23,13 @@ use crate::cs_runtime::{
     CS_PRELUDE, clean_cs_int_lit, cs_arrow_display_name, cs_ident, cs_member_ident, cs_string_lit,
 };
 use crate::dast::{
-    CompiledProgram, PrintForm, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_class_traits, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
-    collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
-    enclosing_takes_tp_args, escape_string_lit, expr_has_tail_fn_call, func_is_callable,
-    infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
-    is_instance_ref_const, order_emitted_top_consts, owner_type_params, print_form,
-    stmts_have_tail_self_call, tail_fn_assign_call,
+    CompiledProgram, PrintForm, arrow_depth, binder_type_constraints, collect_class_traits,
+    collect_free_locals, collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
+    compiled_tuple_indices, dt_ctor_display_name, enclosing_takes_tp_args, escape_string_lit,
+    expr_has_tail_fn_call, func_is_callable, grounding_ctor, infer_enclosing_type_args,
+    is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const,
+    order_emitted_top_consts, owner_type_params, print_form, stmts_have_tail_self_call,
+    tail_fn_assign_call,
 };
 use crate::test_main::{TestSyntax, TestTarget, emit_tests};
 
@@ -454,7 +454,7 @@ fn emit_datatype_ctor(
 ) {
     let cname = format!("_C_{}", cs_ident(&ctor.name));
     let raw_cname = escape_string_lit(&ctor.name, false);
-    let display_name = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), false);
+    let display_name = escape_string_lit(&dt_ctor_display_name(dt, ctor), false);
     let non_ghost: Vec<_> = ctor.params.iter().filter(|p| !p.is_ghost).collect();
     let fields: Vec<String> = non_ghost.iter().map(|p| cs_member_ident(&p.name)).collect();
     let str_fields: Vec<String> = non_ghost
@@ -2241,7 +2241,7 @@ fn cs_default_datatype(
     let Some(dt) = cp.datatypes.get(&id).copied() else {
         return Ok("null".to_owned());
     };
-    let Some(ctor) = choose_grounding_ctor(cp, dt) else {
+    let Some(ctor) = grounding_ctor(cp, dt) else {
         return Ok("null".to_owned());
     };
     let dt_name = g.ctx.ty_name(dt.id);
@@ -2253,7 +2253,7 @@ fn cs_default_datatype(
         .zip(args.iter().cloned())
         .collect();
     let mut ctor_args = Vec::new();
-    for p in &ctor.params {
+    for p in ctor.params.iter().filter(|_| !ctor.is_ghost) {
         if !p.is_ghost {
             let pty = if tp_map.is_empty() {
                 p.ty.clone()
@@ -2264,7 +2264,7 @@ fn cs_default_datatype(
         }
     }
     let call = format!("new {dt_name}._C_{cname}({})", ctor_args.join(", "));
-    if dt.is_codatatype {
+    if dt.is_codatatype && !ctor.is_ghost {
         Ok(format!("new DafnyLazy(() => {call})"))
     } else {
         Ok(call)

@@ -2,7 +2,7 @@
 
 mod audit_support;
 
-use audit_support::{ALL, check, check_files};
+use audit_support::{ALL, MANAGED, check, check_files};
 use bayleaf_core::ExitValue;
 
 #[test]
@@ -92,5 +92,107 @@ module T { module V { method {:test} tv() {} } module U { method {:test} tu() {}
         &[
             "X.X1.x1", "Y.y", "Q.q", "X.X3.x3", "X.X2.x2", "X.x", "T.V.tv", "T.U.tu", "S.s",
         ],
+    );
+}
+
+/// A search with an endless inner loop must give the outer variable its next value. Dafny tries 5
+/// values of each variable first and then twice as many, so its choice depends on the bounds.
+#[test]
+fn such_that_with_endless_ranges() {
+    check(
+        MANAGED,
+        r#"predicate Thirteen(x: int) { x == 13 }
+method Main() {
+  var x, y;
+  x, y :| 12 <= x < y && Thirteen(x);
+  print "x=", x, " y=", y, "\n";
+  var b;
+  x, b, y :| 12 <= x < y && Thirteen(x) && b;
+  print x, " ", y, " ", b, "\n";
+  var p: nat, q: nat :| p + q == 25 && p > 11;
+  print p, " ", q, "\n";
+  var u: int, v: int :| u * v == -91 && u > 6;
+  print u, " ", v, "\n";
+}
+"#,
+        "x=13 y=14\n13 14 true\n12 13\n13 -7\n",
+    );
+    check(
+        MANAGED,
+        r#"type Big = x: int | x >= 7 witness 8
+newtype N5 = x: int | x >= 5 witness 5
+method Main() {
+  var a: nat, b: nat :| a > 11 && b > 3 && a + b == 30;
+  var c, d :| c > 3 && c > 11 && d > 12 && d > 5 && c + d == 40;
+  var e: Big, f: Big :| 9 < e && f > 2 && e + f == 40;
+  var g: int, h: int :| g < 50 && g < 20 && h < 7 && g >= h - 100 && g + h == 9;
+  var i: N5, j: int :| i > 8 && i as int + j == 40;
+  var k: nat, l: nat :| 3 < k < l && k + l == 40;
+  print a, " ", c, " ", e, " ", g, " ", i, " ", k, "\n";
+}
+"#,
+        "12 12 10 19 9 4\n",
+    );
+}
+
+/// The default value of a type can be a ghost constructor. It prints as `null` and has members.
+#[test]
+fn default_values_with_ghost_constructors() {
+    check(
+        MANAGED,
+        r#"datatype Half = ghost G(x: int) | C(y: int, z: int) {
+  const K: int := 5
+  function F(): int { 4 }
+  function H(n: int): int { if n <= 0 then K else H(n - 1) }
+  method M() returns (r: int) { r := F() + K; }
+  static function S(): int { 6 }
+}
+datatype Un = ghost U { function F(): int { 7 } }
+datatype Gen<T> = ghost GG | GC(t: T) | GD { function F(): int { 8 } }
+codatatype Co = ghost X | Y(c: Co) { function F(): int { 9 } }
+method Main() {
+  var h: Half := *; print h.F(), " ", h.H(2), " ", h.K, " ", h.S(); var m := h.M(); print " ", m, "\n";
+  var u: Un := *; print u.F(), " ", u, "\n";
+  var g: Gen<int> := *; print g.F(), " ", g, "\n";
+  var hs: seq<Half> := [h]; print hs[0].F(), " ", h == h, " ", hs[0] == h, "\n";
+  var f := h.H; print f(1), "\n";
+  var a := new Half[2]; print a[0].F(), " ", a[0], "\n";
+}
+"#,
+        "4 5 5 6 9\n7 null\n8 null\n4 true true\n5\n4 null\n",
+    );
+    check(
+        MANAGED,
+        r#"datatype AllGhost = ghost Ctor0 | ghost Ctor1 {
+  const N := 13
+  predicate Is(n: nat) { N == n }
+}
+method Main() {
+  var r: AllGhost;
+  if ag: AllGhost :| ag.Is(13) { r := ag; print "yes\n"; } else { r := *; print "no\n"; }
+  var s := [r];
+  print |s|, "\n";
+  print r.N, "\n";
+}
+"#,
+        "yes\n1\n13\n",
+    );
+}
+
+/// A destructor takes a recursive field out of a value that other values share.
+#[test]
+fn destructor_of_a_shared_recursive_field() {
+    check(
+        ALL,
+        r#"datatype Tree = Leaf(n: int) | Node(left: Tree, right: Tree)
+function Left(t: Tree): Tree requires t.Node? { t.left }
+method Main() {
+  var t := Node(Node(Leaf(1), Leaf(2)), Leaf(3));
+  var u := t;
+  var Node(a, b) := t;
+  print t.left.right.n, " ", Left(u).left, " ", a.left, " ", b, " ", (var Node(x, _) := u; x.right), "\n";
+}
+"#,
+        "2 Tree.Leaf(1) Tree.Leaf(1) Tree.Leaf(3) Tree.Leaf(2)\n",
     );
 }

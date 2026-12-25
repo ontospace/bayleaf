@@ -17,11 +17,11 @@ use crate::common::{
 };
 use crate::dast::{
     BinderDomain, CompiledProgram, PrintForm, SearchLimit, SearchSyntax, arrow_depth,
-    binder_type_constraints, binders_type_constraints, choose_grounding_ctor, collect_class_traits,
-    collect_conjuncts, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
-    collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
-    empty_collection_quantifier, enclosing_takes_tp_args, escape_char_lit, escape_string_lit,
-    expr_has_tail_fn_call, extract_binder_domain, func_is_callable, infer_enclosing_type_args,
+    binder_type_constraints, binders_type_constraints, collect_class_traits, collect_conjuncts,
+    collect_free_locals, collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
+    compiled_tuple_indices, dt_ctor_display_name, empty_collection_quantifier,
+    enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
+    extract_binder_domain, func_is_callable, grounding_ctor, infer_enclosing_type_args,
     is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs, is_instance_ref_const,
     order_emitted_top_consts, owner_type_params, print_form, quantifier_domain_parts,
     sanitize_ident, search_needs_limit, split_binder_guards, split_type_guards,
@@ -207,7 +207,9 @@ const _dafny = {
     if (typeof v === "bigint") return v.toString();
     if (typeof v === "number") return Number.isInteger(v) ? v.toFixed(1) : String(v);
     if (v && v._dafnyReal) return _dafny.realToString(v);
+    if (typeof v === "string" && !_dafny._unicodeChar) return v;
     if (typeof v === "string") return "[" + _dafny.units(v).map((c) => "'" + _dafny.escapeChar(c) + "'").join(", ") + "]";
+    if (v && v._dafnyChar !== undefined && !_dafny._unicodeChar) return v._dafnyChar;
     if (v && v._dafnyChar !== undefined) return "'" + _dafny.escapeChar(v._dafnyChar) + "'";
     if (v && v._dafnySet) {
       return "{" + v._dafnySet.map(_dafny.toString).join(", ") + "}";
@@ -226,7 +228,7 @@ const _dafny = {
       if (v._unwrapped && v._fields.length === 1) return _dafny.toString(v[v._fields[0]]);
       const label = v._display || (v._dafnyDt + "." + v._tag);
       if (v._isCo || v._fields.length === 0) return label;
-      return label + "(" + v._fields.map((k) => (v._strFields && v._strFields[k] ? _dafny.escapeStr(v[k]) : _dafny.toString(v[k]))).join(", ") + ")";
+      return label + "(" + v._fields.map((k) => (_dafny._unicodeChar && v._strFields && v._strFields[k] ? _dafny.escapeStr(v[k]) : _dafny.toString(v[k]))).join(", ") + ")";
     }
     if (v && v._dafnyClass) return v._dafnyClass;
     if (Array.isArray(v)) {
@@ -237,6 +239,8 @@ const _dafny = {
         return "(" + v.map(_dafny.toString).join(", ") + ")";
       }
       if (v instanceof _dafny.MainArgs) return Array.from(v, _dafny.toString).join(",");
+      const isText = !_dafny._unicodeChar && v.length > 0 && v.every((c) => c && c._dafnyChar !== undefined);
+      if (isText) return v.map(_dafny.charVal).join("");
       return "[" + v.map(_dafny.toString).join(", ") + "]";
     }
     return String(v);
@@ -621,7 +625,7 @@ fn emit_datatype(g: &mut JsGen<'_>, dt: &DatatypeHir) -> Result<(), String> {
     for ctor in &dt.ctors {
         let cname = sanitize_ident(&ctor.name, JS_RESERVED);
         let raw_cname = escape_string_lit(&ctor.name, false);
-        let display_name = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), false);
+        let display_name = escape_string_lit(&dt_ctor_display_name(dt, ctor), false);
         let non_ghost_params: Vec<_> = ctor.params.iter().filter(|p| !p.is_ghost).collect();
         let non_ghost: Vec<String> = non_ghost_params
             .iter()
@@ -2183,7 +2187,7 @@ fn js_default_at(g: &mut JsGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
             let Some(dt) = cp.datatypes.get(id).copied() else {
                 return Ok("null".to_owned());
             };
-            let Some(ctor) = choose_grounding_ctor(cp, dt) else {
+            let Some(ctor) = grounding_ctor(cp, dt) else {
                 return Ok("null".to_owned());
             };
             let dt_name = g.ctx.ty_name(dt.id);
@@ -2195,7 +2199,7 @@ fn js_default_at(g: &mut JsGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
                 .zip(args.iter().cloned())
                 .collect();
             let mut ctor_args = Vec::new();
-            for p in &ctor.params {
+            for p in ctor.params.iter().filter(|_| !ctor.is_ghost) {
                 if !p.is_ghost {
                     let pty = if tp_map.is_empty() {
                         p.ty.clone()
@@ -2206,7 +2210,7 @@ fn js_default_at(g: &mut JsGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
                 }
             }
             let call = format!("{dt_name}.{cname}({})", ctor_args.join(", "));
-            if dt.is_codatatype {
+            if dt.is_codatatype && !ctor.is_ghost {
                 Ok(format!("_dafny.lazy(() => {call})"))
             } else {
                 Ok(call)
@@ -3689,6 +3693,11 @@ fn emit_js_domain_step(
         | BinderDomain::IntFrom { .. }
         | BinderDomain::IntUpTo { .. }
         | BinderDomain::IntUnbounded => emit_js_int_domain_step(g, dom, cand_var, opens),
+        BinderDomain::Exact(value) => {
+            let vs = js_expr(g, value)?;
+            opens.push(format!("for (const {cand_var} of [{vs}]) {{"));
+            Ok(Some(1))
+        }
         BinderDomain::Bool => {
             opens.push(format!("for (const {cand_var} of [false, true]) {{"));
             Ok(Some(1))
@@ -3817,6 +3826,10 @@ fn emit_js_domain_loops(
     let limit = (assign_existing && search_needs_limit(g.ctx.cp, binders, &rem, &extra))
         .then(|| SearchLimit::start(g.ctx.fresh_tmp("_limit"), &JS_SEARCH, &mut opens));
     let mut closes = usize::from(limit.is_some());
+
+    if limit.is_some() {
+        SearchLimit::order_conjuncts(&mut rem, &extra);
+    }
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();

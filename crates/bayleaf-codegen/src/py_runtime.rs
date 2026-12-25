@@ -568,8 +568,12 @@ def _dafny_str(v):
         return str(v)
     if isinstance(v, _DafnyReal):
         return v.to_string()
+    if isinstance(v, _DafnyChar) and not _dafny_unicode_char:
+        return v.val
     if isinstance(v, _DafnyChar):
         return "'" + _dafny_escape_char(v.val) + "'"
+    if isinstance(v, str) and not _dafny_unicode_char:
+        return v
     if isinstance(v, str):
         return "[" + ", ".join("'" + _dafny_escape_char(c) + "'" for c in v) + "]"
     if isinstance(v, _DafnySet):
@@ -592,7 +596,7 @@ def _dafny_str(v):
         parts = []
         for k in v._fields:
             fv = getattr(v, k)
-            if k in v._str_fields:
+            if k in v._str_fields and _dafny_unicode_char:
                 parts.append(_dafny_escape_str(fv))
             else:
                 parts.append(_dafny_str(fv))
@@ -604,6 +608,8 @@ def _dafny_str(v):
             return _dafny_str(v[0]) if _dafny_optimize_wrappers else "(" + _dafny_str(v[0]) + ")"
         return "(" + ", ".join(_dafny_str(x) for x in v) + ")"
     if isinstance(v, list):
+        if not _dafny_unicode_char and v and all(isinstance(c, _DafnyChar) for c in v):
+            return "".join(c.val for c in v)
         return "[" + ", ".join(_dafny_str(x) for x in v) + "]"
     if callable(v):
         return "Function"

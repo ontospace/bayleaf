@@ -17,12 +17,12 @@ use crate::common::{
     is_stable_expr, merge_or_bindings,
 };
 use crate::dast::{
-    CompiledProgram, PrintForm, arrow_depth, binder_type_constraints, choose_grounding_ctor,
-    collect_class_traits, collect_free_locals, collect_ghost_locals, collect_inherited_consts,
-    collect_transitive_traits, compiled_tuple_indices, dt_ctor_display_name,
-    enclosing_takes_tp_args, escape_char_lit, escape_string_lit, expr_has_tail_fn_call,
-    func_is_callable, infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt,
-    is_ghost_lhs, is_instance_ref_const, order_emitted_top_consts, owner_type_params, print_form,
+    CompiledProgram, PrintForm, arrow_depth, binder_type_constraints, collect_class_traits,
+    collect_free_locals, collect_ghost_locals, collect_inherited_consts, collect_transitive_traits,
+    compiled_tuple_indices, dt_ctor_display_name, enclosing_takes_tp_args, escape_char_lit,
+    escape_string_lit, expr_has_tail_fn_call, func_is_callable, grounding_ctor,
+    infer_enclosing_type_args, is_compiled_noop, is_erasable_wrapper_dt, is_ghost_lhs,
+    is_instance_ref_const, order_emitted_top_consts, owner_type_params, print_form,
     stmts_have_tail_self_call, tail_fn_assign_call,
 };
 use crate::py_domain::{
@@ -283,7 +283,7 @@ fn emit_datatype_ctor(
 ) {
     let cname = py_ident(&ctor.name);
     let raw_cname = escape_string_lit(&ctor.name, false);
-    let display_name = escape_string_lit(&dt_ctor_display_name(dt, &ctor.name), false);
+    let display_name = escape_string_lit(&dt_ctor_display_name(dt, ctor), false);
     let non_ghost_params: Vec<_> = ctor.params.iter().filter(|p| !p.is_ghost).collect();
     let fields: Vec<String> = non_ghost_params.iter().map(|p| py_ident(&p.name)).collect();
     let str_fields: Vec<String> = non_ghost_params
@@ -2082,7 +2082,7 @@ fn py_default_datatype(
     let Some(dt) = cp.datatypes.get(&id).copied() else {
         return Ok("None".to_owned());
     };
-    let Some(ctor) = choose_grounding_ctor(cp, dt) else {
+    let Some(ctor) = grounding_ctor(cp, dt) else {
         return Ok("None".to_owned());
     };
     let dt_name = g.ctx.ty_name(dt.id);
@@ -2094,7 +2094,7 @@ fn py_default_datatype(
         .zip(args.iter().cloned())
         .collect();
     let mut ctor_args = Vec::new();
-    for p in &ctor.params {
+    for p in ctor.params.iter().filter(|_| !ctor.is_ghost) {
         if !p.is_ghost {
             let pty = if tp_map.is_empty() {
                 p.ty.clone()
@@ -2105,7 +2105,7 @@ fn py_default_datatype(
         }
     }
     let call = format!("{dt_name}.{cname}({})", ctor_args.join(", "));
-    if dt.is_codatatype {
+    if dt.is_codatatype && !ctor.is_ghost {
         Ok(format!("_dafny_lazy(lambda: {call})"))
     } else {
         Ok(call)

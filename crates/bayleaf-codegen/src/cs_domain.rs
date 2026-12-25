@@ -110,6 +110,12 @@ fn emit_cs_domain_step(
         | BinderDomain::IntFrom { .. }
         | BinderDomain::IntUpTo { .. }
         | BinderDomain::IntUnbounded => emit_cs_int_domain_step(g, dom, cand_var, opens)?,
+        BinderDomain::Exact(value) => {
+            let vs = cs_expr(g, value)?;
+            opens.push(format!(
+                "foreach (var {cand_var} in new object?[] {{ {vs} }}) {{"
+            ));
+        }
         BinderDomain::Bool => {
             opens.push(format!(
                 "foreach (var {cand_var} in new object?[] {{ false, true }}) {{"
@@ -177,6 +183,10 @@ fn emit_cs_domain_loops(
     let mut opens: Vec<String> = Vec::new();
     let limit = (assign_existing && search_needs_limit(g.ctx.cp, binders, &rem, &extra))
         .then(|| SearchLimit::start(g.ctx.fresh_tmp("_limit"), &CS_SEARCH, &mut opens));
+
+    if limit.is_some() {
+        SearchLimit::order_conjuncts(&mut rem, &extra);
+    }
 
     for (idx, (bid, bname, bty)) in binders.iter().enumerate() {
         let unbound: HashSet<LocalId> = binders[idx..].iter().map(|(id, _, _)| *id).collect();

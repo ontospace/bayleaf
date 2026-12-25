@@ -533,6 +533,7 @@ pub const JAVA_RESERVED: &[&str] = &[
     "toString",
     "wait",
     "_dafnyUnwrap",
+    "DafnyIsText",
 ];
 
 pub const CS_RESERVED: &[&str] = &[

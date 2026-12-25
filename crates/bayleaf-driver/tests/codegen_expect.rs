@@ -134,3 +134,35 @@ method Main() { print D("x"), " ", I(3), " ", [D("y")], " ", (I(1), 2), " ", P2(
         "5 [5]\n",
     );
 }
+
+/// Without Unicode characters, strings and characters print without quotes at each depth.
+#[test]
+fn print_without_unicode_characters() {
+    let expected = "[cd, e] a {x} (u, v) map[k := w] D.D(s, c) multiset{m} q [q] [[n], [p, r]] []
+1 [1, 1]
+[1, 2] [[1, 2], [1, 2]]
+[a, b] [[a, b], [a, b]]
+[[1], [2, 3]]
+[t, t] t [t] [v, v] [b]
+";
+    let src = r#"datatype D = D(s: string, c: char) | E
+datatype W = W(s: string)
+class C { constructor() {} }
+method P<T>(t: T) { print t, " ", [t, t], "\n"; }
+method Main() {
+  print ["cd", "e"], " ", ['a'], " ", {"x"}, " ", ("u", 'v'), " ", map["k" := 'w'], " ", D("s", 'c'), " ", multiset{"m"}, " ", W("q"), " ", [W("q")], " ", [["n"], ["p", "r"]], " ", [""], "\n";
+  P(1); P([1, 2]); P(["a"] + ["b"]); print [[1], [2, 3]], "\n";
+  var a := new string[2](i => "t"); print a[..], " ", a[0], " ", [a[1]], " ", seq(2, i => "v"), " ", ["a", "b"][1..], "\n";
+}
+"#;
+    let flags = ["--no-verify", "--unicode-char=false", "--allow-warnings"];
+    check_files(
+        "run",
+        MANAGED,
+        &flags,
+        &[("t.dfy", src)],
+        &[],
+        expected,
+        ExitValue::Success,
+    );
+}

@@ -754,6 +754,12 @@ pub const JAVA_PRELUDE: &str = r#"
         return new ArrayList<>(table.values());
     }
 
+    // Without Unicode characters a sequence of characters prints as a string, as in Dafny.
+    private static boolean DafnyIsText(DafnySeq q) {
+        for (Object c : q.elems) if (!(c instanceof DafnyChar)) return false;
+        return DafnyLen(q).signum() > 0;
+    }
+
     public static String DafnyToString(Object v) {
         v = DafnyForce(v);
         if (v == null) return "null";
@@ -762,8 +768,9 @@ pub const JAVA_PRELUDE: &str = r#"
         if (v instanceof java.lang.Integer i) return i.toString();
         if (v instanceof Long l) return l.toString();
         if (v instanceof DafnyReal r) return r.toString();
-        if (v instanceof DafnyChar c) return c.toString();
-        if (v instanceof DafnyStr s) return s.seqString();
+        if (v instanceof DafnyChar c) return _unicodeChar ? c.toString() : c.val();
+        if (v instanceof DafnyStr s) return _unicodeChar ? s.seqString() : s.rawString();
+        if (!_unicodeChar && v instanceof DafnySeq q && DafnyIsText(q)) return DafnyStr.fromSeq(q.elems).rawString();
         if (v instanceof String st) return DafnyStr.fromString(st).seqString();
         if (v instanceof DafnySet ds) {
             ArrayList<Object> sorted = DafnyHashOrder(ds.elems, x -> x);
@@ -807,7 +814,7 @@ pub const JAVA_PRELUDE: &str = r#"
             StringBuilder sb = new StringBuilder(dt._display()).append("(");
             for (int k = 0; k < vals.length; k++) {
                 if (k > 0) sb.append(", ");
-                sb.append(strFields.contains(fnames[k]) ? DafnyAsStr(vals[k]).escapedString() : DafnyToString(vals[k]));
+                sb.append(_unicodeChar && strFields.contains(fnames[k]) ? DafnyAsStr(vals[k]).escapedString() : DafnyToString(vals[k]));
             }
             return sb.append(")").toString();
         }
@@ -849,7 +856,6 @@ pub const JAVA_PRELUDE: &str = r#"
         v = _dafnyUnwrap(v);
         if (v instanceof String st) return st;
         if (!_unicodeChar && v instanceof DafnyChar c) return c.val();
-        if (!_unicodeChar && v instanceof DafnyStr s) return s.rawString();
         return DafnyToString(v);
     }
 
