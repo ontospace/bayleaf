@@ -131,6 +131,17 @@ pub struct CastTypes {
     pub is_test: bool,
 }
 
+/// A value without the expected type, which was reported in general terms.
+#[derive(Debug, Clone)]
+pub struct Mismatch {
+    /// The index in the list of diagnostics.
+    pub diagnostic: usize,
+    pub span: Span,
+    pub got: Ty,
+    pub want: Ty,
+    pub is_literal: bool,
+}
+
 /// The operands of a shift or of a bitwise operator.
 #[derive(Debug)]
 pub struct OperandCheck {
@@ -154,7 +165,7 @@ pub struct ResolverCtx {
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     /// Operands that must be bitvectors or integers when all types are known.
     pub deferred_operands: Vec<OperandCheck>,
-    pub mismatches: Vec<crate::passes::mismatch::Mismatch>,
+    pub mismatches: Vec<Mismatch>,
     /// The position of `:=`, by the position of the statement.
     pub assign_ops: HashMap<Span, Span>,
     pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,

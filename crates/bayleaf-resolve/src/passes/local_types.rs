@@ -16,6 +16,7 @@ use crate::model::hir::{
 use crate::model::scope::{FinalLocal, LocalScope, ResolverCtx};
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::model::unify::UnifierCheckpoint;
+use crate::model::visitor::{HirVisitor, walk_assign_lhs, walk_expr, walk_stmt};
 use crate::passes::expr_resolve::{
     apply_mod_opaque_substs, is_assignable_subtype, is_assignable_subtype_opts, join_types,
     needs_expected_context, resolve_expr, resolve_failed_ty, same_refined_def,
@@ -23,7 +24,6 @@ use crate::passes::expr_resolve::{
 use crate::passes::mismatch::{Callee, report_value, resolve_value, retarget};
 use crate::passes::pretype::implements_trait;
 use crate::passes::stmt_resolve::resolve_block;
-use crate::validate::visitor::{HirVisitor, walk_assign_lhs, walk_expr, walk_stmt};
 
 /// How often a body is resolved again before the last result is taken.
 const MAX_ROUNDS: usize = 4;

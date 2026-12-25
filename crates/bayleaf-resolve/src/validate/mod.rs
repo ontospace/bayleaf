@@ -9,7 +9,6 @@ mod stmts;
 mod traits;
 mod types;
 mod underspecified;
-pub(crate) mod visitor;
 
 use bayleaf_core::{DafnyOptions, Span};
 
@@ -18,6 +17,7 @@ use std::collections::HashSet;
 use crate::model::scope::ResolverCtx;
 use crate::passes::decl_resolve::PendingUnits;
 
+use crate::model::visitor;
 pub use types::validate_pre_finalize;
 pub use underspecified::underspecified_types;
 

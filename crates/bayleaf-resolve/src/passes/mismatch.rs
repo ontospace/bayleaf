@@ -4,21 +4,10 @@ use bayleaf_core::Span;
 use bayleaf_syntax::{Expr, TypeVariance};
 
 use crate::model::hir::{ResolvedProgram, TypedExpr, TypedExprKind};
-use crate::model::scope::{LocalScope, ResolverCtx};
+use crate::model::scope::{LocalScope, Mismatch, ResolverCtx};
 use crate::model::types::Ty;
 use crate::passes::expr_resolve::{is_assignable_subtype_opts, resolve_expr, resolve_failed_ty};
 use crate::passes::local_types::{Snapshot, check_value, needs_downcast, variance_of};
-
-/// A value without the expected type, which was reported in general terms.
-#[derive(Debug, Clone)]
-pub struct Mismatch {
-    /// The index in the list of diagnostics.
-    diagnostic: usize,
-    span: Span,
-    got: Ty,
-    want: Ty,
-    is_literal: bool,
-}
 
 /// What a value is for.
 #[derive(Debug, Clone)]
