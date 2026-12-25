@@ -169,7 +169,9 @@ mod tests {
     use super::BigInt;
 
     fn big(n: i128) -> BigInt {
-        let abs = BigInt::parse(&n.unsigned_abs().to_string()).unwrap();
+        let Some(abs) = BigInt::parse(&n.unsigned_abs().to_string()) else {
+            panic!("{n} is an integer");
+        };
         if n < 0 { abs.neg() } else { abs }
     }
 
@@ -185,15 +187,15 @@ mod tests {
         for &a in &values {
             assert_eq!(big(a).to_string(), a.to_string());
             for &b in &values {
-                assert!(big(a).add(&big(b)) == big(a + b), "{a} + {b}");
-                assert!(big(a).sub(&big(b)) == big(a - b), "{a} - {b}");
+                assert_eq!(big(a).add(&big(b)), big(a + b), "{a} + {b}");
+                assert_eq!(big(a).sub(&big(b)), big(a - b), "{a} - {b}");
                 assert_eq!(big(a).cmp(&big(b)), a.cmp(&b), "{a} <=> {b}");
                 if let Some(product) = a.checked_mul(b) {
-                    assert!(big(a).mul(&big(b)) == big(product), "{a} * {b}");
+                    assert_eq!(big(a).mul(&big(b)), big(product), "{a} * {b}");
                 }
             }
         }
-        assert!(BigInt::parse("007") == Some(big(7)));
+        assert_eq!(BigInt::parse("007"), Some(big(7)));
         assert!(BigInt::parse("").is_none() && BigInt::parse("-1").is_none());
     }
 }

@@ -3274,7 +3274,7 @@ struct FnHandleCaps {
 }
 
 fn build_fn_handle_caps(
-    ctx: &mut LowerCtx<'_>,
+    ctx: &LowerCtx<'_>,
     f: &bayleaf_resolve::FunctionHir,
     owner_args: &[Ty],
     type_args: &[Ty],
@@ -6732,7 +6732,7 @@ fn wf_expr_assumed<S: BuildHasher + Clone>(
     for item in obs {
         match item {
             WfItem::Assert(_, _, g) | WfItem::AssertType(_, _, g) | WfItem::Assume(g) => {
-                out.push(WfItem::Assume(g))
+                out.push(WfItem::Assume(g));
             }
         }
     }
@@ -8772,8 +8772,6 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                 out.push(WfItem::Assert(sp, message, tracker.clone()));
             }
         }
-        // It says whether `x` has a value, so it does not use this value.
-        TypedExprKind::Assigned(_) => {}
         TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
             wf_expr_inner(ctx, callee, env, current_fn, fuel, out);
@@ -8912,6 +8910,8 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
         | TypedExprKind::StringLit(_, _)
         | TypedExprKind::This
         | TypedExprKind::Null
+        // `assigned(x)` says whether `x` has a value, so it does not use this value.
+        | TypedExprKind::Assigned(_)
         | TypedExprKind::MemLoc { receiver: None, .. }
         | TypedExprKind::Error
         | TypedExprKind::Binary { .. }

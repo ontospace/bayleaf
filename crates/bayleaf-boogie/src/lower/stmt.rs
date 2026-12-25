@@ -2372,7 +2372,7 @@ impl ProcBuilder<'_, '_> {
         for item in obs {
             match item {
                 WfItem::Assert(_, _, g) | WfItem::AssertType(_, _, g) | WfItem::Assume(g) => {
-                    out.push(BoogieCmd::Assume(g))
+                    out.push(BoogieCmd::Assume(g));
                 }
             }
         }
@@ -8600,6 +8600,7 @@ fn lower_while_iter_branch(
 /// Lowers a loop to one arbitrary iteration. `intervals` reads the first four commands of the
 /// `LoopScope`: the havoc of the changed variables, a block of assumptions about them, a block of
 /// facts that Boogie also gives to its interval analysis, and a block that checks the measure.
+#[allow(clippy::too_many_lines)]
 fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec<BoogieCmd>) {
     let fuel = Some(default_fuel());
     let outer_frame = if spec.modifies.is_empty() || !method_uses_heap(pb.ctx, pb.method.id) {

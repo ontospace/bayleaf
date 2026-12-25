@@ -61,7 +61,8 @@ impl Bounds {
 
     /// All values of `self` are values of `other`.
     fn within(&self, other: &Self) -> bool {
-        let below = |a: &Option<BigInt>, b: &Option<BigInt>| holds(a, b, |a, b| a <= b);
+        let below =
+            |a: &Option<BigInt>, b: &Option<BigInt>| holds(a.as_ref(), b.as_ref(), |a, b| a <= b);
         (other.lo.is_none() || below(&other.lo, &self.lo))
             && (other.hi.is_none() || below(&self.hi, &other.hi))
     }
@@ -77,19 +78,19 @@ fn both<T>(
 
 /// Both bounds are known, and `test` is true for them.
 fn holds(
-    a: &Option<BigInt>,
-    b: &Option<BigInt>,
+    a: Option<&BigInt>,
+    b: Option<&BigInt>,
     test: impl FnOnce(&BigInt, &BigInt) -> bool,
 ) -> bool {
-    a.as_ref().zip(b.as_ref()).is_some_and(|(a, b)| test(a, b))
+    a.zip(b).is_some_and(|(a, b)| test(a, b))
 }
 
-fn add(a: &Option<BigInt>, b: &BigInt) -> Option<BigInt> {
-    a.as_ref().map(|a| a.add(b))
+fn add(a: Option<&BigInt>, b: &BigInt) -> Option<BigInt> {
+    a.map(|a| a.add(b))
 }
 
-fn sub(a: &Option<BigInt>, b: &BigInt) -> Option<BigInt> {
-    a.as_ref().map(|a| a.sub(b))
+fn sub(a: Option<&BigInt>, b: &BigInt) -> Option<BigInt> {
+    a.map(|a| a.sub(b))
 }
 
 type VarId = usize;
@@ -540,7 +541,7 @@ impl<'a> Analysis<'a> {
             BoogieExpr::IntLit(_) => {
                 let n = raw_int(e);
                 Bounds {
-                    hi: add(&n, &BigInt::from(true)),
+                    hi: add(n.as_ref(), &BigInt::from(true)),
                     lo: n,
                 }
             }
@@ -633,12 +634,12 @@ impl<'a> Analysis<'a> {
             BBinOp::Ge => self.eval_binary(BBinOp::Le, right, left, state),
             // The largest value of `a` is `a.hi - unit`.
             BBinOp::Lt => truth(
-                holds(&a.hi, &b.lo, |x, y| x.sub(&unit) < *y),
-                holds(&b.hi, &a.lo, |x, y| x.sub(&unit) <= *y),
+                holds(a.hi.as_ref(), b.lo.as_ref(), |x, y| x.sub(&unit) < *y),
+                holds(b.hi.as_ref(), a.lo.as_ref(), |x, y| x.sub(&unit) <= *y),
             ),
             BBinOp::Le => truth(
-                holds(&a.hi, &b.lo, |x, y| x.sub(&unit) <= *y),
-                holds(&b.hi, &a.lo, |x, y| x.sub(&unit) < *y),
+                holds(a.hi.as_ref(), b.lo.as_ref(), |x, y| x.sub(&unit) <= *y),
+                holds(b.hi.as_ref(), a.lo.as_ref(), |x, y| x.sub(&unit) < *y),
             ),
             BBinOp::Add => Bounds {
                 lo: both(a.lo, b.lo, |x, y| Some(x.add(&y))),
@@ -682,7 +683,9 @@ impl<'a> Analysis<'a> {
             };
         }
         let apart = |x: &Bounds, y: &Bounds| {
-            holds(&x.hi, &y.lo, |h, l| if is_real { h < l } else { h <= l })
+            holds(x.hi.as_ref(), y.lo.as_ref(), |h, l| {
+                if is_real { h < l } else { h <= l }
+            })
         };
         if apart(a, b) || apart(b, a) {
             Bounds::FALSE
@@ -701,11 +704,9 @@ impl<'a> Analysis<'a> {
         }
         let met = vars.get(&v).cloned().unwrap_or_default().meet(bounds);
         let is_real = *sort == BoogieSort::Real;
-        if holds(
-            &met.lo,
-            &met.hi,
-            |lo, hi| if is_real { hi < lo } else { hi <= lo },
-        ) {
+        if holds(met.lo.as_ref(), met.hi.as_ref(), |lo, hi| {
+            if is_real { hi < lo } else { hi <= lo }
+        }) {
             return None;
         }
         vars.insert(v, met);
@@ -776,7 +777,7 @@ impl<'a> Analysis<'a> {
                     let known = vars.get(&v).cloned().unwrap_or_default();
                     if known.lo.is_some() && known.lo == other.lo {
                         Bounds {
-                            lo: add(&known.lo, &BigInt::from(true)),
+                            lo: add(known.lo.as_ref(), &BigInt::from(true)),
                             hi: None,
                         }
                     } else if known.hi.is_some() && known.hi == other.hi {
@@ -810,11 +811,11 @@ impl<'a> Analysis<'a> {
                     }
                 };
                 if let Some((v, sort)) = rvar {
-                    let lo = add(&left.lo, &strict(sort));
+                    let lo = add(left.lo.as_ref(), &strict(sort));
                     state = Self::restrict(state, v, sort, Bounds { lo, hi: None });
                 }
                 if let Some((v, sort)) = lvar {
-                    let hi = sub(&right.hi, &strict(sort));
+                    let hi = sub(right.hi.as_ref(), &strict(sort));
                     state = Self::restrict(state, v, sort, Bounds { lo: None, hi });
                 }
                 state
@@ -975,7 +976,7 @@ impl<'a> Analysis<'a> {
 
 /// The bounds admit one value only.
 fn is_single(b: &Bounds, is_real: bool) -> bool {
-    holds(&b.lo, &b.hi, |lo, hi| {
+    holds(b.lo.as_ref(), b.hi.as_ref(), |lo, hi| {
         lo.add(&BigInt::from(!is_real)) == *hi
     })
 }

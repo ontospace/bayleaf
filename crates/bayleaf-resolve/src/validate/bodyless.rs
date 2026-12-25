@@ -82,7 +82,9 @@ impl HirVisitor for Finder<'_> {
             }
             TypedStmtKind::Match { cases, .. } => {
                 let mut found = PatternVars(Vec::new());
-                cases.iter().for_each(|c| found.visit_pattern(&c.pattern));
+                for c in cases {
+                    found.visit_pattern(&c.pattern);
+                }
                 self.assignable.extend(found.0);
             }
             TypedStmtKind::While {

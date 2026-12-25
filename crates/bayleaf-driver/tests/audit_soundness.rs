@@ -515,7 +515,7 @@ method Jd() { var t: D := Mn(); assert false; }
 /// Dafny reports the fields at the closing brace, bayleaf at the constructor.
 #[test]
 fn bug_b_005_assigned_is_the_definite_assignment_tracker() {
-    let src = r#"class C { }
+    let src = r"class C { }
 trait Tr { var tr: C  const tk: C }
 class K extends Tr { var x: C  const y: C  var n: int  ghost var g: C
   constructor A() { }
@@ -530,7 +530,7 @@ method L4() { ghost var x: int; assert assigned(x); }
 method O1() returns (y: C) { assume {:axiom} assigned(y); }
 method O2() returns (y: C, ghost z: int) { y := new C; assert assigned(y); assert assigned(z); }
 method Lo(n: nat) { var x: C; x := new C; var i := 0; while i < n { i := i + 1; } assert assigned(x); }
-"#;
+";
     assert_error_lines(src, &[4, 5, 7, 9, 11, 12, 14]);
     let (_, out) = verify_src(src);
     assert_eq!(
@@ -543,13 +543,14 @@ method Lo(n: nat) { var x: C; x := new C; var i := 0; while i < n { i := i + 1; 
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)]
 fn bug_b_005_assume_assigned_permits_the_use_of_a_variable() {
     assert_errors(
-        r#"class C { }
+        r"class C { }
 method Use(y: C) { }
 method Ok() { var y: C; assume {:axiom} assigned(y); Use(y); }
 method Bad() { var y: C; Use(y); }
-"#,
+",
         &[(4, 29)],
     );
 }
@@ -557,14 +558,14 @@ method Bad() { var y: C; Use(y); }
 /// With the relaxed rule, a local whose type has a default value has no tracker.
 #[test]
 fn bug_b_005_relaxed_definite_assignment() {
-    let src = r#"type T
+    let src = r"type T
 method M(b: bool, t: T) {
   var x: T;
   if b { x := t; }
   assert b ==> assigned(x);
   assert assigned(x);
 }
-"#;
+";
     let (exit, out) = verify_src_with(src, &["--relax-definite-assignment"]);
     assert_eq!(positions(&out, "): Error"), [(6, 2)], "{out}");
     assert_eq!(exit, ExitValue::VerificationError, "{out}");
@@ -576,7 +577,7 @@ method M(b: bool, t: T) {
 #[test]
 fn strict_definite_assignment() {
     assert_error_lines(
-        r#"class C { }
+        r"class C { }
 type T
 type NE(00)
 method M0() { var x: C := *; assert assigned(x); }
@@ -600,7 +601,7 @@ lemma N9(b: bool) { var x: int; if b { x := 1; } assert b ==> x == 1; }
 ghost method G1() returns (x: int) { x := 1; }
 method F1(n: int) { forall i | 0 <= i < n ensures i >= 0 { } }
 method F2(n: int) { forall i, c: C | 0 <= i < n && c == c ensures i >= 0 { var k := i; } }
-"#,
+",
         &[4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20],
     );
 }
@@ -610,14 +611,14 @@ method F2(n: int) { forall i, c: C | 0 <= i < n && c == c ensures i >= 0 { var k
 #[test]
 fn havoc_of_an_unassigned_variable_gives_no_type_fact() {
     assert_error_lines(
-        r#"method M0() { var x: nat := *; assert x >= 0; }
+        r"method M0() { var x: nat := *; assert x >= 0; }
 method M1() { var x: nat; x := *; assert x >= 0; }
 method M2() returns (x: nat) { x := *; assert x >= 0; }
 method M3() { var x: nat; x := 3; x := *; assert x >= 0; }
 method M4() { var x: nat := 3; x := *; assert x >= 0; }
 method M5() { var x: nat, y: nat := *, *; assert x >= 0; assert y >= 0; }
 method M6() { var x: nat; assume {:axiom} assigned(x); x := *; assert x >= 0; }
-"#,
+",
         &[1, 2, 3],
     );
 }
@@ -627,7 +628,7 @@ method M6() { var x: nat; assume {:axiom} assigned(x); x := *; assert x >= 0; }
 #[test]
 fn type_arguments_of_an_object_come_from_its_static_type() {
     assert_error_lines(
-        r#"class Node<T(0)> {
+        r"class Node<T(0)> {
   ghost var items: seq<T>
   constructor (ghost s: seq<T>) ensures items == s { items := s; }
   static function {:axiom} Rev(s: seq<T>): seq<T>
@@ -658,15 +659,16 @@ method Wrong<T(0), U(0)>(n: Node<T>, s: seq<U>) returns (r: Node<T>, t: Node<U>)
   r := n.Reverse();
   t := new Node<U>(s);
 }
-"#,
+",
         &[28],
     );
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)]
 fn type_arguments_of_a_trait_come_from_the_extends_clause() {
     assert_error_lines(
-        r#"class H<T> { static function {:axiom} E(s: seq<T>): seq<T> }
+        r"class H<T> { static function {:axiom} E(s: seq<T>): seq<T> }
 trait Tr<T> extends object {
   function V(): seq<T>
   function K(): seq<T> { H<T>.E(V()) }
@@ -687,7 +689,7 @@ class G<T> {
   method M() { assert c.K() == H<T>.E(c.V()); }
 }
 method M6(t: Tr<int>) { assert t.K() == H<int>.E([]); }
-"#,
+",
         &[21],
     );
 }
@@ -696,14 +698,14 @@ method M6(t: Tr<int>) { assert t.K() == H<int>.E([]); }
 #[test]
 fn argument_of_the_same_unconstrained_type_has_no_obligation() {
     let out = assert_errors(
-        r#"datatype AAA<X> = CtorA
+        r"datatype AAA<X> = CtorA
 datatype BBB<Y> = CtorB
 type AaaBbb<R> = AAA<BBB<R>>
 datatype MyType<W> = MyType(n: AaaBbb<W>)
 method Main() { var m: MyType<char> := MyType(CtorA); print m; }
 method P<U>(a: AAA<U>) { var m := MyType2(a); }
 datatype MyType2<W> = MyType2(n: AAA<W>)
-"#,
+",
         &[],
     );
     assert!(out.contains("0 verified, 0 errors"), "{out}");
@@ -712,10 +714,10 @@ datatype MyType2<W> = MyType2(n: AAA<W>)
 /// As in Boogie, the limit does not include the work before the search.
 #[test]
 fn resource_limit_covers_only_the_search() {
-    let src = r#"opaque function Pow(b: int, e: nat): int { if e == 0 then 1 else b * Pow(b, e - 1) }
+    let src = r"opaque function Pow(b: int, e: nat): int { if e == 0 then 1 else b * Pow(b, e - 1) }
 lemma LemmaPowAdds(b: int, e1: nat, e2: nat)
   ensures Pow(b, e1 + e2) == Pow(b, e1) * Pow(b, e2)
-"#;
+";
     let (exit, out) = verify_src_with(src, &["--resource-limit", "1200", "--allow-axioms"]);
     assert_eq!(exit, ExitValue::Success, "{out}");
     assert!(out.contains("2 verified, 0 errors"), "{out}");
@@ -726,7 +728,7 @@ lemma LemmaPowAdds(b: int, e1: nat, e2: nat)
 /// and it does not check a `forall` statement without a body.
 #[test]
 fn bug_a_001_a_missing_body_changes_the_loop_frame() {
-    let src = r#"class C { var x: int }
+    let src = r"class C { var x: int }
 function G(i: int): int { i }
 function F(c: C): int reads c { c.x }
 method M1() ensures false { for i := 0 to 10 }
@@ -745,7 +747,7 @@ method M13() { forall x: int ensures G(x) == 7 assert G(1) == 7; }
 method M14() { forall x: int ensures 1 / x == 1 / x }
 method M15() { var i := 0; while i < 3 decreases i - 10 }
 method M16() { var i := 0; while old(G(i)) < 3 invariant forall j :: j < i ==> j < i }
-"#;
+";
     assert_error_lines(src, &[4, 5, 7, 8, 10, 11, 17]);
     let (_, out) = verify_src(src);
     let frames: Vec<&str> = out
@@ -784,7 +786,7 @@ method M16() { var i := 0; while old(G(i)) < 3 invariant forall j :: j < i ==> j
 #[test]
 fn bug_a_005_the_modifies_clause_of_a_loop_is_checked() {
     assert_error_lines(
-        r#"class C { var f: int }
+        r"class C { var f: int }
 method Set(c: C) modifies c { c.f := 2; }
 method L1(c: C) modifies c ensures false { while true modifies {} { c.f := 1; } }
 method L2(c: C) modifies c { var i := 0; while i < 3 modifies c { c.f := 1; i := i + 1; } }
@@ -801,7 +803,7 @@ method L12(a: array<int>) modifies a { for i := 0 to a.Length modifies {} { a[i]
 method L13(a: array<int>) modifies a { for i := 0 to a.Length modifies a { a[i] := 1; } }
 method L14(c: C, d: C) modifies c, d requires c != d { d.f := 7; var i := 0; while i < 3 modifies c { c.f := 1; i := i + 1; } assert d.f == 7; }
 method L15(c: C, d: C) modifies c, d requires c != d { d.f := 7; var i := 0; while i < 3 { c.f := 1; i := i + 1; } assert d.f == 7; }
-"#,
+",
         &[3, 5, 6, 7, 9, 10, 11, 12, 14, 17],
     );
 }
@@ -1141,6 +1143,7 @@ fn a_value_of_a_subset_type_is_a_value_of_its_base_types() {
 
 /// The members that a refining module inherits use the consts and the functions that it defines.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn inherited_members_use_the_definitions_of_the_refinement() {
     let base = "abstract module A { const k: int method M() ensures k == k { } function F(): int { k } lemma L() ensures F() == k { } method P() returns (r: int) ensures r == k { r := k; } }";
     for (src, exit_value, count) in [

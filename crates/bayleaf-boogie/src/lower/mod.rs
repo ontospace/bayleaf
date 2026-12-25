@@ -792,7 +792,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(super) fn owner_tag_args(
-        &mut self,
+        &self,
         owner: Option<DefId>,
         is_static: bool,
         owner_args: &[Ty],
@@ -804,7 +804,7 @@ impl<'a> LowerCtx<'a> {
 
     /// The tag arguments of a call of `f`, in the order of [`Self::fn_tag_params`].
     pub(super) fn fn_tag_args(
-        &mut self,
+        &self,
         f: &FunctionHir,
         owner_args: &[Ty],
         type_args: &[Ty],
@@ -893,7 +893,7 @@ impl<'a> LowerCtx<'a> {
     /// The application of the function of `c` to its tag arguments and `this`. A const without
     /// parameters is a Boogie constant.
     pub(super) fn const_app(
-        &mut self,
+        &self,
         c: &bayleaf_resolve::ConstHir,
         owner_args: &[Ty],
         this: Option<BoogieExpr>,
