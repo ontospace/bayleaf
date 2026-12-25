@@ -614,6 +614,7 @@ datatype B = B(a: A) {
 }
 class C {
   var a: A
+  constructor(a: A) { this.a := a; }
   predicate Valid() reads this, this`a { a.Valid() }
   twostate predicate OldOk() reads this, a { old(a.Valid()) && a.Valid() }
 }

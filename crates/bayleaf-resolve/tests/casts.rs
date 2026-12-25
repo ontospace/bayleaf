@@ -575,3 +575,114 @@ fn casts_work_with_general_traits_and_general_newtypes() {
         assert_eq!(errors.is_empty(), is_allowed, "{body}: {errors:?}");
     }
 }
+
+#[test]
+fn a_number_is_not_assignable_to_other_types() {
+    let decls = "
+        class G<T> { var t: T constructor(t: T) { this.t := t; } }
+        datatype D<T> = D(x: T)
+        function I<T>(x: T): T { x }
+        newtype N = x: int | true";
+    for (body, count) in [
+        ("var y := 30; var x: bool := y;", 1),
+        ("var y := D(30); var x: bool := y.x;", 1),
+        ("var x: bool := I(30);", 1),
+        ("var y := [30]; var x: bool := y[0];", 1),
+        ("var y := new G(30); var x: bool := y.t;", 1),
+        ("var y := new G(30); if y.t { }", 1),
+        ("var y := 30; var b := y == true;", 1),
+        ("var y := 30; y := true;", 1),
+        ("var y := D(30); y := D(true);", 1),
+        ("var y := 30; var x: bv8 := y;", 0),
+        (
+            "var a := [1, 2]; var j := 1; var u := a[j]; j := 1 as bv29;",
+            0,
+        ),
+        ("var a := [1, 2]; var j; var u := a[j]; j := 1;", 0),
+        ("var y := 30; var x: N := y;", 0),
+        ("var y := 30; var x: nat := y;", 0),
+        ("var y := [30]; var x: seq<N> := y;", 0),
+        ("var y := new G(30); var x: N := y.t;", 0),
+    ] {
+        for refresh in [false, true] {
+            let program = format!("{decls} method M() {{ {body} }}");
+            let errors = program_errors(&program, refresh);
+            assert_eq!(errors.len(), count, "{body}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn a_local_without_a_declared_type_keeps_the_type_of_its_first_value() {
+    let decls = "
+        datatype D<T> = D(x: T)
+        datatype F = F
+        trait T {} class K extends T {} class L extends T {} class U {}";
+    for (params, body, count) in [
+        ("d: D<bool>", "var y := D(1); y := d;", 1),
+        ("f: F, d: D<int>", "var y := f; y := d;", 1),
+        ("b: bool, i: int", "var y := b; y := i;", 1),
+        ("s: seq<int>, t: set<int>", "var y := s; y := t;", 1),
+        ("s: seq<int>, t: seq<bool>", "var y := s; y := t;", 1),
+        (
+            "s: seq<int>, t: seq<nat>",
+            "var y := s; y := t; y := [];",
+            0,
+        ),
+        ("k: K, l: L", "var y := k; y := l; y := new K;", 0),
+        ("k: K, u: U?", "var y := k; y := u;", 0),
+        ("n: nat, i: int", "var y := n; y := i;", 0),
+        ("f: int -> int, g: int --> int", "var y := f; y := g;", 0),
+    ] {
+        let program = format!("{decls} method M({params}) {{ {body} }}");
+        let errors = program_errors(&program, false);
+        assert_eq!(errors.len(), count, "{body}: {errors:?}");
+    }
+}
+
+#[test]
+fn a_local_can_get_values_with_a_common_type() {
+    let decls = "
+        trait T extends object {} trait U extends object {}
+        class A extends T {} class B extends T {}
+        class C extends T, U {} class D extends T, U {}
+        class G<X> {}
+        datatype O<+X> = None | Some(x: X)
+        newtype R = r: real | true ";
+    for (params, body, count) in [
+        ("a: map<int, A>, b: map<int, B>", "var x := a; x := b;", 0),
+        ("a: imap<int, A>, b: imap<int, B>", "var x := a; x := b;", 0),
+        (
+            "a: map<int, seq<A>>, b: map<int, seq<B>>",
+            "var x := a; x := b;",
+            0,
+        ),
+        ("a: (A, int), b: (B, int)", "var x := a; x := b;", 0),
+        (
+            "a: seq<(A, int)>, b: seq<(T, int)>",
+            "var x := a; x := b;",
+            0,
+        ),
+        ("a: O<A>, b: O<B>", "var x := a; x := b;", 0),
+        ("a: int -> A, b: int --> B", "var x := a; x := b;", 0),
+        ("a: C, b: D", "var x := a; x := b;", 0),
+        ("a: seq<C>, b: seq<D>", "var x := a; x := b;", 0),
+        ("r: R", "var x := 3.0; x := r;", 0),
+        ("r: R", "var x := (1.0, 2); x := (r, 2);", 0),
+        (
+            "a: map<int, A>, b: map<int, bool>",
+            "var x := a; x := b;",
+            1,
+        ),
+        ("a: (A, int), b: (A, bool)", "var x := a; x := b;", 1),
+        ("a: array<bool>, b: array<int>", "var x := a; x := b;", 1),
+        ("a: G<bool>, b: G<int>", "var x := a; x := b;", 1),
+        ("r: R, b: bool", "var x := 3.0; x := b;", 1),
+        ("a: G<A>, b: G<object>", "var x := a; x := b;", 1),
+        ("a: array<nat>, b: array<int>", "var x := a; x := b;", 1),
+    ] {
+        let program = format!("{decls} method M({params}) {{ {body} }}");
+        let errors = program_errors(&program, false);
+        assert_eq!(errors.len(), count, "{params} {body}: {errors:?}");
+    }
+}
