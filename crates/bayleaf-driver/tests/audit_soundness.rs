@@ -887,6 +887,31 @@ fn bug_a_001_a_for_loop_without_an_end_needs_a_measure() {
     }
 }
 
+/// Boogie counts each procedure that has a call or an assertion, also if nothing is left to prove.
+#[test]
+fn a_procedure_with_a_call_is_counted() {
+    let members = "method V()\nlemma L()\nlemma P(x: int)\ntype E = x: int | x > 3 witness 4\nmethod Op(e: E)\n";
+    for (src, verified) in [
+        ("method M() { V(); }", 2),
+        ("method M() { }", 1),
+        ("method M() { if false { V(); } }", 2),
+        ("method M() { return; V(); }", 2),
+        ("function F(): int { L(); 3 }", 2),
+        ("function F(): int { 3 }", 1),
+        ("method M() { var x := (L(); 3); }", 2),
+        ("class D { constructor () { V(); } }", 2),
+        ("method M() { var x: E := *; Op(x); }", 2),
+        ("method M(x: E) { Op(x); }", 2),
+    ] {
+        let (exit, out) = verify_src(&format!("{members}{src}"));
+        assert_eq!(exit, ExitValue::Success, "{src}\n{out}");
+        assert!(
+            out.contains(&format!("{verified} verified, 0 errors")),
+            "{src}\n{out}"
+        );
+    }
+}
+
 /// A module that sees only the name of a type knows its declared type characteristics.
 #[test]
 fn an_exported_type_name_has_its_type_characteristics() {

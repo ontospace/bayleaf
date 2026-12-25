@@ -3448,6 +3448,7 @@ fn emit_witness_wf_proc(
     file_id: bayleaf_core::FileId,
     span: bayleaf_core::Span,
 ) {
+    ctx.has_call = false;
     let is_included = ctx.prog.program.included_files.contains(&file_id);
     if is_included && !ctx.opts.verify_included_files {
         return;
@@ -3503,6 +3504,7 @@ fn emit_witness_wf_proc(
         params: Vec::new(),
         locals: Vec::new(),
         body: cmds,
+        has_call: ctx.has_call,
     });
 }
 
@@ -3606,6 +3608,7 @@ fn emit_const_wf_proc(
     init: &TypedExpr,
     rhs: &BoogieExpr,
 ) {
+    ctx.has_call = false;
     let env = HashMap::new();
     let const_uses_heap = expr_uses_heap(init, &ctx.heap_funcs, &ctx.heap_methods);
     ctx.heap_in_scope = const_uses_heap;
@@ -3632,7 +3635,7 @@ fn emit_const_wf_proc(
     wf_expr(ctx, init, &env, None, &mut wf_guards);
     emit_wf_cmds(ctx, wf_guards, &mut cmds);
     emit_const_type_constraint(ctx, init, rhs, &c.ty, &env, &mut cmds);
-    if cmds.iter().any(super::stmt::cmd_has_assert) {
+    if ctx.has_call || cmds.iter().any(super::stmt::cmd_has_assert) {
         ctx.procs.push(BoogieProc {
             name: format!("CheckWellformed$${}", c.boogie_name),
             verbose_name: format!("{} (well-formedness)", c.name),
@@ -3646,6 +3649,7 @@ fn emit_const_wf_proc(
             params: wf_params,
             locals: Vec::new(),
             body: cmds,
+            has_call: ctx.has_call,
         });
     }
 }

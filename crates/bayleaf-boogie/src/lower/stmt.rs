@@ -1301,6 +1301,7 @@ pub fn build_lex_decreases(
 
 #[allow(clippy::too_many_lines)]
 pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
+    ctx.has_call = false;
     let uses_heap = ctx.heap_funcs.contains(&f.id);
     let is_twostate = crate::lower::decls::is_twostate_fn(f);
     let prev_old_heap = ctx.old_heap.clone();
@@ -1625,7 +1626,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     }
     check_trait_override_function_contracts(ctx, f, &env, &mut body);
 
-    if body.iter().any(cmd_has_assert) {
+    if ctx.has_call || body.iter().any(cmd_has_assert) {
         ensure_reveal_lbl_locals(&body, &mut locals);
         ctx.procs.push(BoogieProc {
             name: format!("CheckWellformed$${}", f.boogie_name),
@@ -1640,6 +1641,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             params,
             locals,
             body,
+            has_call: ctx.has_call,
         });
     }
     ctx.cur_this = None;
@@ -2827,6 +2829,7 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
             params,
             locals: pb.locals,
             body: pre_cmds,
+            has_call: pb.ctx.has_call,
         });
     }
     ctx.heap_in_scope = prev_heap_in_scope;
@@ -2838,6 +2841,7 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
 
 #[allow(clippy::too_many_lines)]
 pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
+    ctx.has_call = false;
     let uses_heap = method_uses_heap(ctx, m.id);
     let mut params = Vec::new();
     let mut locals = Vec::new();
@@ -3310,6 +3314,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             params,
             locals: pb.locals,
             body: pre_cmds,
+            has_call: pb.ctx.has_call,
         });
     } else if pre_cmds.iter().any(cmd_has_assert) {
         pb.ctx.procs.push(BoogieProc {
@@ -3325,6 +3330,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             params,
             locals: pb.locals,
             body: pre_cmds,
+            has_call: pb.ctx.has_call,
         });
     }
     ctx.cur_this = None;
@@ -3333,7 +3339,7 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     ctx.in_ghost_wf = prev_in_ghost_wf;
 }
 
-pub(crate) fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
+pub fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
     match cmd {
         BoogieCmd::Assert(..) => true,
         BoogieCmd::Block(cs) => cs.iter().any(cmd_has_assert),
@@ -3546,6 +3552,7 @@ fn lower_rhs_with_alloc(
             if let Some(cid) = ctor_id
                 && let Some(callee) = pb.ctx.methods_by_id.get(cid).copied().cloned()
             {
+                pb.ctx.has_call = true;
                 let heap = pb.ctx.cur_heap.clone();
                 let pre_h_e = BoogieExpr::var(pb.bind_local("ctor_h", BoogieSort::Heap, heap, out));
                 for a in args {
@@ -6551,6 +6558,7 @@ fn lower_method_call_stmt(
     let Some(callee) = pb.ctx.methods_by_id.get(&site.method).copied().cloned() else {
         return;
     };
+    pb.ctx.has_call = true;
     let fuel = default_fuel();
     let call_k_callee_expr =
         resolve_call_prefix_k(pb, &callee, site.prefix_k, site.span, Some(&fuel), out);

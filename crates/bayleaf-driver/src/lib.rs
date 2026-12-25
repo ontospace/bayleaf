@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use bayleaf_boogie::lower::stmt::cmd_has_assert;
 use bayleaf_boogie::{
     AssertMeta, BoogieCmd, BoogieProc, BoogieProgram, format_boogie_program, translate_to_boogie,
 };
@@ -496,6 +497,13 @@ fn verify_collecting_logs(
             continue;
         }
         let Some(vc_idxs) = dirty_by_proc.remove(proc_decl.name.as_str()) else {
+            // Boogie also counts a procedure that has a call or an assertion, but nothing to prove.
+            if (proc_decl.has_call || proc_decl.body.iter().any(cmd_has_assert))
+                && proc_matches_filters(proc_decl, opts, sources)
+            {
+                verified_count += 1;
+                log_members.push(build_cached_log_member(proc_decl, 0, sources, &to_log_span));
+            }
             continue;
         };
         for vc_idx in vc_idxs {

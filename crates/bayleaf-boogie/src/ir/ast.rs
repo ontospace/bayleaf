@@ -260,6 +260,9 @@ pub struct BoogieProc {
     pub params: Vec<(String, BoogieSort)>,
     pub locals: Vec<(String, BoogieSort)>,
     pub body: Vec<BoogieCmd>,
+    /// The Dafny source calls a method. Boogie counts such a procedure as verified also if it has
+    /// no assertion.
+    pub has_call: bool,
 }
 
 #[derive(Debug, Default, Clone)]

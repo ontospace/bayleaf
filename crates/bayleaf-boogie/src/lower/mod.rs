@@ -91,6 +91,8 @@ pub struct LowerCtx<'a> {
     pub in_codatatype_ctor: bool,
     pub heap_in_scope: bool,
     pub in_ghost_wf: bool,
+    /// The procedure in progress calls a method.
+    pub has_call: bool,
     /// The definite-assignment trackers of the fields, in the first division of a constructor.
     pub(super) ctor_defass_fields: BTreeMap<String, String>,
     pub in_old_wf: bool,
@@ -523,6 +525,7 @@ impl<'a> LowerCtx<'a> {
             in_codatatype_ctor: false,
             heap_in_scope: false,
             in_ghost_wf: false,
+            has_call: false,
             ctor_defass_fields: BTreeMap::new(),
             in_old_wf: false,
             alloc_datatypes: HashSet::new(),
@@ -1373,12 +1376,6 @@ impl<'a> LowerCtx<'a> {
         self.ty_has_refinement_rec(ty, false, &mut HashSet::new())
     }
 
-    /// Each value of static type `ty` satisfies the constraint of `ty`. A type parameter does not
-    /// change that: its values satisfy the same unknown constraint.
-    fn has_only_trivial_constraint(&self, ty: &Ty) -> bool {
-        !self.ty_has_refinement_rec(ty, true, &mut HashSet::new())
-    }
-
     /// `in_field` is true for the type of a datatype field. The type arguments of an instance are
     /// examined first, so a type parameter in a field adds nothing, and the fields of each
     /// declaration need one visit for all instances.
@@ -1453,18 +1450,14 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// The obligation that `value`, the lowered form of `e`, has type `dst_ty`. As in Dafny, a
-    /// partial function that already has this type has no obligation: nothing says that its
-    /// `requires` implies the precondition in its definition, so the proof is not possible.
+    /// value that already has this type has no obligation.
     pub(super) fn value_constraint(
         &self,
         value: &BoogieExpr,
         e: &TypedExpr,
         dst_ty: &Ty,
     ) -> Option<BoogieExpr> {
-        if same_value_type(&e.ty, dst_ty)
-            && has_checked_type(e)
-            && (is_partial_arrow(dst_ty) || self.has_only_trivial_constraint(dst_ty))
-        {
+        if same_value_type(&e.ty, dst_ty) && has_checked_type(e) {
             return None;
         }
         self.assert_type_constraint(value, &e.ty, dst_ty)
@@ -1490,7 +1483,7 @@ impl<'a> LowerCtx<'a> {
             let value = self.coerce_to_expected_sort(value.clone(), &arg.ty, param_ty);
             let constraint = self.assert_type_constraint(&value, &arg.ty, param_ty)?;
             return Some(ArgumentConstraint {
-                is_known: self.has_only_trivial_constraint(&ty),
+                is_known: true,
                 ty,
                 constraint,
             });

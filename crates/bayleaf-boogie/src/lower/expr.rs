@@ -6875,19 +6875,22 @@ fn wf_stmt_ctrl_in_expr<S: BuildHasher + Clone>(
             receiver,
             args,
             ..
-        } => wf_method_call_in_expr(
-            ctx,
-            stmt.span,
-            *method,
-            owner_args,
-            type_args,
-            receiver.as_ref(),
-            args,
-            env,
-            current_fn,
-            fuel,
-            out,
-        ),
+        } => {
+            ctx.has_call = true;
+            wf_method_call_in_expr(
+                ctx,
+                stmt.span,
+                *method,
+                owner_args,
+                type_args,
+                receiver.as_ref(),
+                args,
+                env,
+                current_fn,
+                fuel,
+                out,
+            );
+        }
         TypedStmtKind::Reveal {
             targets,
             consts,

@@ -866,6 +866,7 @@ mod tests {
                     ),
                 ),
             ],
+            has_call: false,
         });
         let vcs = generate_vcs(&bpl, &opts, &sm);
         assert_eq!(vcs.len(), 1);
@@ -918,6 +919,7 @@ mod tests {
                 make_assert(1, true, false),
                 make_assert(2, false, false),
             ],
+            has_call: false,
         });
 
         let vcs_split = generate_vcs(&bpl, &opts, &sm);
