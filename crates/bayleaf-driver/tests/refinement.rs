@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 mod audit_support;
 
-use audit_support::{ALL, check, cli};
+use audit_support::{ALL, MANAGED, check, cli};
 use bayleaf_core::ExitValue;
 
 struct Case {
@@ -129,6 +129,54 @@ module B refines A { class K extends T { constructor () {} function N(): int { 6
 method Main() { B.Go(); }
 "#;
     check(ALL, src, "6");
+}
+
+/// A class has the members that the refining trait adds.
+#[test]
+fn run_classes_of_refined_traits() {
+    let src = r#"abstract module A {
+  trait T { method N() { print "n"; } }
+}
+module B refines A {
+  trait T ... {
+    method M() { print "m"; }
+    function F(): int { 7 }
+    const k: int := 5
+  }
+  class C extends T {
+    constructor () { }
+    method P() { M(); N(); print F(), k; }
+  }
+}
+method Main() {
+  var c := new B.C();
+  c.M(); c.N(); c.P();
+  var t: B.T := c;
+  t.M(); print t.F(), t.k;
+}
+"#;
+    check(ALL, src, "mnmn75m75");
+    let src = r#"abstract module A {
+  trait T { method N() }
+  class C extends T { constructor () { } method N() { print "n"; } }
+}
+module B refines A {
+  trait T ... {
+    method M() { print "m"; }
+    method Q() modifies this
+    var x: int
+  }
+  class C ... {
+    method Q() modifies this { M(); x := 3; print x; }
+  }
+}
+method Main() {
+  var c := new B.C();
+  c.Q(); c.N(); c.M();
+}
+"#;
+    // Rust has no fields in traits, as in Dafny.
+    check(MANAGED, src, "m3nm");
 }
 
 #[test]

@@ -402,7 +402,8 @@ fn a_module_is_not_checked_if_it_depends_on_a_module_with_errors() {
             format!("module N {{ import Bad }} module M {{ import opened N {class} }}"),
             1,
         ),
-        (format!("module M refines Bad {{ {class} }}"), 1),
+        // The copy of the wrong constant has the error too.
+        (format!("module M refines Bad {{ {class} }}"), 2),
     ] {
         let errors = errors_of(&format!("{bad} {module}"));
         assert_eq!(errors.len(), count, "{module}: {errors:?}");
