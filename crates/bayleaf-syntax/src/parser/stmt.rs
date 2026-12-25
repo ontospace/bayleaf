@@ -597,8 +597,9 @@ impl Parser<'_> {
             self.parse_guard("IfStmt")
         };
         let then_branch = self.parse_block_stmt();
+        let saved_chain = self.chain;
         let else_branch = self.eat(&TokenKind::KwElse).then(|| {
-            Box::new(if self.at(&TokenKind::KwIf) {
+            Box::new(if self.at(&TokenKind::KwIf) && self.enter_chain() {
                 self.parse_if_stmt()
             } else {
                 if self.at(&TokenKind::LBraceColon) || self.at(&TokenKind::LBrace) {
@@ -609,6 +610,7 @@ impl Parser<'_> {
                 Stmt::Block(self.parse_block_stmt())
             })
         });
+        self.chain = saved_chain;
         Stmt::If {
             is_binding,
             guard_vars,

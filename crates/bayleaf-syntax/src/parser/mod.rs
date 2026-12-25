@@ -11,11 +11,28 @@ use bayleaf_core::{DafnyOptions, Diagnostic, Span};
 pub use expr::{expr_span, frame_span};
 pub use ty::type_to_string;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::model::ast::{Attribute, Expr, Ident, Include, Program};
 use crate::model::token::{Token, TokenKind};
 use crate::parser::recover::{keyword_text, token_name, token_text};
 
-const MAX_PARSER_DEPTH: usize = 256;
+/// The limit for nested expressions, statements and types, which protects a stack of 2 MiB.
+static MAX_PARSER_DEPTH: AtomicUsize = AtomicUsize::new(256);
+
+/// The stack that [`allow_deep_nesting`] needs.
+pub const DEEP_NESTING_STACK_BYTES: usize = 1 << 30;
+
+/// Accept the nesting that Dafny accepts. All threads that parse or resolve a program must then
+/// have a stack of [`DEEP_NESTING_STACK_BYTES`].
+pub fn allow_deep_nesting() {
+    MAX_PARSER_DEPTH.store(4096, Ordering::Relaxed);
+}
+
+/// The number of nested expressions, statements and types that the parser accepts.
+pub(crate) fn max_parser_depth() -> usize {
+    MAX_PARSER_DEPTH.load(Ordering::Relaxed)
+}
 
 /// Limit for operators and prefixes that the parser handles in a loop, such as `==>`, `!` and
 /// `var x := e;`. They need no stack here, but the passes after the parser recurse on them.
@@ -71,7 +88,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn enter_depth(&mut self) -> bool {
-        if self.depth >= MAX_PARSER_DEPTH {
+        if self.depth >= max_parser_depth() {
             self.stop_at_depth_limit();
             return false;
         }

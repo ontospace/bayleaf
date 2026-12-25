@@ -32,6 +32,7 @@ use bayleaf_smt::{
     PreparedSolveStats, VcSolveResult, Z3Status, active_z3_version, can_use_ast_path,
     clean_stale_cache_entries, solve_prepared_vcs, solve_vcs_detailed,
 };
+pub use bayleaf_syntax::{DEEP_NESTING_STACK_BYTES, allow_deep_nesting};
 use bayleaf_vc::{
     VerificationCondition, generate_isolated_vcs_for_proc, prepare_vcs_batched,
     prepare_vcs_for_ast_subset, proc_has_split_or_focus, proc_matches_filters,
@@ -445,7 +446,9 @@ fn verify_collecting_logs(
     let shared_bytes = prepared.shared_preamble.len();
     let shared_decls_count = prepared.shared_indices().len();
     let (mut report, stats) = solve_prepared_vcs(&mut prepared, opts, |decls, plan, pruned| {
-        bayleaf_prover::try_prove_unsat(decls, plan, pruned).is_some()
+        // Only the solver has a resource count.
+        opts.command != Command::MeasureComplexity
+            && bayleaf_prover::try_prove_unsat(decls, plan, pruned).is_some()
     });
     let vcs = prepared.vcs;
     retry_timed_out_large_vcs_isolated(&boogie, &vcs, &mut report.results, opts);
