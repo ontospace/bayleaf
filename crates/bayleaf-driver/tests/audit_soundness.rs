@@ -1045,3 +1045,40 @@ fn par_95_an_element_with_a_wrong_argument_is_one_error() {
         assert_eq!(exit, ExitValue::VerificationError, "{src}\n{out}");
     }
 }
+
+/// As in Dafny, the existence check of `var t :| P` first tries values that the bounds in `P` give.
+#[test]
+fn a_such_that_declaration_tries_the_bounds_as_witnesses() {
+    let decls = "type Pos = x: int | x > 0 witness 1 datatype T = A(x: int) | B";
+    for src in [
+        "method M() { var t :| t < 0; }",
+        "method M() { var t :| t > 3; }",
+        "method M() { var t: int :| t < 0; }",
+        "method M() { var t: nat :| t > 3; }",
+        "method M() { var t: Pos :| t > 3; }",
+        "method M() { var t :| t == 5; }",
+        "method M() { var t :| 3 < t < 9; }",
+        "method M() { var t :| t > 3 && t % 2 == 0; }",
+        "method M() { var t: bool :| t; }",
+        "method M() { var t: T :| t.B?; }",
+        "method M() { var t; t :| t < 0; }",
+        "method M(s: set<int>) requires s != {} { var t :| t in s; }",
+        "method M() { var t :| 0 - t > 5; }",
+        "method M() { var t :| t + 1 > 5; }",
+        "method M() { var t :| t <= -4; }",
+        "method M() { var t :| 10 < t; }",
+        "method M() { var t :| t != 7; }",
+        "method M() { var t :| t < -100000; }",
+    ] {
+        let (exit, out) = verify_src(&format!("{decls}\n{src}"));
+        assert_eq!(exit, ExitValue::Success, "{src}\n{out}");
+    }
+    for src in [
+        "method M() { var t :| t < 0 && t > 0; }",
+        "method M() { var t: nat :| t < 0; }",
+        "method M(s: set<int>) { var t :| t in s; }",
+    ] {
+        let (exit, out) = verify_src(&format!("{decls}\n{src}"));
+        assert_eq!(exit, ExitValue::VerificationError, "{src}\n{out}");
+    }
+}

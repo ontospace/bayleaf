@@ -5491,16 +5491,44 @@ fn collect_cands_from_rel<S: BuildHasher + Clone>(
     if out.len() >= 6 {
         return;
     }
-    let left_is_var = matches!(&left.kind, TypedExprKind::Local(id, _) if *id == var.id);
-    let right_is_var = matches!(&right.kind, TypedExprKind::Local(id, _) if *id == var.id);
-    if !(left_is_var ^ right_is_var) {
+    let is_var = |e: &TypedExpr| matches!(&e.kind, TypedExprKind::Local(id, _) if *id == var.id);
+    let mut left_is_var = expr_mentions_local(left, var.id);
+    if left_is_var == expr_mentions_local(right, var.id) {
         return;
     }
-    let other = if left_is_var { right } else { left };
-    if expr_mentions_local(other, var.id) {
+    let (mut side, other) = if left_is_var {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let mut lo = lower_expr(ctx, other, env, fuel.cloned());
+    // As in Dafny, `var + e < other` gives the bound `other - e`.
+    while let TypedExprKind::Binary {
+        op: sum @ (BinOp::Add | BinOp::Sub),
+        left: a,
+        right: b,
+    } = &side.kind
+    {
+        let in_a = expr_mentions_local(a, var.id);
+        if in_a == expr_mentions_local(b, var.id)
+            || !matches!(side.ty.unwrap_newtype_and_subset_base(), Ty::Int | Ty::Nat)
+        {
+            return;
+        }
+        let rest = lower_expr(ctx, if in_a { b } else { a }, env, fuel.cloned());
+        lo = match (sum, in_a) {
+            (BinOp::Add, _) => BoogieExpr::bin(BBinOp::Sub, lo, rest),
+            (_, true) => BoogieExpr::bin(BBinOp::Add, lo, rest),
+            (_, false) => {
+                left_is_var = !left_is_var;
+                BoogieExpr::bin(BBinOp::Sub, rest, lo)
+            }
+        };
+        side = if in_a { a } else { b };
+    }
+    if !is_var(side) {
         return;
     }
-    let lo = lower_expr(ctx, other, env, fuel.cloned());
     match op {
         BinOp::Eq => out.push(ctx.coerce_to_expected_sort(lo, &other.ty, &var.ty)),
         BinOp::Lt | BinOp::Gt

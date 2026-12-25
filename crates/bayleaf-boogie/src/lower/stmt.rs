@@ -4548,16 +4548,24 @@ fn lower_var_decl_such_that(
             "cannot establish the existence of LHS values that satisfy the such-that predicate",
             "assertion violation",
         );
-        out.push(BoogieCmd::Assert(
-            meta,
-            BoogieExpr::Quant {
-                is_forall: false,
-                vars: qvars,
-                triggers: Vec::new(),
-                weight: None,
-                body: Box::new(exists_body),
-            },
-        ));
+        let typed: Vec<VarDeclHir> = vars
+            .iter()
+            .zip(lhs_names)
+            .map(|(v, (_, ty, _))| VarDeclHir {
+                ty: ty.clone(),
+                ..v.clone()
+            })
+            .collect();
+        let ex_assert = crate::lower::expr::build_exists_with_witness_candidates(
+            pb.ctx,
+            &typed,
+            pred,
+            &pb.env,
+            qvars,
+            exists_body,
+            fuel.as_ref(),
+        );
+        out.push(BoogieCmd::Assert(meta, ex_assert));
     }
     out.push(BoogieCmd::Havoc(
         lhs_names.iter().map(|(n, _, _)| n.clone()).collect(),
