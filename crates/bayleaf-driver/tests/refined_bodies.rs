@@ -93,6 +93,49 @@ method Main() { var c := new B.C(); var d := new B.C.I(); c.M(); B.P(); print c.
     check(ALL, src, "kibaqp12");
 }
 
+#[test]
+fn the_parts_of_a_constructor_merge_separately() {
+    let src = r#"module A { class C { var x: int constructor I() { print "a"; x := 1; new; print "b"; } constructor J() { print "c"; x := 2; } } }
+module B refines A { class C ... { var y: int constructor I ... { print "1"; y := 1; new; print "2"; } constructor J ... { print "3"; new; print "4"; } } }
+module D refines A { class C ... { constructor I ... { print "5"; } } }
+method Main() { var c := new B.C.I(); print " "; var d := new B.C.J(); print " "; var e := new D.C.I(); }
+"#;
+    check(ALL, src, "1a2b 3c4 5ab");
+}
+
+/// An inherited method calls the members of the refining class.
+#[test]
+fn an_inherited_method_uses_the_refined_members() {
+    let src = r#"abstract module A { class C { var n: int constructor () { n := 1; } function F(): int method M() { print F(), n; } method K() { M(); } function H(): int { F() + 1 } } }
+module B refines A { class C ... { function F(): int { 3 } } }
+module D refines A { class C ... { function F(): int { 4 } method M ... { print "d"; } } }
+method Main() { var c := new B.C(); c.M(); c.K(); print c.H(); var d := new D.C(); d.K(); print d.H(); }
+"#;
+    check(ALL, src, "31314d415");
+}
+
+/// The specification of an inherited method names the predicate of the refining class, and Dafny
+/// verifies the method only once.
+#[test]
+fn a_client_can_call_inherited_methods() {
+    let src = "abstract module A {
+  class C {
+    var n: nat
+    predicate Valid() reads this { n % 2 == 0 && Custom() }
+    predicate Custom() reads this
+    constructor () ensures n == 0 { n := 0; }
+    method Inc() requires Valid() modifies this ensures n == old(n) + 2 { n := n + 2; }
+    method Get() returns (r: nat) requires Valid() ensures r == n { r := n - 1; }
+  }
+}
+module B refines A { class C ... { predicate Custom() { n < 100 } } }
+method Main() { var c := new B.C(); c.Inc(); c.Inc(); var r := c.Get(); assert r == 4; }
+";
+    let (exit, out) = verify("client", src);
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert_eq!(out.matches(": Error: ").count(), 2, "{out}");
+}
+
 /// The proofs of these members were missing.
 #[test]
 fn a_refining_member_of_a_class_is_verified() {

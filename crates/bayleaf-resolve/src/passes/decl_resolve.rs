@@ -1808,12 +1808,38 @@ fn unresolved_function_copy(orig: FunctionHir) -> FunctionHir {
     }
 }
 
+/// A copy of `orig` that keeps its declaration flags and leaves signature and body to be
+/// resolved again.
+fn unresolved_method_copy(orig: MethodHir) -> MethodHir {
+    MethodHir {
+        is_recursive: false,
+        scc_id: None,
+        induction_vars: Vec::new(),
+        k_param: None,
+        this_param: None,
+        params: Vec::new(),
+        returns: Vec::new(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        reads: Vec::new(),
+        has_explicit_reads: false,
+        reads_star: false,
+        modifies: Vec::new(),
+        decreases: Vec::new(),
+        has_explicit_decreases: false,
+        body: None,
+        refined_own_body_span: None,
+        ..orig
+    }
+}
+
 fn inherit_refined_class_members(
     ctx: &mut ResolverCtx,
     child_mod: usize,
     pc: &PendingClass,
     orig: &PendingClass,
     pending_functions: &mut Vec<PendingFunction>,
+    pending_methods: &mut Vec<PendingMethod>,
 ) {
     let existing_fn_names: HashSet<String> = pending_functions
         .iter()
@@ -1853,6 +1879,8 @@ fn inherit_refined_class_members(
             boogie_name,
             enclosing_datatype: Some(pc.id),
             type_params: tp_hirs,
+            // Dafny verifies an inherited member in the refined module only.
+            verify_disabled: true,
             ..unresolved_function_copy(orig_f_hir)
         });
         pending_functions.push(PendingFunction {
@@ -1861,6 +1889,46 @@ fn inherit_refined_class_members(
             enclosing_datatype: Some(pc.id),
             type_param_map: tp_map,
             decl: cloned_decl,
+        });
+    }
+    let declared: HashSet<String> = (pending_methods.iter())
+        .filter(|pm| pm.enclosing_datatype == Some(pc.id))
+        .map(|pm| method_decl_name(&pm.decl).to_owned())
+        .collect();
+    let inherited: Vec<PendingMethod> = (pending_methods.iter())
+        .filter(|pm| {
+            pm.enclosing_datatype == Some(orig.id) && !declared.contains(method_decl_name(&pm.decl))
+        })
+        .cloned()
+        .collect();
+    for orig_pm in inherited {
+        let Some(orig_hir) = ctx.method(orig_pm.id).cloned() else {
+            continue;
+        };
+        let id = ctx.alloc_def();
+        let mut decl = orig_pm.decl;
+        decl.is_refining = false;
+        let (type_params, type_param_map) = build_type_params(ctx, &decl.type_params);
+        let type_name = &pc.decl.name.name;
+        if let Some((_, _, methods)) = owner_members_mut(ctx, pc.id) {
+            methods.push(id);
+        }
+        ctx.push_method(MethodHir {
+            id,
+            module_path: child_mod_path.clone(),
+            full_name: format!("{type_name}.{}", orig_hir.name),
+            boogie_name: make_boogie_name(&child_mod_path, Some(type_name), &orig_hir.name),
+            enclosing_datatype: Some(pc.id),
+            type_params,
+            verify_disabled: true,
+            ..unresolved_method_copy(orig_hir)
+        });
+        pending_methods.push(PendingMethod {
+            id,
+            mod_idx: child_mod,
+            enclosing_datatype: Some(pc.id),
+            type_param_map,
+            decl,
         });
     }
     inherit_members_by_name(ctx, pc.id, orig.id);
@@ -1932,7 +2000,14 @@ fn refine_classes(
             if pc.decl.extends.is_empty() {
                 pc.decl.extends = orig.decl.extends.clone();
             }
-            inherit_refined_class_members(ctx, child_mod, pc, orig, &mut pending.functions);
+            inherit_refined_class_members(
+                ctx,
+                child_mod,
+                pc,
+                orig,
+                &mut pending.functions,
+                &mut pending.methods,
+            );
         }
     }
 }
@@ -2356,25 +2431,8 @@ fn clone_inherited_module_methods(
             full_name: name.clone(),
             boogie_name,
             enclosing_datatype: None,
-            is_recursive: false,
-            scc_id: None,
-            induction_vars: Vec::new(),
             type_params: tp_hirs,
-            k_param: None,
-            this_param: None,
-            params: Vec::new(),
-            returns: Vec::new(),
-            requires: Vec::new(),
-            ensures: Vec::new(),
-            reads: Vec::new(),
-            has_explicit_reads: false,
-            reads_star: false,
-            modifies: Vec::new(),
-            decreases: Vec::new(),
-            has_explicit_decreases: false,
-            body: None,
-            refined_own_body_span: None,
-            ..orig_m_hir
+            ..unresolved_method_copy(orig_m_hir)
         });
         pending.methods.push(PendingMethod {
             id: new_id,
@@ -2624,35 +2682,28 @@ fn merge_skeleton_block(
     parent: &bayleaf_syntax::BlockStmt,
     errors: &mut Vec<(Span, &'static str)>,
 ) {
-    if let Some(c_new) = child
-        .stmts
-        .iter()
-        .position(|s| matches!(s, bayleaf_syntax::Stmt::New(_)))
-        && let Some(p_new) = parent
-            .stmts
-            .iter()
-            .position(|s| matches!(s, bayleaf_syntax::Stmt::New(_)))
-    {
-        let p_pre = &parent.stmts[..p_new];
-        let p_post = &parent.stmts[p_new + 1..];
-        let c_pre = &child.stmts[..c_new];
-        let c_post = &child.stmts[c_new + 1..];
-        let new_stmt = child.stmts[c_new].clone();
-        let merged_pre = if c_pre.iter().any(stmt_has_skeleton) {
-            merge_skeleton_stmts(c_pre, p_pre, errors)
-        } else {
-            let mut v = p_pre.to_vec();
-            v.extend(c_pre.iter().cloned());
-            v
-        };
-        let merged_post = merge_skeleton_stmts(c_post, p_post, errors);
-        let mut out = merged_pre;
-        out.push(new_stmt);
-        out.extend(merged_post);
-        child.stmts = out;
+    let new_at = |stmts: &[bayleaf_syntax::Stmt]| {
+        (stmts.iter()).position(|s| matches!(s, bayleaf_syntax::Stmt::New(_)))
+    };
+    let Some(child_new) = new_at(&child.stmts) else {
+        child.stmts = merge_skeleton_stmts(&child.stmts, &parent.stmts, errors);
         return;
-    }
-    child.stmts = merge_skeleton_stmts(&child.stmts, &parent.stmts, errors);
+    };
+    // The parts before and after `new;` merge separately.
+    let parent_new = new_at(&parent.stmts).unwrap_or(parent.stmts.len());
+    let parent_after = parent.stmts.get(parent_new + 1..).unwrap_or_default();
+    let mut out = merge_skeleton_stmts(
+        &child.stmts[..child_new],
+        &parent.stmts[..parent_new],
+        errors,
+    );
+    out.push(child.stmts[child_new].clone());
+    out.extend(merge_skeleton_stmts(
+        &child.stmts[child_new + 1..],
+        parent_after,
+        errors,
+    ));
+    child.stmts = out;
 }
 
 fn copy_parent_stmts_until(
