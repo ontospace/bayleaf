@@ -9,7 +9,7 @@ use bayleaf_codegen::module_order::module_order;
 use bayleaf_codegen::{CodegenOptions, GeneratedCode, Target, compile_with_sources};
 use bayleaf_core::{Command, DafnyOptions, ExitValue};
 use bayleaf_rewrite::rewrite_program;
-use bayleaf_syntax::load_project_config;
+use bayleaf_syntax::{apply_project_options, load_project_config};
 
 use crate::pipeline::{load_and_parse, resolve_loaded, write_file_creating_parents};
 use crate::verify_rewritten_program;
@@ -115,8 +115,7 @@ fn with_project_options(opts: &DafnyOptions) -> DafnyOptions {
         if opts.translate_target.is_none() {
             opts.translate_target = project.options.get("target").cloned();
         }
-        let enforce = project.options.get("enforce-determinism");
-        opts.enforce_determinism |= enforce.is_some_and(|v| v == "true");
+        apply_project_options(&mut opts, &project.options);
     }
     opts
 }

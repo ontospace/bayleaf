@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use crate::exit::ExitValue;
@@ -107,6 +108,8 @@ pub struct DafnyOptions {
     pub extract_counterexample: bool,
     pub reads_clauses_on_methods: bool,
     pub enforce_determinism: bool,
+    /// The names of the options on the command line. They win against a project file.
+    pub given: BTreeSet<String>,
     pub track_print_effects: bool,
     pub relax_definite_assignment: bool,
     pub default_function_opacity: Option<String>,
@@ -172,6 +175,7 @@ impl Default for DafnyOptions {
             extract_counterexample: false,
             reads_clauses_on_methods: false,
             enforce_determinism: false,
+            given: BTreeSet::new(),
             track_print_effects: false,
             relax_definite_assignment: false,
             default_function_opacity: None,
@@ -294,6 +298,7 @@ where
         }
 
         if let Some((name, inline_val)) = split_flag(arg) {
+            opts.given.insert(name.to_owned());
             let mut flag = Flag {
                 name,
                 inline_val,
@@ -552,7 +557,8 @@ fn looks_like_input_file(arg: &str) -> bool {
     })
 }
 
-fn normalize_flag_name(raw: &str) -> &str {
+#[must_use]
+pub fn normalize_flag_name(raw: &str) -> &str {
     match raw {
         "unicodeChar" => "unicode-char",
         "allowWarnings" => "allow-warnings",

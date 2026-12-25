@@ -114,3 +114,30 @@ fn the_default_target_is_cs() {
         _ => assert!(out.contains("C#") || out.contains("dotnet"), "{out}"),
     }
 }
+
+/// The command line wins against the project file.
+#[test]
+fn an_option_on_the_command_line_wins() {
+    let config = "includes = [\"ok.dfy\"]\n[options]\nenforce-determinism = true\nunicode-char = false\ntarget = \"rs\"\n";
+    let files = [
+        (
+            "ok.dfy",
+            r#"method Main() { var x: int := *; print x, ["a"], "\n"; }"#,
+        ),
+        ("dfyconfig.toml", config),
+    ];
+    let args = ["run", "--no-verify", "-t", "js"];
+    let (exit, out) = run_in_folder(&args, &files);
+    assert!(out.contains("--enforce-determinism option"), "{out}");
+    assert_eq!(exit, ExitValue::DafnyError);
+    let args = [&args[..], &["--enforce-determinism:false"]].concat();
+    assert_eq!(
+        run_in_folder(&args, &files),
+        (ExitValue::Success, "0[a]\n".to_owned())
+    );
+    let args = [&args[..], &["--unicode-char:true"]].concat();
+    assert_eq!(
+        run_in_folder(&args, &files),
+        (ExitValue::Success, "0[['a']]\n".to_owned())
+    );
+}
