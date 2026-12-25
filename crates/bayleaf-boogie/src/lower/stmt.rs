@@ -1300,7 +1300,6 @@ pub fn build_lex_decreases(
     lex_decreases_below(ctx, base, new_decs, new_tys, old_decs, old_tys)
 }
 
-#[allow(clippy::too_many_lines)]
 /// An `ensures` clause of `f` in which a local variable, also returned, stands for the result.
 fn ensures_of_result(f: &FunctionHir, clause: &TypedExpr) -> (TypedExpr, LocalId) {
     let result_id = f
@@ -1339,6 +1338,7 @@ fn check_ensures_of_bodyless_function(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     ctx.has_call = false;
     let uses_heap = ctx.heap_funcs.contains(&f.id);
@@ -9211,26 +9211,7 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     let mut head = Vec::new();
     let havoc_vars = havoc_while_state(pb, spec, &modified_ids, out, &mut head);
 
-    // Like Dafny, check that the invariants are well-formed in each iteration, in a branch that
-    // gives no fact to the rest of the proof.
-    let mut invariant_wf = Vec::new();
-    if let Some(b) = &bound {
-        invariant_wf.push(BoogieCmd::Assume(b.in_range.clone()));
-    }
-    pb.ctx.in_ghost_wf = true;
-    for inv in invariants {
-        pb.emit_wf(&inv.expr, &mut invariant_wf);
-        let holds = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
-        invariant_wf.push(BoogieCmd::Assume(holds));
-    }
-    pb.ctx.in_ghost_wf = prev_ghost;
-    // A loop without a body has no second iteration, so these checks see the state on entry.
-    if spec.body.is_none() {
-        out.extend(separate_check(invariant_wf));
-    } else {
-        head.extend(separate_check(invariant_wf));
-    }
-
+    let head_facts = head.len();
     let one_step_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
     for inv in invariants {
         let high = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
@@ -9258,6 +9239,22 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
         }
         pb.ctx.in_ghost_wf = prev_ghost;
         measure_wf = separate_check(measure_wf).into_iter().collect();
+    }
+    // Like Dafny, check that the invariants are well-formed in each iteration, in a branch that
+    // gives no fact to the rest of the proof.
+    let mut invariant_wf = facts.clone();
+    pb.ctx.in_ghost_wf = true;
+    for inv in invariants {
+        pb.emit_wf(&inv.expr, &mut invariant_wf);
+        let holds = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
+        invariant_wf.push(BoogieCmd::Assume(holds));
+    }
+    pb.ctx.in_ghost_wf = prev_ghost;
+    // A loop without a body has no second iteration, so these checks see the state on entry.
+    if spec.body.is_none() {
+        out.extend(separate_check(invariant_wf));
+    } else {
+        head.splice(head_facts..head_facts, separate_check(invariant_wf));
     }
     let mut loop_body = vec![
         BoogieCmd::Havoc(havoc_vars.clone()),

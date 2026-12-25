@@ -23,12 +23,15 @@ fn program() -> String {
         })
         .collect();
     let members = members.concat();
+    // The Boogie text has only the copies that a verified declaration uses.
+    let calls: Vec<String> = (0..9).map(|i| format!("r := M{i}(0); ")).collect();
+    let calls = calls.concat();
     format!(
         "abstract module K {{ function V(): int }}\n\
          module K1 refines K {{ function V(): int {{ 1 }} }}\n\
          abstract module A {{\n  import J : K\n  const k: int\n{members}}}\n\
          module B refines A {{\n  import J = K1\n  const k := 5\n  \
-         method Main() {{ var r := M3(1); assert r == 9; print r, F2(0); }}\n}}\n"
+         method Main() {{ var r; {calls}r := M3(1); assert r == 9; print r, F2(0); }}\n}}\n"
     )
 }
 

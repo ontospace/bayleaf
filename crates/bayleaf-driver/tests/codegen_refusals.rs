@@ -40,6 +40,22 @@ fn cases(text: &str) -> Vec<Case<'_>> {
     cases
 }
 
+/// The lines of `output` without the warnings, which the fixture does not have, and without the
+/// empty lines, because the snippets of Dafny have an empty line after them.
+fn errors(output: &str) -> impl Iterator<Item = &str> {
+    let mut in_warning = false;
+    output.lines().filter(move |line| {
+        let is_snippet =
+            line.starts_with([' ', '|']) || line.starts_with(|c: char| c.is_ascii_digit());
+        if line.contains("): Warning: ") {
+            in_warning = true;
+        } else if !is_snippet && !line.trim().is_empty() && !line.contains("): Related location") {
+            in_warning = false;
+        }
+        !in_warning && !line.trim().is_empty()
+    })
+}
+
 #[test]
 fn refusals_are_those_of_dafny() {
     let cases = cases(include_str!("fixtures/dafny_refusals.txt"));
@@ -68,9 +84,7 @@ fn refusals_are_those_of_dafny() {
         let is_correct = if case.messages.is_empty() {
             exit == ExitValue::Success
         } else {
-            // The snippets of Dafny have an empty line after them.
-            let lines = output.lines().filter(|l| !l.trim().is_empty());
-            exit == ExitValue::CompileError && lines.eq(case.messages.lines())
+            exit == ExitValue::CompileError && errors(&output).eq(case.messages.lines())
         };
         if !is_correct {
             let (target, name, expected) = (case.target, case.name, &case.messages);

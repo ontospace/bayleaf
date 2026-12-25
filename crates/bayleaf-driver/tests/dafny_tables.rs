@@ -3948,6 +3948,60 @@ fn invariants_are_well_formed_in_each_iteration() {
 }
 
 #[test]
+fn invariants_know_the_bound_of_the_measure() {
+    same_as_dafny(
+        "predicate Q(x: int) { true }",
+        &[
+            (
+                0,
+                0,
+                "method M(n: nat) { var i := 1; while i < n invariant 10 / i >= 0 { i := i + 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(n: nat) { var i := 1; while i < n invariant Q(10 / i) { i := i + 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(n: nat) { var i := 1; while i < n invariant Q(10 / i) decreases n - i { i := i + 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(n: nat) { var i := 1; while i < n invariant Q(10 / i) decreases n - i, 3 { i := i + 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(n: int) requires n != 0 { var i := n; while i > 0 invariant Q(10 / (n + 1 - i)) { i := i - 1; } }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "method M(n: nat) { var i := 1; while i != n invariant Q(10 / i) decreases * { i := i + 1; } }",
+            ),
+            (
+                0,
+                0,
+                "method M(n: nat) decreases * { var i := 1; while i != n invariant Q(10 / i) decreases * { i := i + 1; } }",
+            ),
+            (
+                4,
+                1,
+                "method M(s: seq<int>) { var t := s; while t != [] invariant Q(10 / (|s| + 1 - |t|)) { t := t[1..]; } }",
+            ),
+            (
+                2,
+                0,
+                "method M(n: nat) { var i := 1; while i < n invariant Q(10 / i) }",
+            ),
+        ],
+    );
+}
+
+#[test]
 fn overrides_repeat_the_postcondition_of_the_trait() {
     same_as_dafny(
         "predicate Q(x: int) { x == 2 } predicate {:opaque} O(x: int) { x == 2 } trait T extends object { function F(): int ensures F() == 2 } trait U extends object { function F(x: int): (r: int) ensures r >= x } trait V extends object { function F(x: int): int requires x > 0 ensures F(x) >= x } trait W extends object { function F(n: nat): nat ensures F(n) >= n }",
