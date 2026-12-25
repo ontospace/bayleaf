@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -91,8 +92,7 @@ fn collect_folder(folder: &Path, files: &mut Vec<PathBuf>) {
 
 fn file_name(path: &Path) -> String {
     path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
 struct FormatRun<'a> {
@@ -181,30 +181,33 @@ impl FormatRun<'_> {
             changed => format!("{changed} files need formatting."),
         };
         if !self.failed.is_empty() {
-            text.push_str(&format!(
+            let _ = write!(
+                text,
                 "\n{} failed to parse:\n  {}",
                 files(self.failed.len()),
                 self.failed.join("\n  ")
-            ));
+            );
         }
         if !self.empty.is_empty() {
-            text.push_str(&format!(
+            let _ = write!(
+                text,
                 "\n{} {} empty:\n  {}",
                 files(self.empty.len()),
                 was(self.empty.len()),
                 self.empty.join("\n  ")
-            ));
+            );
         }
         let unchanged = count
             .saturating_sub(self.failed.len())
             .saturating_sub(self.empty.len())
             .saturating_sub(self.changed);
         if unchanged > 0 && !(self.failed.is_empty() && self.empty.is_empty()) {
-            text.push_str(&format!(
+            let _ = write!(
+                text,
                 "\n{} {} already formatted.",
                 files(unchanged),
                 was(unchanged)
-            ));
+            );
         }
         text
     }

@@ -155,6 +155,7 @@ fn mark_code(text: &str, begin: &str, end: &str) -> String {
 }
 
 /// A declaration with its assumptions.
+#[allow(clippy::struct_excessive_bools)]
 struct Entry {
     module: usize,
     /// The enclosing type; none for a type, and for a member outside of a type.

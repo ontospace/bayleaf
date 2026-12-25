@@ -247,14 +247,14 @@ impl Builder<'_> {
                 span,
                 ..
             } => {
-                let bounds = self.exprs([start].into_iter().chain(end).map(AsRef::as_ref));
+                let bounds = self.exprs(std::iter::once(start).chain(end).map(AsRef::as_ref));
                 return self.loop_node(keyword(*span, 3), body.as_ref(), specs, bounds);
             }
             Stmt::Match {
                 scrutinee, cases, ..
             } => {
                 let cases = cases.iter().map(|case| Node::new(self.stmts(&case.body)));
-                [self.expr(scrutinee)].into_iter().chain(cases).collect()
+                std::iter::once(self.expr(scrutinee)).chain(cases).collect()
             }
             Stmt::Assert {
                 attrs,
@@ -278,7 +278,11 @@ impl Builder<'_> {
             }
             Stmt::Expect {
                 attrs, expr, msg, ..
-            } => self.with_attrs(attrs, Vec::new(), self.exprs([expr].into_iter().chain(msg))),
+            } => self.with_attrs(
+                attrs,
+                Vec::new(),
+                self.exprs(std::iter::once(expr).chain(msg)),
+            ),
             Stmt::Calc { lines, .. } => self.calc(lines),
             Stmt::Forall {
                 attrs,
@@ -315,7 +319,9 @@ impl Builder<'_> {
             Stmt::Return { values, .. } | Stmt::Yield { values, .. } => {
                 // The values are also in a hidden assignment to the results.
                 let values = || self.exprs(values);
-                [Node::new(values())].into_iter().chain(values()).collect()
+                std::iter::once(Node::new(values()))
+                    .chain(values())
+                    .collect()
             }
             Stmt::Modify {
                 attrs,
@@ -379,7 +385,7 @@ impl Builder<'_> {
                     op_span,
                     ..
                 } => {
-                    let children = self.exprs([expr].into_iter().chain(msg));
+                    let children = self.exprs(std::iter::once(expr).chain(msg));
                     nodes.push(Node::new(self.attrs(attrs)));
                     let finding = (*kind == ExpectKind::Assume)
                         .then(|| (self.assume_keyword(*op_span), &ASSUME_AXIOM));
@@ -491,7 +497,7 @@ impl Builder<'_> {
             Expr::Binary { left, right, .. } => vec![self.expr(left), self.expr(right)],
             Expr::ChainedRel { first, ops, .. } => {
                 // `a < b < c` is `a < b && b < c`.
-                let operands: Vec<&Expr> = ([first.as_ref()].into_iter())
+                let operands: Vec<&Expr> = (std::iter::once(first.as_ref()))
                     .chain(ops.iter().map(|(_, operand)| operand))
                     .collect();
                 (operands.windows(2))
@@ -502,11 +508,11 @@ impl Builder<'_> {
                 receiver, indices, ..
             } => self.exprs(receiver.iter().map(AsRef::as_ref).chain(indices)),
             Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } => {
-                self.exprs([callee.as_ref()].into_iter().chain(args))
+                self.exprs(std::iter::once(callee.as_ref()).chain(args))
             }
             Expr::Index {
                 receiver, indices, ..
-            } => self.exprs([receiver.as_ref()].into_iter().chain(indices)),
+            } => self.exprs(std::iter::once(receiver.as_ref()).chain(indices)),
             Expr::IndexUpdate {
                 receiver,
                 index,
@@ -519,7 +525,7 @@ impl Builder<'_> {
                 value,
                 ..
             } => {
-                let parts = [receiver.as_ref()].into_iter().chain(indices);
+                let parts = std::iter::once(receiver.as_ref()).chain(indices);
                 self.exprs(parts.chain([value.as_ref()]))
             }
             Expr::Slice {
@@ -527,15 +533,15 @@ impl Builder<'_> {
                 start,
                 end,
                 ..
-            } => self.exprs(([receiver].into_iter().chain(start).chain(end)).map(AsRef::as_ref)),
+            } => self.exprs((std::iter::once(receiver).chain(start).chain(end)).map(AsRef::as_ref)),
             Expr::SubseqLengths {
                 receiver, lengths, ..
-            } => self.exprs([receiver.as_ref()].into_iter().chain(lengths)),
+            } => self.exprs(std::iter::once(receiver.as_ref()).chain(lengths)),
             Expr::DatatypeUpdate {
                 receiver, updates, ..
             } => {
                 let values = updates.iter().map(|(_, value)| value);
-                self.exprs([receiver.as_ref()].into_iter().chain(values))
+                self.exprs(std::iter::once(receiver.as_ref()).chain(values))
             }
             Expr::If {
                 guard_vars,
@@ -559,7 +565,7 @@ impl Builder<'_> {
                 scrutinee, cases, ..
             } => {
                 let bodies = cases.iter().map(|case| &case.body);
-                self.exprs([scrutinee.as_ref()].into_iter().chain(bodies))
+                self.exprs(std::iter::once(scrutinee.as_ref()).chain(bodies))
             }
             Expr::Quantifier {
                 kind,

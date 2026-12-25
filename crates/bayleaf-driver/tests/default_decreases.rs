@@ -45,6 +45,7 @@ fn parameters_of_the_clause() {
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)]
 fn a_twostate_lemma_has_its_object_in_the_clause() {
     let src = "lemma L() ensures false { assume {:axiom} exists c: C :: allocated(c); var c: C :| allocated(c); H(c); }
 class C { var i: int }

@@ -214,7 +214,9 @@ fn output_base(opts: &DafnyOptions) -> (PathBuf, String) {
         let first = opts.inputs.first();
         first.map(PathBuf::as_path)
     });
-    let folder = path.and_then(non_empty_parent).unwrap_or(Path::new("."));
+    let folder = path
+        .and_then(non_empty_parent)
+        .unwrap_or_else(|| Path::new("."));
     let stem = path.and_then(Path::file_stem).map_or_else(
         || "stdin".to_owned(),
         |stem| stem.to_string_lossy().into_owned(),

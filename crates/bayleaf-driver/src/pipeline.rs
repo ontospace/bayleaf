@@ -192,7 +192,7 @@ fn write_result_files(
                 && input.file_name().is_some_and(|name| *name == *span.file)
         };
         let path = opts.inputs.iter().find(is_source);
-        let path = path.map_or(Path::new(&span.file), PathBuf::as_path);
+        let path = path.map_or_else(|| Path::new(&span.file), PathBuf::as_path);
         if let Ok(path) = std::path::absolute(path) {
             span.file = path.to_string_lossy().into_owned();
         }

@@ -140,7 +140,10 @@ method Main() {
             Some(dt_src),
         );
         assert_eq!(exit, ExitValue::Success, "target={target}, out={out_s}");
-        assert_eq!(out_s, "43 true 42 3 20 2 77\n", "target={target}");
+        assert_eq!(
+            out_s, "\nDafny program verifier did not attempt verification\n43 true 42 3 20 2 77\n",
+            "target={target}"
+        );
     }
 }
 

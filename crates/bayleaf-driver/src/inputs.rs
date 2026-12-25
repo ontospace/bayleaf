@@ -28,10 +28,10 @@ pub fn prepare_inputs(
     ) {
         return Ok(opts);
     }
-    let mut failed = false;
-    if let Some(path) = find_project_file(&opts)? {
-        failed = !apply_project(&mut opts, &path, stdout)?;
-    }
+    let mut failed = match find_project_file(&opts)? {
+        Some(path) => !apply_project(&mut opts, &path, stdout)?,
+        None => false,
+    };
     let mut inputs = std::mem::take(&mut opts.inputs);
     inputs.retain(|input| !has_extension(input, "toml"));
     let is_batch = !uses_new_pipeline(opts.command);
@@ -154,13 +154,9 @@ fn apply_project(
         return Err(ExitValue::PreprocessingError);
     };
     let mut sources = SourceMap::new();
-    let file = sources.add_file(path, false, text.clone());
+    let file = sources.add_file(path, false, text);
     let start = Span::new(file, 0, 0);
-    let name = sources
-        .files()
-        .first()
-        .map(SourceFile::basename)
-        .unwrap_or_default();
+    let name = sources.files().first().map_or_default(SourceFile::basename);
     let has_other_name = name != PROJECT_FILE_NAME;
     let name_warning = has_other_name.then(|| {
         let message = format!(
@@ -190,12 +186,11 @@ fn apply_project(
             }
         }
         Err(err) => {
-            let mut file = file;
-            if err.path != path
-                && let Ok(text) = read_source_text(&err.path)
-            {
-                file = sources.add_file(&err.path, false, text);
-            }
+            let other = (err.path != path).then(|| read_source_text(&err.path).ok());
+            let file = match other.flatten() {
+                Some(text) => sources.add_file(&err.path, false, text),
+                None => file,
+            };
             let at = (err.error.at)
                 .and_then(|at| u32::try_from(at).ok())
                 .unwrap_or(0);
