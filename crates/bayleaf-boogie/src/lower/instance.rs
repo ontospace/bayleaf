@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use bayleaf_resolve::{DefId, Ty};
+use bayleaf_resolve::{DefId, Ty, TypedExpr};
 use bayleaf_syntax::ArrowKind;
 
 use super::expr::ty_contains_type_param;
@@ -32,7 +32,7 @@ fn non_null(expr: &BoogieExpr) -> BoogieExpr {
     BoogieExpr::neq(expr.clone(), BoogieExpr::var("null"))
 }
 
-fn is_nullable(ty: &Ty) -> bool {
+pub(super) fn is_nullable(ty: &Ty) -> bool {
     matches!(
         ty,
         Ty::Class { nullable: true, .. }
@@ -73,8 +73,14 @@ impl LowerCtx<'_> {
                 "value does not satisfy the subset constraints of '{dst}' (possible cause: {cause})"
             );
         }
-        let reason = if is_nullable(src) && self.is_static_subtype(&without_null(src), dst) {
-            ", because it might be null"
+        let reason = if is_nullable(src) && without_null(src) == *dst {
+            match dst {
+                Ty::Class { args, .. } | Ty::Trait { args, .. } if args.is_empty() => {
+                    ", because it might be null"
+                }
+                Ty::Object { .. } => ", because it might be null",
+                _ => " (possible cause: it may be null)",
+            }
         } else {
             ""
         };
@@ -301,10 +307,15 @@ impl LowerCtx<'_> {
     /// The condition of `value is dst`, where `value` has the sort of `dst`. Parts that cannot be
     /// expressed are unprovable and never dropped.
     #[must_use]
-    pub fn type_test(&self, value: &BoogieExpr, src: &Ty, dst: &Ty) -> BoogieExpr {
-        if self.is_static_subtype(src, dst) {
+    pub fn type_test(&self, value: &BoogieExpr, e: &TypedExpr, dst: &Ty) -> BoogieExpr {
+        if self.is_static_subtype(&e.ty, dst) && self.has_checked_type(e) {
             return BoogieExpr::BoolLit(true);
         }
+        self.full_type_test(value, &e.ty, dst)
+    }
+
+    /// The same condition when the static type `src` does not imply it.
+    pub(super) fn full_type_test(&self, value: &BoogieExpr, src: &Ty, dst: &Ty) -> BoogieExpr {
         let prev = self.strict_type_tests.replace(true);
         let mut acc = self.is_constraint(value, dst);
         self.strict_type_tests.set(prev);

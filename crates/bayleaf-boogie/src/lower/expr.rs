@@ -1501,7 +1501,7 @@ fn lower_expr_ops<S: BuildHasher + Clone>(
         } => {
             let li = lower_expr(ctx, inner, env, fuel);
             let coerced = ctx.coerce_to_expected_sort(li, &inner.ty, target);
-            ctx.type_test(&coerced, &inner.ty, target)
+            ctx.type_test(&coerced, inner, target)
         }
         TypedExprKind::DatatypeCtor {
             datatype,
@@ -7260,6 +7260,10 @@ fn wf_calc_or_match_in_expr<S: BuildHasher + Clone>(
         }
         TypedStmtKind::Match { scrutinee, cases } => {
             wf_expr_inner(ctx, scrutinee, env, current_fn, fuel, out);
+            // The variables of the patterns take their types from the scrutinee.
+            if ctx.mentions_reference(&scrutinee.ty, 0) && !ctx.has_checked_type(scrutinee) {
+                wf_element_type(ctx, scrutinee, &scrutinee.ty, env, out);
+            }
             for c in cases {
                 let mut c_env = env.clone();
                 wf_bind_pat_locals(ctx, &c.pattern, &mut c_env, out);
@@ -7664,7 +7668,7 @@ fn wf_binary_expr<S: BuildHasher + Clone>(
                     out.push(WfItem::Assert(
                         sp,
                         format!(
-                            "result of operation might violate constraint for '{}'",
+                            "result of operation might violate newtype constraint for '{}'",
                             expr.ty
                         ),
                         tc,
@@ -8170,13 +8174,21 @@ fn wf_cast_expr<S: BuildHasher + Clone>(
     wf_expr_inner(ctx, inner, env, current_fn, fuel, out);
     let li = lower_expr(ctx, inner, env, None);
     if ctx.mentions_reference(&inner.ty, 0) || ctx.mentions_reference(to, 0) {
-        if !ctx.is_static_subtype(&inner.ty, to) {
+        if !(ctx.is_static_subtype(&inner.ty, to) && ctx.has_checked_type(inner)) {
             let value = ctx.coerce_to_expected_sort(li, &inner.ty, to);
             out.push(WfItem::AssertType(
                 sp,
                 ctx.type_check_message(&inner.ty, to),
-                ctx.type_test(&value, &inner.ty, to),
+                ctx.type_test(&value, inner, to),
             ));
+        }
+        return;
+    }
+    if matches!(to, Ty::Arrow { .. }) {
+        let own = ctx.own_type(inner).into_owned();
+        if let Some(constraint) = ctx.arrow_constraint(&li, &own, to) {
+            let message = ctx.type_check_message(&own, to);
+            out.push(WfItem::AssertType(sp, message, constraint));
         }
         return;
     }
@@ -9147,6 +9159,10 @@ fn wf_expr_inner_body<S: BuildHasher + Clone>(
         ),
         TypedExprKind::Match { scrutinee, cases } => {
             wf_expr_inner(ctx, scrutinee, env, current_fn, fuel, out);
+            // The variables of the patterns take their types from the scrutinee.
+            if ctx.mentions_reference(&scrutinee.ty, 0) && !ctx.has_checked_type(scrutinee) {
+                wf_element_type(ctx, scrutinee, &scrutinee.ty, env, out);
+            }
             for c in cases {
                 let mut c_env = env.clone();
                 wf_bind_pat_locals(ctx, &c.pattern, &mut c_env, out);
@@ -9517,7 +9533,7 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                     out.push(WfItem::Assert(
                         sp,
                         format!(
-                            "result of operation might violate constraint for '{}'",
+                            "result of operation might violate newtype constraint for '{}'",
                             expr.ty
                         ),
                         tc,

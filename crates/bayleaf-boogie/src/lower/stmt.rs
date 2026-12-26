@@ -3996,6 +3996,13 @@ fn lower_rhs_with_alloc(
                 ));
                 dim_exprs.push(ld);
             }
+            // The display alone gives the length of `new int[] [1, 2]`.
+            if let Some(TypedExprKind::SeqDisplay(elems)) = init.as_ref().map(|init| &init.kind)
+                && dims.is_empty()
+            {
+                let len = i64::try_from(elems.len()).unwrap_or(i64::MAX);
+                dim_exprs.push(BoogieExpr::int(len));
+            }
             if init.is_none()
                 && (pb.ctx.opts.enforce_determinism || !pb.ctx.is_auto_init_ty(elem_ty))
                 && !dim_exprs.is_empty()
@@ -4046,6 +4053,13 @@ fn lower_rhs_with_alloc(
                             let mut lam_env = pb.env.clone();
                             lam_env.insert(p.id, BoogieExpr::var("$i"));
                             let lbody = lower_expr(pb.ctx, body, &lam_env, fuel);
+                            let value =
+                                pb.ctx
+                                    .coerce_to_expected_sort(lbody.clone(), &body.ty, elem_ty);
+                            let fits = pb.ctx.value_constraint(&value, body, elem_ty);
+                            let own = pb.ctx.own_type(body).into_owned();
+                            let message = pb.ctx.type_check_message(&own, elem_ty);
+                            assert_array_elements(pb, init_e.span, message, &arr_len, fits, out);
                             let value = pb.ctx.box_expr(lbody, elem_ty);
                             out.push(assume_array_elements(
                                 &pb.ctx.cur_heap,
@@ -4065,15 +4079,21 @@ fn lower_rhs_with_alloc(
                             ),
                             "well-formedness",
                         );
-                        out.push(BoogieCmd::Assert(
-                            meta,
-                            BoogieExpr::eq(
-                                arr_len,
-                                BoogieExpr::int(i64::try_from(es.len()).unwrap_or(i64::MAX)),
-                            ),
-                        ));
+                        if !dims.is_empty() {
+                            out.push(BoogieCmd::Assert(
+                                meta,
+                                BoogieExpr::eq(
+                                    arr_len,
+                                    BoogieExpr::int(i64::try_from(es.len()).unwrap_or(i64::MAX)),
+                                ),
+                            ));
+                        }
                         for (k, el) in es.iter().enumerate() {
                             let le = lower_expr(pb.ctx, el, &pb.env, fuel.clone());
+                            // The elements of another display were checked with the display.
+                            if super::element_type(&init_e.ty) != Some(elem_ty) {
+                                assert_value_type(pb, el, &le, elem_ty, out);
+                            }
                             out.push(BoogieCmd::Assume(BoogieExpr::eq(
                                 BoogieExpr::app(
                                     "read",
@@ -4101,6 +4121,12 @@ fn lower_rhs_with_alloc(
                                 BoogieExpr::app("Box_Int", vec![BoogieExpr::var("$i")]),
                             ],
                         );
+                        if let Ty::Arrow { ret, .. } = &init_e.ty {
+                            let value = pb.ctx.unbox_expr(app.clone(), elem_ty);
+                            let fits = pb.ctx.assert_type_constraint(&value, ret, elem_ty, true);
+                            let message = pb.ctx.type_check_message(ret, elem_ty);
+                            assert_array_elements(pb, init_e.span, message, &arr_len, fits, out);
+                        }
                         out.push(assume_array_elements(&pb.ctx.cur_heap, &nw_e, arr_len, app));
                     }
                 }
@@ -5004,8 +5030,12 @@ fn lower_assign_single_rhs_expr(
         out.push(BoogieCmd::Havoc(vec![tmp.clone()]));
         (BoogieExpr::var(tmp), sp, None)
     };
+    let is_certain = match rhs_item {
+        Some(TypedAssignRhs::Expr(e)) => pb.ctx.has_checked_type(e),
+        _ => false,
+    };
     let tc_opt = match &src_ty {
-        Some(sty) => pb.ctx.assert_type_constraint(&lv, sty, ty),
+        Some(sty) => pb.ctx.assert_type_constraint(&lv, sty, ty, is_certain),
         None => pb.ctx.is_constraint(&lv, ty),
     };
     if let Some(tc) = tc_opt {
@@ -7085,7 +7115,7 @@ fn write_call_outs(
         let lv = pb
             .ctx
             .coerce_to_expected_sort(BoogieExpr::var(w.result), &w.result_ty, &w.lhs_ty);
-        if let Some(tc) = pb.ctx.assert_type_constraint(&lv, &w.result_ty, &w.lhs_ty) {
+        if let Some(tc) = (pb.ctx).assert_type_constraint(&lv, &w.result_ty, &w.lhs_ty, true) {
             let meta = pb.ctx.alloc_assert(
                 w.span,
                 None,
@@ -7711,12 +7741,7 @@ fn check_returned_value(
     out: &mut Vec<BoogieCmd>,
 ) {
     let own = pb.ctx.own_type(val);
-    let fits = if pb.ctx.mentions_reference(rty, 0) {
-        pb.ctx.value_constraint(coerced, val, rty)
-    } else {
-        pb.ctx.arrow_constraint(coerced, &own, rty)
-    };
-    if let Some(fits) = fits {
+    if let Some(fits) = pb.ctx.value_constraint(coerced, val, rty) {
         let meta = pb.ctx.alloc_assert(
             val.span,
             None,
@@ -10218,4 +10243,50 @@ fn collect_modified_locals(loops: &LoopFrames, stmt: &TypedStmt, out: &mut BTree
         | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Yield(_) => {}
     }
+}
+
+/// The obligation that `value`, the lowered form of `e`, has the type `ty`.
+fn assert_value_type(
+    pb: &mut ProcBuilder<'_, '_>,
+    e: &TypedExpr,
+    value: &BoogieExpr,
+    ty: &Ty,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let value = pb.ctx.coerce_to_expected_sort(value.clone(), &e.ty, ty);
+    if let Some(constraint) = pb.ctx.value_constraint(&value, e, ty) {
+        let message = pb.ctx.type_check_message(&pb.ctx.own_type(e), ty);
+        let meta = pb
+            .ctx
+            .alloc_assert(e.span, None, message, AssertMeta::TYPE_CHECK);
+        out.push(BoogieCmd::Assert(meta, constraint));
+    }
+}
+
+/// The obligation that `fits` is true for the initial value of each array element `$i`.
+fn assert_array_elements(
+    pb: &mut ProcBuilder<'_, '_>,
+    span: Span,
+    message: String,
+    len: &BoogieExpr,
+    fits: Option<BoogieExpr>,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let Some(fits) = fits else {
+        return;
+    };
+    let index = BoogieExpr::var("$i");
+    let in_range = BoogieExpr::and(
+        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), index.clone()),
+        BoogieExpr::bin(BBinOp::Lt, index, len.clone()),
+    );
+    let meta = pb
+        .ctx
+        .alloc_assert(span, None, message, AssertMeta::TYPE_CHECK);
+    let body = BoogieExpr::implies(in_range, fits);
+    let index = vec![("$i".to_owned(), BoogieSort::Int)];
+    out.push(BoogieCmd::Assert(
+        meta,
+        BoogieExpr::forall(index, Vec::new(), None, body),
+    ));
 }

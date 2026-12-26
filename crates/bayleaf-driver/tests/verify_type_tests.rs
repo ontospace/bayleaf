@@ -1108,3 +1108,580 @@ method Subset(s: set<nat>) { assert !({-3} <= s); }
         &[(11, "value does not satisfy the subset constraints of 'nat'")],
     );
 }
+
+/// Each program has one form per line in which a value `$BAD` can go to a place of type `$T`. The names
+/// of the forms without an error start with `good`. `true` stands for a form with the usual text.
+const FORMS: &[(bool, &str)] = &[
+    (
+        true,
+        "method match_bool($SIG) returns (r: $T) { r := match b case true => g case false => $BAD; }",
+    ),
+    (
+        true,
+        "method match_dt($SIG) returns (r: $T) { r := match p case P => g case Q => $BAD; }",
+    ),
+    (
+        true,
+        "method let_body($SIG) returns (r: $T) { r := var z := 1; $IF; }",
+    ),
+    (
+        false,
+        "method seq_display($SIG) returns (r: seq<$T>) { r := [g, $BAD]; }",
+    ),
+    (
+        false,
+        "method set_display($SIG) returns (r: set<$T>) { r := {g, $BAD}; }",
+    ),
+    (
+        false,
+        "method seq_if($SIG) returns (r: seq<$T>) { r := [$IF]; }",
+    ),
+    (
+        true,
+        "method index($SIG) returns (r: $T) { r := [g, $BAD][1]; }",
+    ),
+    (
+        true,
+        "method map_index($SIG) returns (r: $T) { r := map[1 := g, 2 := $BAD][2]; }",
+    ),
+    (
+        false,
+        "method map_display($SIG) returns (r: map<int, $T>) { r := map[1 := g, 2 := $BAD]; }",
+    ),
+    (
+        true,
+        "method fst_bad($SIG) returns (r: $T) { r := Fst($BAD, g); }",
+    ),
+    (
+        true,
+        "method fst_if($SIG) returns (r: $T) { r := Fst($IF, g); }",
+    ),
+    (true, "method if_($SIG) returns (r: $T) { r := $IF; }"),
+    (
+        true,
+        "method if_rev($SIG) returns (r: $T) { r := if b then $BAD else g; }",
+    ),
+    (
+        true,
+        "method nested_if($SIG) returns (r: $T) { r := if b then if q then g else $BAD else g; }",
+    ),
+    (
+        false,
+        "method tuple($SIG) returns (r: ($T, int)) { r := ($IF, 1); }",
+    ),
+    (true, "method id_if($SIG) returns (r: $T) { r := Id($IF); }"),
+    (
+        true,
+        "method let_var($SIG) returns (r: $T) { r := var w := $IF; w; }",
+    ),
+    (
+        true,
+        "method let_tuple($SIG) returns (r: $T) { r := var (w, _) := ($IF, 1); w; }",
+    ),
+    (
+        true,
+        "method match_tuple($SIG) returns (r: $T) { r := match ($IF, 1) case (w, _) => w; }",
+    ),
+    (
+        true,
+        "method match_box($SIG) returns (r: $T) { r := match Box($IF) case Box(w) => w; }",
+    ),
+    (
+        false,
+        "method box($SIG) returns (r: Box<$T>) { r := Box($IF); }",
+    ),
+    (
+        true,
+        "method box_field($SIG) returns (r: $T) { r := Box($IF).x; }",
+    ),
+    (
+        true,
+        "method tuple_index($SIG) returns (r: $T) { r := ($IF, 1).0; }",
+    ),
+    (
+        false,
+        "method concat($SIG) returns (r: seq<$T>) { r := [g] + [$BAD]; }",
+    ),
+    (
+        false,
+        "method comprehension($SIG) returns (r: seq<$T>) { r := seq(2, i => $IF); }",
+    ),
+    (
+        false,
+        "ghost method map_comp($SIG) returns (r: map<int, $T>) { r := map i | 0 <= i < 2 :: $IF; }",
+    ),
+    (
+        false,
+        "method lambda($SIG) returns (r: int -> $T) { r := (i: int) => $IF; }",
+    ),
+    (
+        true,
+        "method apply($SIG) returns (r: $T) { r := ((i: int) => $IF)(1); }",
+    ),
+    (
+        true,
+        "method stmt_expr($SIG) returns (r: $T) { r := assert true; $IF; }",
+    ),
+    (
+        false,
+        "method slice($SIG) returns (r: seq<$T>) { r := [g, $BAD][1..]; }",
+    ),
+    (
+        false,
+        "method values($SIG) returns (r: set<$T>) { r := map[1 := g, 2 := $BAD].Values; }",
+    ),
+    (
+        false,
+        "method update($SIG) returns (r: seq<$T>) { r := [g][0 := $BAD]; }",
+    ),
+    (
+        true,
+        "ghost method old_($SIG) returns (r: $T) { r := old($IF); }",
+    ),
+    (true, "method bare($SIG) returns (r: $T) { r := $BAD; }"),
+    (
+        true,
+        "method var_($SIG) returns (r: $T) { var w := $IF; r := w; }",
+    ),
+    (
+        true,
+        "method var_typed($SIG) returns (r: $T) { var w: $T := $IF; r := w; }",
+    ),
+    (
+        true,
+        "method var_pair($SIG) returns (r: $T) { var (w, _) := ($IF, 1); r := w; }",
+    ),
+    (true, "function func_($SIG): $T { $IF }"),
+    (
+        true,
+        "method elem($SIG, a: array<$T>) requires a.Length > 0 modifies a { a[0] := $IF; }",
+    ),
+    (
+        true,
+        "method new_elems($SIG) { var a := new $T[] [g, $BAD]; }",
+    ),
+    (
+        true,
+        "method new_func($SIG) { var a := new $T[2](i => $IF); }",
+    ),
+    (
+        false,
+        "method suchthat($SIG) returns (r: $T) { r :| r == $IF; }",
+    ),
+    (true, "method ret($SIG) returns (r: $T) { return $IF; }"),
+    (
+        true,
+        "method generic_call($SIG) returns (r: $T) { r := MId($IF); }",
+    ),
+    (true, "method arg($SIG) { param($IF); }"),
+    (
+        false,
+        "method cast_($SIG) returns (r: $T) { r := ($IF) as $T; }",
+    ),
+    (false, "method test_($SIG) { assert ($IF) is $T; }"),
+    (
+        true,
+        "method match_stmt($SIG) returns (r: $T) { match ($IF, 1) { case (w, _) => r := w; } }",
+    ),
+    (
+        true,
+        "method multi($SIG) returns (r: $T, s: int) { r, s := $IF, 1; }",
+    ),
+    (
+        false,
+        "method good($SIG) returns (r: $T) requires b { r := $IF; }",
+    ),
+    (
+        false,
+        "method good_match($SIG) returns (r: $T) requires b { r := match b case true => g case false => $BAD; }",
+    ),
+    (
+        false,
+        "method good_same($SIG) returns (r: $T, s: seq<$T>, m: map<int, $T>) { r := if b then g else g; s := [g, g]; m := map[1 := g]; }",
+    ),
+];
+
+const FORM_DECLS: &str = "class C { constructor () { } } trait Tr extends object { } \
+type Even = x: int | x % 2 == 0 newtype Small = x: int | 0 <= x < 100 \
+datatype O = P | Q datatype Box<+X> = Box(x: X) \
+function Id<X>(x: X): X { x } function Fst<X>(x: X, y: X): X { x } \
+method MId<X>(x: X) returns (y: X) { y := x; } method param(x: $T) { }\n";
+
+/// Checks all forms, except those in `ill_typed`, for the type `ty` and the value `bad`.
+fn check_forms(ty: &str, bad: &str, extra: &str, ill_typed: &[&str], text: &str) {
+    let signature = format!("b: bool, q: bool, p: O, g: {ty}{extra}");
+    let mut src = FORM_DECLS.replace("$T", ty);
+    let mut expected = Vec::new();
+    let mut line = 1;
+    for (has_text, form) in FORMS {
+        let name = form.split('(').next().unwrap_or_default();
+        let name = name.rsplit(' ').next().unwrap_or_default();
+        if ill_typed.contains(&name) {
+            continue;
+        }
+        line += 1;
+        let form = form
+            .replace("$SIG", &signature)
+            .replace("$IF", "if b then g else $BAD")
+            .replace("$BAD", bad)
+            .replace("$T", ty);
+        src.push_str(&form);
+        src.push('\n');
+        if !name.starts_with("good") {
+            expected.push((line, name, *has_text));
+        }
+    }
+    let (_, found) = errors(&[], &src);
+    let mut lines: Vec<usize> = found.iter().map(|(line, _)| *line).collect();
+    lines.dedup();
+    let wanted: Vec<usize> = expected.iter().map(|(line, ..)| *line).collect();
+    assert_eq!(lines, wanted, "{src}\n{found:?}");
+    for (line, name, has_text) in expected {
+        let has_usual = found.iter().any(|(l, t)| *l == line && t == text);
+        assert!(
+            !has_text || text.is_empty() || has_usual,
+            "{name}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn each_form_checks_a_class() {
+    let text = "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null";
+    // Dafny does not check `[g] + [null]`.
+    check_forms("C", "null", "", &["concat"], text);
+}
+
+#[test]
+fn each_form_checks_an_array() {
+    let text = "value of expression (of type 'array?<int>') is not known to be an instance of type 'array<int>' (possible cause: it may be null)";
+    check_forms("array<int>", "null", "", &["concat"], text);
+}
+
+#[test]
+fn each_form_checks_a_trait() {
+    // Dafny does not accept `object?` for `Tr` in these forms.
+    let ill_typed = [
+        "fst_bad",
+        "fst_if",
+        "tuple",
+        "id_if",
+        "let_tuple",
+        "match_box",
+        "box",
+        "box_field",
+        "tuple_index",
+        "var_",
+        "var_pair",
+        "generic_call",
+    ];
+    // The text of some forms names `Tr` and not `object?` as the type of the value.
+    check_forms("Tr", "o", ", o: object?", &ill_typed, "");
+}
+
+#[test]
+fn each_form_checks_nat() {
+    let text = "value does not satisfy the subset constraints of 'nat'";
+    check_forms("nat", "-1", "", &["test_"], text);
+}
+
+#[test]
+fn each_form_checks_a_subset_type() {
+    let text = "value does not satisfy the subset constraints of 'Even'";
+    check_forms("Even", "3", "", &["test_"], text);
+}
+
+#[test]
+fn each_form_checks_a_newtype() {
+    let text = "result of operation might violate newtype constraint for 'Small'";
+    check_forms("Small", "-1", "", &[], text);
+}
+
+/// A returned value and the first value of an array element have a check, as an assigned value has.
+#[test]
+fn returned_values_and_array_elements_have_a_check() {
+    let src = r"
+class C { constructor () { } }
+method A(b: bool, g: C) returns (r: C) { r := if b then g else null; }
+method B(b: bool, g: C) returns (r: C) { return if b then g else null; }
+method N(b: bool, g: nat) returns (r: nat) { return if b then g else -1; }
+method N2(b: bool, g: nat) returns (r: nat) { return -1; }
+method N3(b: bool, g: nat) returns (r: nat) { return g - 1; }
+method L1(g: C) returns (r: C) { var x := g; x := null; r := x; }
+method L2(g: C) returns (r: C) { var x := g; if * { x := null; } r := x; }
+method L3(g: C, h: C?) returns (r: C) { var x := g; x := h; r := x; }
+method Two(b: bool, g: nat) returns (r: nat, s: C?) { return g - 1, null; }
+method Call(g: nat) { var r, s := Two(true, g); assert r >= 0; }
+class G<X> { var x: X constructor (y: X) { x := y; } }
+method G1(b: bool, g: G<C>, h: G<C?>) returns (r: G<C>) { r := if b then g else null; }
+method G2(b: bool, a: array<C>, f: int -> C?) { var x := new C[2](f); }
+method G3(b: bool, a: array<C>, f: int -> C) { var x := new C[2](f); }
+method G4(f: int -> int) { var x := new nat[2](f); }
+method N4(x: int) { var a := new nat[] [1, x]; }
+method N5(x: int) requires x > 0 { var a := new nat[] [1, x]; assert a[1] > 0; assert a.Length == 2; }
+method N6(x: int) { var a := new nat[2](i => x); }
+";
+    let expected = [
+        (
+            3,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (
+            4,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (5, "value does not satisfy the subset constraints of 'nat'"),
+        (6, "value does not satisfy the subset constraints of 'nat'"),
+        (7, "value does not satisfy the subset constraints of 'nat'"),
+        (
+            8,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (
+            9,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (
+            10,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (11, "value does not satisfy the subset constraints of 'nat'"),
+        (
+            14,
+            "value of expression (of type 'G?<C>') is not known to be an instance of type 'G<C>' (possible cause: it may be null)",
+        ),
+        (
+            15,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (17, "value does not satisfy the subset constraints of 'nat'"),
+        (18, "value does not satisfy the subset constraints of 'nat'"),
+        (20, "value does not satisfy the subset constraints of 'nat'"),
+    ];
+    check(&[], src, &expected);
+}
+
+/// A datatype or an abstract type with other type arguments is another type, unless its declared
+/// variance allows them or the constructor has no such field.
+#[test]
+fn type_arguments_have_a_check() {
+    let src = r"
+datatype L<A> = Nil | Cons(h: A, t: L<A>)
+datatype Inv<!A> = Iv(f: A -> bool) | I0
+datatype Con<-A> = Co(f: A -> bool)
+datatype Ph<!A> = P0
+type Ab<!A>
+type Aq<A>
+method D1(a: L<nat>) returns (b: L<int>) { b := a; }
+method D2(a: L<int>) returns (b: L<nat>) { b := a; }
+method D3(a: L<int>) returns (b: L<nat>) requires a.Nil? { b := a; }
+method D4(a: L<int>) returns (b: L<nat>) requires a.Cons? && a.h >= 0 && a.t.Nil? { b := a; }
+method D5(a: Inv<int>) returns (b: Inv<nat>) requires a.I0? { b := a; }
+method D6(a: Inv<nat>) returns (b: Inv<int>) requires a.I0? { b := a; }
+method D7(a: Ph<int>) returns (b: Ph<nat>) { b := a; }
+method D8(a: Ph<int>) returns (b: Ph<nat>) requires a.P0? { b := a; }
+method D9(a: Con<int>) returns (b: Con<nat>) { b := a; }
+method D10(a: Con<nat>) returns (b: Con<int>) { b := a; }
+method D11(a: Ab<int>) returns (b: Ab<nat>) { b := a; }
+method D12(a: Aq<int>) returns (b: Aq<nat>) { b := a; }
+method D13(a: Aq<nat>) returns (b: Aq<int>) { b := a; }
+method D14() returns (b: Inv<nat>) { b := I0; }
+method D15() returns (b: Inv<nat>) { b := Iv(x => true); }
+method D16() returns (b: Inv<nat>) { var c := I0; b := c; }
+method D18(a: seq<Inv<int>>) returns (b: seq<Inv<nat>>) { b := a; }
+method D19(a: seq<Inv<int>>) returns (b: seq<Inv<nat>>) requires a == [] { b := a; }
+method D21(a: (Inv<int>, int)) returns (b: (Inv<nat>, int)) { b := a; }
+method D22(a: Inv<nat>) returns (b: Inv<nat>) { b := match a case I0 => I0 case Iv(f) => Iv(f); }
+method P1(b: Inv<nat>) { }
+method D23(a: Inv<int>) { P1(a); }
+method D24(a: Inv<int>) { P1(I0); P1(Iv(x => x > 0)); }
+function F1(b: Inv<nat>): int { 1 }
+method D25(a: Inv<int>) { var x := F1(a); }
+method D26(a: Inv<Inv<int>>) returns (b: Inv<Inv<nat>>) { b := a; }
+method D27(a: L<L<nat>>) returns (b: L<L<int>>) { b := a; }
+";
+    let expected = [
+        (
+            8,
+            "value of expression (of type 'L<nat>') is not known to be an instance of type 'L<int>'",
+        ),
+        (
+            9,
+            "value of expression (of type 'L<int>') is not known to be an instance of type 'L<nat>'",
+        ),
+        (
+            17,
+            "value of expression (of type 'Con<nat>') is not known to be an instance of type 'Con<int>'",
+        ),
+        (
+            18,
+            "value of expression (of type 'Ab<int>') is not known to be an instance of type 'Ab<nat>'",
+        ),
+        (
+            19,
+            "value of expression (of type 'Aq<int>') is not known to be an instance of type 'Aq<nat>'",
+        ),
+        (
+            20,
+            "value of expression (of type 'Aq<nat>') is not known to be an instance of type 'Aq<int>'",
+        ),
+        (
+            24,
+            "value of expression (of type 'seq<Inv<int>>') is not known to be an instance of type 'seq<Inv<nat>>'",
+        ),
+        (
+            26,
+            "value of expression (of type '(Inv<int>, int)') is not known to be an instance of type '(Inv<nat>, int)'",
+        ),
+        (
+            29,
+            "value of expression (of type 'Inv<int>') is not known to be an instance of type 'Inv<nat>'",
+        ),
+        (
+            32,
+            "value of expression (of type 'Inv<int>') is not known to be an instance of type 'Inv<nat>'",
+        ),
+        (
+            33,
+            "value of expression (of type 'Inv<Inv<int>>') is not known to be an instance of type 'Inv<Inv<nat>>'",
+        ),
+        (
+            34,
+            "value of expression (of type 'L<L<nat>>') is not known to be an instance of type 'L<L<int>>'",
+        ),
+    ];
+    check(&[], src, &expected);
+}
+
+/// A comparison with a display gives numbers their base type, but not in the arguments of a class.
+#[test]
+fn displays_keep_the_type_arguments_of_a_class() {
+    let src = r"
+class G<X> { var x: X constructor (y: X) { x := y; } }
+datatype Inv<A> = Iv(a: A)
+datatype Cov<+A> = Cv(a: A)
+method A1(s: seq<G<nat>>, g: G<nat>) requires s == [g] { }
+method A2(s: set<G<nat>>, g: G<nat>) requires s != {g} { }
+method A3(s: seq<array<nat>>, a: array<nat>) requires s == [a] { }
+method A4(s: seq<seq<G<nat>>>, g: G<nat>) requires s == [[g]] { }
+method A5(m: map<nat, G<nat>>, g: G<nat>) requires m == map[1 := g] { assert m == map[-1 := g]; }
+method A6(s: seq<Inv<nat>>, g: Inv<nat>) requires s == [g] { }
+method A7(s: seq<Cov<nat>>, i: int) { assert s != [Cv(-1)]; assert s != [Cv(i)]; }
+method A8(s: seq<nat>, i: int) { assert s != [-1]; assert s != [i]; }
+";
+    let expected = [
+        (9, "assertion might not hold"),
+        (11, "assertion might not hold"),
+        (12, "assertion might not hold"),
+    ];
+    check(&[], src, &expected);
+}
+
+/// A cast cannot make a partial function total.
+#[test]
+fn casts_to_an_arrow_type_have_a_check() {
+    let src = r"
+method A35(f: int ~> int) { var g := f as int -> int; }
+method A36(f: int --> int) { ghost var g := f as int -> int; }
+method A37(f: int --> int) requires !f.requires(1) ensures false { ghost var g := f as int -> int; assert g.requires(1); assert g == f; }
+method A38(f: int --> int) { var g: int -> int := f; }
+method A39(f: int ~> int) { var g := f as int --> int; }
+method A40(f: int --> int) { ghost var g := (f as int -> int)(1); }
+ghost function A41(f: int --> int): int -> int { f as int -> int }
+";
+    let expected = [
+        (
+            2,
+            "value does not satisfy the subset constraints of 'int -> int' (possible cause: it may be partial or have read effects)",
+        ),
+        (
+            3,
+            "value does not satisfy the subset constraints of 'int -> int' (possible cause: it may be partial or have read effects)",
+        ),
+        (
+            4,
+            "value does not satisfy the subset constraints of 'int -> int' (possible cause: it may be partial or have read effects)",
+        ),
+        (
+            5,
+            "value does not satisfy the subset constraints of 'int -> int' (possible cause: it may be partial or have read effects)",
+        ),
+        (
+            6,
+            "value does not satisfy the subset constraints of 'int --> int' (possible cause: it may have read effects)",
+        ),
+        (
+            7,
+            "value does not satisfy the subset constraints of 'int -> int' (possible cause: it may be partial or have read effects)",
+        ),
+        (
+            8,
+            "value does not satisfy the subset constraints of 'int -> int' (possible cause: it may be partial or have read effects)",
+        ),
+    ];
+    check(&["--type-system-refresh"], src, &expected);
+}
+
+/// Only a value whose type is the target type with `?` has the reason "null" in its text.
+#[test]
+fn only_a_type_without_null_has_that_reason() {
+    let src = r"
+class G<X> { var x: X constructor (y: X) { x := y; } }
+trait Tr<X> extends object { }
+trait T0 extends object { }
+class K extends T0 { constructor () {} }
+method A(a: array?<int>) returns (r: array<int>) { r := a; }
+method B(a: G?<int>) returns (r: G<int>) { r := a; }
+method C(a: Tr?<int>) returns (r: Tr<int>) { r := a; }
+method D(a: T0?) returns (r: T0) { r := a; }
+method E(a: object?) returns (r: object) { r := a; }
+method F(a: K?) returns (r: T0) { r := a; }
+method H(a: G?<int>) returns (r: object) { r := a; }
+method I(a: K?) returns (r: object) { r := a; }
+method J(a: array2?<int>) returns (r: array2<int>) { r := a; }
+method L(a: seq<K?>) returns (r: seq<K>) { r := a; }
+";
+    let expected = [
+        (
+            6,
+            "value of expression (of type 'array?<int>') is not known to be an instance of type 'array<int>' (possible cause: it may be null)",
+        ),
+        (
+            7,
+            "value of expression (of type 'G?<int>') is not known to be an instance of type 'G<int>' (possible cause: it may be null)",
+        ),
+        (
+            8,
+            "value of expression (of type 'Tr?<int>') is not known to be an instance of type 'Tr<int>' (possible cause: it may be null)",
+        ),
+        (
+            9,
+            "value of expression (of type 'T0?') is not known to be an instance of type 'T0', because it might be null",
+        ),
+        (
+            10,
+            "value of expression (of type 'object?') is not known to be an instance of type 'object', because it might be null",
+        ),
+        (
+            11,
+            "value of expression (of type 'K?') is not known to be an instance of type 'T0'",
+        ),
+        (
+            12,
+            "value of expression (of type 'G?<int>') is not known to be an instance of type 'object'",
+        ),
+        (
+            13,
+            "value of expression (of type 'K?') is not known to be an instance of type 'object'",
+        ),
+        (
+            14,
+            "value of expression (of type 'array2?<int>') is not known to be an instance of type 'array2<int>' (possible cause: it may be null)",
+        ),
+        (
+            15,
+            "value of expression (of type 'seq<K?>') is not known to be an instance of type 'seq<K>'",
+        ),
+    ];
+    check(&[], src, &expected);
+}

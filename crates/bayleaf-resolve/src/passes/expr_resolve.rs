@@ -19,7 +19,7 @@ use crate::model::types::{DefId, LocalId, Ty, arrow_generality};
 use crate::passes::decl_resolve::resolve_local_type_expr;
 use crate::passes::local_types::{
     check_inferred_operand, declare_open_var, inferred_type, is_display_with_type, is_reference,
-    join_references, join_values, needs_downcast, resolve_call_args, variance_of,
+    join_references, join_values, keep_nulls, needs_downcast, resolve_call_args, variance_of,
 };
 use crate::passes::mismatch::{Callee, Target, report, report_value, resolve_value, retarget};
 use crate::passes::stmt_resolve::ty_has_proxy;
@@ -70,6 +70,7 @@ pub(crate) fn resolve_assigned_expr(
     assign_span: Option<Span>,
 ) -> TypedExpr {
     let mut resolved = resolve_expr_inner(ctx, scope, expr, expected);
+    keep_nulls(ctx, &mut resolved);
     let has_opaque = !ctx.modules[scope.mod_idx].opaque_subst.is_empty()
         || !ctx.modules[scope.mod_idx].param_opaque_subst.is_empty();
     if has_opaque {
@@ -7205,7 +7206,7 @@ fn resolve_binary_operands(
                         | Expr::MapDisplay { .. }
                 ) =>
             {
-                Some(without_number_constraints(&rl_resolved))
+                Some(without_number_constraints(ctx, &rl_resolved))
             }
             _ => Some(rl.ty.clone()),
         }
@@ -7312,12 +7313,39 @@ fn check_ordering_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty,
     }
 }
 
-/// The type with `int` or `real` for each subset type of numbers.
-fn without_number_constraints(ty: &Ty) -> Ty {
+/// The type with `int` or `real` for each subset type of numbers. The type arguments of a class and
+/// of an array stay as they are: `G<nat>` and `G<int>` have no common values.
+fn without_number_constraints(ctx: &ResolverCtx, ty: &Ty) -> Ty {
     match ty.unwrap_subset_base() {
         Ty::Int | Ty::Nat => Ty::Int,
         Ty::Real => Ty::Real,
-        _ => ty.map_children(&mut without_number_constraints),
+        Ty::Seq(_)
+        | Ty::Set(_)
+        | Ty::ISet(_)
+        | Ty::MultiSet(_)
+        | Ty::Map(..)
+        | Ty::IMap(..)
+        | Ty::Tuple(_) => ty.map_children(&mut |child| without_number_constraints(ctx, child)),
+        Ty::Datatype { id, args, name } => {
+            let params = ctx.datatype(*id).map_or(&[][..], |d| &d.type_params);
+            let args = args.iter().enumerate().map(|(i, arg)| {
+                let is_covariant = params.get(i).is_some_and(|param| {
+                    ctx.program.type_param_variances.get(&param.id)
+                        == Some(&bayleaf_syntax::TypeVariance::Covariant)
+                });
+                if is_covariant {
+                    without_number_constraints(ctx, arg)
+                } else {
+                    arg.clone()
+                }
+            });
+            Ty::Datatype {
+                id: *id,
+                args: args.collect(),
+                name: name.clone(),
+            }
+        }
+        _ => ty.clone(),
     }
 }
 

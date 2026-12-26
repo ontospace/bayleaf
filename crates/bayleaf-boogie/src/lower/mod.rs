@@ -327,105 +327,6 @@ fn is_value_subtype(a: &Ty, b: &Ty) -> bool {
     }
 }
 
-/// The value of `e` has type `e.ty` because of checks at other places: where a variable or a field
-/// gets its value, at the result of a function, or at the arguments of a call. The type of
-/// arithmetic comes from the context, so it is not in this list.
-fn has_checked_type(e: &TypedExpr) -> bool {
-    // Each value of a basic type has that type.
-    if matches!(e.ty, Ty::Bool | Ty::Int | Ty::Real | Ty::Char) {
-        return true;
-    }
-    match &e.kind {
-        TypedExprKind::Local(..)
-        | TypedExprKind::This
-        | TypedExprKind::ConstRef(..)
-        | TypedExprKind::FieldRead { .. }
-        | TypedExprKind::FunctionCall { .. }
-        | TypedExprKind::Cardinality(_)
-        | TypedExprKind::ArrayLength { .. }
-        | TypedExprKind::DatatypeCtor { .. }
-        // Each element of a display was checked.
-        | TypedExprKind::SetDisplay { .. }
-        | TypedExprKind::MultiSetDisplay(_)
-        | TypedExprKind::SeqDisplay(_)
-        | TypedExprKind::MapDisplay { .. } => true,
-        TypedExprKind::Apply { callee, .. } => has_checked_type(callee),
-        TypedExprKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => [then_branch, else_branch]
-            .into_iter()
-            .all(|b| b.ty == e.ty && has_checked_type(b)),
-        TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. } => {
-            body.ty == e.ty && has_checked_type(body)
-        }
-        TypedExprKind::Match { cases, .. } => cases
-            .iter()
-            .all(|c| c.body.ty == e.ty && has_checked_type(&c.body)),
-        TypedExprKind::TupleIndex { receiver, .. }
-        | TypedExprKind::DatatypeUpdate { receiver, .. }
-        | TypedExprKind::DatatypeDestructor { receiver, .. }
-        | TypedExprKind::Index { receiver, .. }
-        | TypedExprKind::Slice { receiver, .. } => has_checked_type(receiver),
-        TypedExprKind::Lambda { params, body, .. } => match &e.ty {
-            Ty::Arrow {
-                params: param_tys,
-                ret,
-                ..
-            } => {
-                **ret == body.ty
-                    && params.iter().map(|p| &p.ty).eq(param_tys)
-                    && has_checked_type(body)
-            }
-            _ => false,
-        },
-        // An operation on collections of one type has elements of its operands only.
-        TypedExprKind::Binary { left, right, .. } => {
-            matches!(
-                e.ty,
-                Ty::Seq(_)
-                    | Ty::Set(_)
-                    | Ty::ISet(_)
-                    | Ty::MultiSet(_)
-                    | Ty::Map(..)
-                    | Ty::IMap(..)
-            ) && [left, right]
-                .into_iter()
-                .all(|x| x.ty == e.ty && has_checked_type(x))
-        }
-        TypedExprKind::SeqComprehension { init, .. } => match (&init.kind, element_type(&e.ty)) {
-            (TypedExprKind::Lambda { body, .. }, Some(ty)) => {
-                body.ty == *ty && has_checked_type(body)
-            }
-            _ => false,
-        },
-        TypedExprKind::SetComprehension {
-            binders,
-            term,
-            map_val,
-            ..
-        } => {
-            let (first, value) = match &e.ty {
-                Ty::Set(elem) | Ty::ISet(elem) => (elem, None),
-                Ty::Map(key, value) | Ty::IMap(key, value) => (key, Some(value)),
-                _ => return false,
-            };
-            let first_fits = term.as_ref().map_or_else(
-                || matches!(binders.as_slice(), [b] if b.ty == **first),
-                |t| t.ty == **first && has_checked_type(t),
-            );
-            let value_fits = value.is_none_or(|ty| {
-                map_val
-                    .as_ref()
-                    .is_some_and(|v| v.ty == **ty && has_checked_type(v))
-            });
-            first_fits && value_fits
-        }
-        _ => false,
-    }
-}
-
 fn element_type(ty: &Ty) -> Option<&Ty> {
     match ty {
         Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) | Ty::Seq(elem) => Some(elem),
@@ -1644,22 +1545,26 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// The obligation that a value of the static type `src_ty` has the type `dst_ty`. The static type
+    /// says nothing about the value unless `is_certain`.
     #[must_use]
     pub fn assert_type_constraint(
         &self,
         expr: &BoogieExpr,
         src_ty: &Ty,
         dst_ty: &Ty,
+        is_certain: bool,
     ) -> Option<BoogieExpr> {
         let src = unwrap_ghost_ty(src_ty);
         let dst = unwrap_ghost_ty(dst_ty);
         let arrow = self.arrow_constraint(expr, src, dst);
-        if !self.ty_has_refinement_constraint(dst) && same_plain_concrete_ty(src, dst) {
+        if is_certain && !self.ty_has_refinement_constraint(dst) && same_plain_concrete_ty(src, dst)
+        {
             return arrow;
         }
         if self.mentions_reference(dst, 0) {
-            if !self.is_static_subtype(src, dst) {
-                return Some(self.type_test(expr, src, dst));
+            if !is_certain || !self.is_static_subtype(src, dst) {
+                return Some(self.full_type_test(expr, src, dst));
             }
             // The resolver can infer a type argument that is too narrow, such as `nat`. A dynamic
             // type has no such defect.
@@ -1667,8 +1572,109 @@ impl<'a> LowerCtx<'a> {
                 return arrow;
             }
         }
-        let parts = [self.is_constraint(expr, dst_ty), arrow];
+        let parts = [
+            self.is_constraint(expr, dst_ty),
+            arrow,
+            self.type_argument_constraint(expr, src, dst, 0),
+        ];
         parts.into_iter().flatten().reduce(BoogieExpr::and)
+    }
+
+    /// The part of the obligation "`expr` of type `src` has the type `dst`" that comes from other type
+    /// arguments of a datatype or an abstract type, where the declared variance does not allow them.
+    /// As in Dafny, a value whose constructor has no such field has the type `dst` too.
+    fn type_argument_constraint(
+        &self,
+        expr: &BoogieExpr,
+        src: &Ty,
+        dst: &Ty,
+        depth: usize,
+    ) -> Option<BoogieExpr> {
+        let (src, dst) = (unwrap_ghost_ty(src), unwrap_ghost_ty(dst));
+        if self.is_static_subtype(src, dst) {
+            return None;
+        }
+        let unprovable = |value: &BoogieExpr, ty: &Ty| {
+            let tag = self.type_tag_expr(ty);
+            BoogieExpr::app("$IsType", vec![self.box_expr(value.clone(), ty), tag])
+        };
+        match (src, dst) {
+            (Ty::Opaque { id: from, .. }, Ty::Opaque { id: to, .. }) if from == to => {
+                Some(unprovable(expr, dst))
+            }
+            (
+                Ty::Datatype {
+                    id: from,
+                    args: own,
+                    ..
+                },
+                Ty::Datatype { id: to, args, .. },
+            ) if from == to => {
+                let dt = self.datatypes_by_id.get(to)?;
+                let own = type_param_mapping(&dt.type_params, own);
+                let mapping = type_param_mapping(&dt.type_params, args);
+                let mut parts = Vec::new();
+                for (ctor, field) in
+                    (dt.ctors.iter()).flat_map(|ctor| ctor.params.iter().map(move |f| (ctor, f)))
+                {
+                    let from = field.ty.substitute_params(&own);
+                    let to = field.ty.substitute_params(&mapping);
+                    if from == to {
+                        continue;
+                    }
+                    let value =
+                        BoogieExpr::app(dt_destructor_name(dt, &field.name), vec![expr.clone()]);
+                    let value = self.coerce_to_expected_sort(value, &field.ty, &to);
+                    let is_recursive = matches!(&to, Ty::Datatype { id, .. } if *id == dt.id);
+                    let part = if matches!(to, Ty::Arrow { .. }) {
+                        Some(unprovable(&value, &to))
+                    } else if is_recursive || depth > 3 {
+                        // The predicate for `dst` has the condition for the fields of its fields.
+                        (!self.ty_has_refinement_constraint(dst)).then(|| unprovable(&value, &to))
+                    } else {
+                        self.type_argument_constraint(&value, &from, &to, depth + 1)
+                    };
+                    parts.extend(part.map(|part| {
+                        let disc = format!("is#{}.{}", dt.boogie_name, ctor.name);
+                        BoogieExpr::implies(BoogieExpr::app(disc, vec![expr.clone()]), part)
+                    }));
+                }
+                parts.into_iter().reduce(BoogieExpr::and)
+            }
+            (Ty::Tuple(from), Ty::Tuple(to)) if from.len() == to.len() => {
+                let size = to.len();
+                let parts = from
+                    .iter()
+                    .zip(to)
+                    .enumerate()
+                    .filter_map(|(i, (from, to))| {
+                        let name = format!("_System.Tuple{}._{i}", size);
+                        let value = self.unbox_expr(BoogieExpr::app(name, vec![expr.clone()]), to);
+                        self.type_argument_constraint(&value, from, to, depth + 1)
+                    });
+                parts.reduce(BoogieExpr::and)
+            }
+            (Ty::Seq(from), Ty::Seq(to))
+            | (Ty::Set(from), Ty::Set(to))
+            | (Ty::ISet(from), Ty::ISet(to)) => {
+                let name = format!("$elem_{depth}");
+                let elem = BoogieExpr::var(&name);
+                let is_in = if matches!(dst, Ty::Seq(_)) {
+                    BoogieExpr::app("Seq#Contains", vec![expr.clone(), elem.clone()])
+                } else {
+                    BoogieExpr::Select(Box::new(expr.clone()), Box::new(elem.clone()))
+                };
+                let value = self.unbox_expr(elem, to);
+                let fits = self.type_argument_constraint(&value, from, to, depth + 1)?;
+                Some(BoogieExpr::forall(
+                    vec![(name, BoogieSort::Box)],
+                    vec![vec![is_in.clone()]],
+                    None,
+                    BoogieExpr::implies(is_in, fits),
+                ))
+            }
+            _ => None,
+        }
     }
 
     /// A function of type `->` has no precondition, and only a function of type `~>` can read the
@@ -1801,6 +1807,131 @@ impl<'a> LowerCtx<'a> {
         })
     }
 
+    /// The value of `e` has type `e.ty` because of checks at other places: where a variable or a field
+    /// gets its value, at the result of a function, or at the arguments of a call. The type of
+    /// arithmetic comes from the context, so it is not in this list.
+    ///
+    /// Only a value with such a type can go without an obligation. For each other expression, a wrong
+    /// type in the resolver must give a check that fails, and never a check that is missing.
+    pub(super) fn has_checked_type(&self, e: &TypedExpr) -> bool {
+        let has_type = |part: &TypedExpr, ty: &Ty| {
+            self.is_static_subtype(&part.ty, ty) && self.has_checked_type(part)
+        };
+        // Each value of a basic type has that type.
+        if matches!(e.ty, Ty::Bool | Ty::Int | Ty::Real | Ty::Char) {
+            return true;
+        }
+        match &e.kind {
+            TypedExprKind::Local(..)
+            | TypedExprKind::This
+            | TypedExprKind::ConstRef(..)
+            | TypedExprKind::FieldRead { .. }
+            | TypedExprKind::FunctionCall { .. }
+            | TypedExprKind::Cardinality(_)
+            | TypedExprKind::ArrayLength { .. }
+            | TypedExprKind::DatatypeCtor { .. }
+            // Each element of a display was checked.
+            | TypedExprKind::SetDisplay { .. }
+            | TypedExprKind::MultiSetDisplay(_)
+            | TypedExprKind::SeqDisplay(_)
+            | TypedExprKind::MapDisplay { .. }
+            | TypedExprKind::StringLit(..)
+            // The cast itself has the check.
+            | TypedExprKind::Cast { .. }
+            | TypedExprKind::NewObject { .. }
+            | TypedExprKind::NewArray { .. } => true,
+            // The resolver can give `null` a type without null.
+            TypedExprKind::Null => instance::is_nullable(&e.ty),
+            TypedExprKind::Tuple(parts) => match &e.ty {
+                Ty::Tuple(tys) => {
+                    parts.len() == tys.len() && parts.iter().zip(tys).all(|(p, ty)| has_type(p, ty))
+                }
+                _ => false,
+            },
+            TypedExprKind::MultiSetFrom(from) => {
+                element_type(&from.ty) == element_type(&e.ty) && self.has_checked_type(from)
+            }
+            TypedExprKind::Old { expr, .. } => has_type(expr, &e.ty),
+            TypedExprKind::Apply { callee, .. } => self.has_checked_type(callee),
+            TypedExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => [then_branch, else_branch]
+                .into_iter()
+                .all(|b| has_type(b, &e.ty)),
+            TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. } => {
+                has_type(body, &e.ty)
+            }
+            TypedExprKind::Match { cases, .. } => cases
+                .iter()
+                .all(|c| has_type(&c.body, &e.ty)),
+            TypedExprKind::TupleIndex { receiver, .. }
+            | TypedExprKind::DatatypeUpdate { receiver, .. }
+            | TypedExprKind::DatatypeDestructor { receiver, .. }
+            | TypedExprKind::Index { receiver, .. }
+            | TypedExprKind::MapMember { receiver, .. }
+            | TypedExprKind::Slice { receiver, .. } => self.has_checked_type(receiver),
+            TypedExprKind::IndexUpdate { receiver, .. } => {
+                self.has_checked_type(receiver)
+            }
+            TypedExprKind::Lambda { params, body, .. } => match &e.ty {
+                Ty::Arrow {
+                    params: param_tys,
+                    ret,
+                    ..
+                } => {
+                    has_type(body, ret)
+                        && params.iter().map(|p| &p.ty).eq(param_tys)
+                }
+                _ => false,
+            },
+            // An operation on collections of one type has elements of its operands only.
+            TypedExprKind::Binary { left, right, .. } => {
+                matches!(
+                    e.ty,
+                    Ty::Seq(_)
+                        | Ty::Set(_)
+                        | Ty::ISet(_)
+                        | Ty::MultiSet(_)
+                        | Ty::Map(..)
+                        | Ty::IMap(..)
+                ) && [left, right]
+                    .into_iter()
+                    .all(|x| has_type(x, &e.ty))
+            }
+            TypedExprKind::SeqComprehension { init, .. } => match (&init.kind, element_type(&e.ty)) {
+                (TypedExprKind::Lambda { body, .. }, Some(ty)) => {
+                    has_type(body, ty)
+                }
+                _ => false,
+            },
+            TypedExprKind::SetComprehension {
+                binders,
+                term,
+                map_val,
+                ..
+            } => {
+                let (first, value) = match &e.ty {
+                    Ty::Set(elem) | Ty::ISet(elem) => (elem, None),
+                    Ty::Map(key, value) | Ty::IMap(key, value) => (key, Some(value)),
+                    _ => return false,
+                };
+                let first_fits = term.as_ref().map_or_else(
+                    || matches!(binders.as_slice(), [b] if b.ty == **first),
+                    |t| has_type(t, first),
+                );
+                let value_fits = value.is_none_or(|ty| {
+                    map_val
+                        .as_ref()
+                        .is_some_and(|v| has_type(v, ty))
+                });
+                first_fits && value_fits
+            }
+            _ => false,
+        }
+    }
+
     /// The obligation that `value`, the lowered form of `e`, has type `dst_ty`. As in Dafny, a
     /// value that already has this type has no obligation.
     pub(super) fn value_constraint(
@@ -1810,10 +1941,13 @@ impl<'a> LowerCtx<'a> {
         dst_ty: &Ty,
     ) -> Option<BoogieExpr> {
         let own = self.own_type(e);
-        if is_value_subtype(&own, dst_ty) && has_checked_type(e) && !narrows_arrow(&own, dst_ty) {
+        if is_value_subtype(&own, dst_ty)
+            && self.has_checked_type(e)
+            && !narrows_arrow(&own, dst_ty)
+        {
             return None;
         }
-        self.assert_type_constraint(value, &own, dst_ty)
+        self.assert_type_constraint(value, &own, dst_ty, self.has_checked_type(e))
     }
 
     /// The type of `e`. As in Dafny, the clauses of a lambda expression and of a function decide
@@ -1916,7 +2050,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Option<ArgumentConstraint> {
         let ty = param_ty.substitute_params(type_args);
         let own = self.own_type(arg);
-        if is_value_subtype(&own, &ty) && has_checked_type(arg) && !narrows_arrow(&own, &ty) {
+        if is_value_subtype(&own, &ty) && self.has_checked_type(arg) && !narrows_arrow(&own, &ty) {
             if is_partial_arrow(&ty) {
                 return None;
             }
@@ -1931,7 +2065,7 @@ impl<'a> LowerCtx<'a> {
             let constraint = if narrows_arrow(&own, param_ty) {
                 self.is_constraint(&value, param_ty)?
             } else {
-                self.assert_type_constraint(&value, &own, param_ty)?
+                self.assert_type_constraint(&value, &own, param_ty, true)?
             };
             return Some(ArgumentConstraint {
                 is_known: true,
@@ -1948,7 +2082,8 @@ impl<'a> LowerCtx<'a> {
             });
         }
         let value = self.coerce_to_expected_sort(value.clone(), &own, &ty);
-        let constraint = self.assert_type_constraint(&value, &own, &ty)?;
+        let is_certain = self.has_checked_type(arg);
+        let constraint = self.assert_type_constraint(&value, &own, &ty, is_certain)?;
         Some(ArgumentConstraint {
             ty,
             constraint,
