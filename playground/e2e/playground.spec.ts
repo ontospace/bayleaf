@@ -53,6 +53,36 @@ test.describe("bayleaf playground", () => {
     await expect(page.getByText(/verified/i).first()).toBeVisible()
   })
 
+  test("shows a trap of the WASM module as an error and verifies again after it", async ({ page }) => {
+    await page.addInitScript(() => {
+      const keep = (result: unknown) => {
+        const exports = (result as WebAssembly.WebAssemblyInstantiatedSource).instance.exports
+        const state = window as unknown as { coreMemory?: unknown }
+        if ("compile_project_to_vcs_session" in exports) state.coreMemory ??= exports.memory
+        return result
+      }
+      const { instantiateStreaming } = WebAssembly
+      WebAssembly.instantiateStreaming = (async (...args: Parameters<typeof instantiateStreaming>) =>
+        keep(await instantiateStreaming(...args))) as typeof instantiateStreaming
+    })
+    await page.goto("")
+    await page.getByRole("button", { name: "Examples" }).click()
+    await page.getByRole("button", { name: /Fast-Path Arithmetic/ }).first().click()
+    const verify = page.getByRole("button", { name: "Verify", exact: true }).first()
+    await verify.click()
+    await expect(page.getByText(/3 verified/).first()).toBeVisible()
+
+    await page.evaluate(() => {
+      const { coreMemory } = window as unknown as { coreMemory: WebAssembly.Memory }
+      new Uint8Array(coreMemory.buffer).fill(0xff)
+    })
+    await verify.click()
+    await expect(page.getByText(/Internal error in bayleaf/).first()).toBeVisible()
+    await verify.click()
+    await expect(page.getByText(/Rust Fast-Path/).first()).toBeVisible()
+    await expect(page.getByText(/Internal error in bayleaf/)).toHaveCount(0)
+  })
+
   test("verifies binary search with Z3 WASM and shows counterexample on broken proof", async ({
     page,
   }) => {

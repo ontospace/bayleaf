@@ -139,7 +139,7 @@ flowchart TD
 | `crates/bayleaf-codegen-wasm` | L8 `entrypoints` | 1 | 262 | 0 | 4 | `bayleaf-codegen`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
 | `crates/bayleaf-wasm` | L8 `entrypoints` | 2 | 1765 | 0 | 7 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-prover`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax`, `bayleaf-vc` |
 | `fuzz` | L8 `entrypoints` | 4 | 93 | 0 | 6 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax`, `bayleaf-vc` |
-| `npm/bayleaf` | L8 `entrypoints` | 2 | 333 | 0 | 0 | — |
+| `npm/bayleaf` | L8 `entrypoints` | 2 | 442 | 0 | 0 | — |
 | `tools/compat-harness` | L8 `entrypoints` | 5 | 2108 | 0 | 0 | — |
 | `crates/bayleaf-driver` | L7 `orchestration` | 9 | 6263 | 1 | 9 | `bayleaf-boogie`, `bayleaf-codegen`, `bayleaf-core`, `bayleaf-prover`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-smt`, `bayleaf-syntax`, `bayleaf-vc` |
 | `crates/bayleaf-lsp` | L7 `orchestration` | 5 | 2915 | 1 | 7 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-smt`, `bayleaf-syntax`, `bayleaf-vc` |
@@ -157,7 +157,8 @@ flowchart TD
 
 Unresolved relative JS/TS imports discovered during scan:
 
-- `npm/bayleaf/wasm/index.mjs:3 -> ./pkg/bayleaf_wasm.js`
+- `npm/bayleaf/wasm/index.mjs:3 -> ./pkg/bayleaf_wasm_bg.wasm`
+- `npm/bayleaf/wasm/index.mjs:4 -> ./pkg/bayleaf_wasm_bg.js`
 
 ## Regeneration
 
