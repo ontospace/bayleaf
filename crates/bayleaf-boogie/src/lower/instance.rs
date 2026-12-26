@@ -569,6 +569,11 @@ impl LowerCtx<'_> {
         }
     }
 
+    /// Each value of type `src` inside another value has the type `dst`.
+    pub(super) fn is_wider_part(&self, src: &Ty, dst: &Ty) -> bool {
+        self.static_subtype_at(src, dst, 1)
+    }
+
     /// Each function of type `src` is a value of the arrow type `dst`, which has a kind that is not
     /// more specific. Only `~>` also allows other types, in the direction of the variance.
     pub(super) fn is_wider_arrow(&self, src: &Ty, dst: &Ty, depth: usize) -> bool {

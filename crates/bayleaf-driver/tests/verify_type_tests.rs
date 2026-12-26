@@ -2580,3 +2580,70 @@ method F2(x: real, g: G<real>, a: array<int>) { var b := K1(1.5, g); }
     ];
     check(&[], src, &expected);
 }
+
+/// Bit-vector conversions carry their range via `nat_from_bvN`, collection element class facts
+/// use lazy `dtype` triggers, and collection assignments/nested arrows keep their checks.
+#[test]
+fn nat_from_bv_elements_and_inner_arrow() {
+    let src = r"method BvRange(x: bv32) returns (r: nat) {
+  assert 0 <= x as int < 0x1_0000_0000;
+  r := x as int;
+}
+method BvMulOverflow() {
+  var a: bv32 := 0x1_0000;
+  assert (a as int) * (a as int) == 0x1_0000_0000;
+}
+method BvNarrowBad(x: bv32) returns (r: nat) {
+  r := x as int;
+  assert x as int < 100;
+}
+class B { var n: int }
+method SeqElemBad(s: seq<object>) {
+  var t: seq<B> := s;
+}
+method SetElemBad(s: set<object>) {
+  var t: set<B> := s;
+}
+method ArrAssignSet(a: array<set<nat>>) requires a.Length > 0 modifies a {
+  a[0] := {1, 2, -3};
+}
+method ArrAssignComp(a: array<set<nat>>) requires a.Length > 0 modifies a {
+  a[0] := set x | -1 <= x < 2;
+}
+method MapArrowBad(m: map<int, int --> int>) {
+  var m2: map<int, int -> int> := m;
+}
+method SeqUpcastOk(s: seq<B>) {
+  var t: seq<object> := s;
+  assert forall o <- t :: o is B;
+}
+method SetUpcastOk(s: set<B>) {
+  var t: set<object> := s;
+  assert forall o <- t :: o is B;
+}
+";
+    let expected = [
+        (11, "assertion might not hold"),
+        (
+            15,
+            "value of expression (of type 'seq<object>') is not known to be an instance of type 'seq<B>'",
+        ),
+        (
+            18,
+            "value of expression (of type 'set<object>') is not known to be an instance of type 'set<B>'",
+        ),
+        (
+            21,
+            "value of expression (of type 'set<int>') is not known to be an instance of type 'set<nat>'",
+        ),
+        (
+            24,
+            "value of expression (of type 'set<int>') is not known to be an instance of type 'set<nat>'",
+        ),
+        (
+            27,
+            "value of expression (of type 'map<int, int --> int>') is not known to be an instance of type 'map<int, int -> int>'",
+        ),
+    ];
+    check(&[], src, &expected);
+}
