@@ -199,7 +199,7 @@ fn char_lit_code(opts: &bayleaf_core::DafnyOptions, s: &str, raw_unit: Option<u1
 }
 
 /// `0 <= i < len`
-fn index_in_range(i: BoogieExpr, len: BoogieExpr) -> BoogieExpr {
+pub(crate) fn index_in_range(i: BoogieExpr, len: BoogieExpr) -> BoogieExpr {
     BoogieExpr::and(
         BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), i.clone()),
         BoogieExpr::bin(BBinOp::Lt, i, len),
@@ -4178,6 +4178,8 @@ fn lower_seq_from_handle(
     if !ctx.seq_create_emitted {
         ctx.seq_create_emitted = true;
         let apply_fn = ensure_apply_decl(ctx, 1);
+        // The facts about the calls in a sequence use this function.
+        ensure_requires_decl(ctx, 1);
         let uses = vec![fn_name.to_owned()];
         ctx.decls.push(BoogieDecl::Function {
             name: fn_name.to_owned(),
