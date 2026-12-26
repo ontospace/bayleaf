@@ -1685,3 +1685,25 @@ method L(a: seq<K?>) returns (r: seq<K>) { r := a; }
     ];
     check(&[], src, &expected);
 }
+
+/// Dafny accepts a display with only `null` for each element type. See `KNOWN_BUGS.md`. A value of
+/// another type next to `null`, and each other constructor, has a check.
+#[test]
+fn a_display_with_only_null_has_no_check() {
+    let src = r"
+class C { constructor () { } }
+method A(g: C) returns (r: seq<C>) { r := [null]; }
+method B(g: C) returns (r: seq<C>) { r := [g] + [null]; }
+method D(g: C) returns (r: set<C>) { r := {g} + {null}; }
+method E(g: C) returns (r: map<int, C>) { r := map[1 := null]; }
+method F(g: C) returns (r: seq<C>) { r := [g, null]; }
+method G(g: C) returns (r: seq<C>) { r := ([g] + [null])[0 := g]; }
+method H(g: C) returns (r: map<int, C>) { r := map[1 := g] + map[2 := null]; }
+method I(g: C, n: seq<C?>) returns (r: seq<C>) { r := [null] + n; }
+method J(g: C) returns (r: (C, int)) { r := (null, 1); }
+method K() { var a := new C[] [null]; }
+";
+    let (_, found) = errors(&[], src);
+    let lines: Vec<usize> = found.iter().map(|(line, _)| *line).collect();
+    assert_eq!(lines, [7, 8, 9, 10, 11, 12]);
+}

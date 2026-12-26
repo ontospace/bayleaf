@@ -9335,7 +9335,9 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
                     Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) => Some(t.as_ref()),
                     _ => None,
                 };
-                if let Some(elem_ty) = elem_ty {
+                if let Some(elem_ty) = elem_ty
+                    && !expr.is_null_display()
+                {
                     wf_element_type(ctx, x, elem_ty, env, out);
                 }
             }
@@ -9348,7 +9350,9 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
                     expr.ty.unwrap_subset_base()
                 {
                     wf_element_type(ctx, k, key_ty, env, out);
-                    wf_element_type(ctx, v, value_ty, env, out);
+                    if !expr.is_null_display() {
+                        wf_element_type(ctx, v, value_ty, env, out);
+                    }
                 }
             }
         }

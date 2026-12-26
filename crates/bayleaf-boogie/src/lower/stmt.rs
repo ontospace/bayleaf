@@ -4091,7 +4091,9 @@ fn lower_rhs_with_alloc(
                         for (k, el) in es.iter().enumerate() {
                             let le = lower_expr(pb.ctx, el, &pb.env, fuel.clone());
                             // The elements of another display were checked with the display.
-                            if super::element_type(&init_e.ty) != Some(elem_ty) {
+                            if init_e.is_null_display()
+                                || super::element_type(&init_e.ty) != Some(elem_ty)
+                            {
                                 assert_value_type(pb, el, &le, elem_ty, out);
                             }
                             out.push(BoogieCmd::Assume(BoogieExpr::eq(

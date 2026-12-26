@@ -307,7 +307,7 @@ fn part_type(ctx: &ResolverCtx, value: &TypedExpr) -> Ty {
     let found = match flexible_number(value, &ty) {
         Some(flexible) => flexible,
         // No constraint can go away.
-        None if ty == plain => return ty,
+        None if ty == plain || value.is_null_display() => return ty,
         None => part_type_of_kind(ctx, value, &ty),
     };
     if widest_type(&settle(&found)) == plain {

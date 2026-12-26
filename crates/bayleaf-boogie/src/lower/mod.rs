@@ -1873,7 +1873,7 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::MapMember { receiver, .. }
             | TypedExprKind::Slice { receiver, .. } => self.has_checked_type(receiver),
             TypedExprKind::IndexUpdate { receiver, .. } => {
-                self.has_checked_type(receiver)
+                !joins_null_display(receiver) && self.has_checked_type(receiver)
             }
             TypedExprKind::Lambda { params, body, .. } => match &e.ty {
                 Ty::Arrow {
@@ -1896,7 +1896,8 @@ impl<'a> LowerCtx<'a> {
                         | Ty::MultiSet(_)
                         | Ty::Map(..)
                         | Ty::IMap(..)
-                ) && [left, right]
+                ) && !(matches!(e.ty, Ty::Map(..) | Ty::IMap(..)) && joins_null_display(e))
+                    && [left, right]
                     .into_iter()
                     .all(|x| has_type(x, &e.ty))
             }
@@ -2993,5 +2994,15 @@ fn is_inline_constraint(ty: &Ty) -> bool {
     matches!(
         ty.unwrap_newtype_and_subset_base(),
         Ty::Int | Ty::Nat | Ty::Real | Ty::BitVec(_) | Ty::Bool
+    )
+}
+
+/// True for `[c] + [null]`. An update of this value, and the same operation on maps, decide the type
+/// of the elements before the context does.
+fn joins_null_display(e: &TypedExpr) -> bool {
+    matches!(
+        &e.kind,
+        TypedExprKind::Binary { op: bayleaf_syntax::BinOp::Add, left, right }
+            if left.is_null_display() != right.is_null_display()
     )
 }

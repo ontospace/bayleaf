@@ -358,6 +358,25 @@ impl TypedExpr {
         self.span.file != call.file || self.span.start < call.start || call.end < self.span.end
     }
 
+    /// True for a display in which each element is `null`, such as `[null]`. In Dafny, its element type
+    /// comes from the context only, so it is accepted as a `seq<C>`. See `KNOWN_BUGS.md`.
+    #[must_use]
+    pub fn is_null_display(&self) -> bool {
+        let has_only_nulls =
+            |value: &Self| matches!(value.kind, TypedExprKind::Null) || value.is_null_display();
+        match &self.kind {
+            TypedExprKind::SeqDisplay(elems)
+            | TypedExprKind::SetDisplay { elems, .. }
+            | TypedExprKind::MultiSetDisplay(elems) => {
+                !elems.is_empty() && elems.iter().all(has_only_nulls)
+            }
+            TypedExprKind::MapDisplay { entries, .. } => {
+                !entries.is_empty() && entries.iter().all(|(_, value)| has_only_nulls(value))
+            }
+            _ => false,
+        }
+    }
+
     /// The position that Dafny gives to this expression: a binary expression has the position of
     /// its operator.
     ///
