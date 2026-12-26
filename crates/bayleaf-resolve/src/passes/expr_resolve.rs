@@ -6,6 +6,7 @@ use bayleaf_syntax::{
     TypeExpr, TypeVariance, UnOp,
 };
 
+use crate::model::datatypes::without_constraints;
 use crate::model::hir::{
     MapMemberKind, ResolvedProgram, TypeParamHir, TypedExpr, TypedExprKind, TypedMatchCaseExpr,
     TypedPattern, VarDeclHir,
@@ -625,8 +626,10 @@ pub fn join_types(program: &ResolvedProgram, refresh: bool, first: &Ty, later: &
                 .map(|(index, (a, b))| match variance_of(program, *id, index) {
                     TypeVariance::Covariant => join_types(program, refresh, a, b),
                     TypeVariance::Contravariant => accepted_by_both((a, b)),
+                    // The verifier compares the constraints.
                     TypeVariance::Invariant | TypeVariance::Nonvariant => {
-                        (!are_unrelated(a, b)).then(|| a.clone())
+                        (!are_unrelated(&without_constraints(a), &without_constraints(b)))
+                            .then(|| a.clone())
                     }
                 })
                 .collect::<Option<_>>()?,

@@ -7,11 +7,11 @@
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, Span};
-use bayleaf_syntax::{BinOp, BlockStmt, Expr, MethodKind, TypeVariance, UnOp};
+use bayleaf_syntax::{BinOp, BlockStmt, BoundVar, Expr, MethodKind, TypeVariance, UnOp};
 
 use crate::model::hir::{
-    ResolvedProgram, TypeParamHir, TypedAssignLhs, TypedExpr, TypedExprKind, TypedStmt,
-    TypedStmtKind,
+    ResolvedProgram, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind,
+    TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use crate::model::scope::{FinalLocal, LocalScope, ResolverCtx};
 use crate::model::types::{DefId, LocalId, Ty};
@@ -73,6 +73,7 @@ impl Snapshot {
         // The next attempt uses the numbers of these variables again.
         let is_kept = |id: &LocalId| id.0 < self.next_local_id;
         ctx.inferred_locals.retain(is_kept);
+        ctx.open_vars.retain(|id, _| is_kept(id));
         ctx.typed_locals.retain(is_kept);
         ctx.deferred_members.truncate(self.deferred_members);
         ctx.deferred_in_bounds.truncate(self.deferred_in_bounds);
@@ -95,20 +96,161 @@ pub fn resolve_body(
 ) -> Vec<TypedStmt> {
     let start = scope.clone();
     let mut final_locals = HashMap::new();
+    let mut subset_vars = HashSet::new();
     for round in 0.. {
         let snapshot = Snapshot::take(ctx);
         let body = resolve_block(ctx, scope, block);
         let next = final_types(ctx, scope, &body, &final_locals);
-        if round == MAX_ROUNDS || next == final_locals {
+        let next_vars = find_subset_vars(ctx, &body, &subset_vars);
+        if round == MAX_ROUNDS || next == final_locals && next_vars == subset_vars {
             snapshot.keep(ctx);
             return body;
         }
         snapshot.restore(ctx);
         final_locals = next;
+        subset_vars = next_vars;
         *scope = start.clone();
         scope.final_locals.clone_from(&final_locals);
+        scope.subset_vars.clone_from(&subset_vars);
     }
     Vec::new()
+}
+
+/// Records the variables without a declared type that a statement binds.
+pub fn declare_open_vars(
+    ctx: &mut ResolverCtx,
+    scope: &LocalScope,
+    binders: &[BoundVar],
+    vars: &[VarDeclHir],
+) {
+    let open = (binders.iter().zip(vars))
+        .filter(|(binder, _)| binder.ty.is_none() && !scope.subset_vars.contains(&binder.name.span))
+        .map(|(binder, var)| (var.id, binder.name.span));
+    ctx.open_vars.extend(open);
+}
+
+/// Finds the bound variables with a use as a value of a declared subset type, such as an argument
+/// for `n: nat`. The old type system gives such a variable the subset type.
+fn find_subset_vars(ctx: &ResolverCtx, body: &[TypedStmt], known: &HashSet<Span>) -> HashSet<Span> {
+    let mut finder = SubsetUses {
+        ctx,
+        used: HashSet::new(),
+    };
+    if !ctx.type_system_refresh && !ctx.open_vars.is_empty() {
+        body.iter().for_each(|stmt| finder.visit_stmt(stmt));
+    }
+    let used = finder.used.iter().filter_map(|id| ctx.open_vars.get(id));
+    known.iter().chain(used).copied().collect()
+}
+
+struct SubsetUses<'a> {
+    ctx: &'a ResolverCtx,
+    used: HashSet<LocalId>,
+}
+
+impl SubsetUses<'_> {
+    fn value(&mut self, value: &TypedExpr, want: &Ty) {
+        if let TypedExprKind::Local(id, _) = &value.kind
+            && matches!(self.ctx.unifier.resolve(want), Ty::Nat | Ty::Subset { .. })
+        {
+            self.used.insert(*id);
+        }
+    }
+
+    fn values(&mut self, values: &[TypedExpr], params: &[VarDeclHir]) {
+        for (value, param) in values.iter().zip(params) {
+            self.value(value, &param.ty);
+        }
+    }
+
+    fn assigned(&mut self, lhs: &TypedAssignLhs, rhs: &TypedAssignRhs) {
+        let is_inferred =
+            matches!(lhs, TypedAssignLhs::Local(id, ..) if self.ctx.inferred_locals.contains(id));
+        if let TypedAssignRhs::Expr(value) = rhs
+            && !is_inferred
+        {
+            self.value(value, lhs.ty());
+        }
+    }
+}
+
+impl HirVisitor for SubsetUses<'_> {
+    fn visit_expr(&mut self, expr: &TypedExpr) {
+        match &expr.kind {
+            TypedExprKind::FunctionCall { func, args, .. } => {
+                if let Some(function) = self.ctx.function(*func) {
+                    self.values(args, &function.params);
+                }
+            }
+            TypedExprKind::NewObject {
+                ctor_id: Some(ctor),
+                args,
+                ..
+            } => {
+                if let Some(ctor) = self.ctx.method(*ctor) {
+                    self.values(args, &ctor.params);
+                }
+            }
+            TypedExprKind::DatatypeCtor {
+                datatype,
+                ctor_idx,
+                args,
+                ..
+            } => {
+                let datatype = self.ctx.datatype(*datatype);
+                if let Some(ctor) = datatype.and_then(|d| d.ctors.get(*ctor_idx)) {
+                    for (value, field) in args.iter().zip(&ctor.params) {
+                        self.value(value, &field.ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+
+    fn visit_stmt(&mut self, stmt: &TypedStmt) {
+        match &stmt.kind {
+            TypedStmtKind::MethodCall { method, args, .. } => {
+                if let Some(method) = self.ctx.method(*method) {
+                    self.values(args, &method.params);
+                }
+            }
+            TypedStmtKind::Assign { lhs, rhs } => {
+                for (lhs, rhs) in lhs.iter().zip(rhs) {
+                    self.assigned(lhs, rhs);
+                }
+            }
+            TypedStmtKind::VarDecl {
+                vars,
+                init: Some(TypedVarInit::Assign(values)),
+            } => {
+                for (var, value) in vars.iter().zip(values) {
+                    if let TypedAssignRhs::Expr(value) = value
+                        && self.ctx.typed_locals.contains(&var.id)
+                    {
+                        self.value(value, &var.ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+        walk_stmt(self, stmt);
+    }
+}
+
+/// The type that a variable without a declared type gets from its first value.
+#[must_use]
+pub fn type_from_value(ctx: &ResolverCtx, value: &TypedExpr) -> Ty {
+    let ty = ctx.unifier.resolve(&value.ty);
+    let is_open =
+        matches!(&value.kind, TypedExprKind::Local(id, _) if ctx.open_vars.contains_key(id));
+    match (&ty, ty.unwrap_subset_base()) {
+        (Ty::Nat, _) if !is_declared_nat(ctx, value) => Ty::Int,
+        (Ty::Subset { .. }, Ty::Nat) if is_open => Ty::Int,
+        (Ty::Subset { .. }, base) if is_open => base.clone(),
+        _ => ty,
+    }
 }
 
 fn final_types(
@@ -204,6 +346,7 @@ pub fn is_declared_nat(ctx: &ResolverCtx, value: &TypedExpr) -> bool {
         | TypedExprKind::Cardinality(_)
         | TypedExprKind::Unary { .. }
         | TypedExprKind::Binary { .. } => false,
+        TypedExprKind::Local(id, _) if ctx.open_vars.contains_key(id) => false,
         TypedExprKind::If {
             then_branch,
             else_branch,

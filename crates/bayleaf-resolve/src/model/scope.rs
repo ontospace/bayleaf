@@ -218,6 +218,10 @@ pub struct ResolverCtx {
     pub provisional_types: Vec<(Span, Ty, Ty)>,
     /// The local variables without a declared type.
     pub inferred_locals: HashSet<LocalId>,
+    /// The bound variables of statements, such as `y` in `y :| y in s`, that have no declared type
+    /// and no use that needs a subset type, with their names. A value of such a variable has the
+    /// base type.
+    pub open_vars: HashMap<LocalId, Span>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     /// Operands that must be bitvectors or integers when all types are known.
     pub deferred_operands: Vec<OperandCheck>,
@@ -319,6 +323,7 @@ impl ResolverCtx {
             late_consts: Vec::new(),
             provisional_types: Vec::new(),
             inferred_locals: HashSet::new(),
+            open_vars: HashMap::new(),
             deferred_in_bounds: Vec::new(),
             deferred_operands: Vec::new(),
             mismatches: Vec::new(),
@@ -1041,6 +1046,8 @@ pub struct LocalScope {
     pub first_types: HashMap<LocalId, FirstType>,
     /// Keyed by the position of the name in the declaration.
     pub final_locals: HashMap<Span, FinalLocal>,
+    /// The names of bound variables that a use gives a subset type, from the last round.
+    pub subset_vars: HashSet<Span>,
     pub locals_used_as_class: HashSet<LocalId>,
     pub assert_labels: HashSet<String>,
     pub enclosing_datatype: Option<DefId>,
@@ -1068,6 +1075,7 @@ impl LocalScope {
             widened_locals: HashMap::new(),
             first_types: HashMap::new(),
             final_locals: HashMap::new(),
+            subset_vars: HashSet::new(),
             locals_used_as_class: HashSet::new(),
             assert_labels: HashSet::new(),
             enclosing_datatype: None,

@@ -498,8 +498,10 @@ impl<D: DefaultValues> DefaultWalk<'_, D> {
     }
 }
 
-/// Dafny ignores constraints when it compares the instances of a codatatype.
-fn without_constraints(ty: &Ty) -> Ty {
+/// The type without its constraints, which Dafny ignores when it compares the instances of a
+/// datatype.
+#[must_use]
+pub fn without_constraints(ty: &Ty) -> Ty {
     match ty.unwrap_subset_base() {
         Ty::Nat => Ty::Int,
         base => {
