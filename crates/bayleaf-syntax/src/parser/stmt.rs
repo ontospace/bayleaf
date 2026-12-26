@@ -399,6 +399,7 @@ impl Parser<'_> {
             var.attrs = var_attrs;
             vars.push(var);
         }
+        let op = self.current().span;
         let mut init = match self.peek_kind(0) {
             TokenKind::ColonEq => {
                 self.advance();
@@ -445,6 +446,7 @@ impl Parser<'_> {
         if let Some(VarInit::SuchThat { op, .. }) = &init {
             self.reported_tokens.record(span, *op);
         }
+        self.assign_ops.insert(span, op);
         let stmt = Stmt::VarDecl {
             attrs,
             is_ghost,
@@ -551,12 +553,8 @@ impl Parser<'_> {
         extend_op_span(&mut rhs, self.prev_span());
         let span = start.merge(self.prev_span());
         self.reported_tokens.record(span, op);
-        let stmt = Stmt::Assign {
-            lhs,
-            op,
-            rhs,
-            span: start.merge(self.prev_span()),
-        };
+        self.assign_ops.insert(span, op);
+        let stmt = Stmt::Assign { lhs, op, rhs, span };
         with_proof(stmt, proof)
     }
 

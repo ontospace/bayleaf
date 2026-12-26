@@ -164,7 +164,7 @@ fn every_declaration_is_checked() {
 #[test]
 fn a_stage_with_errors_ends_the_checks_of_its_module() {
     const INFINITE: &str = "method M() { ghost var w := set i: int | i > 0; }";
-    const GHOST: &str = "method N() returns (r: bool) { r := forall c: C :: c == c; }";
+    const GHOST: &str = "method R() returns (r: bool) { r := forall c: C :: c == c; }";
     const TYPE: &str = "method T() { var x: int := true; }";
     let first = |decl: &str| errors(decl).first().cloned();
 
@@ -181,8 +181,13 @@ fn a_stage_with_errors_ends_the_checks_of_its_module() {
     let other_module = errors(&format!(
         "module A {{ {INFINITE} }} module B {{ class C {{}} {GHOST} }}"
     ));
-    assert_eq!(other_module.len(), 2, "{other_module:?}");
+    assert_eq!(other_module.len(), 3, "{other_module:?}");
     assert_eq!(other_module.get(1), first(GHOST).as_ref());
+    // Dafny does not check the module `M` around `A` and `B`.
+    assert_eq!(
+        other_module[2],
+        "not resolving module 'M' because there were errors in resolving its nested module 'A'"
+    );
 }
 
 #[test]
@@ -212,7 +217,7 @@ fn errors_for_functions_in_reads_have_the_position_of_dafny() {
 
 #[test]
 fn only_errors_of_earlier_stages_hide_ghost_errors() {
-    let ghost = "method N(ghost g: int) { print g; }";
+    let ghost = "method R(ghost g: int) { print g; }";
     for late in [
         "datatype V<+X> = V(f: X -> int)",
         "ghost function F(older x: int): int { x }",

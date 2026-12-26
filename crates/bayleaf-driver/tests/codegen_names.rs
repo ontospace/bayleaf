@@ -38,18 +38,24 @@ fn reserved_names_as_program_names() {
         let mut src = String::new();
         let mut main = String::new();
         for (i, name) in names.iter().enumerate() {
+            // A class cannot have the name of the method `Main` in the same module.
+            let (open, close, path) = if *name == "Main" {
+                (format!("module D{i} {{ "), " }", format!("D{i}."))
+            } else {
+                (String::new(), "", String::new())
+            };
             let _ = writeln!(
                 src,
                 "module A{i} {{ class {name} {{ var v: int constructor () {{ v := {i}; }} function F(): int reads this {{ v }} }} }}
 module B{i} {{ newtype {name} = x: int | 0 <= x < 200 }}
 module C{i} {{ datatype {name} = {name}(x: int) | Other }}
-class {name} {{ var v: int constructor () {{ v := {i}; }} }}
+{open}class {name} {{ var v: int constructor () {{ v := {i}; }} }}{close}
 class M{i} {{ var {name}: int constructor () {{ {name} := 0; }} function {name}F(): int reads this {{ {name} }} }}
 class N{i} {{ constructor () {{ }} function {name}(x: int): int {{ x }} }}"
             );
             let _ = writeln!(
                 main,
-                "var a{i} := new A{i}.{name}(); var b{i}: B{i}.{name} := 3; var c{i} := C{i}.{name}(1); var d{i} := new {name}(); var e{i} := new M{i}(); e{i}.{name} := 5; var f{i} := new N{i}();
+                "var a{i} := new A{i}.{name}(); var b{i}: B{i}.{name} := 3; var c{i} := C{i}.{name}(1); var d{i} := new {path}{name}(); var e{i} := new M{i}(); e{i}.{name} := 5; var f{i} := new N{i}();
 t := t + a{i}.F() + b{i} as int + c{i}.x + d{i}.v + e{i}.{name}F() + f{i}.{name}(7);"
             );
         }

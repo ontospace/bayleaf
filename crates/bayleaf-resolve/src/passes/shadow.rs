@@ -51,16 +51,52 @@ impl ResolverCtx {
     }
 }
 
+/// The steps of Dafny that found the errors. It does not use the places in the list of errors,
+/// because the errors of skipped modules go away.
+pub struct ErrorPhases {
+    /// The errors that the first step for a module did not find.
+    late: HashSet<(Span, String)>,
+    /// The errors about the bodies and clauses of members.
+    bodies: HashSet<(Span, String)>,
+}
+
+impl ErrorPhases {
+    /// `resolver` is the number of errors that the first step for a module found, and `bodies` are
+    /// those about the bodies and clauses of members.
+    #[must_use]
+    pub fn new(errors: &[Diagnostic], resolver: usize, bodies: Range<usize>) -> Self {
+        let collect = |errors: Option<&[Diagnostic]>| {
+            (errors.into_iter().flatten())
+                .map(|error| (error.span, error.message.clone()))
+                .collect()
+        };
+        Self {
+            late: collect(errors.get(resolver..)),
+            bodies: collect(errors.get(bodies)),
+        }
+    }
+
+    fn is_late(&self, error: &Diagnostic) -> bool {
+        self.late.contains(&(error.span, error.message.clone()))
+    }
+
+    /// The places of the errors about bodies in the list.
+    fn body_range(&self, errors: &[Diagnostic]) -> Range<usize> {
+        let is_body =
+            |error: &Diagnostic| self.bodies.contains(&(error.span, error.message.clone()));
+        let start = errors.iter().position(is_body).unwrap_or(0);
+        let end = errors.iter().rposition(is_body).map_or(0, |last| last + 1);
+        start..end
+    }
+}
+
 /// The warnings that Dafny gives after it resolved a whole module.
 pub struct LateWarnings {
     /// About the cases that no value reaches.
     pub matches: RedundantBranches,
     /// About unusual indentation.
     pub precedence: Vec<(Span, Diagnostic)>,
-    /// The number of errors that the first step for a module found.
-    pub resolver_errors: usize,
-    /// The errors among them that are about the bodies and clauses of members.
-    pub body_errors: Range<usize>,
+    pub phases: ErrorPhases,
     /// The locations of the datatypes without a value.
     pub empty_datatypes: HashSet<Span>,
     /// The attribute that `{:timeLimitMultiplier}` replaces.
@@ -218,25 +254,28 @@ pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWa
     // The later steps for a module need a module without errors.
     let module_of = |error: &Diagnostic| key(Phase::Resolver, error.span, order.rank_of(error)).0;
     let failed: Vec<usize> = ctx.diagnostics.iter().map(module_of).collect();
-    let unresolved = failed.get(..late.resolver_errors).unwrap_or(&failed);
+    let unresolved: Vec<usize> = (ctx.diagnostics.iter())
+        .filter(|error| !late.phases.is_late(error))
+        .map(module_of)
+        .collect();
     ranked.retain(|((module, phase, ..), _)| match phase {
         Phase::Limits | Phase::Exports | Phase::Resolver => true,
         Phase::Inference => !unresolved.contains(module),
         _ => !failed.contains(module),
     });
     ranked.sort_by_key(|(key, _)| *key);
-    let mut errors: Vec<_> = (ctx.diagnostics.iter().enumerate())
-        .map(|(idx, error)| {
-            let phase = if idx < late.resolver_errors {
-                Phase::Resolver
-            } else {
+    let mut errors: Vec<_> = (ctx.diagnostics.iter())
+        .map(|error| {
+            let phase = if late.phases.is_late(error) {
                 Phase::Inference
+            } else {
+                Phase::Resolver
             };
             let (module, phase, segment, rank, ..) = key(phase, error.span, order.rank_of(error));
             ((module, phase, segment, rank), error)
         })
         .collect();
-    if let Some(bodies) = errors.get_mut(late.body_errors) {
+    if let Some(bodies) = errors.get_mut(late.phases.body_range(&ctx.diagnostics)) {
         bodies.sort_by_key(|(place, _)| *place);
     }
     // The errors keep their order. Each one comes after the warnings about earlier places.

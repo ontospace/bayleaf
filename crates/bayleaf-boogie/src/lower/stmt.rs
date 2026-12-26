@@ -239,6 +239,9 @@ fn assume_var_constraints(
     if let Some(tc) = ctx.type_constraint(var_expr, ty) {
         cmds.push(BoogieCmd::Assume(tc));
     }
+    if let Some(fact) = ctx.total_arrow_fact(var_expr, ty) {
+        cmds.push(BoogieCmd::Assume(fact));
+    }
     if let Some(ag) = ctx.assumption_only_type_guard(var_expr, ty) {
         cmds.push(BoogieCmd::Assume(ag));
     }
@@ -2009,6 +2012,7 @@ fn by_method_postcondition(
     };
     let call = typed(
         TypedExprKind::FunctionCall {
+            at_label: None,
             func: f.id,
             owner_args: f
                 .enclosing_datatype
@@ -2620,6 +2624,7 @@ impl ProcBuilder<'_, '_> {
     }
 
     /// The `}` at the end of the body.
+    #[allow(clippy::suspicious_operation_groupings)]
     fn body_end(&self) -> Span {
         let whole = self.method.span;
         match self.method.body_start {
@@ -9183,6 +9188,7 @@ fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             lower_assign_such_that_stmt(pb, lhs, predicate, sp, out);
         }
         TypedStmtKind::MethodCall {
+            at_label: _,
             method,
             owner_args,
             type_args,

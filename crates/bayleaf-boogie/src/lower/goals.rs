@@ -84,6 +84,7 @@ impl Splitter<'_, '_> {
     /// Adds the parts of `check` with `wrap` around each. If `positive` is false, the parts are
     /// those of a proposition that a negation in `wrap` applies to. The result tells whether Dafny
     /// changes the expression.
+    #[allow(clippy::too_many_lines)]
     fn split(
         &self,
         expr: &TypedExpr,
@@ -162,8 +163,9 @@ impl Splitter<'_, '_> {
                 } else {
                     BBinOp::And
                 };
-                let then = |p| wrap(BoogieExpr::bin(op, (*c).clone(), p));
                 let not = BoogieExpr::Unary(BUnOp::Not, c.clone());
+                let condition = *c;
+                let then = |p| wrap(BoogieExpr::bin(op, condition.clone(), p));
                 let other = |p| wrap(BoogieExpr::bin(op, not.clone(), p));
                 self.split(then_branch, *t, positive, &then, out);
                 self.split(else_branch, *e, positive, &other, out);

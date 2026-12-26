@@ -281,7 +281,7 @@ fn literal(ctx: &ResolverCtx, e: &TypedExpr) -> String {
         TypedExprKind::CharLit(text, unit) => format!("char {unit:?} {text}"),
         TypedExprKind::StringLit(text, units) => format!("string {units:?} {text}"),
         TypedExprKind::ConstRef(id, ..) => {
-            let constant = ctx.program.consts.iter().find(|c| c.id == *id);
+            let constant = ctx.program.find_const(*id);
             let value = constant.and_then(|c| c.init.as_ref());
             value.map_or_else(|| format!("const {id:?}"), |value| literal(ctx, value))
         }

@@ -22,6 +22,7 @@ pub fn in_text_order<'a>(
 }
 
 /// The offset of the name of the module that the declaration at `at` belongs to.
+#[allow(clippy::suspicious_operation_groupings)]
 fn module_offset(
     at: Span,
     modules: &[Span],
@@ -36,7 +37,7 @@ fn module_offset(
         .iter()
         .take(until)
         .rev()
-        .find(|m| m.file == at.file && at.start < m.end)
+        .find(|m| m.file == at.file && m.end > at.start)
         .map(|m| sources.reported(*m).start)
 }
 

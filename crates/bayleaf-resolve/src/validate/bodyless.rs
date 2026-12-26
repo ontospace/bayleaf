@@ -197,7 +197,7 @@ impl LoopReads<'_> {
         let Ty::Class { id, .. } = receiver.unwrap_subset_base() else {
             return false;
         };
-        let class = self.ctx.program.classes.iter().find(|c| c.id == *id);
+        let class = self.ctx.program.find_class(*id);
         class.is_some_and(|c| c.immutable_fields.iter().any(|f| f == field))
     }
 }

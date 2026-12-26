@@ -58,7 +58,8 @@ fn not(expr: &TypedExpr) -> TypedExpr {
 /// The rewriter makes a conjunction from a chain `a <= b < c`. The text of `b` is then in both
 /// parts.
 fn is_chain(left: &TypedExpr, right: &TypedExpr) -> bool {
-    left.span.file == right.span.file && right.span.start < left.span.end
+    let (left, right) = (left.span, right.span);
+    left.file == right.file && (right.start..right.end).contains(&(left.end - 1))
 }
 
 /// The conjuncts of `expr`, also below a negation. Dafny does not split a chain `a <= b < c`, so

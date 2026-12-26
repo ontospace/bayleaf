@@ -379,10 +379,13 @@ fn inherit_modules(ctx: &mut ResolverCtx, pending: &mut PendingUnits, child: usi
     let spans = imports.iter().map(|(_, _, import)| (child, import.span));
     pending.inherited_imports.extend(spans);
     pending.imports.extend(imports);
+    ctx.modules[child].refined_module = Some(target);
     let submodules = ctx.modules[target].submodules.clone();
     for (name, idx) in submodules {
-        if !own.contains(&Some(name.clone())) {
-            ctx.modules[child].submodules.entry(name).or_insert(idx);
+        let child = &mut ctx.modules[child];
+        if !own.contains(&Some(name.clone())) && !child.submodules.contains_key(&name) {
+            child.inherited_submodules.insert(name.clone());
+            child.submodules.insert(name, idx);
         }
     }
 }

@@ -2,10 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use bayleaf_syntax::{ArrowKind, TypeVariance};
+use bayleaf_syntax::TypeVariance;
 
 use crate::model::scope::ResolverCtx;
-use crate::model::types::{DefId, Ty};
+use crate::model::types::{DefId, Ty, arrow_generality};
 use crate::passes::decl_resolve::PendingUnits;
 
 pub(super) struct CastRules<'a> {
@@ -377,14 +377,6 @@ const fn parent_key(ty: &Ty) -> Option<ParentKey> {
         | Ty::Newtype { id, .. } => Some(ParentKey::Decl(*id)),
         Ty::TypeParam { id, .. } => Some(ParentKey::Param(*id)),
         _ => None,
-    }
-}
-
-const fn arrow_generality(kind: ArrowKind) -> u8 {
-    match kind {
-        ArrowKind::Pure => 0,
-        ArrowKind::Partial => 1,
-        ArrowKind::Total => 2,
     }
 }
 

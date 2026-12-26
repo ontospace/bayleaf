@@ -1,0 +1,21 @@
+resolve warn/equality.dfy
+equality.dfy(13,35): Warning: type parameter X of ghost method P is declared (==), which is unnecessary because the method doesn't contain any compiled code
+equality.dfy(13,58): Warning: type parameter X of ghost lemma AL is declared (==), which is unnecessary because the lemma doesn't contain any compiled code
+equality.dfy(13,35): Warning: type parameter X of ghost method P is declared (==), which is unnecessary because the method doesn't contain any compiled code
+equality.dfy(14,7): Related location: refining module
+equality.dfy(13,58): Warning: type parameter X of ghost lemma AL is declared (==), which is unnecessary because the lemma doesn't contain any compiled code
+equality.dfy(14,7): Related location: refining module
+equality.dfy(1,15): Warning: type parameter X of ghost method P is declared (==), which is unnecessary because the method doesn't contain any compiled code
+equality.dfy(2,8): Warning: type parameter X of ghost lemma L is declared (==), which is unnecessary because the lemma doesn't contain any compiled code
+equality.dfy(3,17): Warning: type parameter X of ghost function F is declared (==), which is unnecessary because the function doesn't contain any compiled code
+equality.dfy(4,18): Warning: type parameter X of ghost predicate Q is declared (==), which is unnecessary because the predicate doesn't contain any compiled code
+equality.dfy(4,25): Warning: type parameter Z of ghost predicate Q is declared (==), which is unnecessary because the predicate doesn't contain any compiled code
+equality.dfy(6,17): Warning: type parameter X of ghost twostate lemma T is declared (==), which is unnecessary because the twostate lemma doesn't contain any compiled code
+equality.dfy(7,19): Warning: type parameter X of ghost least predicate LP is declared (==), which is unnecessary because the least predicate doesn't contain any compiled code
+equality.dfy(8,18): Warning: type parameter X of ghost greatest lemma GL is declared (==), which is unnecessary because the greatest lemma doesn't contain any compiled code
+equality.dfy(11,21): Warning: type parameter X of ghost twostate function TF is declared (==), which is unnecessary because the twostate function doesn't contain any compiled code
+equality.dfy(12,20): Warning: type parameter X of ghost method NoBody is declared (==), which is unnecessary because the method doesn't contain any compiled code
+equality.dfy(9,32): Warning: type parameter X of ghost method P is declared (==), which is unnecessary because the method doesn't contain any compiled code
+equality.dfy(9,66): Warning: type parameter X of ghost function FF is declared (==), which is unnecessary because the function doesn't contain any compiled code
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

@@ -53,6 +53,7 @@ fn parentheses_keep_the_token_and_the_ones_before_them() {
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)]
 fn declarations_are_at_their_name() {
     for (declaration, name) in [
         ("method {:axiom} Foo(x: int)", "Foo"),

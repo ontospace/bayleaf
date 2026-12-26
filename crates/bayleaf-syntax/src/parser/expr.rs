@@ -603,6 +603,7 @@ impl Parser<'_> {
                 type_args,
                 span: name_span,
             } => Expr::Call {
+                at_label: None,
                 callee: Box::new(Expr::Member {
                     receiver,
                     member,
@@ -617,6 +618,7 @@ impl Parser<'_> {
             Expr::TypeAppliedIdent {
                 ident, type_args, ..
             } => Expr::Call {
+                at_label: None,
                 callee: Box::new(Expr::Ident(ident)),
                 type_args,
                 args,
@@ -1046,9 +1048,10 @@ impl Parser<'_> {
         // An `@` that touches the name starts a call at a label; otherwise it starts an
         // attribute of the next declaration.
         if self.at(&TokenKind::At) && self.prev_span().end == self.la_span().start {
-            let _label = self.parse_optional_at_label();
+            let label = self.parse_optional_at_label();
             let (open, args) = self.parse_call_args();
-            return self.apply(expr, open, args);
+            let call = self.apply(expr, open, args);
+            return at_label(call, label);
         }
         if !has_type_args && !may_follow_name(self.peek_kind(0)) {
             self.invalid(production);
@@ -1586,6 +1589,7 @@ impl Parser<'_> {
             let inner = self.parse_expr_with(true, true);
             let end = self.expect(&TokenKind::RParen);
             return Expr::Call {
+                at_label: None,
                 callee: Box::new(Expr::Ident(Ident {
                     name: "multiset".to_owned(),
                     span: start,
@@ -1935,8 +1939,6 @@ impl Parser<'_> {
     }
 }
 
-/// Build the tree for `first op rhs { op rhs }`.
-
 /// Is `expr` what Dafny calls an `ApplySuffix`, a call that may be a lemma call?
 /// `multiset(e)` and `assigned(x)` are not.
 fn is_call(expr: &Expr) -> bool {
@@ -1950,6 +1952,40 @@ fn is_call(expr: &Expr) -> bool {
 }
 
 /// `callee(args)`, where type arguments that were written after the callee belong to the call.
+/// The call `call` evaluated with `label` as its previous state.
+fn at_label(call: Expr, label: Option<Ident>) -> Expr {
+    match call {
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            open,
+            span,
+            ..
+        } => Expr::Call {
+            at_label: label,
+            callee,
+            type_args,
+            args,
+            open,
+            span,
+        },
+        Expr::Apply {
+            callee,
+            args,
+            open,
+            span,
+        } => Expr::Call {
+            at_label: label,
+            callee,
+            type_args: Vec::new(),
+            args,
+            open,
+            span,
+        },
+        other => other,
+    }
+}
 
 pub(crate) struct NewParts {
     pub(crate) attrs: Vec<crate::model::ast::Attribute>,
