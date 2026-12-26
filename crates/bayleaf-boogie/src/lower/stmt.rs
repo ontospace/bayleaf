@@ -16,9 +16,9 @@ use crate::ir::ast::{
 };
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
-    WfItem, array_dim_length_fn, array_index_field, emit_wf_cmds, fold_isolated_wf_items,
-    lower_assert_expr, lower_expr, lower_fact_expr, obj_in_lowered_frames, wf_expr,
-    wf_expr_with_callee_decreases,
+    WfItem, array_dim_length_fn, array_index_field, contains_hide, emit_wf_cmds,
+    expr_contains_hide, fold_isolated_wf_items, lower_assert_expr, lower_expr, lower_fact_expr,
+    obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
@@ -1480,6 +1480,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         }
     }
     let frame = (!f.reads_star).then_some(f.reads.as_slice());
+    ctx.contains_hide = f.body.as_ref().is_some_and(expr_contains_hide);
     ctx.caller = CallerMeasure::new(
         ctx,
         (f.id, f.scc_id),
@@ -1734,6 +1735,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         own_contract.push(start..body.len());
     }
     ctx.caller = None;
+    ctx.contains_hide = false;
     check_trait_override_function_contracts(ctx, f, &env, &mut body);
 
     if ctx.has_call || body.iter().any(cmd_has_assert) {
@@ -2064,7 +2066,10 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         auto_reveal_depth: f.auto_reveal_depth,
         type_params: f.type_params.clone(),
         this_param: f.this_param.clone(),
-        params: f.params.clone(),
+        // The procedure of the function checks the default values.
+        params: (f.params.iter().cloned())
+            .map(|p| VarDeclHir { default: None, ..p })
+            .collect(),
         returns: vec![result],
         requires: f.requires.clone(),
         ensures: vec![postcondition],
@@ -3071,6 +3076,7 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
         });
     }
     ctx.caller = None;
+    ctx.contains_hide = false;
     ctx.heap_in_scope = prev_heap_in_scope;
     ctx.old_heap = prev_old_heap;
     ctx.cur_heap = prev_cur_heap;
@@ -3081,6 +3087,7 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
 pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     lower_method_procs(ctx, m);
     ctx.caller = None;
+    ctx.contains_hide = false;
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3161,6 +3168,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     } else {
         None
     };
+    ctx.contains_hide = m.body.as_deref().is_some_and(contains_hide);
     ctx.caller = CallerMeasure::new(
         ctx,
         (m.id, m.scc_id),
@@ -4119,7 +4127,7 @@ fn lower_rhs_with_alloc(
                 let prev_this_sort = pb.ctx.cur_this_sort.replace(BoogieSort::Ref);
                 let prev_focal_preds = pb.ctx.focal_body_preds.take();
                 for req in &callee.requires {
-                    let cond = lower_assert_expr(pb.ctx, &req.expr, &c_env, Some(default_fuel()));
+                    let cond = lower_call_requires(pb.ctx, &callee, &req.expr, &c_env);
                     let meta = pb.ctx.alloc_assert(
                         rhs_expr.span,
                         Some(req.span),
@@ -6685,6 +6693,7 @@ pub fn emit_ctor_defaults_wf(
     check_default_values(ctx, values, &env, None, &mut body);
     ctx.cur_reads_frames = reads_frames;
     ctx.caller = None;
+    ctx.contains_hide = false;
     ctx.active_type_param_tags = saved_tags;
     ctx.heap_in_scope = saved_heap_in_scope;
     if ctx.has_call || body.iter().any(cmd_has_assert) {
@@ -6941,6 +6950,21 @@ fn bind_method_call_arg(
     }
 }
 
+/// As in Dafny, a `hide` statement in the called method, and not one in the caller, decides if the
+/// check of a precondition has the bodies of its predicates.
+fn lower_call_requires(
+    ctx: &mut LowerCtx<'_>,
+    callee: &MethodHir,
+    requires: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr>,
+) -> BoogieExpr {
+    let is_hidden = callee.body.as_deref().is_some_and(contains_hide);
+    let of_caller = std::mem::replace(&mut ctx.contains_hide, is_hidden);
+    let check = lower_assert_expr(ctx, requires, env, Some(default_fuel()));
+    ctx.contains_hide = of_caller;
+    check
+}
+
 fn assert_call_requires(
     ctx: &mut LowerCtx<'_>,
     callee: &MethodHir,
@@ -6957,7 +6981,7 @@ fn assert_call_requires(
         } else {
             req.expr.clone()
         };
-        let cond = lower_assert_expr(ctx, &eff_req, c_env, Some(default_fuel()));
+        let cond = lower_call_requires(ctx, callee, &eff_req, c_env);
         let mut meta = ctx.alloc_assert(
             sp,
             Some(req.span),

@@ -100,6 +100,8 @@ pub struct LowerCtx<'a> {
     pub in_codatatype_ctor: bool,
     pub heap_in_scope: bool,
     pub in_ghost_wf: bool,
+    /// The declaration has a `hide` statement: as in Dafny, no predicate is inlined there.
+    pub contains_hide: bool,
     /// See [`BoogieProc::has_call`].
     pub has_call: bool,
     /// The definite-assignment trackers of the fields, in the first division of a constructor.
@@ -645,6 +647,7 @@ impl<'a> LowerCtx<'a> {
             in_codatatype_ctor: false,
             heap_in_scope: false,
             in_ghost_wf: false,
+            contains_hide: false,
             has_call: false,
             ctor_defass_fields: BTreeMap::new(),
             ctor_type_facts: Vec::new(),

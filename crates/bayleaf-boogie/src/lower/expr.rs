@@ -1976,7 +1976,8 @@ fn inline_predicate<S: BuildHasher + Clone>(
     let Some(f) = ctx.functions_by_id.get(&func).copied().cloned() else {
         return (orig, None, None);
     };
-    if f.is_opaque
+    if ctx.contains_hide
+        || f.is_opaque
         || !matches!(f.return_ty, Ty::Bool)
         || matches!(
             f.kind,
@@ -3545,6 +3546,44 @@ pub(crate) fn expr_any(expr: &TypedExpr, pred: &mut impl FnMut(&TypedExpr) -> bo
         | TypedExprKind::Null
         | TypedExprKind::Unreachable
         | TypedExprKind::Error => false,
+    }
+}
+
+/// One of the statements, or a statement in them, is a `hide` statement.
+pub(super) fn contains_hide(stmts: &[TypedStmt]) -> bool {
+    stmts
+        .iter()
+        .any(|stmt| has_hide_statement(stmt) || stmt_any_expr(stmt, &mut |e| is_expr_with_hide(e)))
+}
+
+pub(super) fn expr_contains_hide(expr: &TypedExpr) -> bool {
+    expr_any(expr, &mut |e| is_expr_with_hide(e))
+}
+
+fn is_expr_with_hide(expr: &TypedExpr) -> bool {
+    matches!(&expr.kind, TypedExprKind::StmtExpr { stmt, .. } if has_hide_statement(stmt))
+}
+
+fn has_hide_statement(stmt: &TypedStmt) -> bool {
+    let any = |stmts: &[TypedStmt]| stmts.iter().any(has_hide_statement);
+    match &stmt.kind {
+        TypedStmtKind::Hide { .. } => true,
+        TypedStmtKind::Block(body) | TypedStmtKind::Opaque { body, .. } => any(body),
+        TypedStmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => any(then_branch) || else_branch.as_deref().is_some_and(has_hide_statement),
+        TypedStmtKind::IfCase { cases } => cases.iter().any(|(_, body, _)| any(body)),
+        TypedStmtKind::Match { cases, .. } => cases.iter().any(|c| any(&c.body)),
+        TypedStmtKind::While { body, .. }
+        | TypedStmtKind::For { body, .. }
+        | TypedStmtKind::Forall { body, .. }
+        | TypedStmtKind::Assert { by_block: body, .. }
+        | TypedStmtKind::MethodCall { by_block: body, .. } => body.as_deref().is_some_and(any),
+        TypedStmtKind::Calc { lines, .. } => lines.iter().any(|l| l.hints.iter().any(|h| any(h))),
+        TypedStmtKind::Label { stmt, .. } => has_hide_statement(stmt),
+        _ => false,
     }
 }
 
