@@ -1,0 +1,509 @@
+//! What the `reads` clause of a function, lambda or method lets it call. The answers are those of
+//! Dafny 4.11.0.
+
+// The functions are tables of Dafny programs, and `{:axiom}` is an attribute of Dafny.
+#![allow(clippy::too_many_lines, clippy::literal_string_with_formatting_args)]
+
+use bayleaf_core::parse_cli_args;
+use bayleaf_driver::run_with_options;
+
+const DECLARATIONS: &str = "class K { var z: int var n: K? constructor () {} function F(): int reads this { z } static function S(k: K): int reads k { k.z } function All(): int reads * { 0 } predicate P() reads this { z > 0 } method M() returns (r: int) reads this ensures true { r := z; } }
+function Id(x: int): int { x }
+function Set(s: set<K>): int reads s { 0 }
+function Two(a: K, b: K): int reads a, b { 0 }
+function Arr(a: array<int>): int reads a { 0 }
+function Gen<T(!new)>(s: set<T>): int reads set x: K | x in {} { 0 }
+trait Tr extends object { var t: int function V(): int reads this }
+class C extends Tr { constructor () {} function V(): int reads this { t } }";
+
+/// The messages of the errors for `code` after the declarations, without the advice.
+fn errors(code: &str, option: &str) -> Vec<String> {
+    let args = [
+        "verify",
+        "--no-cache",
+        "--allow-warnings",
+        "--stdin",
+        option,
+    ];
+    let opts = parse_cli_args(args).expect("parse opts");
+    let mut out = Vec::new();
+    run_with_options(&opts, Some(format!("{DECLARATIONS}\n{code}")), &mut out);
+    let output = String::from_utf8(out).expect("text");
+    let mut errors: Vec<String> = output
+        .lines()
+        .filter_map(|line| line.split_once(": Error: "))
+        .map(|(_, message)| message.split(';').next().unwrap_or(message).to_owned())
+        .collect();
+    errors.sort();
+    errors
+}
+
+fn same_as_dafny(option: &str, table: &[(&str, &[&str])]) {
+    for (code, expected) in table {
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(errors(code, option), expected, "{code}");
+    }
+}
+
+#[test]
+fn a_function_can_only_call_what_its_reads_clause_permits() {
+    same_as_dafny(
+        "--reads-clauses-on-methods:true",
+        &[
+            (
+                "function G(k: K): int { k.F() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("function G(k: K): int reads k { k.F() }", &[]),
+            (
+                "function G(k: K): int reads {} { k.F() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function G(k: K): int { K.S(k) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("function G(k: K): int reads k { K.S(k) }", &[]),
+            (
+                "function G(k: K, l: K): int reads l { k.F() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function G(k: K, l: K): int requires k == l reads l { k.F() }",
+                &[],
+            ),
+            ("function G(s: set<K>): int reads s { Set(s) }", &[]),
+            (
+                "function G(s: set<K>, t: set<K>): int requires s <= t reads t { Set(s) }",
+                &[],
+            ),
+            (
+                "function G(s: set<K>, t: set<K>): int reads t { Set(s) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function G(a: K, b: K): int reads {a, b} { Two(a, b) }",
+                &[],
+            ),
+            (
+                "function G(a: K, b: K): int reads a { Two(a, b) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("function G(a: array<int>): int reads a { Arr(a) }", &[]),
+            (
+                "function G(a: array<int>): int { Arr(a) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function G(k: K): int reads k { k.All() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("function G(k: K): int reads * { k.All() }", &[]),
+            ("function G(k: K): int reads * { k.F() }", &[]),
+            ("function G(k: K): int { Id(3) }", &[]),
+            (
+                "function G(k: K, n: nat): int { if n == 0 then 0 else H(k, n - 1) } function H(k: K, n: nat): int reads k decreases n { if n == 0 then k.z else G(k, n - 1) }",
+                &[
+                    "cannot prove termination",
+                    "decreases clause might not decrease",
+                ],
+            ),
+            (
+                "function G(n: nat): int { if n == 0 then 0 else H(n - 1) } function H(n: nat): int { if n == 0 then 0 else G(n - 1) }",
+                &[],
+            ),
+            (
+                "function G(k: K): int requires k.P() { 0 }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("function G(k: K): int requires k.P() reads k { 0 }", &[]),
+            ("function G(k: K): int ensures k.P() || true { 0 }", &[]),
+            (
+                "function {:axiom} G(k: K): int ensures k.P() || true",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function Sel(k: K): set<K> reads k { {k} } function G(k: K): int reads Sel(k) { 0 }",
+                &[],
+            ),
+            (
+                "function Sel(k: K): set<K> reads k { {k} } function G(k: K): int reads k, Sel(k) { 0 }",
+                &[],
+            ),
+            (
+                "function Nz(k: K): nat reads k { 3 } function G(k: K): int decreases Nz(k) { 0 }",
+                &[],
+            ),
+            (
+                "function G(k: K): int -> int { x => k.F() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("function G(k: K): int ~> int { x reads k => k.F() }", &[]),
+            (
+                "function G(): K ~> int { (k: K) => k.F() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("function G(): K ~> int { (k: K) reads k => k.F() }", &[]),
+            (
+                "method G(k: K) { var f := (x: int) => k.F(); }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "method G(k: K) { var f := (x: int) reads k => k.F(); }",
+                &[],
+            ),
+            (
+                "function G(k: K): int reads k { k.F() } by method { return k.F(); }",
+                &[],
+            ),
+            (
+                "function G(k: K): int { 0 } by method { var x := k.F(); return 0; }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("function G(t: Tr): int reads t { t.V() }", &[]),
+            (
+                "function G(t: Tr): int { t.V() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "class D extends Tr { constructor () {} function V(): int reads this { W() } function W(): int reads this { t } }",
+                &[],
+            ),
+            ("lemma G(k: K) { var x := k.F(); }", &[]),
+            ("twostate function G(k: K): int reads k { old(k.F()) }", &[]),
+            ("twostate function G(k: K): int { old(k.F()) }", &[]),
+            (
+                "function G(k: K): int { var x := k.F(); 0 }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("function G(k: K): int { if false then k.F() else 0 }", &[]),
+            (
+                "function G(s: set<K>): bool { forall k <- s :: k.P() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function G(s: set<K>): bool reads s { forall k <- s :: k.P() }",
+                &[],
+            ),
+            (
+                "function G(k: K): int reads k, k.n { if k.n == null then 0 else k.n.F() }",
+                &[],
+            ),
+            (
+                "function G(k: K): int reads k { if k.n == null then 0 else k.n.F() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function Ap(f: int ~> int, x: int): int requires f.requires(x) reads f.reads(x) { f(x) } function G(f: int ~> int): int requires f.requires(3) reads f.reads(3) { Ap(f, 3) }",
+                &[],
+            ),
+            (
+                "function Ap(f: int ~> int, x: int): int requires f.requires(x) reads f.reads(x) { f(x) } function G(f: int ~> int): int requires f.requires(3) { Ap(f, 3) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function Fr(f: int -> set<K>): int reads f { 0 } function G(f: int -> set<K>): int reads f { Fr(f) }",
+                &[],
+            ),
+            (
+                "function Fr(f: int -> set<K>): int reads f { 0 } function G(f: int -> set<K>): int { Fr(f) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function Sg<T>(s: seq<T>, k: K): int reads k { 0 } function G<U>(s: seq<U>, k: K): int reads k { Sg(s, k) }",
+                &[],
+            ),
+            (
+                "function Sg<T>(s: seq<T>, k: K): int reads k { 0 } function G<U>(s: seq<U>, k: K): int { Sg(s, k) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("function G(k: K): () ~> int { k.F }", &[]),
+            (
+                "class Q { const k: K const s: int := k.F() constructor () { k := new K(); } }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "type T = k: K | k.P() witness *",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("const c: int := Id(3)", &[]),
+            (
+                "function G(k: K, x: int := k.F()): int { 0 }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("function G(k: K, x: int := k.F()): int reads k { 0 }", &[]),
+            ("method G(k: K, x: int := k.F()) { }", &[]),
+            (
+                "iterator G(k: K) yields (y: int) reads k { y := k.F(); }",
+                &[],
+            ),
+            ("iterator G(k: K) yields (y: int) { y := k.F(); }", &[]),
+            (
+                "function G(k: K): seq<int> { seq(3, i => k.F()) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function G(k: K): seq<int> reads k { seq(3, i reads k => k.F()) }",
+                &[],
+            ),
+            (
+                "function G(s: set<K>): set<int> { set k <- s :: k.F() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function G(s: set<K>): map<K, int> reads s { map k <- s :: k.F() }",
+                &[],
+            ),
+            (
+                "function G(k: K?): int reads k { if k == null then 0 else k.F() }",
+                &[],
+            ),
+            (
+                "least predicate G(k: K) { k.P() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("least predicate G(k: K) reads k { k.P() }", &[]),
+            (
+                "function G(k: K): int { assert k.F() == k.F(); 0 }",
+                &[
+                    "insufficient reads clause to invoke function",
+                    "insufficient reads clause to invoke function",
+                ],
+            ),
+            (
+                "function G(k: K): int { assert k.F() == k.F() by { } 0 }",
+                &[
+                    "insufficient reads clause to invoke function",
+                    "insufficient reads clause to invoke function",
+                ],
+            ),
+            (
+                "function Fz(k: K): int reads k`z { k.z } function G(k: K): int reads k`z { Fz(k) }",
+                &[],
+            ),
+            (
+                "function Fz(k: K): int reads k`z { k.z } function G(k: K): int reads k`n { Fz(k) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function Fz(k: K): int reads k`z { k.z } function G(k: K): int reads k { Fz(k) }",
+                &[],
+            ),
+            (
+                "function G(k: K): int reads k`z { k.F() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function G(k: K): int reads k`n { k.z }",
+                &["insufficient reads clause to read field"],
+            ),
+            (
+                "function Fz(s: set<K>): int reads s`z { 0 } function G(s: set<K>): int reads s`z { Fz(s) }",
+                &[],
+            ),
+            (
+                "function Fz(s: set<K>): int reads s { 0 } function G(s: set<K>): int reads s`z { Fz(s) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function Fs(s: seq<K>): int reads s { 0 } function G(s: seq<K>): int reads s { Fs(s) }",
+                &[],
+            ),
+            (
+                "function Fs(s: seq<K>): int reads s { 0 } function G(s: seq<K>): int requires |s| > 2 reads s { Fs(s[1..]) }",
+                &[],
+            ),
+            (
+                "function Fs(s: seq<K>): int reads s { 0 } function G(s: seq<K>): int { Fs(s) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function G(s: seq<K>): int requires |s| > 2 reads s { s[1].F() }",
+                &[],
+            ),
+            (
+                "function Fs(s: multiset<K>): int reads s { 0 } function G(s: multiset<K>): int reads s { Fs(s) }",
+                &[],
+            ),
+            (
+                "function Fs(s: multiset<K>): int reads s { 0 } function G(s: multiset<K>): int { Fs(s) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function Fn(k: K?): int reads k { 0 } function G(): int { Fn(null) }",
+                &[],
+            ),
+            (
+                "class R { ghost var Repr: set<object> constructor () {} ghost predicate Valid() reads this, Repr { true } ghost function Use(): int requires Valid() reads this, Repr { 0 } ghost function Two(): int requires Valid() reads this, Repr { Use() } ghost function Three(): int reads this requires Valid() { 0 } }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "class Bx<T> { var v: T constructor (t: T) { v := t; } function Get(): T reads this { v } } function G<U>(b: Bx<U>): U { b.Get() } function H<U>(b: Bx<U>): U reads b { b.Get() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "class Bx<T> { var v: T constructor (t: T) { v := t; } } function Al<T>(s: set<Bx<T>>): int reads set b | b in s :: b { 0 } function G<U>(s: set<Bx<U>>): int reads s { Al(s) } function H<U>(s: set<Bx<U>>): int { Al(s) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "trait TT extends object { function R(): set<object> reads this function V(): int reads this, R() } function G(t: TT): int reads t, t.R() { t.V() } function H(t: TT): int reads t { t.V() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "datatype L = N | Co(k: K, t: L) function Ks(l: L): set<K> { match l case N => {} case Co(k, t) => {k} + Ks(t) } function Sum(l: L): int reads Ks(l) { match l case N => 0 case Co(k, t) => k.F() + Sum(t) }",
+                &[],
+            ),
+            (
+                "function G(k: K): () ~> int { () reads k => (var f := () => 3; k.F() + f()) }",
+                &[],
+            ),
+            (
+                "method G(s: set<K>) reads {} { forall k <- s ensures true { var x := k.F(); } }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "function G(k: K): int reads k { 0 } by method { var x := k.F(); return 0; }",
+                &[],
+            ),
+            ("twostate function G(k: K): int reads k { k.F() }", &[]),
+            (
+                "twostate function G(k: K): int { k.F() }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "class Q { const k: K const s: int := Id(3) constructor () { k := new K(); } }",
+                &[],
+            ),
+            (
+                "twostate function G(k: K): bool reads k { unchanged(k) }",
+                &[],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_method_with_a_reads_clause_can_only_call_what_it_permits() {
+    same_as_dafny(
+        "--reads-clauses-on-methods:true",
+        &[
+            ("method G(k: K) returns (r: int) { r := k.F(); }", &[]),
+            (
+                "method G(k: K, l: K) returns (r: int) reads l { r := k.F(); }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "method G(k: K) returns (r: int) reads k { r := k.F(); }",
+                &[],
+            ),
+            (
+                "method G(k: K) returns (r: int) reads {} { r := k.F(); }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "method G(k: K, l: K) returns (r: int) reads l { r := k.z; }",
+                &["insufficient reads clause to read field"],
+            ),
+            (
+                "method G(k: K, l: K) returns (r: int) reads l { r := k.M(); }",
+                &["insufficient reads clause to call"],
+            ),
+            (
+                "method G(k: K) returns (r: int) reads k { r := k.M(); }",
+                &[],
+            ),
+            (
+                "method G() returns (r: int) reads {} { var k := new K(); r := k.F(); }",
+                &["insufficient reads clause to call"],
+            ),
+            (
+                "method G(k: K, l: K) requires k.P() reads l { }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "method G(k: K, l: K) ensures k.P() || true reads l { }",
+                &[],
+            ),
+            (
+                "method G(k: K, l: K) reads l { while false invariant k.P() || true { } }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "method G(k: K, l: K) reads l { assert k.P() || true; }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "method G(k: K, l: K) reads l { ghost var x := k.F(); }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            ("lemma L(k: K) { } method G(k: K) reads {} { L(k); }", &[]),
+            (
+                "lemma L(k: K) requires k.P() { } method G(k: K) reads {} requires false { L(k); }",
+                &[],
+            ),
+            (
+                "method G(k: K) returns (r: int) reads * { r := k.F(); }",
+                &[],
+            ),
+            (
+                "method G(k: K, l: K) returns (r: int) modifies k reads k, l.n { k.z := 3; k.n := null; r := k.F(); }",
+                &["insufficient reads clause to read field"],
+            ),
+            (
+                "method G(k: K) returns (r: int) reads {} decreases k.F() { }",
+                &[
+                    "out-parameter 'r', which is subject to definite-assignment rules, might be uninitialized at this return point",
+                ],
+            ),
+            (
+                "function Sel(k: K): set<K> reads k { {k} } method G(k: K) reads {} modifies Sel(k) { }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "method G() returns (r: int) reads {} { var a := new int[3]; r := Arr(a); }",
+                &[],
+            ),
+            (
+                "method G(a: array<int>) returns (r: int) requires a.Length > 0 reads {} { r := a[0]; }",
+                &["insufficient reads clause to read array element"],
+            ),
+            (
+                "method G(k: K, x: int := k.F()) reads {} { }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "method G(k: K) reads {} { print k.F(); }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "method N(k: K) { } method G(k: K) reads k { N(k); }",
+                &["insufficient reads clause to call"],
+            ),
+            (
+                "method N(k: K) reads {} { } method G(k: K) reads k { N(k); }",
+                &[],
+            ),
+            (
+                "method G(k: K) reads {} { var i := 0; while i < 3 { i := i + 1; var x := k.F(); } }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "method G(f: int ~> int) returns (r: int) requires f.requires(3) reads f.reads(3) { r := f(3); }",
+                &[],
+            ),
+        ],
+    );
+}
+
+/// The `reads` clause of the function is a clause of the method only with the option.
+#[test]
+fn a_by_method_body_has_a_reads_clause_only_with_the_option() {
+    same_as_dafny(
+        "--reads-clauses-on-methods:false",
+        &[(
+            "class C { var z: int } function G(c: C): int { 0 } by method { var x := c.z; return 0; }",
+            &[],
+        )],
+    );
+}

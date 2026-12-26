@@ -30,9 +30,13 @@ fn outcome(output: &str) -> Vec<String> {
 fn check(prefix: &str) {
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/iterators");
     let mut count = 0;
-    for entry in fs::read_dir(&folder).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+    for entry in fs::read_dir(&folder).expect("read the fixture") {
+        let path = entry.expect("read the fixture").path();
+        let name = path
+            .file_stem()
+            .expect("read the fixture")
+            .to_string_lossy()
+            .into_owned();
         if !name.starts_with(prefix) || path.extension().is_none_or(|ext| ext != "dfy") {
             continue;
         }
@@ -45,11 +49,12 @@ fn check(prefix: &str) {
             "--use-basename-for-filename",
             &file,
         ];
-        let opts = parse_cli_args(&args.map(str::to_owned)).unwrap();
+        let opts = parse_cli_args(args.map(str::to_owned)).expect("read the fixture");
         let mut out = Vec::new();
         run_with_options(&opts, None, &mut out);
-        let actual = outcome(&String::from_utf8(out).unwrap());
-        let expected = outcome(&fs::read_to_string(path.with_extension("expect")).unwrap());
+        let actual = outcome(&String::from_utf8(out).expect("read the fixture"));
+        let expected =
+            outcome(&fs::read_to_string(path.with_extension("expect")).expect("read the fixture"));
         assert_eq!(actual, expected, "{name}");
     }
     assert!(count > 0, "no fixture for {prefix}");
@@ -118,4 +123,9 @@ fn a_by_method_does_not_check_default_values() {
 #[test]
 fn new_follows_the_rules_of_dafny() {
     check("new_");
+}
+
+#[test]
+fn only_yield_parameters_can_be_assigned() {
+    check("fixed_fields");
 }

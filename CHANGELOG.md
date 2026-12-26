@@ -6,6 +6,9 @@
 - A function with a precondition or a `reads` clause is not a value of type `A -> B`, and `requires` and `reads` of a function value are ghost. The constraint of a subset type or newtype must be well-formed.
 - The checks and preconditions contain the bodies of the predicates, as in Dafny. Some programs that had a time-out now verify.
 - Options that had no effect now work as in Dafny: `--warn-shadowing`, `--warn-missing-constructor-parentheses`, `--find-project`, and `--methods-to-test`. An unknown key or a wrong value type in `[options]` of `dfyconfig.toml` gives the message of Dafny.
+- Fixed false proofs: a function, lambda expression, constant or type constraint could call a function that reads more than the `reads` clause permits. The clause now also applies to the fields that it names, and to methods with `--reads-clauses-on-methods`.
+- The body of an iterator is always checked, and `yield`, `yield requires`, `yield ensures`, `Valid()` and `MoveNext()` follow the rules of Dafny. The parameters and the yield histories of an iterator cannot be assigned.
+- `new` finds the anonymous constructor and uses its default values, and the default values of iterator parameters work.
 - `--enforce-determinism` applies the rules of Dafny, and gives exit code `1` together with `--relax-definite-assignment`.
 - Added the warnings of Dafny about redundant `match` branches, unusual indentation, and methods in failure types. All warnings are in the order of Dafny. These warnings give exit code `2` without `--allow-warnings`.
 - `audit`, `format`, `measure-complexity`, and `--log-format text|csv|trx` write the reports of Dafny. `--no-verify` shows that nothing was verified.

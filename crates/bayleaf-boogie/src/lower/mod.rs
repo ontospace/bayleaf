@@ -6,10 +6,12 @@ pub mod expr;
 mod intervals;
 pub mod lambda_canon;
 mod loop_measure;
+mod reads;
 pub mod stmt;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_resolve::datatypes::{DatatypeRules, DefaultValue, DefaultValues, has_default};
@@ -75,7 +77,7 @@ pub struct LowerCtx<'a> {
     /// The same for `Reads`.
     reading_arrow_arities: std::cell::Cell<u32>,
     pub reads_arities: BTreeSet<usize>,
-    pub cur_reads_frames: Option<Vec<(BoogieExpr, Ty)>>,
+    pub(crate) cur_reads_frames: Option<Rc<reads::ReadsFrame>>,
     /// In the postcondition of a function with a body, where Dafny does not check `reads`.
     pub skips_reads_checks: bool,
     pub can_call: can_call::CanCallSymbols,

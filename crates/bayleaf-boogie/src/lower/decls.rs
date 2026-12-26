@@ -1844,6 +1844,11 @@ fn compute_heap_usage(prog: &ResolvedProgram) -> (HashSet<DefId>, HashSet<DefId>
             if uses && heap_funcs.insert(f.id) {
                 changed = true;
             }
+            let body = f.by_method.iter().flatten();
+            let mut body = body.filter(|s| stmt_uses_heap(s, &heap_funcs, &heap_methods));
+            if body.next().is_some() && heap_methods.insert(f.id) {
+                changed = true;
+            }
         }
         for m in &prog.methods {
             if heap_methods.contains(&m.id) {
@@ -3555,6 +3560,12 @@ fn emit_witness_wf_proc(
     }
     let mut cmds = Vec::new();
     let mut params = Vec::new();
+    let uses_heap = (constraint.map(|(_, c)| c).into_iter())
+        .chain(witness.expr())
+        .any(|e| expr_uses_heap(e, &ctx.heap_funcs, &ctx.heap_methods));
+    let prev_heap_in_scope = std::mem::replace(&mut ctx.heap_in_scope, uses_heap);
+    // A type has no `reads` clause.
+    let reads_frame = ctx.cur_reads_frames.replace(std::rc::Rc::default());
     if let Some((binder, constraint)) = constraint {
         let value = BoogieExpr::var(&binder.name);
         params.push((binder.name.clone(), ctx.sort_of_ty(base)));
@@ -3603,8 +3614,18 @@ fn emit_witness_wf_proc(
             push_default_witness_checks(ctx, display_name, pred_fn, base, span, &mut cmds);
         }
     }
+    ctx.heap_in_scope = prev_heap_in_scope;
+    ctx.cur_reads_frames = reads_frame;
     if cmds.is_empty() {
         return;
+    }
+    if uses_heap {
+        let heap = BoogieExpr::var("$Heap");
+        cmds.insert(
+            0,
+            BoogieCmd::Assume(BoogieExpr::app("$IsGoodHeap", vec![heap])),
+        );
+        params.push(("$Heap".to_owned(), BoogieSort::Heap));
     }
     ctx.push_proc(BoogieProc {
         name: format!("CheckWellformed$${boogie_prefix}"),
@@ -3747,7 +3768,7 @@ fn emit_const_wf_proc(
     }
     let mut wf_guards = Vec::new();
     // A const has no `reads` clause, so its value cannot depend on the heap.
-    let reads_frames = ctx.cur_reads_frames.replace(Vec::new());
+    let reads_frames = ctx.cur_reads_frames.replace(std::rc::Rc::default());
     wf_expr(ctx, init, &env, None, &mut wf_guards);
     ctx.cur_reads_frames = reads_frames;
     emit_wf_cmds(ctx, wf_guards, &mut cmds);

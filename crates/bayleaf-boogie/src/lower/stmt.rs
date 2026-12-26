@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
+use std::rc::Rc;
 
 use bayleaf_core::Span;
 use bayleaf_resolve::{
@@ -24,6 +25,7 @@ use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
     measure_of_call, measure_of_override, sequence_rank_fact, with_rank_fact,
 };
+use crate::lower::reads::{ReadsFrame, check_callee_frame};
 
 mod iterator;
 
@@ -269,7 +271,7 @@ fn assume_var_and_alloc_constraints(
     }
 }
 
-fn frame_lowered_ty(expr: &TypedExpr) -> Ty {
+pub(super) fn frame_lowered_ty(expr: &TypedExpr) -> Ty {
     match &expr.kind {
         bayleaf_resolve::TypedExprKind::MemLoc {
             receiver: Some(rec),
@@ -1339,7 +1341,10 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     ctx.has_call = false;
     // Set only while the postcondition is lowered.
     let own_call = ctx.can_call.self_call.take();
-    let uses_heap = ctx.heap_funcs.contains(&f.id);
+    let uses_heap = ctx.heap_funcs.contains(&f.id)
+        || default_values(&f.params).any(|(value, _)| {
+            crate::lower::decls::expr_uses_heap(value, &ctx.heap_funcs, &ctx.heap_methods)
+        });
     let is_twostate = crate::lower::decls::is_twostate_fn(f);
     let prev_old_heap = ctx.old_heap.clone();
     let prev_heap_in_scope = ctx.heap_in_scope;
@@ -1496,20 +1501,8 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     )
     .map(std::rc::Rc::new);
     if uses_heap && !f.reads_star {
-        let frames = f
-            .reads
-            .iter()
-            .filter(|r| {
-                !matches!(
-                    &r.kind,
-                    TypedExprKind::FieldRead { receiver, field, .. }
-                        if field == "reads"
-                            && matches!(receiver.ty.unwrap_subset_base(), Ty::Arrow { .. })
-                )
-            })
-            .map(|r| (lower_expr(ctx, r, &env, None), frame_lowered_ty(r)))
-            .collect();
-        ctx.cur_reads_frames = Some(frames);
+        let frame = ReadsFrame::new(ctx, &f.reads, f.enclosing_datatype, &env, None);
+        ctx.cur_reads_frames = Some(Rc::new(frame));
     }
     if ctx.auto_reveal_opacity {
         let mut seeds = HashSet::new();
@@ -2574,7 +2567,7 @@ impl ProcBuilder<'_, '_> {
         let fuel = default_fuel();
         let mut obs = Vec::new();
         wf_expr(self.ctx, expr, &self.env, Some(&fuel), &mut obs);
-        out.extend(obs.iter().map(assume_wf_item));
+        out.extend(obs.iter().filter_map(assume_wf_item));
     }
 
     /// Capture a state for `find-dead-code`. Normal verification has no captured states.
@@ -2916,6 +2909,7 @@ fn mark_lhs_defass(
 pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     lower_method_procs(ctx, m);
     ctx.caller = None;
+    ctx.cur_reads_frames = None;
     ctx.contains_hide = false;
 }
 
@@ -3015,6 +3009,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         caller.prefix_k = (k_param_ref.as_ref()).map(|(_, k, _)| BoogieExpr::var(k));
         std::rc::Rc::new(caller)
     });
+    ctx.cur_reads_frames = ReadsFrame::of_method(ctx, m, &env);
     if uses_heap {
         if is_twostate {
             pre_cmds.push(assume_heap_pred("$IsGoodHeap", &ctx.old_heap));
@@ -3189,11 +3184,16 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         TypedDecreases::Expr(e) => Some(e),
         TypedDecreases::Star(_) => None,
     });
-    for spec in m.modifies.iter().chain(measures) {
-        let mut spec_obs = Vec::new();
-        wf_expr(ctx, spec, &env, fuel.as_ref(), &mut spec_obs);
-        emit_wf_cmds(ctx, spec_obs, wf_cmds.as_mut().unwrap_or(&mut pre_cmds));
+    let mut spec_obs = Vec::new();
+    for frame in m.reads.iter().chain(&m.modifies) {
+        wf_expr(ctx, frame, &env, fuel.as_ref(), &mut spec_obs);
     }
+    // Dafny does not check the `reads` clause for the `decreases` and `ensures` clauses.
+    let reads_frame = ctx.cur_reads_frames.take();
+    for measure in measures {
+        wf_expr(ctx, measure, &env, fuel.as_ref(), &mut spec_obs);
+    }
+    emit_wf_cmds(ctx, spec_obs, wf_cmds.as_mut().unwrap_or(&mut pre_cmds));
     if uses_heap
         && matches!(m.kind, bayleaf_syntax::MethodKind::Constructor)
         && let Some(tp) = &m.this_param
@@ -3294,6 +3294,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         }
     }
 
+    ctx.cur_reads_frames = reads_frame;
     let focal_preds = if is_greatest_lemma {
         crate::lower::coinduction::collect_focal_preds(ctx, &m.ensures, true)
     } else if is_least_lemma {
@@ -3501,12 +3502,14 @@ fn method_wf_proc(
 }
 
 /// The fact of an item that another procedure checks.
-fn assume_wf_item(item: &WfItem) -> BoogieCmd {
-    let (WfItem::Assert(_, _, fact)
-    | WfItem::AssertType(_, _, fact)
-    | WfItem::Forced(_, _, fact)
-    | WfItem::Assume(fact)) = item;
-    BoogieCmd::Assume(fact.clone())
+fn assume_wf_item(item: &WfItem) -> Option<BoogieCmd> {
+    match item {
+        WfItem::Assert(_, _, fact)
+        | WfItem::AssertType(_, _, fact)
+        | WfItem::Forced(_, _, fact)
+        | WfItem::Assume(fact) => Some(BoogieCmd::Assume(fact.clone())),
+        WfItem::Reads(..) => None,
+    }
 }
 
 pub(crate) fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
@@ -3554,15 +3557,15 @@ struct LoopModifies {
 }
 
 /// An expression of a frame: an object or a collection of objects, or only one field of them.
-struct FrameItem {
-    value: BoogieExpr,
-    ty: Ty,
-    field: Option<String>,
+pub(super) struct FrameItem {
+    pub(super) value: BoogieExpr,
+    pub(super) ty: Ty,
+    pub(super) field: Option<String>,
 }
 
 /// The part of an object that a question about a frame is about.
 #[derive(Clone, Copy)]
-enum FrameTarget<'a> {
+pub(super) enum FrameTarget<'a> {
     SomeField,
     WholeObject,
     Field(&'a str),
@@ -3617,7 +3620,7 @@ fn frames_with<'a>(
     Cow::Owned(m.modifies.iter().filter(|e| includes(e)).cloned().collect())
 }
 
-fn obj_in_items(
+pub(super) fn obj_in_items(
     ctx: &LowerCtx<'_>,
     obj: &BoogieExpr,
     items: &[FrameItem],
@@ -3969,6 +3972,7 @@ fn lower_rhs_with_alloc(
                     );
                     out.push(BoogieCmd::Assert(meta, cond));
                 }
+                check_callee_reads(pb, &callee, &c_env, rhs_expr.span, out);
                 check_recursive_call_decreases(pb.ctx, &callee, &c_env, None, rhs_expr.span, out);
                 out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
                 out.push(BoogieCmd::Assume(BoogieExpr::and(
@@ -6516,7 +6520,7 @@ pub fn emit_ctor_defaults_wf(
     let scc_id = ctx.prog.program.datatype_sccs.get(&dt.id).copied();
     ctx.caller = CallerMeasure::new(ctx, (dt.id, scc_id), (&[], true), None, None, &[], &env)
         .map(std::rc::Rc::new);
-    let reads_frames = ctx.cur_reads_frames.replace(Vec::new());
+    let reads_frames = ctx.cur_reads_frames.replace(Rc::default());
     if ctx.auto_reveal_opacity {
         let mut seeds = HashSet::new();
         for value in ctor.params.iter().filter_map(|p| p.default.as_deref()) {
@@ -7002,6 +7006,35 @@ fn assert_callee_modifies(
     }
 }
 
+/// A method with a `reads` clause can call only methods that read no more than this clause.
+fn check_callee_reads(
+    pb: &mut ProcBuilder<'_, '_>,
+    callee: &MethodHir,
+    c_env: &HashMap<LocalId, BoogieExpr>,
+    sp: Span,
+    out: &mut Vec<BoogieCmd>,
+) {
+    if pb.ctx.cur_reads_frames.is_none() || is_lemma_kind(callee.kind) {
+        return;
+    }
+    let owner = callee.enclosing_datatype;
+    let frame = (callee.has_explicit_reads && !callee.reads_star)
+        .then(|| ReadsFrame::new(pb.ctx, &callee.reads, owner, c_env, None));
+    let message = "insufficient reads clause to call";
+    let check = check_callee_frame(pb.ctx, sp, message, frame.as_ref());
+    emit_wf_cmds(pb.ctx, check.into_iter().collect(), out);
+}
+
+fn is_lemma_kind(kind: bayleaf_syntax::MethodKind) -> bool {
+    matches!(
+        kind,
+        bayleaf_syntax::MethodKind::Lemma
+            | bayleaf_syntax::MethodKind::TwostateLemma
+            | bayleaf_syntax::MethodKind::LeastLemma
+            | bayleaf_syntax::MethodKind::GreatestLemma
+    )
+}
+
 fn prepare_and_havoc_call_heap(
     pb: &mut ProcBuilder<'_, '_>,
     callee: &MethodHir,
@@ -7011,14 +7044,8 @@ fn prepare_and_havoc_call_heap(
     out: &mut Vec<BoogieCmd>,
 ) -> Option<BoogieExpr> {
     let this_uses_heap = method_uses_heap(pb.ctx, pb.method.id);
-    let is_lemma = matches!(
-        callee.kind,
-        bayleaf_syntax::MethodKind::Lemma
-            | bayleaf_syntax::MethodKind::TwostateLemma
-            | bayleaf_syntax::MethodKind::LeastLemma
-            | bayleaf_syntax::MethodKind::GreatestLemma
-    );
-    let advances_heap = !is_lemma && (method_uses_heap(pb.ctx, callee.id) || !callee.is_ghost);
+    let advances_heap =
+        !is_lemma_kind(callee.kind) && (method_uses_heap(pb.ctx, callee.id) || !callee.is_ghost);
     if !(this_uses_heap && advances_heap) {
         return None;
     }
@@ -7206,6 +7233,7 @@ fn lower_method_call_stmt(
     let (mut c_env, saved) =
         bind_method_call_inputs(pb, &callee, site, call_k_callee_expr.as_ref(), out);
     let prepared_outs = prepare_parallel_lhs(pb, site.outs, Some(&fuel), out);
+    check_callee_reads(pb, &callee, &c_env, site.span, out);
     let pre_h_opt = prepare_and_havoc_call_heap(pb, &callee, &c_env, &saved, site.span, out);
     // The previous `old_heap` is in `pre_h_opt`; `old_heap` is now the heap before the call.
     let call_pre_heap = pre_h_opt.as_ref().map(|_| pb.ctx.old_heap.clone());
@@ -8672,9 +8700,11 @@ fn lower_with_proof(
     });
     replace_checks(&mut cmds, &|meta| match meta.kind {
         "postcondition violation" => Check::Keep,
-        "well-formedness" | "read" | "assertion violation" | AssertMeta::TYPE_CHECK => {
-            Check::Assume
-        }
+        "well-formedness"
+        | "read"
+        | "assertion violation"
+        | AssertMeta::TYPE_CHECK
+        | AssertMeta::READS_CHECK => Check::Assume,
         "modifies violation" if meta.message != CALL_FRAME_ERROR => Check::Assume,
         _ => Check::Remove,
     });

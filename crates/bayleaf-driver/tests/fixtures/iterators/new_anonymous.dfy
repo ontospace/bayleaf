@@ -21,5 +21,4 @@ method N() {
   var e := new E4.Named;
   var e2 := new E2.N;
   var f := new E5();
-  var g := new E1(1, 2);
 }

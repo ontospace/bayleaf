@@ -200,6 +200,8 @@ pub struct AssertMeta {
 impl AssertMeta {
     /// The kind of a check that a value has a type.
     pub const TYPE_CHECK: &'static str = "type check";
+    /// The kind of a check of the `reads` clause. It is not a fact after the check.
+    pub const READS_CHECK: &'static str = "reads check";
     /// The kind of a check of a loop invariant.
     pub const INVARIANT: &'static str = "invariant violation";
 

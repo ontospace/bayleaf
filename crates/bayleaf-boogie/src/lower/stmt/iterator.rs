@@ -9,11 +9,11 @@ use super::{
     HashMap, HashSet, LocalId, LowerCtx, MethodHir, ProcBuilder, Span, SpecClauseHir, Ty,
     TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind, WhileSpec,
     assign_heap, assume_heap_pred, assume_var_and_alloc_constraints, check_default_values,
-    cmd_has_assert, collect_direct_fn_callees_expr, collect_direct_fn_callees_stmt, contains_hide,
-    collect_proc_hides_stmt, declare_implicit_k_locals, default_fuel, default_values,
-    emit_auto_reveal_assumptions, emit_heap_frame_preservation, emit_hide_entry_assumptions,
-    ensure_reveal_lbl_locals, is_allocated, lower_assert_expr, lower_expr, lower_stmt,
-    obj_in_frame_expr,
+    cmd_has_assert, collect_direct_fn_callees_expr, collect_direct_fn_callees_stmt,
+    collect_proc_hides_stmt, contains_hide, declare_implicit_k_locals, default_fuel,
+    default_values, emit_auto_reveal_assumptions, emit_heap_frame_preservation,
+    emit_hide_entry_assumptions, ensure_reveal_lbl_locals, is_allocated, lower_assert_expr,
+    lower_expr, lower_stmt, obj_in_frame_expr,
 };
 use bayleaf_syntax::{BinOp, MethodKind};
 

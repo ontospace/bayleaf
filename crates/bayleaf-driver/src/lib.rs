@@ -582,7 +582,14 @@ fn verify_collecting_logs(
                 }
                 Z3Status::Sat => {
                     let mut vc_errors = 0_usize;
+                    // The proof of an `assert` and the code after it can have the same check.
+                    let mut reads_errors = HashSet::new();
                     for meta in failing.iter().filter_map(|&idx| vc.assertions.get(idx)) {
+                        if meta.kind == AssertMeta::READS_CHECK
+                            && !reads_errors.insert((meta.span, &meta.message))
+                        {
+                            continue;
+                        }
                         vc_errors += 1;
                         let mut diag = Diagnostic::error(meta.span, meta.message.clone());
                         if let Some(rel) = meta.related {

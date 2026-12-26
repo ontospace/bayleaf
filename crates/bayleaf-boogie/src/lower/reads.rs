@@ -1,0 +1,345 @@
+//! The `reads` clause of the function, lambda or method that is checked, and what it lets the
+//! callees read.
+
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+use std::rc::Rc;
+
+use bayleaf_core::Span;
+use bayleaf_resolve::{DefId, FunctionHir, LocalId, MethodHir, Ty, TypedExpr, TypedExprKind};
+
+use super::LowerCtx;
+use super::expr::{
+    WfItem, ensure_apply_decl, ensure_reads_decl, ensure_requires_decl, is_allocated_ref,
+    lower_expr, obj_in_lowered_frames,
+};
+use super::stmt::{FrameItem, FrameTarget, frame_field, frame_lowered_ty, obj_in_items};
+use crate::ir::ast::{BBinOp, BoogieExpr, BoogieSort};
+
+/// The values of the expressions of a `reads` clause.
+#[derive(Default)]
+pub struct ReadsFrame {
+    items: Vec<FrameItem>,
+    functions: Vec<FunctionFrame>,
+    /// Objects that are newer than this heap are always in the frame.
+    entry_heap: Option<BoogieExpr>,
+}
+
+/// A function in a frame: all that it reads for an argument (`f.reads`), or all its results.
+struct FunctionFrame {
+    value: BoogieExpr,
+    arity: usize,
+    /// The type of the results, or `None` for `f.reads`.
+    result: Option<Ty>,
+}
+
+impl FunctionFrame {
+    fn new<S: BuildHasher + Clone>(
+        ctx: &mut LowerCtx<'_>,
+        frame: &TypedExpr,
+        env: &HashMap<LocalId, BoogieExpr, S>,
+        fuel: Option<&BoogieExpr>,
+    ) -> Option<Self> {
+        if let Some(function) = function_of_reads(frame)
+            && let Ty::Arrow { params, .. } = function.ty.unwrap_subset_base()
+        {
+            let value = lower_expr(ctx, function, env, fuel.cloned());
+            return Some(Self {
+                value,
+                arity: params.len(),
+                result: None,
+            });
+        }
+        let Ty::Arrow { params, ret, .. } = frame.ty.unwrap_subset_base() else {
+            return None;
+        };
+        let value = lower_expr(ctx, frame, env, fuel.cloned());
+        Some(Self {
+            value,
+            arity: params.len(),
+            result: Some(ret.as_ref().clone()),
+        })
+    }
+
+    /// Whether `obj` is in the frame for some arguments.
+    fn includes(&self, ctx: &mut LowerCtx<'_>, obj: &BoogieExpr) -> BoogieExpr {
+        let args: Vec<String> = (0..self.arity).map(|i| format!("$arg{i}")).collect();
+        let mut call_args = vec![self.value.clone()];
+        call_args.extend(args.iter().map(BoogieExpr::var));
+        let (trigger, member) = match &self.result {
+            None => {
+                let set = BoogieExpr::app(ensure_reads_decl(ctx, self.arity), call_args);
+                let member = select_ref(set, obj);
+                (member.clone(), member)
+            }
+            Some(ty) => {
+                let requires = ensure_requires_decl(ctx, self.arity);
+                let requires = BoogieExpr::app(requires, call_args.clone());
+                let result = BoogieExpr::app(ensure_apply_decl(ctx, self.arity), call_args);
+                let value = ctx.unbox_expr(result.clone(), ty);
+                let member = obj_in_lowered_frames(ctx, obj, &[(value, ty.clone())]);
+                (result, BoogieExpr::and(requires, member))
+            }
+        };
+        if args.is_empty() {
+            return member;
+        }
+        BoogieExpr::not(BoogieExpr::forall(
+            args.into_iter().map(|a| (a, BoogieSort::Box)).collect(),
+            vec![vec![trigger]],
+            None,
+            BoogieExpr::not(member),
+        ))
+    }
+}
+
+fn select_ref(set: BoogieExpr, obj: &BoogieExpr) -> BoogieExpr {
+    BoogieExpr::Select(
+        Box::new(set),
+        Box::new(BoogieExpr::app("Box_Ref", vec![obj.clone()])),
+    )
+}
+
+/// The function `f`, if `frame` is `f.reads`.
+fn function_of_reads(frame: &TypedExpr) -> Option<&TypedExpr> {
+    match &frame.kind {
+        TypedExprKind::FieldRead {
+            receiver, field, ..
+        } if field == "reads" && matches!(receiver.ty.unwrap_subset_base(), Ty::Arrow { .. }) => {
+            Some(receiver)
+        }
+        _ => None,
+    }
+}
+
+impl ReadsFrame {
+    pub(super) fn new<S: BuildHasher + Clone>(
+        ctx: &mut LowerCtx<'_>,
+        reads: &[TypedExpr],
+        owner: Option<DefId>,
+        env: &HashMap<LocalId, BoogieExpr, S>,
+        fuel: Option<&BoogieExpr>,
+    ) -> Self {
+        let mut frame = Self::default();
+        for r in reads {
+            if let Some(function) = FunctionFrame::new(ctx, r, env, fuel) {
+                frame.functions.push(function);
+            } else {
+                frame.items.push(FrameItem {
+                    value: lower_expr(ctx, r, env, fuel.cloned()),
+                    ty: frame_lowered_ty(r),
+                    field: frame_field(ctx, owner, r),
+                });
+            }
+        }
+        frame
+    }
+
+    /// The frame of a method, which can also read the objects that it makes.
+    pub(super) fn of_method<S: BuildHasher + Clone>(
+        ctx: &mut LowerCtx<'_>,
+        method: &MethodHir,
+        env: &HashMap<LocalId, BoogieExpr, S>,
+    ) -> Option<Rc<Self>> {
+        let is_checked = ctx.opts.reads_clauses_on_methods && ctx.heap_in_scope;
+        if !is_checked || method.reads_star || !method.has_explicit_reads {
+            return None;
+        }
+        let entry_heap = ctx.old_heap.clone();
+        let heap = std::mem::replace(&mut ctx.cur_heap, entry_heap.clone());
+        let mut frame = Self::new(ctx, &method.reads, method.enclosing_datatype, env, None);
+        ctx.cur_heap = heap;
+        frame.entry_heap = Some(entry_heap);
+        Some(Rc::new(frame))
+    }
+
+    pub(super) fn includes(
+        &self,
+        ctx: &mut LowerCtx<'_>,
+        obj: &BoogieExpr,
+        target: FrameTarget<'_>,
+    ) -> BoogieExpr {
+        let mut included = obj_in_items(ctx, obj, &self.items, target);
+        for function in &self.functions {
+            included = BoogieExpr::or(included, function.includes(ctx, obj));
+        }
+        if let Some(heap) = &self.entry_heap {
+            let is_new = BoogieExpr::not(is_allocated_ref(heap, obj.clone()));
+            included = BoogieExpr::or(is_new, included);
+        }
+        included
+    }
+
+    /// Whether all that is in `self`, the frame of a callee, is in the frame of the caller.
+    fn is_subset_of(&self, ctx: &mut LowerCtx<'_>, caller: &Self) -> Option<BoogieExpr> {
+        let mut checks = Vec::new();
+        for item in &self.items {
+            let target = item
+                .field
+                .as_deref()
+                .map_or(FrameTarget::WholeObject, FrameTarget::Field);
+            if is_collection(&item.ty) {
+                let o = BoogieExpr::var("$o");
+                let member = obj_in_items(ctx, &o, std::slice::from_ref(item), target);
+                let trigger = match &member {
+                    BoogieExpr::Binary(BBinOp::Lt, _, count) => count.as_ref().clone(),
+                    member => member.clone(),
+                };
+                checks.push(for_each_object(ctx, caller, member, trigger, target));
+            } else {
+                let obj = ctx.coerce_to_ref(item.value.clone(), &item.ty);
+                let included = caller.includes(ctx, &obj, target);
+                checks.push(BoogieExpr::implies(is_readable(ctx, &obj), included));
+            }
+        }
+        for function in &self.functions {
+            let member = function.includes(ctx, &BoogieExpr::var("$o"));
+            checks.push(for_each_allocated(ctx, caller, member));
+        }
+        checks.into_iter().reduce(BoogieExpr::and)
+    }
+}
+
+fn is_collection(ty: &Ty) -> bool {
+    matches!(
+        ty.unwrap_subset_base(),
+        Ty::Set(_) | Ty::ISet(_) | Ty::Seq(_) | Ty::MultiSet(_)
+    )
+}
+
+/// `obj` is an object of the current heap. Other references have nothing to read.
+fn is_readable(ctx: &LowerCtx<'_>, obj: &BoogieExpr) -> BoogieExpr {
+    BoogieExpr::and(
+        BoogieExpr::neq(obj.clone(), BoogieExpr::var("null")),
+        is_allocated_ref(&ctx.cur_heap, obj.clone()),
+    )
+}
+
+/// Each object `$o` that is a `member` is in the frame of the caller.
+fn for_each_object(
+    ctx: &mut LowerCtx<'_>,
+    caller: &ReadsFrame,
+    member: BoogieExpr,
+    trigger: BoogieExpr,
+    target: FrameTarget<'_>,
+) -> BoogieExpr {
+    let o = BoogieExpr::var("$o");
+    let guard = BoogieExpr::and(member, is_readable(ctx, &o));
+    let included = caller.includes(ctx, &o, target);
+    BoogieExpr::forall(
+        vec![("$o".to_owned(), BoogieSort::Ref)],
+        vec![vec![trigger]],
+        None,
+        BoogieExpr::implies(guard, included),
+    )
+}
+
+fn for_each_allocated(
+    ctx: &mut LowerCtx<'_>,
+    caller: &ReadsFrame,
+    member: BoogieExpr,
+) -> BoogieExpr {
+    let alloc = vec![
+        ctx.cur_heap.clone(),
+        BoogieExpr::var("$o"),
+        BoogieExpr::var("alloc"),
+    ];
+    let trigger = BoogieExpr::app("read", alloc);
+    for_each_object(ctx, caller, member, trigger, FrameTarget::WholeObject)
+}
+
+/// Checks that a callee with the frame `callee`, or with `reads *`, reads only what the current
+/// `reads` clause permits.
+pub(super) fn check_callee_frame(
+    ctx: &mut LowerCtx<'_>,
+    span: Span,
+    message: &str,
+    callee: Option<&ReadsFrame>,
+) -> Option<WfItem> {
+    let permitted = ctx.cur_reads_frames.clone()?;
+    let covered = match callee {
+        None => for_each_allocated(ctx, &permitted, BoogieExpr::BoolLit(true)),
+        Some(frame) => frame.is_subset_of(ctx, &permitted)?,
+    };
+    Some(WfItem::Reads(span, message.to_owned(), covered))
+}
+
+/// The check of the `reads` clause for a call of the function `callee`.
+pub(super) fn check_function_call<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    call: &TypedExpr,
+    callee: &FunctionHir,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+) -> Option<WfItem> {
+    let TypedExprKind::FunctionCall {
+        owner_args,
+        type_args,
+        receiver,
+        args,
+        ..
+    } = &call.kind
+    else {
+        return None;
+    };
+    if ctx.cur_reads_frames.is_none() || !callee.reads_star && callee.reads.is_empty() {
+        return None;
+    }
+    let message = "insufficient reads clause to invoke function";
+    if callee.reads_star {
+        return check_callee_frame(ctx, call.span, message, None);
+    }
+    let mut callee_env = HashMap::new();
+    for (p, a) in callee.params.iter().zip(args) {
+        let value = lower_expr(ctx, a, env, None);
+        callee_env.insert(p.id, ctx.coerce_to_expected_sort(value, &a.ty, &p.ty));
+    }
+    let saved = (
+        ctx.cur_this.clone(),
+        ctx.cur_this_sort.clone(),
+        ctx.active_type_param_tags.clone(),
+        ctx.active_type_param_tys.clone(),
+    );
+    if let Some(this) = &callee.this_param {
+        if let Some(r) = receiver {
+            let value = lower_expr(ctx, r, env, None);
+            ctx.cur_this = Some(ctx.coerce_to_expected_sort(value, &r.ty, &this.ty));
+            ctx.cur_this_sort = Some(ctx.sort_of_ty(&this.ty));
+        }
+        callee_env.extend(ctx.cur_this.clone().map(|value| (this.id, value)));
+    }
+    let owner_tags = ctx.owner_tag_args(callee.enclosing_datatype, callee.is_static, owner_args);
+    let type_tags: Vec<BoogieExpr> = type_args.iter().map(|ty| ctx.type_tag_expr(ty)).collect();
+    ctx.bind_owner_tags(callee.enclosing_datatype, owner_tags);
+    for ((tp, ty), tag) in callee.type_params.iter().zip(type_args).zip(type_tags) {
+        ctx.active_type_param_tags.insert(tp.id, tag);
+        ctx.active_type_param_tys.insert(tp.id, ty.clone());
+    }
+    // A function of type `-->` or `->` reads nothing.
+    let reads: Vec<TypedExpr> = (callee.reads.iter())
+        .filter(|r| !function_of_reads(r).is_some_and(|f| reads_nothing(callee, args, f)))
+        .cloned()
+        .collect();
+    let owner = callee.enclosing_datatype;
+    let frame = ReadsFrame::new(ctx, &reads, owner, &callee_env, None);
+    (
+        ctx.cur_this,
+        ctx.cur_this_sort,
+        ctx.active_type_param_tags,
+        ctx.active_type_param_tys,
+    ) = saved;
+    check_callee_frame(ctx, call.span, message, Some(&frame))
+}
+
+/// The parameter `function` of `callee` has an argument with a type that does not read.
+fn reads_nothing(callee: &FunctionHir, args: &[TypedExpr], function: &TypedExpr) -> bool {
+    let TypedExprKind::Local(id, _) = &function.kind else {
+        return false;
+    };
+    callee.params.iter().zip(args).any(|(p, a)| {
+        p.id == *id
+            && matches!(
+                a.ty.unwrap_subset_base(),
+                Ty::Arrow { kind, .. } if !matches!(kind, bayleaf_syntax::ArrowKind::Total)
+            )
+    })
+}
