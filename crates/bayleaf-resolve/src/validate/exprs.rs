@@ -356,29 +356,37 @@ fn check_pat_dup_vars<'a>(
     }
 }
 
-fn pattern_binds_vars(pat: &TypedPattern) -> bool {
+fn pattern_var_spans(pat: &TypedPattern, found: &mut Vec<Span>) {
     match pat {
-        TypedPattern::Var(_) => true,
-        TypedPattern::Ctor { args, .. } => args.iter().any(pattern_binds_vars),
-        TypedPattern::Tuple { elems, .. } => elems.iter().any(pattern_binds_vars),
-        TypedPattern::Or { left, right, .. } => {
-            pattern_binds_vars(left) || pattern_binds_vars(right)
+        TypedPattern::Var(var) => found.push(var.span),
+        TypedPattern::Ctor { args: parts, .. } | TypedPattern::Tuple { elems: parts, .. } => {
+            for part in parts {
+                pattern_var_spans(part, found);
+            }
         }
-        TypedPattern::Wildcard(..) | TypedPattern::Lit(_) => false,
+        TypedPattern::Or { left, right, .. } => {
+            pattern_var_spans(left, found);
+            pattern_var_spans(right, found);
+        }
+        TypedPattern::Wildcard(..) | TypedPattern::Lit(_) => {}
     }
+}
+
+fn check_part(ctx: &ResolverCtx, pat: &TypedPattern, diags: &mut Vec<(Span, String)>) {
+    if let TypedPattern::Or { span, .. } = pat {
+        let message = "Disjunctive patterns are not allowed inside other patterns";
+        diags.push((*span, message.to_owned()));
+    }
+    check_hir_pattern_inner(ctx, pat, diags);
 }
 
 fn check_hir_pattern_inner(ctx: &ResolverCtx, pat: &TypedPattern, diags: &mut Vec<(Span, String)>) {
     match pat {
-        TypedPattern::Or {
-            left, right, span, ..
-        } => {
-            if pattern_binds_vars(left) || pattern_binds_vars(right) {
-                diags.push((
-                    *span,
-                    "Disjunctive patterns may not bind variables".to_owned(),
-                ));
-            }
+        TypedPattern::Or { left, right, .. } => {
+            let mut vars = Vec::new();
+            pattern_var_spans(pat, &mut vars);
+            let message = "Disjunctive patterns may not bind variables";
+            diags.extend(vars.into_iter().map(|at| (at, message.to_owned())));
             check_hir_pattern_inner(ctx, left, diags);
             check_hir_pattern_inner(ctx, right, diags);
         }
@@ -404,12 +412,12 @@ fn check_hir_pattern_inner(ctx: &ResolverCtx, pat: &TypedPattern, diags: &mut Ve
                 ));
             }
             for a in args {
-                check_hir_pattern_inner(ctx, a, diags);
+                check_part(ctx, a, diags);
             }
         }
         TypedPattern::Tuple { elems, .. } => {
             for e in elems {
-                check_hir_pattern_inner(ctx, e, diags);
+                check_part(ctx, e, diags);
             }
         }
         _ => {}

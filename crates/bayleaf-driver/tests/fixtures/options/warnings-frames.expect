@@ -1,0 +1,8 @@
+resolve mine/frames.dfy --allow-warnings
+frames.dfy(18,2): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+frames.dfy(5,2): Warning: this loop has no body (loop frame: i, $Heap)
+frames.dfy(11,2): Warning: this loop has no body (loop frame: i, $Heap)
+frames.dfy(15,2): Warning: this forall statement has no body
+frames.dfy(18,2): Warning: this forall statement has no body
+Dafny program verifier did not attempt verification
+[exit 0]
