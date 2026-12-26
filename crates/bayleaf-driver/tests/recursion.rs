@@ -252,6 +252,32 @@ class K { static const c: int := K.h() static function h(): int { c } }
         ],
     ),
     (
+        "module Base { type A = x: A | true }
+module Bound { type S = x: int | forall y: S :: y == y }
+module Local { newtype N = x: int | var a: seq<N> := []; true }
+module Witness { type A = x: int | true witness (var a: seq<A> := []; 0) }
+module Argument { type S<T> = x: seq<S<T>> | true }
+module Conversion { type S = x: int | (x as S) == x }
+module Longer {
+  type S = x: int | var a: S := 0; P(a)
+  predicate P(x: S) { true }
+}
+module Datatype {
+  datatype D = Nil | Cons(D, S)
+  type S = x: int | x == x
+}
+",
+        &[
+            "(1,19): Error: recursive constraint dependency involving a subset type: A -> A",
+            "(2,20): Error: recursive constraint dependency involving a subset type: S -> S",
+            "(3,23): Error: recursive constraint dependency involving a newtype: N -> N",
+            "(4,22): Error: recursive constraint dependency involving a subset type: A -> A",
+            "(5,23): Error: recursive constraint dependency involving a subset type: S -> S",
+            "(6,25): Error: recursive constraint dependency involving a subset type: S -> S",
+            "(8,7): Error: recursive constraint dependency involving a subset type: S -> S",
+        ],
+    ),
+    (
         "type A = x: int | x > 0 witness W()
 function W(): int { var a: A := 5; a }
 ",

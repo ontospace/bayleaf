@@ -254,19 +254,25 @@ impl CallGraph {
         reported: &mut HashSet<usize>,
     ) -> Vec<(Span, String)> {
         starts.retain(|(id, span, _)| {
-            self.cycle_of.contains_key(&declaration(*id)) && !is_inc(pending, *span)
+            let node = declaration(*id);
+            (self.cycle_of.contains_key(&node) || self.calls_itself(node))
+                && !is_inc(pending, *span)
         });
         starts.sort_unstable_by_key(|(_, span, _)| (span.file, span.start));
         let mut errors = Vec::new();
         let mut names: Option<HashMap<DefId, String>> = None;
         for (id, span, message) in &starts {
-            let Some(&cycle) = self.cycle_of.get(&declaration(*id)) else {
-                continue;
-            };
-            if !reported.insert(cycle) {
+            let cycle = self.cycle_of.get(&declaration(*id)).copied();
+            if cycle.is_some_and(|cycle| !reported.insert(cycle)) {
                 continue;
             }
             let names = names.get_or_insert_with(|| names_of(program));
+            // Dafny finds the cycle with one member before a longer one.
+            let Some(cycle) = cycle.filter(|_| !self.calls_itself(declaration(*id))) else {
+                let name = names.get(id).map_or("", String::as_str);
+                errors.push((*span, format!("{message}: {name} -> {name}")));
+                continue;
+            };
             let members = &self.cycles[cycle];
             let position = (members.iter().rev())
                 .position(|node| *node == declaration(*id))
@@ -428,6 +434,13 @@ impl<'a> Builder<'a> {
         {
             let user = self.type_user;
             self.add_edge(user, declaration(id));
+            // A datatype can contain itself, but a constraint cannot depend on its own type.
+            if user == declaration(id)
+                && matches!(ty, Ty::Subset { .. } | Ty::Newtype { .. })
+                && let Some(graph) = self.graphs.get_mut(self.module)
+            {
+                graph.recursive.insert(user);
+            }
         }
         match ty {
             Ty::Seq(t)
