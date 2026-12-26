@@ -34,7 +34,7 @@ use bayleaf_resolve::hir::ResolvedProgram;
 
 use dast::{CompiledProgram, SourceNames, sanitize_ident};
 
-/// Supported compilation target languages matching Dafny 4.11.0 `--target`.
+/// Supported compilation target languages matching upstream Dafny nightly `--target`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Rs,

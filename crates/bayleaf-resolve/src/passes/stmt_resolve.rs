@@ -138,7 +138,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &
                 });
             }
         }
-        let (iterator_reads, _) = resolve_reads_clauses(ctx, &mut ctor_scope, &it.decl.specs);
+        let (iterator_reads, _, _) = resolve_reads_clauses(ctx, &mut ctor_scope, &it.decl.specs);
         let iterator_modifies = resolve_modifies_clauses(ctx, &mut ctor_scope, &it.decl.specs);
         ctor_scope.in_ghost_or_spec = true;
         let mut ctor_ensures = Vec::new();
@@ -1308,7 +1308,7 @@ fn record_loop_frame(ctx: &mut ResolverCtx, specs: &[SpecClause], span: Span) {
     let token = match first {
         Some(FrameExpr::Expr(e)) => error_token(e),
         Some(FrameExpr::Backtick(field)) => field.span,
-        Some(FrameExpr::Star(span)) => *span,
+        Some(FrameExpr::Star(span) | FrameExpr::StarStar(span)) => *span,
         None => return,
     };
     ctx.loop_frame_tokens.insert(span, token);
@@ -1466,7 +1466,8 @@ fn resolve_function_bodies(
         warn_function(ctx, pf.mod_idx, &pf.decl, &f);
         let (mut requires, ensures, mut decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pf.decl.specs, Some(&f.return_ty));
-        let (mut reads, reads_star) = resolve_reads_clauses(ctx, &mut scope, &pf.decl.specs);
+        let (mut reads, reads_star, reads_star_star) =
+            resolve_reads_clauses(ctx, &mut scope, &pf.decl.specs);
         // The name of the result is only for the specification and the body of `by method`.
         let result = f.return_var.as_ref().map(|var| &var.name);
         let hidden = result.and_then(|name| scope.frames.first_mut()?.remove_entry(name));
@@ -1516,6 +1517,7 @@ fn resolve_function_bodies(
             target.ensures = ensures;
             target.reads = reads;
             target.reads_star = reads_star;
+            target.reads_star_star = reads_star_star;
             target.decreases = decreases;
             target.has_explicit_decreases = has_explicit_decreases;
             target.body = body;
@@ -1655,7 +1657,8 @@ fn resolve_method_bodies(
             .specs
             .iter()
             .any(|sp| matches!(sp, SpecClause::Reads { .. }));
-        let (reads, reads_star) = resolve_reads_clauses(ctx, &mut scope, &pm.decl.specs);
+        let (reads, reads_star, reads_star_star) =
+            resolve_reads_clauses(ctx, &mut scope, &pm.decl.specs);
         let modifies = resolve_modifies_clauses(ctx, &mut scope, &pm.decl.specs);
 
         let body = pm
@@ -1673,6 +1676,7 @@ fn resolve_method_bodies(
             target.reads = reads;
             target.has_explicit_reads = has_explicit_reads;
             target.reads_star = reads_star;
+            target.reads_star_star = reads_star_star;
             target.modifies = modifies;
             target.decreases = decreases;
             target.has_explicit_decreases = has_explicit_decreases;
@@ -2211,15 +2215,23 @@ pub fn resolve_reads_clauses(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     specs: &[SpecClause],
-) -> (Vec<TypedExpr>, bool) {
+) -> (Vec<TypedExpr>, bool, bool) {
     let mut reads = Vec::new();
     let mut reads_star = false;
+    let mut reads_star_star = false;
     let prev_ghost = scope.in_ghost_or_spec;
     scope.in_ghost_or_spec = true;
     for sp in specs {
         if let SpecClause::Reads { frames, .. } = sp {
             for fr in frames {
-                reads_star |= matches!(fr, FrameExpr::Star(_));
+                match fr {
+                    FrameExpr::Star(_) => reads_star = true,
+                    FrameExpr::StarStar(_) => {
+                        reads_star = true;
+                        reads_star_star = true;
+                    }
+                    _ => {}
+                }
                 if let Some(re) = resolve_frame(ctx, scope, fr) {
                     let resolved_ty = ctx.unifier.resolve(&re.ty);
                     if matches!(
@@ -2234,7 +2246,7 @@ pub fn resolve_reads_clauses(
         }
     }
     scope.in_ghost_or_spec = prev_ghost;
-    (reads, reads_star)
+    (reads, reads_star, reads_star_star)
 }
 
 fn bind_arrow_read_elem_proxies(ctx: &mut ResolverCtx, ty: &Ty) {
@@ -2669,7 +2681,14 @@ fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<Loca
             TypedStmtKind::Block(xs) => {
                 apply_widened_local_tys_stmts(xs, widened);
             }
-            TypedStmtKind::Opaque { ensures, body } => {
+            TypedStmtKind::Opaque {
+                modifies,
+                ensures,
+                body,
+            } => {
+                for m in modifies {
+                    apply_widened_local_tys_expr(m, widened);
+                }
                 for s in ensures {
                     apply_widened_local_tys_expr(&mut s.expr, widened);
                 }
@@ -3396,9 +3415,11 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
         }
         Stmt::Opaque { specs, body, span } => {
             let r_body = resolve_block(ctx, scope, body);
+            let modifies = resolve_modifies_clauses(ctx, scope, specs);
             let (_, ens, _, _) = resolve_specs(ctx, scope, specs, None);
             TypedStmt {
                 kind: TypedStmtKind::Opaque {
+                    modifies,
                     ensures: ens,
                     body: r_body,
                 },
@@ -4868,13 +4889,13 @@ fn resolve_assert_stmt(
     let prev_ghost = scope.in_ghost_or_spec;
     scope.in_ghost_or_spec = true;
     warn_assert(ctx, attrs, expr, span);
-    if let Some(l) = label {
-        scope.assert_labels.insert(l.name.clone());
-    }
     let is_split_here = attrs.iter().any(|a| a.name == "split_here");
     let is_focus = attrs.iter().any(|a| a.name == "focus");
     let re = resolve_expr(ctx, scope, expr, Some(&Ty::Bool));
     let r_by = by_block.map(|b| resolve_block(ctx, scope, b));
+    if let Some(l) = label {
+        scope.assert_labels.insert(l.name.clone());
+    }
     scope.in_ghost_or_spec = prev_ghost;
     TypedStmt {
         kind: TypedStmtKind::Assert {

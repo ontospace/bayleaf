@@ -15,6 +15,7 @@ Thumbs.db
 .env
 .env.local
 .bayleaf-cache/
+.dafny-bin/
 .dafny-tests/
 .z3-trace
 

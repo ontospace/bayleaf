@@ -483,6 +483,9 @@ fn try_ground_seq_elem(
             }
         }
         TypedExprKind::RealLit(s) => {
+            if matches!(e.ty.unwrap_newtype_and_subset_base(), Ty::Fp32 | Ty::Fp64) {
+                return None;
+            }
             let norm = normalize_real_lit(s);
             let expr = lower_real_lit(ctx, s);
             if !matches!(expr, BoogieExpr::RealLit(_)) {
@@ -631,6 +634,251 @@ fn power_of_two(exponent: u32) -> String {
         .collect()
 }
 
+fn lower_fp_const(kind: bayleaf_resolve::FpKind, c: bayleaf_resolve::FpConst) -> BoogieExpr {
+    match kind {
+        bayleaf_resolve::FpKind::Fp32 => BoogieExpr::Fp32Lit(c.bits32()),
+        bayleaf_resolve::FpKind::Fp64 => BoogieExpr::Fp64Lit(c.bits64()),
+    }
+}
+
+fn wf_check_no_fp_eq(
+    ctx: &LowerCtx<'_>,
+    sp: Span,
+    lhs_ty: &Ty,
+    rhs_ty: &Ty,
+    out: &mut Vec<WfItem>,
+) {
+    if ctx.in_ghost_wf {
+        return;
+    }
+    let fp_name = ty_contains_fp_for_eq(ctx, lhs_ty, &mut HashSet::new()).or_else(|| {
+        (rhs_ty != lhs_ty)
+            .then(|| ty_contains_fp_for_eq(ctx, rhs_ty, &mut HashSet::new()))
+            .flatten()
+    });
+    if let Some(fp_name) = fp_name {
+        let msg = if let Ty::Datatype { name, .. } = lhs_ty.unwrap_subset_base() {
+            format!(
+                "equality comparison of datatype '{name}' containing {fp_name} is not supported in compiled code (use ghost context or compare elements individually)"
+            )
+        } else {
+            format!(
+                "equality comparison of {lhs_ty} is not supported in compiled code (use ghost context or compare elements individually)"
+            )
+        };
+        out.push(WfItem::Assert(sp, msg, BoogieExpr::BoolLit(false)));
+    }
+}
+
+fn ty_contains_fp_for_eq(
+    ctx: &LowerCtx<'_>,
+    ty: &Ty,
+    visited: &mut HashSet<DefId>,
+) -> Option<&'static str> {
+    match ty {
+        Ty::Fp32 => Some("fp32"),
+        Ty::Fp64 => Some("fp64"),
+        Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) | Ty::Ghost(t) => {
+            ty_contains_fp_for_eq(ctx, t, visited)
+        }
+        Ty::Map(k, v) | Ty::IMap(k, v) => ty_contains_fp_for_eq(ctx, k, visited)
+            .or_else(|| ty_contains_fp_for_eq(ctx, v, visited)),
+        Ty::Tuple(es) => es
+            .iter()
+            .find_map(|e| ty_contains_fp_for_eq(ctx, e, visited)),
+        Ty::Subset { base, .. } | Ty::Newtype { base, .. } => {
+            ty_contains_fp_for_eq(ctx, base, visited)
+        }
+        Ty::Datatype { id, args, .. } => {
+            if let Some(fp) = args
+                .iter()
+                .find_map(|a| ty_contains_fp_for_eq(ctx, a, visited))
+            {
+                return Some(fp);
+            }
+            if !visited.insert(*id) {
+                return None;
+            }
+            let dt = ctx.datatypes_by_id.get(id)?;
+            for ctor in &dt.ctors {
+                for p in &ctor.params {
+                    if let Some(fp) = ty_contains_fp_for_eq(ctx, &p.ty, visited) {
+                        return Some(fp);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn fp_prefix(ty: &Ty) -> Option<&'static str> {
+    match ty.unwrap_newtype_and_subset_base() {
+        Ty::Fp32 => Some("fp32"),
+        Ty::Fp64 => Some("fp64"),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn wf_fp_binary(
+    sp: Span,
+    op: BinOp,
+    prefix: &str,
+    ll: &BoogieExpr,
+    lr: &BoogieExpr,
+    in_ghost_wf: bool,
+    out: &mut Vec<WfItem>,
+) {
+    let is_nan = |e: &BoogieExpr| BoogieExpr::app(format!("{prefix}_is_nan"), vec![e.clone()]);
+    let is_inf = |e: &BoogieExpr| BoogieExpr::app(format!("{prefix}_is_infinite"), vec![e.clone()]);
+    let is_pos = |e: &BoogieExpr| BoogieExpr::app(format!("{prefix}_is_positive"), vec![e.clone()]);
+    let is_neg = |e: &BoogieExpr| BoogieExpr::app(format!("{prefix}_is_negative"), vec![e.clone()]);
+    let is_zero = |e: &BoogieExpr| BoogieExpr::app(format!("{prefix}_is_zero"), vec![e.clone()]);
+    let bind_pair = |body: BoogieExpr| {
+        BoogieExpr::Let(
+            vec![
+                ("$fp_l".to_owned(), ll.clone()),
+                ("$fp_r".to_owned(), lr.clone()),
+            ],
+            Box::new(body),
+        )
+    };
+    let vl = BoogieExpr::var("$fp_l");
+    let vr = BoogieExpr::var("$fp_r");
+    match op {
+        BinOp::Add => {
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} arithmetic requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(ll)),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} arithmetic requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(lr)),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                format!(
+                    "{prefix} addition has invalid operand combination (e.g., ∞+(-∞), ∞*0, 0/0, ∞/∞)"
+                ),
+                bind_pair(BoogieExpr::not(BoogieExpr::and(
+                    BoogieExpr::and(is_inf(&vl), is_inf(&vr)),
+                    BoogieExpr::bin(BBinOp::Neq, is_pos(&vl), is_pos(&vr)),
+                ))),
+            ));
+        }
+        BinOp::Sub => {
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} arithmetic requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(ll)),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} arithmetic requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(lr)),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                format!(
+                    "{prefix} subtraction has invalid operand combination (e.g., ∞+(-∞), ∞*0, 0/0, ∞/∞)"
+                ),
+                bind_pair(BoogieExpr::not(BoogieExpr::and(
+                    BoogieExpr::and(is_inf(&vl), is_inf(&vr)),
+                    BoogieExpr::bin(BBinOp::Eq, is_pos(&vl), is_pos(&vr)),
+                ))),
+            ));
+        }
+        BinOp::Mul => {
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} arithmetic requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(ll)),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} arithmetic requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(lr)),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                format!(
+                    "{prefix} multiplication has invalid operand combination (e.g., ∞+(-∞), ∞*0, 0/0, ∞/∞)"
+                ),
+                bind_pair(BoogieExpr::not(BoogieExpr::or(
+                    BoogieExpr::and(is_inf(&vl), is_zero(&vr)),
+                    BoogieExpr::and(is_inf(&vr), is_zero(&vl)),
+                ))),
+            ));
+        }
+        BinOp::Div => {
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} arithmetic requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(ll)),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} arithmetic requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(lr)),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                format!(
+                    "{prefix} division has invalid operand combination (e.g., ∞+(-∞), ∞*0, 0/0, ∞/∞)"
+                ),
+                bind_pair(BoogieExpr::not(BoogieExpr::or(
+                    BoogieExpr::and(is_zero(&vl), is_zero(&vr)),
+                    BoogieExpr::and(is_inf(&vl), is_inf(&vr)),
+                ))),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                "possible division by zero".to_owned(),
+                BoogieExpr::not(is_zero(lr)),
+            ));
+        }
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} comparison requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(ll)),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} comparison requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(lr)),
+            ));
+        }
+        BinOp::Eq | BinOp::Neq if !in_ghost_wf => {
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} equality comparison requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(ll)),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} equality comparison requires that operands are not NaN"),
+                BoogieExpr::not(is_nan(lr)),
+            ));
+            out.push(WfItem::Assert(
+                sp,
+                format!(
+                    "{prefix} equality comparison requires that signed zeros have the same sign"
+                ),
+                bind_pair(BoogieExpr::not(BoogieExpr::and(
+                    BoogieExpr::and(is_zero(&vl), is_zero(&vr)),
+                    BoogieExpr::bin(BBinOp::Neq, is_neg(&vl), is_neg(&vr)),
+                ))),
+            ));
+        }
+        _ => {}
+    }
+}
+
 fn lower_cast_expr(ctx: &LowerCtx<'_>, li: BoogieExpr, from_ty: &Ty, to_ty: &Ty) -> BoogieExpr {
     match (
         from_ty.unwrap_newtype_and_subset_base(),
@@ -683,6 +931,30 @@ fn lower_cast_expr(ctx: &LowerCtx<'_>, li: BoogieExpr, from_ty: &Ty, to_ty: &Ty)
         (Ty::Ordinal, Ty::Real) => BoogieExpr::app("Real#FromInt", vec![ordinal_offset(li)]),
         (Ty::Ordinal, Ty::Char) => BoogieExpr::app("char#FromInt", vec![ordinal_offset(li)]),
         (Ty::Ordinal, Ty::BitVec(w)) => coerce_bv_width(ordinal_offset(li), &Ty::Int, *w),
+        (Ty::Fp32, Ty::Fp64) => BoogieExpr::app("fp32_to_fp64", vec![li]),
+        (Ty::Fp64, Ty::Fp32) => BoogieExpr::app("fp64_to_fp32_RNE", vec![li]),
+        (Ty::Fp32, Ty::Real) => BoogieExpr::Ite(
+            Box::new(BoogieExpr::app("fp32_is_finite", vec![li.clone()])),
+            Box::new(BoogieExpr::app("fp32_to_real", vec![li])),
+            Box::new(BoogieExpr::RealLit("0.0".to_owned())),
+        ),
+        (Ty::Fp64, Ty::Real) => BoogieExpr::Ite(
+            Box::new(BoogieExpr::app("fp64_is_finite", vec![li.clone()])),
+            Box::new(BoogieExpr::app("fp64_to_real", vec![li])),
+            Box::new(BoogieExpr::RealLit("0.0".to_owned())),
+        ),
+        (Ty::Fp32, Ty::Int | Ty::Nat) => BoogieExpr::app("fp32_to_int", vec![li]),
+        (Ty::Fp64, Ty::Int | Ty::Nat) => BoogieExpr::app("fp64_to_int", vec![li]),
+        (Ty::Real, Ty::Fp32) => BoogieExpr::app("real_to_fp32_RNE", vec![li]),
+        (Ty::Real, Ty::Fp64) => BoogieExpr::app("real_to_fp64_RNE", vec![li]),
+        (Ty::Int | Ty::Nat | Ty::BitVec(0), Ty::Fp32) => BoogieExpr::app(
+            "real_to_fp32_RNE",
+            vec![BoogieExpr::app("Real#FromInt", vec![unwrap_lit_int(li)])],
+        ),
+        (Ty::Int | Ty::Nat | Ty::BitVec(0), Ty::Fp64) => BoogieExpr::app(
+            "real_to_fp64_RNE",
+            vec![BoogieExpr::app("Real#FromInt", vec![unwrap_lit_int(li)])],
+        ),
         _ => ctx.coerce_to_expected_sort(li, from_ty, to_ty),
     }
 }
@@ -848,7 +1120,7 @@ fn lower_function_call<S: BuildHasher + Clone>(
     fuel: Option<&BoogieExpr>,
 ) -> BoogieExpr {
     let TypedExprKind::FunctionCall {
-        at_label: _,
+        at_label,
         func,
         owner_args,
         type_args,
@@ -880,7 +1152,7 @@ fn lower_function_call<S: BuildHasher + Clone>(
         f.boogie_name.clone()
     };
     if is_twostate {
-        full_args.push(ctx.old_heap.clone());
+        full_args.push(labeled_heap(ctx, at_label.as_deref()));
     }
     if ctx.heap_funcs.contains(func) {
         full_args.push(ctx.cur_heap.clone());
@@ -1254,6 +1526,7 @@ fn lower_datatype_ctor_expr<S: BuildHasher + Clone>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_literal_or_leaf<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -1263,15 +1536,81 @@ fn lower_literal_or_leaf<S: BuildHasher + Clone>(
     Some(match &expr.kind {
         TypedExprKind::BoolLit(b) => BoogieExpr::BoolLit(*b),
         TypedExprKind::IntLit(s) => {
-            if let Ty::BitVec(w) = expr.ty.unwrap_newtype_and_subset_base()
+            let lit = if let Ty::BitVec(w) = expr.ty.unwrap_newtype_and_subset_base()
                 && *w > 0
             {
                 BoogieExpr::BvLit(normalize_int_lit(s), *w)
             } else {
                 BoogieExpr::app("LitInt", vec![BoogieExpr::IntLit(normalize_int_lit(s))])
+            };
+            if matches!(expr.ty.unwrap_subset_base(), Ty::Newtype { .. })
+                && ctx.sort_of_ty(&expr.ty) == BoogieSort::Box
+            {
+                ctx.box_expr(lit, expr.ty.unwrap_newtype_and_subset_base())
+            } else {
+                lit
             }
         }
-        TypedExprKind::RealLit(s) => lower_real_lit(ctx, s),
+        TypedExprKind::RealLit(s) => match expr.ty.unwrap_newtype_and_subset_base() {
+            Ty::Fp32 => {
+                BoogieExpr::Fp32Lit(bayleaf_resolve::model::floats::fp_lit_bits32(s, false))
+            }
+            Ty::Fp64 => {
+                BoogieExpr::Fp64Lit(bayleaf_resolve::model::floats::fp_lit_bits64(s, false))
+            }
+            _ => lower_real_lit(ctx, s),
+        },
+        TypedExprKind::ApproxLit { text, is_neg } => {
+            match expr.ty.unwrap_newtype_and_subset_base() {
+                Ty::Fp32 => BoogieExpr::Fp32Lit(bayleaf_resolve::model::floats::fp_lit_bits32(
+                    text, *is_neg,
+                )),
+                _ => BoogieExpr::Fp64Lit(bayleaf_resolve::model::floats::fp_lit_bits64(
+                    text, *is_neg,
+                )),
+            }
+        }
+        TypedExprKind::FpConst(kind, c) => lower_fp_const(*kind, *c),
+        TypedExprKind::FpBuiltin(kind, op, args) => {
+            let lowered: Vec<BoogieExpr> = args
+                .iter()
+                .map(|a| lower_expr(ctx, a, env, fuel.clone()))
+                .collect();
+            let prefix = match kind {
+                bayleaf_resolve::FpKind::Fp32 => "fp32",
+                bayleaf_resolve::FpKind::Fp64 => "fp64",
+            };
+            let suffix = match op {
+                bayleaf_resolve::FpOp::IsNaN => "is_nan",
+                bayleaf_resolve::FpOp::IsFinite => "is_finite",
+                bayleaf_resolve::FpOp::IsInfinite => "is_infinite",
+                bayleaf_resolve::FpOp::IsNormal => "is_normal",
+                bayleaf_resolve::FpOp::IsSubnormal => "is_subnormal",
+                bayleaf_resolve::FpOp::IsZero => "is_zero",
+                bayleaf_resolve::FpOp::IsNegative => "is_negative",
+                bayleaf_resolve::FpOp::IsPositive => "is_positive",
+                bayleaf_resolve::FpOp::Equal => "equal",
+                bayleaf_resolve::FpOp::Less => "lt",
+                bayleaf_resolve::FpOp::LessOrEqual => "le",
+                bayleaf_resolve::FpOp::Greater => "gt",
+                bayleaf_resolve::FpOp::GreaterOrEqual => "ge",
+                bayleaf_resolve::FpOp::Add => "add",
+                bayleaf_resolve::FpOp::Sub => "sub",
+                bayleaf_resolve::FpOp::Mul => "mul",
+                bayleaf_resolve::FpOp::Div => "div",
+                bayleaf_resolve::FpOp::Min => "min",
+                bayleaf_resolve::FpOp::Max => "max",
+                bayleaf_resolve::FpOp::Neg => "neg",
+                bayleaf_resolve::FpOp::Abs => "abs",
+                bayleaf_resolve::FpOp::Sqrt => "sqrt",
+                bayleaf_resolve::FpOp::Floor => "floor",
+                bayleaf_resolve::FpOp::Ceiling => "ceiling",
+                bayleaf_resolve::FpOp::Round => "round",
+                bayleaf_resolve::FpOp::Truncate => "truncate",
+                bayleaf_resolve::FpOp::ToInt => "to_int",
+            };
+            BoogieExpr::app(format!("{prefix}_{suffix}"), lowered)
+        }
         TypedExprKind::CharLit(s, raw_unit) => lit_char(char_lit_code(ctx.opts, s, *raw_unit)),
         TypedExprKind::StringLit(s, raw_units) => lower_string_lit(ctx, s, raw_units.as_deref()),
         TypedExprKind::Local(id, name) => env
@@ -2170,7 +2509,11 @@ fn lower_unary_expr<S: BuildHasher + Clone>(
                 BoogieExpr::not(li)
             }
         }
-        UnOp::Neg => BoogieExpr::Unary(if is_bv { BUnOp::BvNeg } else { BUnOp::Neg }, Box::new(li)),
+        UnOp::Neg => match inner.ty.unwrap_newtype_and_subset_base() {
+            Ty::Fp32 => BoogieExpr::app("fp32_neg", vec![li]),
+            Ty::Fp64 => BoogieExpr::app("fp64_neg", vec![li]),
+            _ => BoogieExpr::Unary(if is_bv { BUnOp::BvNeg } else { BUnOp::Neg }, Box::new(li)),
+        },
         UnOp::BitNot => {
             BoogieExpr::Unary(if is_bv { BUnOp::BvNot } else { BUnOp::Neg }, Box::new(li))
         }
@@ -2378,6 +2721,14 @@ fn lower_order_rel(
             BoogieExpr::app("char#ToInt", vec![small]),
             BoogieExpr::app("char#ToInt", vec![large]),
         ),
+        Ty::Fp32 => BoogieExpr::app(
+            if is_strict { "fp32_lt" } else { "fp32_le" },
+            vec![small, large],
+        ),
+        Ty::Fp64 => BoogieExpr::app(
+            if is_strict { "fp64_lt" } else { "fp64_le" },
+            vec![small, large],
+        ),
         Ty::Datatype { .. } if matches!(large_ty.unwrap_subset_base(), Ty::Datatype { .. }) => {
             BoogieExpr::bin(
                 cmp_op,
@@ -2399,6 +2750,7 @@ fn lower_order_rel(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_collection_or_arith_binary(
     ctx: &LowerCtx<'_>,
     op: BinOp,
@@ -2471,6 +2823,8 @@ fn lower_collection_or_arith_binary(
             Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Union", vec![ll, lr]),
             Ty::Map(_, _) | Ty::IMap(_, _) => BoogieExpr::app("Map#Merge", vec![ll, lr]),
             Ty::Char => BoogieExpr::app("char#Plus", vec![ll, lr]),
+            _ if matches!(base_lty, Ty::Fp32) => BoogieExpr::app("fp32_add", vec![ll, lr]),
+            _ if matches!(base_lty, Ty::Fp64) => BoogieExpr::app("fp64_add", vec![ll, lr]),
             _ => BoogieExpr::bin(BBinOp::Add, unwrap_lit_int(ll), unwrap_lit_int(lr)),
         },
         BinOp::Sub => match lty {
@@ -2478,6 +2832,8 @@ fn lower_collection_or_arith_binary(
             Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Difference", vec![ll, lr]),
             Ty::Map(_, _) | Ty::IMap(_, _) => BoogieExpr::app("Map#Subtract", vec![ll, lr]),
             Ty::Char => BoogieExpr::app("char#Minus", vec![ll, lr]),
+            _ if matches!(base_lty, Ty::Fp32) => BoogieExpr::app("fp32_sub", vec![ll, lr]),
+            _ if matches!(base_lty, Ty::Fp64) => BoogieExpr::app("fp64_sub", vec![ll, lr]),
             _ => BoogieExpr::bin(BBinOp::Sub, unwrap_lit_int(ll), unwrap_lit_int(lr)),
         },
         BinOp::Mul => {
@@ -2486,17 +2842,20 @@ fn lower_collection_or_arith_binary(
                 Ty::Set(_) | Ty::ISet(_) => BoogieExpr::app("Set#Intersection", vec![ll, lr]),
                 Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Intersection", vec![ll, lr]),
                 _ if matches!(base_lty, Ty::Real) => BoogieExpr::bin(BBinOp::Mul, ll, lr),
+                _ if matches!(base_lty, Ty::Fp32) => BoogieExpr::app("fp32_mul", vec![ll, lr]),
+                _ if matches!(base_lty, Ty::Fp64) => BoogieExpr::app("fp64_mul", vec![ll, lr]),
                 _ => lower_int_mul(unwrap_lit_int(ll), unwrap_lit_int(lr), in_lit_unroll),
             }
         }
-        BinOp::Div => {
-            if matches!(base_lty, Ty::Real) {
-                BoogieExpr::bin(BBinOp::RealDiv, ll, lr)
-            } else {
+        BinOp::Div => match base_lty {
+            Ty::Real => BoogieExpr::bin(BBinOp::RealDiv, ll, lr),
+            Ty::Fp32 => BoogieExpr::app("fp32_div", vec![ll, lr]),
+            Ty::Fp64 => BoogieExpr::app("fp64_div", vec![ll, lr]),
+            _ => {
                 let in_lit_unroll = ctx.lit_unroll_scc.is_some() || ctx.lit_unroll_all_rec;
                 lower_int_div(unwrap_lit_int(ll), unwrap_lit_int(lr), in_lit_unroll)
             }
-        }
+        },
         BinOp::Mod => {
             let in_lit_unroll = ctx.lit_unroll_scc.is_some() || ctx.lit_unroll_all_rec;
             lower_int_mod(unwrap_lit_int(ll), unwrap_lit_int(lr), in_lit_unroll)
@@ -2853,7 +3212,7 @@ pub(super) fn ensure_partial_arrow_decls(ctx: &mut LowerCtx<'_>) {
     }
 }
 
-pub(super) fn ensure_reads_decl(ctx: &mut LowerCtx<'_>, arity: usize) -> String {
+pub(crate) fn ensure_reads_decl(ctx: &mut LowerCtx<'_>, arity: usize) -> String {
     ensure_handle_arity_decl(
         &mut ctx.reads_arities,
         &mut ctx.decls,
@@ -3602,6 +3961,7 @@ pub(crate) fn expr_any(expr: &TypedExpr, pred: &mut impl FnMut(&TypedExpr) -> bo
         | TypedExprKind::FieldRead { receiver: e, .. }
         | TypedExprKind::ConstRef(_, _, Some(e), _)
         | TypedExprKind::ArrayLength { receiver: e, .. } => expr_any(e, pred),
+        TypedExprKind::FpBuiltin(_, _, args) => args.iter().any(|a| expr_any(a, pred)),
         TypedExprKind::StmtExpr { stmt, expr: e } => stmt_any_expr(stmt, pred) || expr_any(e, pred),
         TypedExprKind::MemLoc {
             receiver, indices, ..
@@ -3665,6 +4025,8 @@ pub(crate) fn expr_any(expr: &TypedExpr, pred: &mut impl FnMut(&TypedExpr) -> bo
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(_, _)
         | TypedExprKind::CharLit(_, _)
         | TypedExprKind::StringLit(_, _)
         | TypedExprKind::Local(_, _)
@@ -5331,6 +5693,8 @@ pub(crate) fn boogie_expr_mentions_var(expr: &BoogieExpr, name: &str) -> bool {
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _) => false,
     }
 }
@@ -6140,6 +6504,11 @@ fn collect_free_env_refs<S1: BuildHasher + Clone, S2: BuildHasher>(
             collect_free_env_refs(left, bound, env, out);
             collect_free_env_refs(right, bound, env, out);
         }
+        TypedExprKind::FpBuiltin(_, _, args) => {
+            for a in args {
+                collect_free_env_refs(a, bound, env, out);
+            }
+        }
         TypedExprKind::PrefixEq { k, left, right, .. } => {
             collect_free_env_refs(k, bound, env, out);
             collect_free_env_refs(left, bound, env, out);
@@ -6311,6 +6680,8 @@ fn collect_free_env_refs<S1: BuildHasher + Clone, S2: BuildHasher>(
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(_, _)
         | TypedExprKind::CharLit(_, _)
         | TypedExprKind::StringLit(_, _)
         | TypedExprKind::ConstRef(_, _, _, _)
@@ -6734,6 +7105,13 @@ fn is_valid_trigger_atom(expr: &BoogieExpr) -> bool {
 fn strip_trigger_wrappers(mut expr: BoogieExpr) -> BoogieExpr {
     loop {
         match expr {
+            BoogieExpr::Binary(BBinOp::Lt, ref lhs, ref mut rhs)
+                if matches!(lhs.as_ref(), BoogieExpr::IntLit(s) if s == "0")
+                    && matches!(rhs.as_ref(), BoogieExpr::Select(..)) =>
+            {
+                let inner = std::mem::replace(rhs.as_mut(), BoogieExpr::BoolLit(true));
+                expr = inner;
+            }
             BoogieExpr::App(ref name, ref mut args)
                 if args.len() == 1
                     && (name.starts_with("Unbox_") || is_lit_wrapper_name(name))
@@ -7331,18 +7709,31 @@ fn wf_stmts_in_expr<S: BuildHasher + Clone>(
         checked.extend(items.iter().cloned());
         fold_isolated_wf_items(checked, out);
         // As for a statement outside an expression, the precondition of a call stays unknown.
-        out.extend(items.into_iter().filter_map(|item| match item {
-            WfItem::Assert(_, msg, _) | WfItem::Forced(_, msg, _)
-                if msg == CALL_PRECONDITION_ERROR =>
-            {
-                None
+        let label_guard = match &stmt.kind {
+            TypedStmtKind::Assert {
+                label: Some(lbl), ..
+            } => Some(BoogieExpr::var(format!("$reveal_lbl_{lbl}"))),
+            _ => None,
+        };
+        out.extend(items.into_iter().filter_map(|item| {
+            if matches!(
+                &item,
+                WfItem::Assert(_, msg, _) | WfItem::Forced(_, msg, _)
+                    if msg == CALL_PRECONDITION_ERROR
+            ) {
+                return None;
             }
-            item => item.into_assumption().map(WfItem::Assume),
+            let cond = item.into_assumption()?;
+            let guarded = match &label_guard {
+                Some(flag) => BoogieExpr::implies(flag.clone(), cond),
+                None => cond,
+            };
+            Some(WfItem::Assume(guarded))
         }));
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn wf_stmt_in_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     stmt: &TypedStmt,
@@ -7354,13 +7745,21 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
     match &stmt.kind {
         TypedStmtKind::Assert {
             expr: e,
+            label,
             by_block: Some(_),
             ..
         } => {
             wf_condition_in_stmt(ctx, e, env, current_fn, fuel, out);
-            out.push(WfItem::Assume(lower_expr(ctx, e, env, fuel.cloned())));
+            let assume_lc = lower_expr(ctx, e, env, fuel.cloned());
+            let assume_lc = match label {
+                Some(lbl) => {
+                    BoogieExpr::implies(BoogieExpr::var(format!("$reveal_lbl_{lbl}")), assume_lc)
+                }
+                None => assume_lc,
+            };
+            out.push(WfItem::Assume(assume_lc));
         }
-        TypedStmtKind::Assert { expr: e, .. } => {
+        TypedStmtKind::Assert { expr: e, label, .. } => {
             wf_condition_in_stmt(ctx, e, env, current_fn, fuel, out);
             let assert_lc = lower_assert_expr(ctx, e, env, None);
             let assume_lc = lower_expr(ctx, e, env, None);
@@ -7372,6 +7771,12 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
                 part.nested.clear();
             }
             out.push(WfItem::Goal(goal, "assertion might not hold", false));
+            let assume_lc = match label {
+                Some(lbl) => {
+                    BoogieExpr::implies(BoogieExpr::var(format!("$reveal_lbl_{lbl}")), assume_lc)
+                }
+                None => assume_lc,
+            };
             out.push(WfItem::Assume(assume_lc));
         }
         TypedStmtKind::AssumeWf { expr: e } => {
@@ -7752,7 +8157,25 @@ fn wf_binary_expr<S: BuildHasher + Clone>(
             wf_expr_inner(ctx, left, env, current_fn, fuel, out);
             wf_expr_inner(ctx, right, env, current_fn, fuel, out);
             let base_lty = left.ty.unwrap_newtype_and_subset_base();
-            if matches!(op, BinOp::Div | BinOp::Mod) {
+            if let Some(prefix) = fp_prefix(base_lty)
+                && matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::Eq
+                        | BinOp::Neq
+                )
+            {
+                let ll = lower_expr(ctx, left, env, None);
+                let lr = lower_expr(ctx, right, env, None);
+                wf_fp_binary(sp, op, prefix, &ll, &lr, ctx.in_ghost_wf, out);
+            } else if matches!(op, BinOp::Div | BinOp::Mod) {
                 let lr = lower_expr(ctx, right, env, None);
                 let zero = match base_lty {
                     Ty::Real => BoogieExpr::RealLit("0.0".to_owned()),
@@ -7816,31 +8239,32 @@ fn wf_binary_expr<S: BuildHasher + Clone>(
                         ));
                     }
                 }
-            } else if matches!(op, BinOp::Eq | BinOp::Neq)
-                && !ctx.in_ghost_wf
-                && let Ty::Datatype { id, .. } = base_lty
-                && let Some(dt) = ctx.datatypes_by_id.get(id)
-                && dt.ctors.iter().any(|c| c.is_ghost)
-            {
-                let bname = dt.boogie_name.clone();
-                let ghost_names: Vec<String> = dt
-                    .ctors
-                    .iter()
-                    .filter(|c| c.is_ghost)
-                    .map(|c| c.name.clone())
-                    .collect();
-                let ll = lower_expr(ctx, left, env, None);
-                let lr = lower_expr(ctx, right, env, None);
-                for cn in ghost_names {
-                    let disc = format!("is#{bname}.{cn}");
-                    out.push(WfItem::Assert(
-                        sp,
-                        "cannot compare a ghost datatype variant in compiled code".to_owned(),
-                        BoogieExpr::and(
-                            BoogieExpr::not(BoogieExpr::app(&disc, vec![ll.clone()])),
-                            BoogieExpr::not(BoogieExpr::app(&disc, vec![lr.clone()])),
-                        ),
-                    ));
+            } else if matches!(op, BinOp::Eq | BinOp::Neq) && !ctx.in_ghost_wf {
+                wf_check_no_fp_eq(ctx, sp, &left.ty, &right.ty, out);
+                if let Ty::Datatype { id, .. } = base_lty
+                    && let Some(dt) = ctx.datatypes_by_id.get(id)
+                    && dt.ctors.iter().any(|c| c.is_ghost)
+                {
+                    let bname = dt.boogie_name.clone();
+                    let ghost_names: Vec<String> = dt
+                        .ctors
+                        .iter()
+                        .filter(|c| c.is_ghost)
+                        .map(|c| c.name.clone())
+                        .collect();
+                    let ll = lower_expr(ctx, left, env, None);
+                    let lr = lower_expr(ctx, right, env, None);
+                    for cn in ghost_names {
+                        let disc = format!("is#{bname}.{cn}");
+                        out.push(WfItem::Assert(
+                            sp,
+                            "cannot compare a ghost datatype variant in compiled code".to_owned(),
+                            BoogieExpr::and(
+                                BoogieExpr::not(BoogieExpr::app(&disc, vec![ll.clone()])),
+                                BoogieExpr::not(BoogieExpr::app(&disc, vec![lr.clone()])),
+                            ),
+                        ));
+                    }
                 }
             } else if matches!(op, BinOp::Add | BinOp::Sub) && matches!(base_lty, Ty::Char) {
                 let ll = lower_expr(ctx, left, env, None);
@@ -8403,6 +8827,95 @@ fn wf_cast_expr<S: BuildHasher + Clone>(
     }
     let from_base = effective_cast_from_ty(inner, &li).unwrap_newtype_and_subset_base();
     wf_numeric_conversion(ctx, sp, &li, from_base, to, out);
+    let to_base = to.unwrap_newtype_and_subset_base();
+    match (from_base, to_base) {
+        (Ty::Fp64, Ty::Fp32) => {
+            out.push(WfItem::Assert(
+                sp,
+                "the value must be exactly representable as fp32 (if you want rounding, use the approximation operator ~)".to_owned(),
+                BoogieExpr::eq(
+                    BoogieExpr::app(
+                        "fp32_to_fp64",
+                        vec![BoogieExpr::app("fp64_to_fp32_RNE", vec![li.clone()])],
+                    ),
+                    li,
+                ),
+            ));
+        }
+        (Ty::Fp32 | Ty::Fp64, Ty::Real) => {
+            let prefix = if matches!(from_base, Ty::Fp32) {
+                "fp32"
+            } else {
+                "fp64"
+            };
+            out.push(WfItem::Assert(
+                sp,
+                format!("{prefix} value to be converted could not be proved to fit in real"),
+                BoogieExpr::app(format!("{prefix}_is_finite"), vec![li]),
+            ));
+        }
+        (Ty::Fp32 | Ty::Fp64, Ty::Int | Ty::Nat) => {
+            let prefix = if matches!(from_base, Ty::Fp32) {
+                "fp32"
+            } else {
+                "fp64"
+            };
+            let r = BoogieExpr::app(format!("{prefix}_to_real"), vec![li.clone()]);
+            let floor = BoogieExpr::app("Real#Floor", vec![r.clone()]);
+            out.push(WfItem::Assert(
+                sp,
+                "the real-based number must be an integer (if you want truncation, apply .Floor to the real-based number)".to_owned(),
+                BoogieExpr::and(
+                    BoogieExpr::app(format!("{prefix}_is_finite"), vec![li]),
+                    BoogieExpr::eq(BoogieExpr::app("Real#FromInt", vec![floor]), r),
+                ),
+            ));
+        }
+        (Ty::Int | Ty::Nat | Ty::BitVec(0), Ty::Fp32 | Ty::Fp64) => {
+            let (prefix, bits_note) = if matches!(to_base, Ty::Fp32) {
+                ("fp32", "24")
+            } else {
+                ("fp64", "53")
+            };
+            let r = BoogieExpr::app("Real#FromInt", vec![unwrap_lit_int(li)]);
+            let roundtripped = BoogieExpr::app(
+                format!("{prefix}_to_real"),
+                vec![BoogieExpr::app(
+                    format!("real_to_{prefix}_RNE"),
+                    vec![r.clone()],
+                )],
+            );
+            out.push(WfItem::Assert(
+                sp,
+                format!(
+                    "the integer value must be exactly representable as {prefix} (integers outside ±2^{bits_note} cannot be exactly represented)"
+                ),
+                BoogieExpr::eq(roundtripped, r),
+            ));
+        }
+        (Ty::Real, Ty::Fp32 | Ty::Fp64) => {
+            let prefix = if matches!(to_base, Ty::Fp32) {
+                "fp32"
+            } else {
+                "fp64"
+            };
+            let roundtripped = BoogieExpr::app(
+                format!("{prefix}_to_real"),
+                vec![BoogieExpr::app(
+                    format!("real_to_{prefix}_RNE"),
+                    vec![li.clone()],
+                )],
+            );
+            out.push(WfItem::Assert(
+                sp,
+                format!(
+                    "the real value must be exactly representable as {prefix} (if you want rounding, use the approximation operator ~)"
+                ),
+                BoogieExpr::eq(roundtripped, li),
+            ));
+        }
+        _ => {}
+    }
     let kind = match to {
         Ty::Nat | Ty::Subset { .. } => "subset type",
         Ty::Newtype { .. } => "newtype",
@@ -8901,7 +9414,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
 ) {
     let sp = expr.span;
     let TypedExprKind::FunctionCall {
-        at_label: _,
+        at_label,
         func,
         owner_args,
         type_args,
@@ -8953,7 +9466,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
     let uses_heap = ctx.heap_funcs.contains(func);
     if uses_heap {
         if crate::lower::decls::is_twostate_fn(callee) {
-            call_args.push(ctx.old_heap.clone());
+            call_args.push(labeled_heap(ctx, at_label.as_deref()));
         }
         call_args.push(ctx.cur_heap.clone());
     }
@@ -8980,6 +9493,17 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
         &mut call_args,
         out,
     );
+    if callee.reads_star_star
+        && !ctx.skips_reads_checks
+        && !ctx.cur_reads_star_star
+        && (current_fn.is_some() || ctx.cur_reads_frames.is_some())
+    {
+        out.push(WfItem::Assert(
+            sp,
+            "insufficient reads clause to invoke function".to_owned(),
+            BoogieExpr::BoolLit(false),
+        ));
+    }
     if !callee.requires.is_empty() {
         let whole = BoogieExpr::app(format!("{}#pre", callee.boogie_name), call_args.clone());
         let mut parts = precondition_parts(ctx, callee, owner_args, type_args, &call_args);
@@ -9484,6 +10008,7 @@ fn wf_argument<S: BuildHasher + Clone>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn wf_expr_inner_body<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -9499,8 +10024,17 @@ fn wf_expr_inner_body<S: BuildHasher + Clone>(
         }
         TypedExprKind::ChainedRel { first, ops } => {
             wf_expr_inner(ctx, first, env, current_fn, fuel, out);
-            for (_, r) in ops {
+            let mut prev = first.as_ref();
+            for (op, r) in ops {
                 wf_expr_inner(ctx, r, env, current_fn, fuel, out);
+                if let Some(prefix) = fp_prefix(&prev.ty) {
+                    let ll = lower_expr(ctx, prev, env, None);
+                    let lr = lower_expr(ctx, r, env, None);
+                    wf_fp_binary(sp, *op, prefix, &ll, &lr, ctx.in_ghost_wf, out);
+                } else if matches!(op, BinOp::Eq | BinOp::Neq) {
+                    wf_check_no_fp_eq(ctx, sp, &prev.ty, &r.ty, out);
+                }
+                prev = r;
             }
         }
         TypedExprKind::If {
@@ -9946,6 +10480,16 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
         }
         TypedExprKind::Unary { op, expr: e } => {
             wf_expr_inner(ctx, e, env, current_fn, fuel, out);
+            if matches!(op, UnOp::Neg)
+                && let Some(prefix) = fp_prefix(&e.ty)
+            {
+                let le = lower_expr(ctx, e, env, None);
+                out.push(WfItem::Assert(
+                    sp,
+                    format!("{prefix} arithmetic requires that operands are not NaN"),
+                    BoogieExpr::not(BoogieExpr::app(format!("{prefix}_is_nan"), vec![le])),
+                ));
+            }
             if matches!(op, UnOp::Neg) && matches!(expr.ty.unwrap_subset_base(), Ty::Newtype { .. })
             {
                 let le = lower_expr(ctx, expr, env, fuel.cloned());
@@ -9959,6 +10503,69 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                         tc,
                     ));
                 }
+            }
+        }
+        TypedExprKind::FpBuiltin(kind, op, args) => {
+            use bayleaf_resolve::{FpKind, FpOp};
+            for a in args {
+                wf_expr_inner(ctx, a, env, current_fn, fuel, out);
+            }
+            let prefix = match kind {
+                FpKind::Fp32 => "fp32",
+                FpKind::Fp64 => "fp64",
+            };
+            let is_nan =
+                |e: &BoogieExpr| BoogieExpr::app(format!("{prefix}_is_nan"), vec![e.clone()]);
+            match op {
+                FpOp::Floor | FpOp::Ceiling | FpOp::Round | FpOp::Truncate | FpOp::Abs => {
+                    if let Some(a0) = args.first() {
+                        let l0 = lower_expr(ctx, a0, env, None);
+                        out.push(WfItem::Assert(
+                            sp,
+                            format!("{prefix} {op:?} requires that operands are not NaN"),
+                            BoogieExpr::not(is_nan(&l0)),
+                        ));
+                    }
+                }
+                FpOp::Sqrt => {
+                    if let Some(a0) = args.first() {
+                        let l0 = lower_expr(ctx, a0, env, None);
+                        out.push(WfItem::Assert(
+                            sp,
+                            format!("{prefix}.Sqrt requires a non-negative argument (negative values produce NaN)"),
+                            BoogieExpr::not(is_nan(&l0)),
+                        ));
+                        out.push(WfItem::Assert(
+                            sp,
+                            format!("{prefix}.Sqrt requires a non-negative argument (negative values produce NaN)"),
+                            BoogieExpr::not(BoogieExpr::app(
+                                format!("{prefix}_is_negative"),
+                                vec![l0],
+                            )),
+                        ));
+                    }
+                }
+                FpOp::ToInt => {
+                    if let Some(a0) = args.first() {
+                        let l0 = lower_expr(ctx, a0, env, None);
+                        out.push(WfItem::Assert(
+                            sp,
+                            format!("{prefix}.ToInt requires a finite argument"),
+                            BoogieExpr::app(format!("{prefix}_is_finite"), vec![l0]),
+                        ));
+                    }
+                }
+                FpOp::Min | FpOp::Max => {
+                    for a in args {
+                        let la = lower_expr(ctx, a, env, None);
+                        out.push(WfItem::Assert(
+                            sp,
+                            format!("{prefix} {op:?} requires that operands are not NaN"),
+                            BoogieExpr::not(is_nan(&la)),
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
         TypedExprKind::Cardinality(e)
@@ -9998,6 +10605,8 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
             ctx.has_call |= ctx.has_literal_check(expr);
         }
         TypedExprKind::BoolLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(_, _)
         | TypedExprKind::CharLit(_, _)
         | TypedExprKind::StringLit(_, _)
         | TypedExprKind::This

@@ -629,7 +629,7 @@ mod tests {
 
         // Point the stored verdict at the other assertion: only a cache hit can report it.
         let mut changed = 0;
-        for shard in fs::read_dir(root.join("vc-cache-v2")).expect("cache dir") {
+        for shard in fs::read_dir(root.join("vc-cache-v3")).expect("cache dir") {
             for entry in fs::read_dir(shard.expect("shard").path()).expect("shard dir") {
                 let path = entry.expect("entry").path();
                 let text = fs::read_to_string(&path).expect("read entry");

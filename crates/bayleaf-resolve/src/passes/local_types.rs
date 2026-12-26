@@ -1650,6 +1650,7 @@ pub fn check_method_results(
 
 /// Resolves the arguments of a call for parameters of the types `formals`. Type arguments that the
 /// call omits are type variables there. The first argument does not choose them alone.
+#[allow(clippy::too_many_lines)]
 pub fn resolve_call_args(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -1694,7 +1695,23 @@ pub fn resolve_call_args(
         has_other_type(ctx, &open, &formals, values)
             || (values.iter().zip(&formals)).any(|(value, formal)| {
                 formal.as_ref().is_some_and(|formal| {
-                    let (got, want) = (ctx.unifier.resolve(&value.ty), ctx.unifier.resolve(formal));
+                    let (mut got, want) =
+                        (ctx.unifier.resolve(&value.ty), ctx.unifier.resolve(formal));
+                    if let TypedExprKind::Lambda {
+                        requires,
+                        reads,
+                        reads_star: false,
+                        ..
+                    } = &value.kind
+                        && reads.is_empty()
+                        && let Ty::Arrow { kind, .. } = &mut got
+                    {
+                        *kind = if requires.is_empty() {
+                            bayleaf_syntax::ArrowKind::Pure
+                        } else {
+                            bayleaf_syntax::ArrowKind::Partial
+                        };
+                    }
                     needs_downcast(&ctx.program, &got, &want) || {
                         let (got, want) = (default(ctx, &got), default(ctx, &want));
                         join_types(&ctx.program, ctx.type_system_refresh, &want, &got)

@@ -76,7 +76,7 @@ pub struct UnsatCache {
 impl UnsatCache {
     #[must_use]
     pub fn new(z3_version: &str, opts: &DafnyOptions) -> Self {
-        let dir = resolve_cache_root().join("vc-cache-v2");
+        let dir = resolve_cache_root().join("vc-cache-v3");
         Self::with_dir(dir, z3_version, opts)
     }
 
@@ -85,7 +85,7 @@ impl UnsatCache {
     pub fn with_dir(dir: PathBuf, z3_version: &str, opts: &DafnyOptions) -> Self {
         let enabled = !opts.no_cache && !opts.strict_fresh_solver && opts.solver_log.is_none();
         let mut prefix_key = String::new();
-        prefix_key.push_str("bayleaf-vc-v2-");
+        prefix_key.push_str("bayleaf-vc-v3-");
         prefix_key.push_str(env!("CARGO_PKG_VERSION"));
         prefix_key.push('\0');
         prefix_key.push_str(z3_version);
@@ -319,6 +319,8 @@ fn hash_boogie_sort(h: &mut Sha256, sort: &BoogieSort) {
         BoogieSort::Int => h.update_u8(2),
         BoogieSort::Char => h.update_u8(3),
         BoogieSort::Real => h.update_u8(4),
+        BoogieSort::Fp32 => h.update_u8(18),
+        BoogieSort::Fp64 => h.update_u8(19),
         BoogieSort::BitVec(w) => {
             h.update_u8(5);
             h.update_u32(*w);
@@ -399,6 +401,14 @@ fn hash_boogie_expr(h: &mut Sha256, expr: &BoogieExpr) {
         BoogieExpr::RealLit(s) => {
             h.update_u8(3);
             h.update_str(s);
+        }
+        BoogieExpr::Fp32Lit(bits) => {
+            h.update_u8(20);
+            h.update_u32(*bits);
+        }
+        BoogieExpr::Fp64Lit(bits) => {
+            h.update_u8(21);
+            h.update_u64(*bits);
         }
         BoogieExpr::BvLit(val, w) => {
             h.update_u8(4);

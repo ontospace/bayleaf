@@ -52,6 +52,8 @@ pub fn walk_expr<V: HirVisitor + ?Sized>(visitor: &mut V, expr: &TypedExpr) {
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(..)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
@@ -66,6 +68,7 @@ pub fn walk_expr<V: HirVisitor + ?Sized>(visitor: &mut V, expr: &TypedExpr) {
         | TypedExprKind::MultiSetDisplay(elems)
         | TypedExprKind::DatatypeCtor { args: elems, .. }
         | TypedExprKind::NewObject { args: elems, .. }
+        | TypedExprKind::FpBuiltin(_, _, elems)
         | TypedExprKind::Unchanged { exprs: elems, .. } => {
             for e in elems {
                 visitor.visit_expr(e);
@@ -502,7 +505,14 @@ pub fn walk_stmt<V: HirVisitor + ?Sized>(visitor: &mut V, stmt: &TypedStmt) {
         TypedStmtKind::Label { stmt: inner, .. } => {
             visitor.visit_stmt(inner);
         }
-        TypedStmtKind::Opaque { ensures, body } => {
+        TypedStmtKind::Opaque {
+            modifies,
+            ensures,
+            body,
+        } => {
+            for m in modifies {
+                visitor.visit_expr(m);
+            }
             for cl in ensures {
                 visitor.visit_expr(&cl.expr);
             }

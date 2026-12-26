@@ -111,7 +111,7 @@ impl Linter<'_> {
     fn frames(&mut self, frames: &[FrameExpr], margin: Margin) {
         let frames = frames.iter().filter_map(|frame| match frame {
             FrameExpr::Expr(e) => Some(e),
-            FrameExpr::Star(_) | FrameExpr::Backtick(_) => None,
+            FrameExpr::Star(_) | FrameExpr::StarStar(_) | FrameExpr::Backtick(_) => None,
         });
         self.exprs(frames, margin);
     }
@@ -519,6 +519,7 @@ impl Linter<'_> {
             | Expr::Cardinality(e, _)
             | Expr::Allocated(e, _)
             | Expr::Unary { expr: e, .. }
+            | Expr::Approximate(e, _)
             | Expr::As { expr: e, .. }
             | Expr::Is { expr: e, .. }
             | Expr::Member { receiver: e, .. }

@@ -739,7 +739,7 @@ pub fn analyze_project(files_json: &str, entry_file: &str, opts_json: &str) -> S
     }
 }
 
-/// Compile a multi-file in-memory Dafny project to formatted Boogie 3.5.5 IR.
+/// Compile a multi-file in-memory Dafny project to formatted Boogie 3.5.8 IR.
 ///
 /// Returns JSON: `{"ok":bool,"diagnostics":[...],"boogie":string}`.
 #[wasm_bindgen]

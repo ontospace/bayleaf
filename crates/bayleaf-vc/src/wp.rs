@@ -38,6 +38,8 @@ fn contains_quant(e: &BoogieExpr, exists_only: bool) -> bool {
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(..)
         | BoogieExpr::Var(_) => false,
         BoogieExpr::BvZeroExtend(_, inner)
@@ -370,6 +372,8 @@ fn collect_expr_vars<'a>(
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _) => {}
     }
 }

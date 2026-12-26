@@ -51,6 +51,9 @@ fn check(prefix: &str) {
             "--no-cache",
             "--show-snippets:false",
             "--use-basename-for-filename",
+            "--type-system-refresh=false",
+            "--general-newtypes=false",
+            "--general-traits=legacy",
             &file,
         ];
         let opts = parse_cli_args(args.map(str::to_owned)).expect("read the fixture");

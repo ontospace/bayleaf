@@ -6,12 +6,12 @@ use std::path::{Component, Path, PathBuf};
 use bayleaf_core::{DafnyOptions, FunctionSyntax, ProjectValue, QuantifierSyntax};
 
 /// Bundled upstream Dafny manifest version (`major.minor.patch.0`).
-pub const BUNDLED_DAFNY_VERSION: &str = "4.11.0.0";
+pub const BUNDLED_DAFNY_VERSION: &str = "4.11.1.0";
 
-/// Embedded Dafny `4.11.0` standard libraries archive (`MIT` license).
+/// Embedded pinned upstream Dafny nightly standard libraries archive (`MIT` license).
 pub const BUNDLED_STDLIB_DOO: &[u8] = include_bytes!("../assets/DafnyStandardLibraries.doo");
 
-/// Embedded Dafny `4.11.0` target-neutral standard libraries archive (`Std.FileIO`, `Std.Concurrent`, `Std.ActionsExterns`).
+/// Embedded pinned upstream Dafny nightly target-neutral standard libraries archive (`Std.FileIO`, `Std.Concurrent`, `Std.ActionsExterns`).
 pub const BUNDLED_STDLIB_NOTARGET_DOO: &[u8] =
     include_bytes!("../assets/DafnyStandardLibraries-notarget.doo");
 
@@ -270,7 +270,7 @@ pub fn load_doo_bytes(name: &str, bytes: &[u8]) -> Result<DooFile, DooError> {
 /// Check that the active CLI options are compatible with a `.doo` manifest.
 ///
 /// # Errors
-/// Returns an option-incompatibility message matching Dafny 4.11.0 rules.
+/// Returns an option-incompatibility message matching upstream Dafny nightly rules.
 pub fn check_doo_compatibility(
     name: &str,
     manifest: &DooManifest,

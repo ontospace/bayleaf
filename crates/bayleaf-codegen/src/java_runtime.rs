@@ -229,6 +229,43 @@ pub const JAVA_PRELUDE: &str = r#"
             BigInteger den = BigInteger.TEN.pow(fp.length());
             return new DafnyReal(num, den);
         }
+        public static DafnyReal fromF64(double v) {
+            long bits = Double.doubleToRawLongBits(v);
+            boolean neg = (bits >>> 63) != 0;
+            int expBits = (int) ((bits >>> 52) & 0x7ffL);
+            long frac = bits & ((1L << 52) - 1L);
+            long mant = expBits == 0 ? frac : ((1L << 52) | frac);
+            int exp = expBits == 0 ? -1074 : expBits - 1023 - 52;
+            if (mant == 0) return new DafnyReal(BigInteger.ZERO, BigInteger.ONE);
+            while ((mant & 1L) == 0 && exp < 0) { mant >>>= 1; exp++; }
+            BigInteger m = BigInteger.valueOf(neg ? -mant : mant);
+            return exp >= 0 ? new DafnyReal(m.shiftLeft(exp), BigInteger.ONE) : new DafnyReal(m, BigInteger.ONE.shiftLeft(-exp));
+        }
+        private static double ratToFp(BigInteger num, BigInteger den, int prec, int emax, int minSub) {
+            if (num.signum() == 0) return 0.0;
+            boolean neg = num.signum() < 0;
+            BigInteger a = num.abs();
+            BigInteger b = den.abs();
+            int e = a.bitLength() - b.bitLength();
+            boolean ok = e >= 0 ? a.compareTo(b.shiftLeft(e)) >= 0 : a.shiftLeft(-e).compareTo(b) >= 0;
+            if (!ok) e--;
+            if (e > emax) return neg ? Double.NEGATIVE_INFINITY : Double.POSITIVE_INFINITY;
+            if (e < minSub - 1) return neg ? -0.0 : 0.0;
+            int shift = Math.max(e - (prec - 1), minSub);
+            BigInteger numS = shift >= 0 ? a : a.shiftLeft(-shift);
+            BigInteger denS = shift >= 0 ? b.shiftLeft(shift) : b;
+            BigInteger[] qr = numS.divideAndRemainder(denS);
+            BigInteger q = qr[0];
+            BigInteger twice = qr[1].shiftLeft(1);
+            int cmp = twice.compareTo(denS);
+            if (cmp > 0 || (cmp == 0 && q.testBit(0))) q = q.add(BigInteger.ONE);
+            double mag = shift < -1022
+                ? Double.longBitsToDouble(q.longValue())
+                : q.doubleValue() * Double.longBitsToDouble(((long) (shift + 1023)) << 52);
+            return neg ? -mag : mag;
+        }
+        public double toF64() { return ratToFp(num, den, 53, 1023, -1074); }
+        public float toF32() { return (float) ratToFp(num, den, 24, 127, -149); }
         // Uses the least common denominator and does not reduce the result, as Dafny does.
         public DafnyReal add(DafnyReal b) {
             if (num.signum() == 0) return b;
@@ -682,6 +719,9 @@ pub const JAVA_PRELUDE: &str = r#"
         if (a == null || b == null) return false;
         if (a instanceof DafnyArray || b instanceof DafnyArray) return false;
         if (a instanceof Boolean ba && b instanceof Boolean bb) return ba.booleanValue() == bb.booleanValue();
+        if ((a instanceof Float || a instanceof Double) && (b instanceof Float || b instanceof Double)) {
+            return ((Number) a).doubleValue() == ((Number) b).doubleValue();
+        }
         if ((a instanceof BigInteger || a instanceof java.lang.Integer || a instanceof Long)
             && (b instanceof BigInteger || b instanceof java.lang.Integer || b instanceof Long)) {
             return DafnyInt(a).equals(DafnyInt(b));

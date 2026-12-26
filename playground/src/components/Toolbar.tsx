@@ -106,7 +106,7 @@ export function Toolbar({
               </span>
             </div>
             <div className="hidden text-[10px] text-stone-500 sm:block dark:text-stone-400">
-              Dafny 4.11.0 in WebAssembly
+              Dafny nightly in WebAssembly
             </div>
           </div>
         </div>

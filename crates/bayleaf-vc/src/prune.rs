@@ -343,6 +343,8 @@ impl<'a, 'b> PruneState<'a, 'b> {
             BoogieExpr::BoolLit(_)
             | BoogieExpr::IntLit(_)
             | BoogieExpr::RealLit(_)
+            | BoogieExpr::Fp32Lit(_)
+            | BoogieExpr::Fp64Lit(_)
             | BoogieExpr::BvLit(_, _) => {}
         }
     }

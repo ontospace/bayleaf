@@ -54,6 +54,8 @@ impl Fnv {
             BoogieSort::Int => self.write_u8(2),
             BoogieSort::Char => self.write_u8(3),
             BoogieSort::Real => self.write_u8(4),
+            BoogieSort::Fp32 => self.write_u8(18),
+            BoogieSort::Fp64 => self.write_u8(19),
             BoogieSort::BitVec(w) => {
                 self.write_u8(5);
                 self.write_u64(u64::from(*w));
@@ -95,6 +97,14 @@ impl Fnv {
             BoogieExpr::RealLit(s) => {
                 self.write_u8(3);
                 self.write_str(s);
+            }
+            BoogieExpr::Fp32Lit(bits) => {
+                self.write_u8(20);
+                self.write_u64(u64::from(*bits));
+            }
+            BoogieExpr::Fp64Lit(bits) => {
+                self.write_u8(21);
+                self.write_u64(*bits);
             }
             BoogieExpr::BvLit(v, w) => {
                 self.write_u8(4);
@@ -320,6 +330,8 @@ fn for_each_child<'a>(expr: &'a BoogieExpr, mut visit: impl FnMut(&'a BoogieExpr
         | BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _)
         | BoogieExpr::Var(_) => {}
     }
@@ -358,6 +370,8 @@ fn expr_size_exceeds(expr: &BoogieExpr, limit: usize) -> bool {
             BoogieExpr::BoolLit(_)
             | BoogieExpr::IntLit(_)
             | BoogieExpr::RealLit(_)
+            | BoogieExpr::Fp32Lit(_)
+            | BoogieExpr::Fp64Lit(_)
             | BoogieExpr::BvLit(_, _)
             | BoogieExpr::Var(_) => {}
         }
@@ -2074,6 +2088,8 @@ fn subst_simple(expr: &BoogieExpr, subst: &HashMap<&str, &BoogieExpr>) -> Option
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _) => expr.clone(),
         _ => return None,
     })

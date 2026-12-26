@@ -1486,6 +1486,9 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         ReadsFrame::new(ctx, &f.reads, f.enclosing_datatype, &env, None)
     };
     ctx.cur_reads_frames = Some(Rc::new(reads_frame));
+    if uses_heap {
+        ctx.cur_reads_star_star = f.reads_star_star;
+    }
     if ctx.auto_reveal_opacity {
         let mut seeds = HashSet::new();
         for (value, _) in default_values(&f.params) {
@@ -1760,6 +1763,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     ctx.cur_this = None;
     ctx.cur_this_sort = None;
     ctx.cur_reads_frames = None;
+    ctx.cur_reads_star_star = false;
     ctx.old_heap = prev_old_heap;
     ctx.heap_in_scope = prev_heap_in_scope;
     ctx.in_ghost_wf = prev_in_ghost_wf;
@@ -1767,20 +1771,73 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     ctx.release_type_params();
 }
 
+fn collect_reveal_lbls_expr(expr: &BoogieExpr, locals: &mut Vec<(String, BoogieSort)>) {
+    match expr {
+        BoogieExpr::Var(name) if name.starts_with("$reveal_lbl_") => {
+            if !locals.iter().any(|(n, _)| n == name) {
+                locals.push((name.clone(), BoogieSort::Bool));
+            }
+        }
+        BoogieExpr::Unary(_, inner)
+        | BoogieExpr::BvZeroExtend(_, inner)
+        | BoogieExpr::BvExtract(_, _, inner)
+        | BoogieExpr::BvToInt(inner)
+        | BoogieExpr::IntToBv(_, inner)
+        | BoogieExpr::ConstArray(_, _, inner) => {
+            collect_reveal_lbls_expr(inner, locals);
+        }
+        BoogieExpr::Binary(_, a, b) | BoogieExpr::Select(a, b) => {
+            collect_reveal_lbls_expr(a, locals);
+            collect_reveal_lbls_expr(b, locals);
+        }
+        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
+            collect_reveal_lbls_expr(c, locals);
+            collect_reveal_lbls_expr(t, locals);
+            collect_reveal_lbls_expr(e, locals);
+        }
+        BoogieExpr::Let(bindings, body) => {
+            for (_, value) in bindings {
+                collect_reveal_lbls_expr(value, locals);
+            }
+            collect_reveal_lbls_expr(body, locals);
+        }
+        BoogieExpr::App(_, args) => {
+            for a in args {
+                collect_reveal_lbls_expr(a, locals);
+            }
+        }
+        BoogieExpr::Quant { triggers, body, .. } => {
+            for tr in triggers {
+                for t in tr {
+                    collect_reveal_lbls_expr(t, locals);
+                }
+            }
+            collect_reveal_lbls_expr(body, locals);
+        }
+        _ => {}
+    }
+}
+
 fn ensure_reveal_lbl_locals(cmds: &[BoogieCmd], locals: &mut Vec<(String, BoogieSort)>) {
     for cmd in cmds {
         match cmd {
-            BoogieCmd::Assume(BoogieExpr::Var(name)) if name.starts_with("$reveal_lbl_") => {
-                if !locals.iter().any(|(n, _)| n == name) {
-                    locals.push((name.clone(), BoogieSort::Bool));
+            BoogieCmd::Assume(expr) | BoogieCmd::Assert(_, expr) => {
+                collect_reveal_lbls_expr(expr, locals);
+            }
+            BoogieCmd::Assign(pairs) => {
+                for (_, expr) in pairs {
+                    collect_reveal_lbls_expr(expr, locals);
                 }
             }
             BoogieCmd::Block(cs) => ensure_reveal_lbl_locals(cs, locals),
             BoogieCmd::If {
+                cond,
                 then_cmds,
                 else_cmds,
-                ..
             } => {
+                if let Some(c) = cond {
+                    collect_reveal_lbls_expr(c, locals);
+                }
                 ensure_reveal_lbl_locals(then_cmds, locals);
                 ensure_reveal_lbl_locals(else_cmds, locals);
             }
@@ -1911,6 +1968,7 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         reads: f.reads.clone(),
         has_explicit_reads: true,
         reads_star: f.reads_star,
+        reads_star_star: f.reads_star_star,
         modifies: Vec::new(),
         decreases: f.decreases.clone(),
         // Dafny copies the clause of the function, also if it inferred it.
@@ -3041,6 +3099,9 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         }
         pre_cmds.push(BoogieCmd::Assume(req_expr));
     }
+    if uses_heap && ctx.opts.reads_clauses_on_methods {
+        ctx.cur_reads_star_star = m.reads_star_star;
+    }
     let measures = m.decreases.iter().filter_map(|d| match d {
         TypedDecreases::Expr(e) => Some(e),
         TypedDecreases::Star(_) => None,
@@ -3340,6 +3401,8 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     }
     ctx.cur_this = None;
     ctx.cur_this_sort = None;
+    ctx.cur_reads_frames = None;
+    ctx.cur_reads_star_star = false;
     ctx.heap_in_scope = prev_heap_in_scope;
     ctx.in_ghost_wf = prev_in_ghost_wf;
 }
@@ -3939,10 +4002,10 @@ fn lower_rhs_with_alloc(
             mark_allocated(pb.ctx, &nw_e, out);
             iterator::record_new_object(pb, &nw_e, out);
 
-            if dim_exprs.len() == 1
-                && let Some(init_e) = init
-            {
-                if let TypedExprKind::SeqDisplay(elems) = &init_e.kind {
+            if let Some(init_e) = init {
+                if dim_exprs.len() == 1
+                    && let TypedExprKind::SeqDisplay(elems) = &init_e.kind
+                {
                     // Each element has a check for the element type of the array.
                     for elem in elems {
                         pb.emit_wf(elem, out);
@@ -3950,6 +4013,82 @@ fn lower_rhs_with_alloc(
                 } else {
                     pb.emit_wf(init_e, out);
                 }
+                if let Some(frames) = pb.ctx.cur_reads_frames.clone()
+                    && !pb.ctx.skips_reads_checks
+                    && !pb.ctx.cur_reads_star_star
+                    && matches!(init_e.ty.unwrap_subset_base(), Ty::Arrow { .. })
+                    && !matches!(init_e.kind, TypedExprKind::SeqDisplay(_))
+                {
+                    let linit = lower_expr(pb.ctx, init_e, &pb.env, fuel.clone());
+                    let reads_fn = crate::lower::expr::ensure_reads_decl(pb.ctx, dims.len());
+                    let mut idx_vars = Vec::with_capacity(dims.len());
+                    let mut req_args = vec![linit];
+                    let mut bounds = BoogieExpr::BoolLit(true);
+                    for (k, ld) in dim_exprs.iter().enumerate() {
+                        let iv = format!("$arr_i{k}");
+                        let ive = BoogieExpr::var(iv.clone());
+                        idx_vars.push((iv, BoogieSort::Int));
+                        req_args.push(BoogieExpr::app("Box_Int", vec![ive.clone()]));
+                        bounds = BoogieExpr::and(
+                            bounds,
+                            BoogieExpr::and(
+                                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), ive.clone()),
+                                BoogieExpr::bin(BBinOp::Lt, ive, ld.clone()),
+                            ),
+                        );
+                    }
+                    let reads_set = BoogieExpr::app(reads_fn, req_args);
+                    let o = BoogieExpr::var("$o");
+                    let mem = BoogieExpr::Select(
+                        Box::new(reads_set),
+                        Box::new(BoogieExpr::app("Box_Ref", vec![o.clone()])),
+                    );
+                    let in_frames = frames.includes(pb.ctx, &o, FrameTarget::SomeField);
+                    let mem_trig = mem.clone();
+                    let antecedent = if pb.ctx.heap_in_scope {
+                        BoogieExpr::and(
+                            bounds,
+                            BoogieExpr::and(
+                                BoogieExpr::and(
+                                    mem,
+                                    BoogieExpr::neq(o.clone(), BoogieExpr::var("null")),
+                                ),
+                                BoogieExpr::app(
+                                    "Unbox_Bool",
+                                    vec![BoogieExpr::app(
+                                        "read",
+                                        vec![pb.ctx.cur_heap.clone(), o, BoogieExpr::var("alloc")],
+                                    )],
+                                ),
+                            ),
+                        )
+                    } else {
+                        BoogieExpr::and(
+                            bounds,
+                            BoogieExpr::and(mem, BoogieExpr::neq(o, BoogieExpr::var("null"))),
+                        )
+                    };
+                    idx_vars.push(("$o".to_owned(), BoogieSort::Ref));
+                    let meta = pb.ctx.alloc_assert(
+                        rhs_expr.span,
+                        None,
+                        "insufficient reads clause to invoke the initialization function",
+                        "well-formedness",
+                    );
+                    out.push(BoogieCmd::Assert(
+                        meta,
+                        BoogieExpr::forall(
+                            idx_vars,
+                            vec![vec![mem_trig]],
+                            None,
+                            BoogieExpr::implies(antecedent, in_frames),
+                        ),
+                    ));
+                }
+            }
+            if dim_exprs.len() == 1
+                && let Some(init_e) = init
+            {
                 let arr_len = dim_exprs[0].clone();
                 match &init_e.kind {
                     TypedExprKind::Lambda { params, body, .. } => {
@@ -5129,7 +5268,14 @@ fn find_implicit_k_in_stmt(stmt: &TypedStmt, out: &mut BTreeMap<u32, Ty>) {
                 }
             }
         }
-        TypedStmtKind::Opaque { ensures, body } => {
+        TypedStmtKind::Opaque {
+            modifies,
+            ensures,
+            body,
+        } => {
+            for m in modifies {
+                find_implicit_k_in_expr(m, out);
+            }
             for e in ensures {
                 find_implicit_k_in_expr(&e.expr, out);
             }
@@ -5201,7 +5347,8 @@ fn find_implicit_k_in_expr(expr: &TypedExpr, out: &mut BTreeMap<u32, Ty>) {
         | TypedExprKind::MultiSetDisplay(es)
         | TypedExprKind::DatatypeCtor { args: es, .. }
         | TypedExprKind::NewObject { args: es, .. }
-        | TypedExprKind::Unchanged { exprs: es, .. } => {
+        | TypedExprKind::Unchanged { exprs: es, .. }
+        | TypedExprKind::FpBuiltin(_, _, es) => {
             for e in es {
                 find_implicit_k_in_expr(e, out);
             }
@@ -5360,6 +5507,8 @@ fn find_implicit_k_in_expr(expr: &TypedExpr, out: &mut BTreeMap<u32, Ty>) {
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(_, _)
         | TypedExprKind::CharLit(_, _)
         | TypedExprKind::StringLit(_, _)
         | TypedExprKind::Local(_, _)
@@ -5954,7 +6103,14 @@ fn collect_direct_fn_callees_stmt(stmt: &TypedStmt, out: &mut HashSet<DefId>) {
                 }
             }
         }
-        TypedStmtKind::Opaque { ensures, body } => {
+        TypedStmtKind::Opaque {
+            modifies,
+            ensures,
+            body,
+        } => {
+            for m in modifies {
+                collect_direct_fn_callees_expr(m, out);
+            }
             for e in ensures {
                 collect_direct_fn_callees_expr(&e.expr, out);
             }
@@ -6124,6 +6280,7 @@ fn emit_hide_entry_assumptions(
 }
 
 struct MethodCallSite<'a> {
+    at_label: Option<&'a str>,
     method: DefId,
     owner_args: &'a [Ty],
     type_args: &'a [Ty],
@@ -7118,6 +7275,15 @@ fn lower_method_call_stmt(
     let fuel = default_fuel();
     let call_k_callee_expr =
         resolve_call_prefix_k(pb, &callee, site.prefix_k, site.span, Some(&fuel), out);
+    let twostate_label_prev_old = (callee.kind == bayleaf_syntax::MethodKind::TwostateLemma
+        && site.at_label.is_some())
+    .then(|| {
+        let target_heap = site
+            .at_label
+            .and_then(|lbl| pb.ctx.label_heaps.get(lbl))
+            .map_or_else(|| pb.ctx.old_heap.clone(), BoogieExpr::var);
+        std::mem::replace(&mut pb.ctx.old_heap, target_heap)
+    });
     let (mut c_env, saved) =
         bind_method_call_inputs(pb, &callee, site, call_k_callee_expr.as_ref(), out);
     let prepared_outs = prepare_parallel_lhs(pb, site.outs, Some(&fuel), out);
@@ -7126,7 +7292,7 @@ fn lower_method_call_stmt(
     // The previous `old_heap` is in `pre_h_opt`; `old_heap` is now the heap before the call.
     let call_pre_heap = pre_h_opt.as_ref().map(|_| pb.ctx.old_heap.clone());
     let prev_old_opt = pre_h_opt.or_else(|| {
-        (callee.kind == bayleaf_syntax::MethodKind::TwostateLemma)
+        (callee.kind == bayleaf_syntax::MethodKind::TwostateLemma && site.at_label.is_none())
             .then(|| std::mem::replace(&mut pb.ctx.old_heap, pb.ctx.cur_heap.clone()))
     });
     let out_writes = bind_call_out_vars(pb, &callee, site, &prepared_outs, &mut c_env, out);
@@ -7167,6 +7333,9 @@ fn lower_method_call_stmt(
         )));
     }
     let callee_old = prev_old_opt.map(|prev| std::mem::replace(&mut pb.ctx.old_heap, prev));
+    if let Some(prev_old) = twostate_label_prev_old {
+        pb.ctx.old_heap = prev_old;
+    }
     pb.ctx.cur_this = saved.this;
     pb.ctx.cur_this_sort = saved.this_sort;
     pb.ctx.active_type_param_tags = saved.tp_tags;
@@ -7223,10 +7392,14 @@ fn lower_if_case_stmt(
 
 fn lower_opaque_stmt(
     pb: &mut ProcBuilder<'_, '_>,
+    modifies: &[TypedExpr],
     ensures: &[bayleaf_resolve::SpecClauseHir],
     body: &[TypedStmt],
     out: &mut Vec<BoogieCmd>,
 ) {
+    for m in modifies {
+        pb.emit_wf(m, out);
+    }
     let fuel = default_fuel();
     let mut check_branch = Vec::new();
     for s in body {
@@ -7935,6 +8108,8 @@ fn ih_expr_mentions_var(e: &BoogieExpr, target: &str) -> bool {
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _) => false,
     }
 }
@@ -8038,6 +8213,8 @@ fn collect_ih_triggers(expr: &BoogieExpr, qvars: &[(String, BoogieSort)]) -> Vec
             | BoogieExpr::BoolLit(_)
             | BoogieExpr::IntLit(_)
             | BoogieExpr::RealLit(_)
+            | BoogieExpr::Fp32Lit(_)
+            | BoogieExpr::Fp64Lit(_)
             | BoogieExpr::BvLit(_, _) => {}
         }
     }
@@ -8814,7 +8991,7 @@ fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             lower_assign_such_that_stmt(pb, lhs, predicate, sp, out);
         }
         TypedStmtKind::MethodCall {
-            at_label: _,
+            at_label,
             method,
             owner_args,
             type_args,
@@ -8825,6 +9002,7 @@ fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             ..
         } => {
             let site = MethodCallSite {
+                at_label: at_label.as_deref(),
                 method: *method,
                 owner_args,
                 type_args,
@@ -8880,7 +9058,11 @@ fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
         | TypedStmtKind::Label { .. } => lower_stmt_jump_or_label(pb, stmt, out),
-        TypedStmtKind::Opaque { ensures, body } => lower_opaque_stmt(pb, ensures, body, out),
+        TypedStmtKind::Opaque {
+            modifies,
+            ensures,
+            body,
+        } => lower_opaque_stmt(pb, modifies, ensures, body, out),
         TypedStmtKind::Forall {
             binders,
             range,

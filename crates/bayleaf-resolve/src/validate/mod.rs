@@ -7,6 +7,7 @@ mod decls;
 mod determinism;
 mod duplicate_names;
 mod exprs;
+pub(crate) mod floats;
 mod frames;
 mod ghost;
 mod locality;
@@ -96,6 +97,7 @@ fn add_yield_type_errors(
 }
 
 /// Post-resolution semantic validation pass over non-included user declarations.
+#[allow(clippy::too_many_lines)]
 pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &DafnyOptions) {
     let mut meta = meta::ValidationMeta::collect(ctx, pending, opts);
     let mut diags: Vec<(Span, String)> = Vec::new();
@@ -179,7 +181,10 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     let type_arg_errors = type_arg_errors.into_iter();
     diags.extend(type_arg_errors.map(|error| (error.span, error.message)));
     diags.extend(expr_errors);
-    exprs::check_recursion(ctx, pending, &graph, &mut diags);
+    exprs::check_recursion(ctx, pending, &meta, &graph, &mut diags);
+    if ctx.diagnostics.is_empty() {
+        floats::check_fp_literals(ctx, &mut diags);
+    }
     diags.extend(statement_errors);
     refinement::validate_refinements(ctx, pending, &meta, &mut diags);
     meta.fail_modules(&diags);

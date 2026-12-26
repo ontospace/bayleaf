@@ -647,6 +647,8 @@ impl Renaming<'_> {
             BoogieExpr::BoolLit(_)
             | BoogieExpr::IntLit(_)
             | BoogieExpr::RealLit(_)
+            | BoogieExpr::Fp32Lit(_)
+            | BoogieExpr::Fp64Lit(_)
             | BoogieExpr::BvLit(..) => e.clone(),
             BoogieExpr::BvZeroExtend(n, a) => BoogieExpr::BvZeroExtend(*n, one(a)),
             BoogieExpr::BvExtract(hi, lo, a) => BoogieExpr::BvExtract(*hi, *lo, one(a)),

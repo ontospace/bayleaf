@@ -124,6 +124,8 @@ impl CanCallSymbols {
             BoogieExpr::BoolLit(_)
             | BoogieExpr::IntLit(_)
             | BoogieExpr::RealLit(_)
+            | BoogieExpr::Fp32Lit(_)
+            | BoogieExpr::Fp64Lit(_)
             | BoogieExpr::BvLit(..) => {}
             BoogieExpr::Var(name) => {
                 if let Some(symbol) = self.symbols.get(name) {
@@ -589,6 +591,8 @@ fn is_trigger_term(expr: &BoogieExpr) -> bool {
         | BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(..) => true,
         _ => false,
     }
@@ -601,6 +605,8 @@ fn parts(expr: &BoogieExpr) -> Vec<&BoogieExpr> {
         | BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(..) => Vec::new(),
         BoogieExpr::App(_, args) => args.iter().collect(),
         BoogieExpr::Unary(_, inner)

@@ -80,7 +80,7 @@ impl Diagnostic {
         }
     }
 
-    /// Format a diagnostic using Dafny 4.11.0's exact diagnostic + snippet layout.
+    /// Format a diagnostic using upstream Dafny nightly's exact diagnostic + snippet layout.
     #[must_use]
     pub fn render(&self, sources: &SourceMap, use_basename: bool, show_snippets: bool) -> String {
         let mut out = String::new();

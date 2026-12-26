@@ -2330,6 +2330,8 @@ fn java_default_at(g: &mut JavaGen<'_>, ty: &Ty, depth: usize) -> Result<String,
         Ty::Bool => Ok("Boolean.FALSE".to_owned()),
         Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("BigInteger.ZERO".to_owned()),
         Ty::Real => Ok("new DafnyReal(BigInteger.ZERO, BigInteger.ONE)".to_owned()),
+        Ty::Fp32 => Ok("0.0f".to_owned()),
+        Ty::Fp64 => Ok("0.0d".to_owned()),
         Ty::Char => Ok("new DafnyChar('D')".to_owned()),
         Ty::TypeParam { id, .. } => Ok(g
             .type_param_defaults
@@ -2442,6 +2444,7 @@ pub(crate) fn java_expr(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String,
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn java_expr_value(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::Assigned(_) => Ok("Boolean.TRUE".to_owned()),
@@ -2449,7 +2452,99 @@ fn java_expr_value(g: &mut JavaGen<'_>, expr: &TypedExpr) -> Result<String, Stri
             Ok(if *b { "Boolean.TRUE" } else { "Boolean.FALSE" }.to_owned())
         }
         TypedExprKind::IntLit(s) => Ok(clean_java_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!("DafnyReal.fromStr(\"{}\")", decimal_digits(s))),
+        TypedExprKind::RealLit(s) => match g.ctx.cp.unwrap_ty(&expr.ty) {
+            Ty::Fp32 => Ok(format!(
+                "Float.intBitsToFloat(0x{:08x})",
+                crate::common::fp_lit_bits32(s, false)
+            )),
+            Ty::Fp64 => Ok(format!(
+                "Double.longBitsToDouble(0x{:016x}L)",
+                crate::common::fp_lit_bits64(s, false)
+            )),
+            _ => Ok(format!("DafnyReal.fromStr(\"{}\")", decimal_digits(s))),
+        },
+        TypedExprKind::ApproxLit { text, is_neg } => match g.ctx.cp.unwrap_ty(&expr.ty) {
+            Ty::Fp32 => Ok(format!(
+                "Float.intBitsToFloat(0x{:08x})",
+                crate::common::fp_lit_bits32(text, *is_neg)
+            )),
+            _ => Ok(format!(
+                "Double.longBitsToDouble(0x{:016x}L)",
+                crate::common::fp_lit_bits64(text, *is_neg)
+            )),
+        },
+        TypedExprKind::FpConst(kind, c) => Ok(match kind {
+            bayleaf_resolve::FpKind::Fp32 => format!(
+                "Float.intBitsToFloat(0x{:08x})",
+                crate::common::fp_const_bits32(*c)
+            ),
+            bayleaf_resolve::FpKind::Fp64 => format!(
+                "Double.longBitsToDouble(0x{:016x}L)",
+                crate::common::fp_const_bits64(*c)
+            ),
+        }),
+        TypedExprKind::FpBuiltin(kind, op, args) => {
+            use bayleaf_resolve::{FpKind, FpOp};
+            let es: Vec<String> = args
+                .iter()
+                .map(|a| java_expr(g, a))
+                .collect::<Result<_, _>>()?;
+            let a0 = es.first().map_or("0", String::as_str);
+            let a1 = es.get(1).map_or("0", String::as_str);
+            let (ty, cls, min_n) = match kind {
+                FpKind::Fp32 => ("float", "Float", f64::from(f32::MIN_POSITIVE)),
+                FpKind::Fp64 => ("double", "Double", f64::MIN_POSITIVE),
+            };
+            let d = |a: &str| format!("((double) ({a}))");
+            Ok(match op {
+                FpOp::IsNaN => format!("{cls}.isNaN(({ty}) ({a0}))"),
+                FpOp::IsFinite => format!("{cls}.isFinite(({ty}) ({a0}))"),
+                FpOp::IsInfinite => format!("{cls}.isInfinite(({ty}) ({a0}))"),
+                FpOp::IsNormal => format!(
+                    "({cls}.isFinite(({ty}) ({a0})) && ({ty}) ({a0}) != 0 && Math.abs({}) >= {min_n:?})",
+                    d(a0)
+                ),
+                FpOp::IsSubnormal => {
+                    format!("(({ty}) ({a0}) != 0 && Math.abs({}) < {min_n:?})", d(a0))
+                }
+                FpOp::IsZero => format!("(({ty}) ({a0}) == 0)"),
+                FpOp::IsNegative => {
+                    format!(
+                        "(!{cls}.isNaN(({ty}) ({a0})) && Math.copySign(1.0, {}) < 0.0)",
+                        d(a0)
+                    )
+                }
+                FpOp::IsPositive => {
+                    format!(
+                        "(!{cls}.isNaN(({ty}) ({a0})) && Math.copySign(1.0, {}) > 0.0)",
+                        d(a0)
+                    )
+                }
+                FpOp::Equal => format!("(({a0}) == ({a1}))"),
+                FpOp::Less => format!("(({a0}) < ({a1}))"),
+                FpOp::LessOrEqual => format!("(({a0}) <= ({a1}))"),
+                FpOp::Greater => format!("(({a0}) > ({a1}))"),
+                FpOp::GreaterOrEqual => format!("(({a0}) >= ({a1}))"),
+                FpOp::Add => format!("(({ty}) (({a0}) + ({a1})))"),
+                FpOp::Sub => format!("(({ty}) (({a0}) - ({a1})))"),
+                FpOp::Mul => format!("(({ty}) (({a0}) * ({a1})))"),
+                FpOp::Div => format!("(({ty}) (({a0}) / ({a1})))"),
+                FpOp::Min => format!("Math.min({a0}, {a1})"),
+                FpOp::Max => format!("Math.max({a0}, {a1})"),
+                FpOp::Neg => format!("(({ty}) -({a0}))"),
+                FpOp::Abs => format!("Math.abs({a0})"),
+                FpOp::Sqrt => format!("(({ty}) Math.sqrt({a0}))"),
+                FpOp::Floor => format!("(({ty}) Math.floor({a0}))"),
+                FpOp::Ceiling => format!("(({ty}) Math.ceil({a0}))"),
+                FpOp::Round => format!("(({ty}) Math.rint({a0}))"),
+                FpOp::Truncate => {
+                    format!("(({ty}) ((double) ({a0}) < 0 ? Math.ceil({a0}) : Math.floor({a0})))")
+                }
+                FpOp::ToInt => {
+                    format!("java.math.BigDecimal.valueOf((double) ({a0})).toBigInteger()")
+                }
+            })
+        }
         TypedExprKind::CharLit(s, raw_unit) => {
             let code = raw_unit
                 .map(u32::from)
@@ -2577,6 +2672,8 @@ fn java_unary_expr(
             _ => Ok(format!("(!DafnyBool({s}))")),
         },
         UnOp::Neg => match g.ctx.cp.unwrap_ty(expr_ty) {
+            Ty::Fp32 => Ok(format!("(-((Float) DafnyForce({s})).floatValue())")),
+            Ty::Fp64 => Ok(format!("(-((Double) DafnyForce({s})).doubleValue())")),
             Ty::Real => Ok(format!("((DafnyReal) DafnyForce({s})).neg()")),
             Ty::BitVec(w) => Ok(format!("DafnyBvMask(DafnyInt({s}).negate(), {w})")),
             _ => Ok(format!("DafnyInt({s}).negate()")),
@@ -2727,6 +2824,7 @@ fn java_cast_expr(g: &mut JavaGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<Str
         (Ty::Char, Ty::Real) => Ok(format!(
             "new DafnyReal(BigInteger.valueOf(DafnyCharCode({s})), BigInteger.ONE)"
         )),
+        (Ty::Fp32 | Ty::Fp64, Ty::Real) => Ok(format!("DafnyReal.fromF64((double) ({s}))")),
         (_, Ty::Real) => Ok(format!("DafnyAsReal({s})")),
         (Ty::Real, Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal) => {
             Ok(format!("((DafnyReal) DafnyForce({s})).floor()"))
@@ -2734,6 +2832,15 @@ fn java_cast_expr(g: &mut JavaGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<Str
         (Ty::Real, Ty::Char) => Ok(format!(
             "new DafnyChar(((DafnyReal) DafnyForce({s})).floor().intValueExact())"
         )),
+        (Ty::Fp32 | Ty::Fp64, Ty::Fp32) => Ok(format!("((float) ({s}))")),
+        (Ty::Fp32 | Ty::Fp64, Ty::Fp64) => Ok(format!("((double) ({s}))")),
+        (Ty::Fp32 | Ty::Fp64, Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal) => Ok(format!(
+            "java.math.BigDecimal.valueOf((double) ({s})).toBigInteger()"
+        )),
+        (Ty::Real, Ty::Fp32) => Ok(format!("((DafnyReal) DafnyForce({s})).toF32()")),
+        (Ty::Real, Ty::Fp64) => Ok(format!("((DafnyReal) DafnyForce({s})).toF64()")),
+        (_, Ty::Fp32) => Ok(format!("DafnyInt({s}).floatValue()")),
+        (_, Ty::Fp64) => Ok(format!("DafnyInt({s}).doubleValue()")),
         (_, Ty::BitVec(w)) => Ok(format!("DafnyBvMask(DafnyInt({s}), {w})")),
         _ if unsigned_native_width(g.ctx.cp, &inner.ty).is_some() => Ok(format!("DafnyInt({s})")),
         _ => Ok(s),
@@ -3526,6 +3633,31 @@ fn java_binary_parts(
         _ => format!("DafnyInt({rs}).intValue()"),
     };
     let is_prim_int = |ty: &Ty| matches!(ty, Ty::Int | Ty::Nat);
+    if matches!(lty, Ty::Fp32 | Ty::Fp64) {
+        let (cls, meth) = if *lty == Ty::Fp32 {
+            ("Float", "floatValue")
+        } else {
+            ("Double", "doubleValue")
+        };
+        let fp_op = match op {
+            BinOp::Add => Some("+"),
+            BinOp::Sub => Some("-"),
+            BinOp::Mul => Some("*"),
+            BinOp::Div => Some("/"),
+            BinOp::Eq | BinOp::Equiv => Some("=="),
+            BinOp::Neq => Some("!="),
+            BinOp::Lt => Some("<"),
+            BinOp::Le => Some("<="),
+            BinOp::Gt => Some(">"),
+            BinOp::Ge => Some(">="),
+            _ => None,
+        };
+        if let Some(sym) = fp_op {
+            return Ok(format!(
+                "((({cls}) DafnyForce({ls})).{meth}() {sym} (({cls}) DafnyForce({rs})).{meth}())"
+            ));
+        }
+    }
     match op {
         BinOp::Equiv | BinOp::Eq if matches!(lty, Ty::Bool) && matches!(rty, Ty::Bool) => {
             Ok(format!("(DafnyBool({ls}) == DafnyBool({rs}))"))

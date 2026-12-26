@@ -48,6 +48,8 @@ fn go_display_ty(cp: &CompiledProgram<'_>, ty: &Ty) -> String {
         Ty::Bool => "bool".to_owned(),
         Ty::Int | Ty::Nat | Ty::Ordinal => "dafny.Int".to_owned(),
         Ty::Real => "dafny.Real".to_owned(),
+        Ty::Fp32 => "float32".to_owned(),
+        Ty::Fp64 => "float64".to_owned(),
         Ty::Char => "dafny.Char".to_owned(),
         Ty::BitVec(w) => match w {
             0..=8 => "uint8".to_owned(),
@@ -1820,6 +1822,124 @@ func DafnyIterColl(c any) []any {
 		return list
 	default:
 		return []any{}
+	}
+}
+"#;
+
+pub const GO_FP_PRELUDE: &str = r#"
+func DafnyRealFromF64(v float64) DafnyReal {
+	bits := math.Float64bits(v)
+	neg := (bits >> 63) != 0
+	expBits := int((bits >> 52) & 0x7ff)
+	frac := bits & ((1 << 52) - 1)
+	mant := frac
+	exp := -1074
+	if expBits != 0 {
+		mant = (1 << 52) | frac
+		exp = expBits - 1023 - 52
+	}
+	if mant == 0 {
+		return DafnyReal{Num: big.NewInt(0), Den: big.NewInt(1)}
+	}
+	for (mant&1) == 0 && exp < 0 {
+		mant >>= 1
+		exp++
+	}
+	m := new(big.Int).SetUint64(mant)
+	if neg {
+		m.Neg(m)
+	}
+	if exp >= 0 {
+		return DafnyReal{Num: new(big.Int).Lsh(m, uint(exp)), Den: big.NewInt(1)}
+	}
+	return DafnyReal{Num: m, Den: new(big.Int).Lsh(big.NewInt(1), uint(-exp))}
+}
+
+func dafnyRatToFp(num *big.Int, den *big.Int, prec int, emax int, minSub int) float64 {
+	if num.Sign() == 0 {
+		return 0
+	}
+	neg := num.Sign() < 0
+	a := new(big.Int).Abs(num)
+	b := new(big.Int).Abs(den)
+	e := a.BitLen() - b.BitLen()
+	ok := false
+	if e >= 0 {
+		ok = a.Cmp(new(big.Int).Lsh(b, uint(e))) >= 0
+	} else {
+		ok = new(big.Int).Lsh(a, uint(-e)).Cmp(b) >= 0
+	}
+	if !ok {
+		e--
+	}
+	if e > emax {
+		if neg {
+			return math.Inf(-1)
+		}
+		return math.Inf(1)
+	}
+	if e < minSub-1 {
+		if neg {
+			return math.Copysign(0, -1)
+		}
+		return 0
+	}
+	shift := e - (prec - 1)
+	if shift < minSub {
+		shift = minSub
+	}
+	var numS, denS *big.Int
+	if shift >= 0 {
+		numS = a
+		denS = new(big.Int).Lsh(b, uint(shift))
+	} else {
+		numS = new(big.Int).Lsh(a, uint(-shift))
+		denS = b
+	}
+	q, rem := new(big.Int).QuoRem(numS, denS, new(big.Int))
+	twice := new(big.Int).Lsh(rem, 1)
+	cmp := twice.Cmp(denS)
+	if cmp > 0 || (cmp == 0 && q.Bit(0) == 1) {
+		q.Add(q, big.NewInt(1))
+	}
+	mag := math.Ldexp(float64(q.Uint64()), shift)
+	if neg {
+		return -mag
+	}
+	return mag
+}
+
+func DafnyIntToF64(v *big.Int) float64 { return dafnyRatToFp(v, big.NewInt(1), 53, 1023, -1074) }
+func DafnyIntToF32(v *big.Int) float32 { return float32(dafnyRatToFp(v, big.NewInt(1), 24, 127, -149)) }
+func DafnyRealToF64(r DafnyReal) float64 { return dafnyRatToFp(r.Num, r.Den, 53, 1023, -1074) }
+func DafnyRealToF32(r DafnyReal) float32 { return float32(dafnyRatToFp(r.Num, r.Den, 24, 127, -149)) }
+func DafnyFpToInt(v float64) *big.Int {
+	i, _ := new(big.Float).SetPrec(64).SetFloat64(v).Int(nil)
+	if i == nil {
+		return big.NewInt(0)
+	}
+	return i
+}
+func DafnyF64(v any) float64 {
+	v = DafnyForce(v)
+	switch x := v.(type) {
+	case float64:
+		return x
+	case float32:
+		return float64(x)
+	default:
+		panic(fmt.Sprintf("Expected float, got %T", v))
+	}
+}
+func DafnyF32(v any) float32 {
+	v = DafnyForce(v)
+	switch x := v.(type) {
+	case float32:
+		return x
+	case float64:
+		return float32(x)
+	default:
+		panic(fmt.Sprintf("Expected float32, got %T", v))
 	}
 }
 "#;

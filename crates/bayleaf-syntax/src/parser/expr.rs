@@ -636,13 +636,14 @@ impl Parser<'_> {
 
     pub(crate) fn parse_unary_expr(&mut self) -> Expr {
         let saved_chain = self.chain;
-        let mut ops = Vec::new();
+        let mut ops: Vec<(Option<UnOp>, usize, Span)> = Vec::new();
         loop {
             // `!!e` lexes as one token and means `!(!e)`.
             let (op, count) = match self.peek_kind(0) {
-                TokenKind::Bang => (UnOp::Not, 1),
-                TokenKind::Minus => (UnOp::Neg, 1),
-                TokenKind::BangBang => (UnOp::Not, 2),
+                TokenKind::Bang => (Some(UnOp::Not), 1),
+                TokenKind::Minus => (Some(UnOp::Neg), 1),
+                TokenKind::BangBang => (Some(UnOp::Not), 2),
+                TokenKind::Tilde => (None, 1),
                 _ => break,
             };
             let start = self.advance().span;
@@ -656,12 +657,16 @@ impl Parser<'_> {
         self.chain = saved_chain;
         for (op, count, start) in ops.into_iter().rev() {
             let span = start.merge(expr_span(&expr));
-            for _ in 0..count {
-                expr = Expr::Unary {
-                    op,
-                    expr: Box::new(expr),
-                    span,
-                };
+            if let Some(op) = op {
+                for _ in 0..count {
+                    expr = Expr::Unary {
+                        op,
+                        expr: Box::new(expr),
+                        span,
+                    };
+                }
+            } else {
+                expr = Expr::Approximate(Box::new(expr), span);
             }
         }
         expr
@@ -2031,7 +2036,7 @@ pub fn error_token(expr: &Expr) -> Span {
 #[must_use]
 pub fn frame_span(frame: &FrameExpr) -> Span {
     match frame {
-        FrameExpr::Star(span) => *span,
+        FrameExpr::Star(span) | FrameExpr::StarStar(span) => *span,
         FrameExpr::Backtick(name) => name.span,
         FrameExpr::Expr(expr) => expr_span(expr),
     }
@@ -2050,6 +2055,7 @@ pub fn expr_span(expr: &Expr) -> Span {
         Expr::BoolLit(_, sp)
         | Expr::IntLit(_, sp)
         | Expr::RealLit(_, sp)
+        | Expr::Approximate(_, sp)
         | Expr::StringLit(_, _, sp)
         | Expr::CharLit(_, _, sp)
         | Expr::Null(sp)

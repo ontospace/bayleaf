@@ -1237,7 +1237,14 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             }
         }
         TypedStmtKind::Label { stmt: inner, .. } => desugar_stmt(ctx, inner),
-        TypedStmtKind::Opaque { ensures, body } => {
+        TypedStmtKind::Opaque {
+            modifies,
+            ensures,
+            body,
+        } => {
+            for m in modifies {
+                desugar_expr(ctx, m);
+            }
             for e in ensures {
                 desugar_expr(ctx, &mut e.expr);
             }

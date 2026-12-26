@@ -273,7 +273,7 @@ impl Respan for SpecClause {
 impl Respan for FrameExpr {
     fn respan(&mut self, copy: u32) {
         match self {
-            Self::Star(x0) => {
+            Self::Star(x0) | Self::StarStar(x0) => {
                 x0.respan(copy);
             }
             Self::Backtick(x0) => {
@@ -637,6 +637,10 @@ impl Respan for Expr {
                 x1.respan(copy);
             }
             Self::RealLit(_, x1) => {
+                x1.respan(copy);
+            }
+            Self::Approximate(x0, x1) => {
+                x0.respan(copy);
                 x1.respan(copy);
             }
             Self::StringLit(_, _, x2) => {

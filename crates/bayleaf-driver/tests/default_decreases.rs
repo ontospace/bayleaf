@@ -8,7 +8,15 @@ mod audit_support;
 use audit_support::cli;
 
 fn assert_errors(src: &str, expected: usize) {
-    let args = ["verify", "--stdin", "--no-cache", "--allow-warnings"];
+    let args = [
+        "verify",
+        "--stdin",
+        "--no-cache",
+        "--allow-warnings",
+        "--type-system-refresh=false",
+        "--general-newtypes=false",
+        "--general-traits=legacy",
+    ];
     let (_, out) = cli(&args, Some(src));
     let summary = format!("verified, {expected} error");
     assert!(out.contains(&summary), "{src}\n{out}");

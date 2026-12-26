@@ -742,7 +742,12 @@ fn batch_plans<'a>(
     let shared_preamble = if text == ScriptText::Nothing || shared_indices.is_empty() {
         String::new()
     } else {
-        emit_shared_preamble(&shared_indices, &decl_cache, opts)
+        let any_fp = plans.iter().any(|(_, p)| {
+            p.indices
+                .iter()
+                .any(|&i| decl_cache.get(i).contains("(_ FloatingPoint"))
+        });
+        emit_shared_preamble(&shared_indices, &decl_cache, opts, any_fp)
     };
 
     let mut groups: BTreeMap<(Option<u64>, Option<u64>, u8), Vec<usize>> = BTreeMap::new();

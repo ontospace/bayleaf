@@ -51,7 +51,7 @@ use pipeline::{
     write_log_formats,
 };
 
-const DAFNY_COMPAT_VERSION: &str = "4.11.0";
+const DAFNY_COMPAT_VERSION: &str = "4.11.1+97b3bc0";
 const WARNINGS_FAILED_MSG: &[u8] =
     b"Compilation failed because warnings were found and --allow-warnings is false\n";
 
@@ -68,7 +68,7 @@ pub fn exit_when_verify_done() {
 
 const HELP_TEXT: &str = "\
 Description:
-  bayleaf — pure-Rust drop-in compatible Dafny toolchain (Dafny 4.11.0 parity target)
+  bayleaf — pure-Rust drop-in compatible Dafny toolchain (upstream Dafny nightly parity target)
 
 Usage:
   dafny [command] [options] [[--] <additional arguments>...]

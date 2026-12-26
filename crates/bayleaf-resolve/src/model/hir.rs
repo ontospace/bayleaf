@@ -283,6 +283,7 @@ pub struct FunctionHir {
     pub ensures: Vec<SpecClauseHir>,
     pub reads: Vec<TypedExpr>,
     pub reads_star: bool,
+    pub reads_star_star: bool,
     pub decreases: Vec<TypedDecreases>,
     pub has_explicit_decreases: bool,
     pub body: Option<TypedExpr>,
@@ -330,6 +331,7 @@ pub struct MethodHir {
     pub reads: Vec<TypedExpr>,
     pub has_explicit_reads: bool,
     pub reads_star: bool,
+    pub reads_star_star: bool,
     pub modifies: Vec<TypedExpr>,
     pub decreases: Vec<TypedDecreases>,
     pub has_explicit_decreases: bool,
@@ -395,11 +397,228 @@ impl TypedExpr {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FpKind {
+    Fp32,
+    Fp64,
+}
+
+impl FpKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Fp64 => "fp64",
+        }
+    }
+
+    #[must_use]
+    pub const fn ty(self) -> Ty {
+        match self {
+            Self::Fp32 => Ty::Fp32,
+            Self::Fp64 => Ty::Fp64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FpConst {
+    NaN,
+    PositiveInfinity,
+    NegativeInfinity,
+    MaxValue,
+    MinValue,
+    MinNormal,
+    MinSubnormal,
+    Epsilon,
+    Pi,
+    E,
+}
+
+impl FpConst {
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "NaN" => Some(Self::NaN),
+            "PositiveInfinity" => Some(Self::PositiveInfinity),
+            "NegativeInfinity" => Some(Self::NegativeInfinity),
+            "MaxValue" => Some(Self::MaxValue),
+            "MinValue" => Some(Self::MinValue),
+            "MinNormal" => Some(Self::MinNormal),
+            "MinSubnormal" => Some(Self::MinSubnormal),
+            "Epsilon" => Some(Self::Epsilon),
+            "Pi" => Some(Self::Pi),
+            "E" => Some(Self::E),
+            _ => None,
+        }
+    }
+
+    /// Exact IEEE-754 `f32` bits for this named constant.
+    #[must_use]
+    pub const fn bits32(self) -> u32 {
+        match self {
+            Self::NaN => 0x7fc0_0000,
+            Self::PositiveInfinity => f32::INFINITY.to_bits(),
+            Self::NegativeInfinity => f32::NEG_INFINITY.to_bits(),
+            Self::MaxValue => f32::MAX.to_bits(),
+            Self::MinValue => f32::MIN.to_bits(),
+            Self::MinNormal => f32::MIN_POSITIVE.to_bits(),
+            Self::MinSubnormal => 1,
+            Self::Epsilon => f32::EPSILON.to_bits(),
+            Self::Pi => std::f32::consts::PI.to_bits(),
+            Self::E => std::f32::consts::E.to_bits(),
+        }
+    }
+
+    /// Exact IEEE-754 `f64` bits for this named constant.
+    #[must_use]
+    pub const fn bits64(self) -> u64 {
+        match self {
+            Self::NaN => 0x7ff8_0000_0000_0000,
+            Self::PositiveInfinity => f64::INFINITY.to_bits(),
+            Self::NegativeInfinity => f64::NEG_INFINITY.to_bits(),
+            Self::MaxValue => f64::MAX.to_bits(),
+            Self::MinValue => f64::MIN.to_bits(),
+            Self::MinNormal => f64::MIN_POSITIVE.to_bits(),
+            Self::MinSubnormal => 1,
+            Self::Epsilon => f64::EPSILON.to_bits(),
+            Self::Pi => std::f64::consts::PI.to_bits(),
+            Self::E => std::f64::consts::E.to_bits(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FpOp {
+    // Instance classification predicates: (fp) -> bool
+    IsNaN,
+    IsFinite,
+    IsInfinite,
+    IsNormal,
+    IsSubnormal,
+    IsZero,
+    IsNegative,
+    IsPositive,
+    // Static comparisons: (fp, fp) -> bool
+    Equal,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+    // Static binary arithmetic / min-max: (fp, fp) -> fp
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Min,
+    Max,
+    // Static unary math: (fp) -> fp
+    Neg,
+    Abs,
+    Sqrt,
+    Floor,
+    Ceiling,
+    Round,
+    Truncate,
+    // Static conversion: (fp) -> int
+    ToInt,
+}
+
+impl FpOp {
+    #[must_use]
+    pub fn from_instance_name(name: &str) -> Option<Self> {
+        match name {
+            "IsNaN" => Some(Self::IsNaN),
+            "IsFinite" => Some(Self::IsFinite),
+            "IsInfinite" => Some(Self::IsInfinite),
+            "IsNormal" => Some(Self::IsNormal),
+            "IsSubnormal" => Some(Self::IsSubnormal),
+            "IsZero" => Some(Self::IsZero),
+            "IsNegative" => Some(Self::IsNegative),
+            "IsPositive" => Some(Self::IsPositive),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn from_static_name(name: &str) -> Option<Self> {
+        match name {
+            "Equal" => Some(Self::Equal),
+            "Less" => Some(Self::Less),
+            "LessOrEqual" => Some(Self::LessOrEqual),
+            "Greater" => Some(Self::Greater),
+            "GreaterOrEqual" => Some(Self::GreaterOrEqual),
+            "Add" => Some(Self::Add),
+            "Sub" => Some(Self::Sub),
+            "Mul" => Some(Self::Mul),
+            "Div" => Some(Self::Div),
+            "Min" => Some(Self::Min),
+            "Max" => Some(Self::Max),
+            "Neg" => Some(Self::Neg),
+            "Abs" => Some(Self::Abs),
+            "Sqrt" => Some(Self::Sqrt),
+            "Floor" => Some(Self::Floor),
+            "Ceiling" => Some(Self::Ceiling),
+            "Round" => Some(Self::Round),
+            "Truncate" => Some(Self::Truncate),
+            "ToInt" => Some(Self::ToInt),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::Equal
+            | Self::Less
+            | Self::LessOrEqual
+            | Self::Greater
+            | Self::GreaterOrEqual
+            | Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::Min
+            | Self::Max => 2,
+            _ => 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn return_ty(self, kind: FpKind) -> Ty {
+        match self {
+            Self::IsNaN
+            | Self::IsFinite
+            | Self::IsInfinite
+            | Self::IsNormal
+            | Self::IsSubnormal
+            | Self::IsZero
+            | Self::IsNegative
+            | Self::IsPositive
+            | Self::Equal
+            | Self::Less
+            | Self::LessOrEqual
+            | Self::Greater
+            | Self::GreaterOrEqual => Ty::Bool,
+            Self::ToInt => Ty::Int,
+            _ => kind.ty(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedExprKind {
     BoolLit(bool),
     IntLit(String),
     RealLit(String),
+    /// An approximate floating-point literal written with `~` (e.g. `~0.1`, `~-1.23e10`).
+    /// The string holds the unsigned decimal literal text; `is_neg` records whether `-` preceded it.
+    ApproxLit {
+        text: String,
+        is_neg: bool,
+    },
+    FpConst(FpKind, FpConst),
+    FpBuiltin(FpKind, FpOp, Vec<TypedExpr>),
     CharLit(String, Option<u16>),
     StringLit(String, Option<Vec<u16>>),
     Local(LocalId, String),
@@ -841,6 +1060,7 @@ pub enum TypedStmtKind {
         hide_all: bool,
     },
     Opaque {
+        modifies: Vec<TypedExpr>,
         ensures: Vec<SpecClauseHir>,
         body: Vec<TypedStmt>,
     },

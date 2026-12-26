@@ -254,7 +254,8 @@ fn for_each_child(expr: &TypedExpr, f: &mut impl FnMut(&TypedExpr)) {
         | TypedExprKind::MultiSetDisplay(xs)
         | TypedExprKind::DatatypeCtor { args: xs, .. }
         | TypedExprKind::NewObject { args: xs, .. }
-        | TypedExprKind::Unchanged { exprs: xs, .. } => {
+        | TypedExprKind::Unchanged { exprs: xs, .. }
+        | TypedExprKind::FpBuiltin(_, _, xs) => {
             for x in xs {
                 f(x);
             }
@@ -359,6 +360,8 @@ fn for_each_child(expr: &TypedExpr, f: &mut impl FnMut(&TypedExpr)) {
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(_, _)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
@@ -416,7 +419,8 @@ pub(crate) fn for_each_child_mut(expr: &mut TypedExpr, f: &mut impl FnMut(&mut T
         | TypedExprKind::MultiSetDisplay(xs)
         | TypedExprKind::DatatypeCtor { args: xs, .. }
         | TypedExprKind::NewObject { args: xs, .. }
-        | TypedExprKind::Unchanged { exprs: xs, .. } => {
+        | TypedExprKind::Unchanged { exprs: xs, .. }
+        | TypedExprKind::FpBuiltin(_, _, xs) => {
             for x in xs {
                 f(x);
             }
@@ -521,6 +525,8 @@ pub(crate) fn for_each_child_mut(expr: &mut TypedExpr, f: &mut impl FnMut(&mut T
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(_, _)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
@@ -784,7 +790,14 @@ fn visit_stmt_parts(stmt: &TypedStmt, f: &mut impl FnMut(StmtPart<'_>)) {
             }
         }
         TypedStmtKind::Label { stmt: inner, .. } => visit_stmt_parts(inner, f),
-        TypedStmtKind::Opaque { ensures, body } => {
+        TypedStmtKind::Opaque {
+            modifies,
+            ensures,
+            body,
+        } => {
+            for m in modifies {
+                f(StmtPart::Expr(m));
+            }
             for e in ensures {
                 f(StmtPart::Expr(&e.expr));
             }
@@ -2099,7 +2112,14 @@ fn subst_local_stmt(stmt: &mut TypedStmt, target: LocalId, rep: &TypedExpr) -> b
             subst_local_stmt(inner, target, rep);
             false
         }
-        TypedStmtKind::Opaque { ensures, body } => {
+        TypedStmtKind::Opaque {
+            modifies,
+            ensures,
+            body,
+        } => {
+            for m in modifies {
+                *m = subst_local(m, target, rep);
+            }
             for e in ensures {
                 e.expr = subst_local(&e.expr, target, rep);
             }

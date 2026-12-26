@@ -75,7 +75,7 @@ impl ProgramCache {
     #[must_use]
     pub fn program_key(opts: &DafnyOptions, z3_version: &str) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-prog-v25");
+        h.update_str("bayleaf-prog-v26");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
@@ -166,7 +166,7 @@ impl MemberCache {
     #[must_use]
     pub fn with_dir(dir: PathBuf, z3_version: &str, opts: &DafnyOptions) -> Self {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-member-v2");
+        h.update_str("bayleaf-member-v3");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);

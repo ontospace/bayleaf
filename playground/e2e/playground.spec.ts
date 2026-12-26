@@ -10,7 +10,7 @@ test.describe("bayleaf playground", () => {
 
     await page.goto("")
     await expect(page.getByText("bayleaf", { exact: true })).toBeVisible()
-    await expect(page.getByText("Dafny 4.11.0 in WebAssembly")).toBeVisible()
+    await expect(page.getByText("Dafny nightly in WebAssembly")).toBeVisible()
 
     const isolated = await page.evaluate(() => window.crossOriginIsolated)
     expect(isolated).toBe(true)

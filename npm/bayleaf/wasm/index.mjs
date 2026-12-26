@@ -178,7 +178,7 @@ export function analyzeProject(files, entryFile = "main.dfy", opts = {}) {
   return JSON.parse(call(glue.analyze_project, [JSON.stringify(files), entryFile, JSON.stringify(opts)]))
 }
 
-/** Compile a multi-file in-memory Dafny project to formatted Boogie 3.5.5 IR. */
+/** Compile a multi-file in-memory Dafny project to formatted Boogie 3.5.8 IR. */
 export function compileProjectToBoogie(files, entryFile = "main.dfy", opts = {}) {
   return JSON.parse(call(glue.compile_project_to_boogie, [JSON.stringify(files), entryFile, JSON.stringify(opts)]))
 }

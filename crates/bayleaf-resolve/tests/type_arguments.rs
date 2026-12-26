@@ -8,6 +8,7 @@ use bayleaf_syntax::load_program_with_includes;
 fn check(type_system_refresh: bool, cases: &[(&str, &[&str])]) {
     let opts = DafnyOptions {
         type_system_refresh,
+        general_newtypes: false,
         general_traits: if type_system_refresh {
             GeneralTraits::Datatype
         } else {

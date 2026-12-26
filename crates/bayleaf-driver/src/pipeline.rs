@@ -111,6 +111,15 @@ pub fn resolve_loaded(
     opts: &DafnyOptions,
     stdout: &mut impl io::Write,
 ) -> Result<ResolvedProgram, ExitValue> {
+    if opts.general_newtypes && !opts.type_system_refresh {
+        let name = summary_name(opts, &program.primary_basename);
+        let _ = writeln!(
+            stdout,
+            "(0,-1): Error: use of --general-newtypes requires --type-system-refresh"
+        );
+        let _ = writeln!(stdout, "1 resolution/type errors detected in {name}");
+        return Err(ExitValue::DafnyError);
+    }
     for diag in &program.loaded.warnings {
         write_diagnostic(diag, &program.sources, opts, stdout);
     }

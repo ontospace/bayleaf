@@ -1,4 +1,4 @@
-//! The interval analysis that Boogie 3.5.5 runs before it makes verification conditions
+//! The interval analysis that Boogie 3.5.8 runs before it makes verification conditions
 //! (`NativeIntervalDomain`, `NativeAbstractInterpretation.Analyze`), for the loops of one procedure.
 //!
 //! The analysis finds constant bounds for each integer, real and Boolean variable at each loop
@@ -1099,6 +1099,8 @@ impl Thresholds {
             BoogieExpr::BoolLit(_)
             | BoogieExpr::IntLit(_)
             | BoogieExpr::RealLit(_)
+            | BoogieExpr::Fp32Lit(_)
+            | BoogieExpr::Fp64Lit(_)
             | BoogieExpr::BvLit(..)
             | BoogieExpr::Var(_) => {}
         }

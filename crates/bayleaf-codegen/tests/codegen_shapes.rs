@@ -151,6 +151,7 @@ fn make_one_tuple_program() -> ResolvedProgram {
         reads: Vec::new(),
         has_explicit_reads: false,
         reads_star: false,
+        reads_star_star: false,
         modifies: Vec::new(),
         decreases: Vec::new(),
         has_explicit_decreases: false,
@@ -323,6 +324,7 @@ fn make_or_pattern_hir_program() -> ResolvedProgram {
         ensures: Vec::new(),
         reads: Vec::new(),
         reads_star: false,
+        reads_star_star: false,
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: Some(TypedExpr {
@@ -785,6 +787,7 @@ fn common_naming_and_method_compiled_edge_cases() {
         reads: Vec::new(),
         has_explicit_reads: false,
         reads_star: false,
+        reads_star_star: false,
         modifies: Vec::new(),
         decreases: Vec::new(),
         has_explicit_decreases: false,

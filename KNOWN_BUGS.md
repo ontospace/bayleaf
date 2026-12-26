@@ -1,6 +1,8 @@
-# Known bugs of Dafny 4.11.0
+# Known bugs of upstream Dafny
 
-This file lists behaviour of Dafny 4.11.0 (with Boogie 3.5.5) that is a defect. bayleaf gives the same result as Dafny 4.11.0 unless an entry says otherwise.
+`bayleaf` now tracks the latest upstream Dafny nightly pinned in [`.dafny-version`](.dafny-version) (currently `nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`).
+
+The entries below were originally reproduced against Dafny `4.11.0` (with Boogie `3.5.5`) and have not yet been re-run on `nightly-2026-12-26-97b3bc0`. bayleaf gives the same result as Dafny 4.11.0 unless an entry says otherwise.
 
 The column "Dafny main" is for [dafny-lang/dafny](https://github.com/dafny-lang/dafny) at commit `542d4f9cc`. No entry was run with that version. "fixed" comes from a fix commit, "still there (source, not run)" from the source code, and "not run, no fix found" means that the history shows no fix.
 

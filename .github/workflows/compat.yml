@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   compat:
-    name: Dafny 4.11.0 Parity
+    name: Dafny Nightly Parity
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -22,24 +22,23 @@ jobs:
           # Installs the toolchain pinned in rust-toolchain.toml.
           rustup toolchain install
           rustup show active-toolchain
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      - name: Cache upstream Dafny oracle
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          dotnet-version: 8.0.x
-      - name: Read pinned Dafny version
-        id: dafny-ver
-        shell: bash
-        run: |
-          raw="$(tr -d '[:space:]' < .dafny-version)"
-          echo "version=${raw#v}" >> "$GITHUB_OUTPUT"
-      - uses: dafny-lang/setup-dafny-action@v1
-        with:
-          dafny-version: ${{ steps.dafny-ver.outputs.version }}
+          path: .dafny-bin
+          key: dafny-bin-${{ runner.os }}-${{ hashFiles('.dafny-version') }}
+      - name: Install pinned Dafny nightly oracle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/setup_dafny_oracle.sh --github-path
       - name: Cache upstream Dafny tests
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .dafny-tests
           key: dafny-tests-${{ hashFiles('.dafny-version') }}
       - name: Fetch upstream Dafny LitTest suite
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: ./scripts/setup_dafny_tests.sh
       - name: Run compat smoke, mutation, parse, and verify parity suites
         run: |

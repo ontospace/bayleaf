@@ -88,6 +88,7 @@ pub struct LowerCtx<'a> {
     reading_arrow_arities: std::cell::Cell<u32>,
     pub reads_arities: BTreeSet<usize>,
     pub(crate) cur_reads_frames: Option<Rc<reads::ReadsFrame>>,
+    pub cur_reads_star_star: bool,
     /// In the postcondition of a function with a body, where Dafny does not check `reads`.
     pub skips_reads_checks: bool,
     pub can_call: can_call::CanCallSymbols,
@@ -651,6 +652,7 @@ impl<'a> LowerCtx<'a> {
             reading_arrow_arities: std::cell::Cell::new(0),
             reads_arities: BTreeSet::new(),
             cur_reads_frames: None,
+            cur_reads_star_star: false,
             skips_reads_checks: false,
             can_call: can_call_symbols(&prog.program.functions),
             lambda_handles: HashMap::new(),
@@ -1358,6 +1360,8 @@ impl<'a> LowerCtx<'a> {
             Ty::Field => BoogieSort::Named("Field".to_owned()),
             Ty::Char => BoogieSort::Char,
             Ty::Real => BoogieSort::Real,
+            Ty::Fp32 => BoogieSort::Fp32,
+            Ty::Fp64 => BoogieSort::Fp64,
             Ty::BitVec(w) => {
                 if *w == 0 {
                     BoogieSort::Int
@@ -1403,6 +1407,8 @@ impl<'a> LowerCtx<'a> {
             BoogieSort::Bool => "Bool".into(),
             BoogieSort::Char => "Char".into(),
             BoogieSort::Real => "Real".into(),
+            BoogieSort::Fp32 => "Fp32".into(),
+            BoogieSort::Fp64 => "Fp64".into(),
             BoogieSort::Seq => "Seq".into(),
             BoogieSort::Set => "Set".into(),
             BoogieSort::MultiSet => "MultiSet".into(),
@@ -1454,6 +1460,8 @@ impl<'a> LowerCtx<'a> {
             BoogieSort::Int => "LitInt",
             BoogieSort::Char => "LitChar",
             BoogieSort::Real => "LitReal",
+            BoogieSort::Fp32 => "LitFp32",
+            BoogieSort::Fp64 => "LitFp64",
             BoogieSort::Seq => "LitSeq",
             BoogieSort::Set => "LitSet",
             BoogieSort::MultiSet => "LitMultiSet",
@@ -1595,7 +1603,14 @@ impl<'a> LowerCtx<'a> {
     /// declaration need one visit for all instances.
     fn ty_has_refinement_rec(&self, ty: &Ty, in_field: bool, visited: &mut HashSet<DefId>) -> bool {
         match ty {
-            Ty::Bool | Ty::Int | Ty::Real | Ty::Char | Ty::Ordinal | Ty::Field => false,
+            Ty::Bool
+            | Ty::Int
+            | Ty::Real
+            | Ty::Fp32
+            | Ty::Fp64
+            | Ty::Char
+            | Ty::Ordinal
+            | Ty::Field => false,
             Ty::BitVec(w) => *w == 0,
             Ty::Nat
             | Ty::Subset { .. }
@@ -2578,7 +2593,14 @@ impl<'a> LowerCtx<'a> {
             )),
             Ty::BitVec(0) => Some(BoogieExpr::eq(expr.clone(), BoogieExpr::int(0))),
             Ty::Subset { id, base, .. } => {
-                let mut acc = self.type_constraint_at(expr, base, depth, is_where);
+                let inner = if self.sort_of_ty(ty) == BoogieSort::Box
+                    && self.sort_of_ty(base) != BoogieSort::Box
+                {
+                    Cow::Owned(self.unbox_expr(expr.clone(), base))
+                } else {
+                    Cow::Borrowed(expr)
+                };
+                let mut acc = self.type_constraint_at(&inner, base, depth, is_where);
                 if let Some(sub) = self.subsets_by_id.get(id) {
                     let p = BoogieExpr::app(
                         format!("Subset#{}.{form}", sub.boogie_name),
@@ -2589,7 +2611,14 @@ impl<'a> LowerCtx<'a> {
                 acc
             }
             Ty::Newtype { id, base, .. } => {
-                let mut acc = self.type_constraint_at(expr, base, depth, is_where);
+                let inner = if self.sort_of_ty(ty) == BoogieSort::Box
+                    && self.sort_of_ty(base) != BoogieSort::Box
+                {
+                    Cow::Owned(self.unbox_expr(expr.clone(), base))
+                } else {
+                    Cow::Borrowed(expr)
+                };
+                let mut acc = self.type_constraint_at(&inner, base, depth, is_where);
                 if let Some(nt) = self.newtypes_by_id.get(id)
                     && nt.constraint.is_some()
                 {
@@ -2819,9 +2848,15 @@ impl<'a> LowerCtx<'a> {
                     self.type_constraint_at(expr, under, depth + 1, is_where)
                 }
             }
-            Ty::Bool | Ty::Int | Ty::Real | Ty::Char | Ty::Ordinal | Ty::Field | Ty::BitVec(_) => {
-                None
-            }
+            Ty::Bool
+            | Ty::Int
+            | Ty::Real
+            | Ty::Fp32
+            | Ty::Fp64
+            | Ty::Char
+            | Ty::Ordinal
+            | Ty::Field
+            | Ty::BitVec(_) => None,
             _ => self.inexpressible(expr, ty),
         }
     }
@@ -2873,6 +2908,8 @@ impl<'a> LowerCtx<'a> {
             | Ty::Int
             | Ty::Nat
             | Ty::Real
+            | Ty::Fp32
+            | Ty::Fp64
             | Ty::Char
             | Ty::Ordinal
             | Ty::Field
@@ -2918,7 +2955,12 @@ impl<'a> LowerCtx<'a> {
         depth: usize,
     ) -> Option<BoogieExpr> {
         if self.is_ref_ty(ty) {
-            return Some(ref_is_alloc_expr(heap, expr.clone()));
+            let ref_expr = if self.sort_of_ty(ty) == BoogieSort::Box {
+                self.unbox_expr(expr.clone(), ty.unwrap_newtype_and_subset_base())
+            } else {
+                expr.clone()
+            };
+            return Some(ref_is_alloc_expr(heap, ref_expr));
         }
         if depth >= 4 {
             return None;
@@ -3070,6 +3112,8 @@ impl<'a> LowerCtx<'a> {
             | Ty::Int
             | Ty::Nat
             | Ty::Real
+            | Ty::Fp32
+            | Ty::Fp64
             | Ty::Char
             | Ty::Ordinal
             | Ty::BitVec(_)
@@ -3232,6 +3276,8 @@ pub(crate) fn canonical_ty_key(ty: &Ty) -> String {
         Ty::Int => "I".to_owned(),
         Ty::Nat => "N".to_owned(),
         Ty::Real => "R".to_owned(),
+        Ty::Fp32 => "F32".to_owned(),
+        Ty::Fp64 => "F64".to_owned(),
         Ty::Char => "C".to_owned(),
         Ty::Ordinal => "Ord".to_owned(),
         Ty::Field => "Fld".to_owned(),
