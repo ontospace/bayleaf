@@ -19,6 +19,21 @@ use passes::decl_resolve::{
 use passes::stmt_resolve::resolve_all_bodies;
 pub use passes::{decl_resolve, expr_resolve, pretype, stmt_resolve};
 
+fn new_context(opts: &DafnyOptions) -> ResolverCtx {
+    let mut ctx = ResolverCtx::new();
+    ctx.type_system_refresh = opts.type_system_refresh;
+    ctx.general_newtypes = opts.general_newtypes;
+    ctx.referrers = opts.referrers;
+    ctx.allow_axioms = opts.allow_axioms;
+    ctx.allow_external_contracts = opts.allow_external_contracts;
+    ctx.warn_shadowing = opts.warn_shadowing;
+    ctx.enforce_determinism = opts.enforce_determinism;
+    ctx.bare_patterns = opts
+        .warn_missing_constructor_parentheses
+        .then(std::collections::HashMap::new);
+    ctx
+}
+
 /// Resolve parsed Dafny compilation units into a typed HIR [`ResolvedProgram`].
 ///
 /// # Errors
@@ -35,17 +50,7 @@ pub fn resolve_units(
             "the program has too many files",
         )]);
     }
-    let mut ctx = ResolverCtx::new();
-    ctx.type_system_refresh = opts.type_system_refresh;
-    ctx.general_newtypes = opts.general_newtypes;
-    ctx.referrers = opts.referrers;
-    ctx.allow_axioms = opts.allow_axioms;
-    ctx.allow_external_contracts = opts.allow_external_contracts;
-    ctx.warn_shadowing = opts.warn_shadowing;
-    ctx.enforce_determinism = opts.enforce_determinism;
-    ctx.bare_patterns = opts
-        .warn_missing_constructor_parentheses
-        .then(std::collections::HashMap::new);
+    let mut ctx = new_context(opts);
     let mut pending = PendingUnits::new();
 
     for unit in units {

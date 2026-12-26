@@ -969,6 +969,7 @@ method Main() {
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)]
 fn test_filters_match_the_name_with_modules_and_type() {
     let program = resolve_src(
         "module M {
