@@ -108,15 +108,8 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     // Dafny checks a module in stages and stops after a stage with errors.
     let mut expr_errors = Vec::new();
     let mut cast_errors = exprs::validate_expressions(ctx, pending, &meta, &mut expr_errors);
-    let failed_names: Vec<usize> = (ctx.diagnostics.iter())
-        .filter(|d| !ctx.late_error_spans.contains(&d.span))
-        .map(|d| pending.module_spans.module_at(d.span))
-        .collect();
-    let failed_declarations: HashSet<usize> = (ctx.diagnostics.iter())
-        .take(ctx.declaration_error_count)
-        .filter(|d| !ctx.late_error_spans.contains(&d.span))
-        .map(|d| pending.module_spans.module_at(d.span))
-        .collect();
+    let failed_names = modules_of_early_errors(ctx, pending, usize::MAX);
+    let failed_declarations = modules_of_early_errors(ctx, pending, ctx.declaration_error_count);
     cast_errors
         .retain(|(span, _)| !failed_declarations.contains(&pending.module_spans.module_at(*span)));
     let nullable_errors = traits::check_nullable_traits(ctx, &meta);
@@ -203,6 +196,18 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     for (span, msg) in diags {
         ctx.error(span, msg);
     }
+}
+
+/// The modules of the first `count` errors of the resolver, without the errors of a later stage.
+fn modules_of_early_errors(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    count: usize,
+) -> HashSet<usize> {
+    (ctx.diagnostics.iter().take(count))
+        .filter(|d| !ctx.late_error_spans.contains(&d.span))
+        .map(|d| pending.module_spans.module_at(d.span))
+        .collect()
 }
 
 /// Adds the modules that import, contain or refine a module with errors. Dafny does not check them.

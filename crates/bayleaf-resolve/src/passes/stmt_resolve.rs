@@ -3261,13 +3261,11 @@ fn resolve_yield_values(
         if let Some(new) = NewParts::of_expr(value) {
             return resolve_new_value(ctx, scope, &new, tys.get(i), Some(at), false);
         }
-        match value {
-            Expr::Wildcard(_) => resolve_expr(ctx, scope, value, None),
-            _ => {
-                let target = Target::Assignment { op: Some(at) };
-                resolve_value(ctx, scope, value, tys.get(i), &target)
-            }
+        if matches!(value, Expr::Wildcard(_)) {
+            return resolve_expr(ctx, scope, value, None);
         }
+        let target = Target::Assignment { op: Some(at) };
+        resolve_value(ctx, scope, value, tys.get(i), &target)
     };
     values.iter().enumerate().map(resolve).collect()
 }
