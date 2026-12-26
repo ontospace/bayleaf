@@ -30,6 +30,10 @@ const RANGE_RLIMIT: u64 = 500_000;
 const MIN_RANGE_RLIMIT: u64 = 50_000;
 /// Resource cap for one query over a single assertion, and for the second arithmetic solver.
 const SINGLE_RLIMIT: u64 = 1_000_000;
+/// Minimum cap for a single-assertion check when the whole VC ended early.
+const MIN_SINGLE_RLIMIT: u64 = 150_000;
+/// Minimum cap for a single-assertion retry when the whole VC ended early.
+const MIN_RETRY_RLIMIT: u64 = 250_000;
 /// Resource cap for the fresh solver when the loaded one was incomplete on the same assertion.
 /// It finds a different proof quickly or not at all.
 const RECHECK_RLIMIT: u64 = 250_000;
@@ -232,6 +236,8 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
         },
         deep_rlimit: None,
         range_rlimit: RANGE_RLIMIT,
+        single_rlimit: SINGLE_RLIMIT,
+        retry_rlimit: RETRY_RLIMIT,
     };
 
     let before = run.left;
@@ -243,21 +249,14 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
     };
     let one_shot = run.check(first, WHOLE_RLIMIT);
     if one_shot == Answer::Incomplete {
-        run.range_rlimit = (before - run.left)
-            .saturating_mul(4)
-            .clamp(MIN_RANGE_RLIMIT, RANGE_RLIMIT);
+        run.scale_for_early_incomplete(before - run.left);
     }
-    match one_shot {
-        Answer::Unsat => return Outcome::new(Z3Status::Unsat),
-        Answer::Sat => return run.all_errors(flag_count),
-        Answer::Failed(detail) => return Outcome::failed(detail),
-        Answer::Incomplete | Answer::Cut => {}
+    if let Some(early) = immediate_outcome(&one_shot, &mut run, flag_count) {
+        return early;
     }
     let incremental = run.check(second, INCREMENTAL_RLIMIT);
-    match incremental {
-        Answer::Unsat => return Outcome::new(Z3Status::Unsat),
-        Answer::Sat => return run.all_errors(flag_count),
-        Answer::Incomplete | Answer::Cut | Answer::Failed(_) => {}
+    if let Some(early) = immediate_outcome_no_fail(&incremental, &mut run, flag_count) {
+        return early;
     }
     // A limit of the user stopped the second mode, which could still find the proof.
     if incremental == Answer::Cut
@@ -275,7 +274,7 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
         run.deep_rlimit = Some(if one_shot == Answer::Cut {
             DEEP_RLIMIT
         } else {
-            RETRY_RLIMIT
+            run.retry_rlimit
         });
         split = run.split(flag_count);
         if split.all_proved() {
@@ -287,6 +286,42 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
         }
     }
 
+    decide_after_split(&mut run, first, one_shot, &incremental, flag_count, split)
+}
+
+fn immediate_outcome<B: Backend>(
+    answer: &Answer,
+    run: &mut Run<'_, B>,
+    flag_count: usize,
+) -> Option<Outcome> {
+    match answer {
+        Answer::Unsat => Some(Outcome::new(Z3Status::Unsat)),
+        Answer::Sat => Some(run.all_errors(flag_count)),
+        Answer::Failed(detail) => Some(Outcome::failed(detail.clone())),
+        Answer::Incomplete | Answer::Cut => None,
+    }
+}
+
+fn immediate_outcome_no_fail<B: Backend>(
+    answer: &Answer,
+    run: &mut Run<'_, B>,
+    flag_count: usize,
+) -> Option<Outcome> {
+    match answer {
+        Answer::Unsat => Some(Outcome::new(Z3Status::Unsat)),
+        Answer::Sat => Some(run.all_errors(flag_count)),
+        Answer::Incomplete | Answer::Cut | Answer::Failed(_) => None,
+    }
+}
+
+fn decide_after_split<B: Backend>(
+    run: &mut Run<'_, B>,
+    first: Query,
+    one_shot: Answer,
+    incremental: &Answer,
+    flag_count: usize,
+    mut split: Split,
+) -> Outcome {
     // The deciding attempt: the whole VC with everything that is left.
     let decided = if one_shot == Answer::Cut {
         run.check(first, u64::MAX)
@@ -311,7 +346,7 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
                 return stopped;
             }
             // Nothing in this VC gave an answer before the ceiling.
-            if split.incomplete.is_empty() && incremental != Answer::Incomplete {
+            if split.incomplete.is_empty() && *incremental != Answer::Incomplete {
                 return Outcome {
                     detail: Some("the search did not end".to_owned()),
                     ..Outcome::new(Z3Status::TimedOut)
@@ -319,6 +354,7 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
             }
         }
     }
+    let is_one_check = flag_count == 0 || flag_count == 1 && run.backend.parts(0).is_empty();
     if is_one_check {
         split.incomplete = (0..flag_count).collect();
     }
@@ -336,9 +372,20 @@ struct Run<'b, B> {
     /// Cap for one more attempt on the next open assertion. One failure is enough to stop this.
     deep_rlimit: Option<u64>,
     range_rlimit: u64,
+    single_rlimit: u64,
+    retry_rlimit: u64,
 }
 
 impl<B: Backend> Run<'_, B> {
+    fn scale_for_early_incomplete(&mut self, used: u64) {
+        self.range_rlimit = used.saturating_mul(4).clamp(MIN_RANGE_RLIMIT, RANGE_RLIMIT);
+        self.single_rlimit = used
+            .saturating_mul(8)
+            .clamp(MIN_SINGLE_RLIMIT, SINGLE_RLIMIT);
+        self.retry_rlimit = used
+            .saturating_mul(12)
+            .clamp(MIN_RETRY_RLIMIT, RETRY_RLIMIT);
+    }
     fn time_left_ms(&self) -> Option<u64> {
         (self.user.timeout_ms > 0).then(|| {
             self.user
@@ -573,7 +620,7 @@ impl<B: Backend> Run<'_, B> {
             let cap = if incomplete {
                 RECHECK_RLIMIT
             } else {
-                SINGLE_RLIMIT
+                self.single_rlimit
             };
             match self.check(query, cap) {
                 decided @ (Answer::Unsat | Answer::Sat) => return decided,
@@ -1007,7 +1054,7 @@ mod tests {
             _ => (Answer::Incomplete, 1_000),
         };
         let limited = UserLimits {
-            timeout_ms: 900,
+            timeout_ms: 50,
             rlimit: 0,
         };
         let (outcome, _) = run(script, 3, limited, FAST);
@@ -1057,5 +1104,28 @@ mod tests {
         let outcome = solve_all(&mut fake, 3, NO_LIMIT);
         assert_eq!(outcome.status, Z3Status::Unknown);
         assert_eq!(outcome.failing, [0_usize; 0]);
+    }
+
+    #[test]
+    fn early_incomplete_scales_single_and_retry_rlimits_within_bounds() {
+        let mut fake = Fake::new(|_| (Answer::Incomplete, 1_000), FAST);
+        let mut run = Run {
+            backend: &mut fake,
+            user: NO_LIMIT,
+            left: CEILING_RLIMIT,
+            deep_rlimit: None,
+            range_rlimit: RANGE_RLIMIT,
+            single_rlimit: SINGLE_RLIMIT,
+            retry_rlimit: RETRY_RLIMIT,
+        };
+        run.scale_for_early_incomplete(1_000);
+        assert_eq!(run.single_rlimit, MIN_SINGLE_RLIMIT);
+        assert_eq!(run.retry_rlimit, MIN_RETRY_RLIMIT);
+
+        run.single_rlimit = SINGLE_RLIMIT;
+        run.retry_rlimit = RETRY_RLIMIT;
+        run.scale_for_early_incomplete(100_000_000);
+        assert_eq!(run.single_rlimit, SINGLE_RLIMIT);
+        assert_eq!(run.retry_rlimit, RETRY_RLIMIT);
     }
 }

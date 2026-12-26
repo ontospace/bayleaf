@@ -78,8 +78,10 @@ pub fn prepare_inputs(
     if let Some(path) = &opts.project_file
         && let Ok(config) = load_project_config(path)
     {
+        let mut seen: std::collections::HashSet<PathBuf> =
+            inputs.iter().map(|p| canonical_or_self(p)).collect();
         for file in expand_project_includes(folder_of(path), &config) {
-            if !inputs.iter().any(|input| is_same_file(input, &file)) {
+            if seen.insert(canonical_or_self(&file)) {
                 inputs.push(PathBuf::from(relative_path(&file)));
             }
         }
@@ -113,6 +115,7 @@ fn report_no_inputs(opts: &DafnyOptions, stdout: &mut impl io::Write) {
 /// stands for its source files. Like Dafny, this ignores a file with another extension.
 fn library_files(values: &[PathBuf]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for value in values {
         for path in value.to_string_lossy().split(',') {
             let path = PathBuf::from(path.trim());
@@ -122,8 +125,10 @@ fn library_files(values: &[PathBuf]) -> Vec<PathBuf> {
                 vec![path]
             };
             for file in found {
-                let is_known = files.iter().any(|known| is_same_file(known, &file));
-                if !is_known && (has_extension(&file, "dfy") || has_extension(&file, "doo")) {
+                if !(has_extension(&file, "dfy") || has_extension(&file, "doo")) {
+                    continue;
+                }
+                if seen.insert(canonical_or_self(&file)) {
                     files.push(file);
                 }
             }
@@ -168,8 +173,8 @@ fn folder_of(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn is_same_file(a: &Path, b: &Path) -> bool {
-    a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Does Dafny report all errors of the inputs of the command? The other commands use its older

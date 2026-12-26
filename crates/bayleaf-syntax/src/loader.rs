@@ -9,7 +9,7 @@ use crate::doo::{
     load_doo_path, load_project_config,
 };
 use crate::lexer::lex;
-use crate::model::ast::{Program, TopDecl};
+use crate::model::ast::Program;
 use crate::parser::{lint_precedence, parse_file};
 
 #[derive(Debug)]
@@ -89,29 +89,31 @@ impl<'a> Loader<'a> {
     }
 
     /// Register `text` as a source file, then lex and parse it.
-    fn parse_source(&mut self, path: &Path, is_stdin: bool, text: &str) -> (FileId, Program) {
-        let id = self.sources.add_file(path, is_stdin, text.to_owned());
-        let (tokens, lex_diags) = lex(id, text, self.opts.unicode_char);
+    fn parse_source_with(
+        &mut self,
+        path: &Path,
+        is_stdin: bool,
+        text: String,
+        skip_module_lint: bool,
+    ) -> (FileId, Program) {
+        let id = self.sources.add_file(path, is_stdin, text);
+        let text_ref = self.sources.get(id).map_or("", |f| f.text.as_str());
+        let (tokens, lex_diags) = lex(id, text_ref, self.opts.unicode_char);
         self.diagnostics.extend(lex_diags);
         let (mut program, parse_diags) = parse_file(self.sources, id, &tokens, &self.opts);
-        lint_precedence(&mut program, &tokens, self.sources, id);
+        crate::parser::precedence::lint_precedence_with(
+            &mut program,
+            &tokens,
+            self.sources,
+            id,
+            skip_module_lint,
+        );
         self.diagnostics.extend(parse_diags);
         (id, program)
     }
 
     fn push_library(&mut self, path: &Path, source: &str) {
-        let (file_id, mut program) = self.parse_source(path, false, source);
-        // Dafny does not check the indentation in the modules of a library.
-        let modules: Vec<Span> = (program.decls.iter())
-            .filter_map(|decl| match decl {
-                TopDecl::Module(module) => Some(module.span),
-                _ => None,
-            })
-            .collect();
-        (program.precedence_warnings).retain(|found| {
-            let at = found.warning.span.start;
-            !modules.iter().any(|m| m.start <= at && at < m.end)
-        });
+        let (file_id, program) = self.parse_source_with(path, false, source.to_owned(), true);
         if has_extension(path, "dfy") {
             let folder = path.parent().unwrap_or_else(|| Path::new("."));
             self.queue_includes(&program, folder);
@@ -196,11 +198,32 @@ impl<'a> Loader<'a> {
     }
 
     fn load_bundled_doo_asset(&mut self, name: &str, bytes: &[u8]) {
-        match load_doo_bytes(name, bytes) {
+        let cached: &Result<crate::doo::DooFile, String> = if name == "DafnyStandardLibraries.doo" {
+            static STDLIB: std::sync::OnceLock<Result<crate::doo::DooFile, String>> =
+                std::sync::OnceLock::new();
+            STDLIB.get_or_init(|| load_doo_bytes(name, bytes).map_err(|e| e.message))
+        } else if name == "DafnyStandardLibraries-notarget.doo" {
+            static STDLIB_NT: std::sync::OnceLock<Result<crate::doo::DooFile, String>> =
+                std::sync::OnceLock::new();
+            STDLIB_NT.get_or_init(|| load_doo_bytes(name, bytes).map_err(|e| e.message))
+        } else {
+            match load_doo_bytes(name, bytes) {
+                Ok(doo) => {
+                    self.push_library(Path::new(name), &doo.program_source);
+                    return;
+                }
+                Err(err) => {
+                    self.diagnostics
+                        .push(Diagnostic::error(Span::dummy(), err.message));
+                    return;
+                }
+            }
+        };
+        match cached {
             Ok(doo) => self.push_library(Path::new(name), &doo.program_source),
-            Err(err) => {
+            Err(msg) => {
                 self.diagnostics
-                    .push(Diagnostic::error(Span::dummy(), err.message));
+                    .push(Diagnostic::error(Span::dummy(), msg.clone()));
             }
         }
     }
@@ -250,7 +273,7 @@ pub fn load_program_with_includes(
     // Stdin includes queue after root CLI inputs so an included file cannot shadow a root input.
     if let Some(text) = stdin_text {
         let path = PathBuf::from("<stdin>");
-        let (file_id, program) = loader.parse_source(&path, true, &text);
+        let (file_id, program) = loader.parse_source_with(&path, true, text, false);
         let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         loader.queue_includes(&program, &base_dir);
         loader.units.push(LoadedUnit {
@@ -306,7 +329,7 @@ pub fn load_program_with_includes(
             }
             continue;
         };
-        let (file_id, program) = loader.parse_source(&path, false, &text);
+        let (file_id, program) = loader.parse_source_with(&path, false, text, false);
         let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let first = loader.includes.len();
         loader.queue_includes(&program, parent_dir);

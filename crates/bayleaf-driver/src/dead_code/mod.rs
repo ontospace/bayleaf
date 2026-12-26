@@ -47,7 +47,6 @@ use bayleaf_core::{DafnyOptions, Diagnostic, ExitValue, SourceMap, Span};
 use bayleaf_resolve::hir::ResolvedProgram;
 use bayleaf_resolve::resolve_units;
 use bayleaf_resolve::types::DefId;
-use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{
     Z3Status, can_use_ast_path, failing_checks, parallel_map_with, solve_vcs_detailed,
 };
@@ -175,8 +174,11 @@ fn find_dead_code(
         captured,
         loop_unroll: opts.loop_unroll,
     };
-    let mut boogie = translate_for_reachability(&rewrite_program(&resolved, opts), opts, lowering);
-    drop(resolved);
+    let mut boogie = translate_for_reachability(
+        &bayleaf_rewrite::rewrite_program_owned(resolved, opts),
+        opts,
+        lowering,
+    );
     for proc in &mut boogie.procs {
         name_states(&mut proc.body, &sources, &tokens);
     }

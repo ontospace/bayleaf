@@ -214,9 +214,10 @@ fn outline_refusals(cp: &CompiledProgram<'_>, outline: &Outline, target: Target)
     found
 }
 
+const MAX_TUPLE: usize = 20;
+
 /// C# and Java have types for tuples, functions and arrays up to a size only.
 fn size_limits(cp: &CompiledProgram<'_>) -> Vec<String> {
-    const MAX_TUPLE: usize = 20;
     const MAX_ARITY: usize = 16;
     let mut sizes = Sizes::default();
     sizes.program(cp);
@@ -256,10 +257,10 @@ impl Sizes {
     fn program(&mut self, cp: &CompiledProgram<'_>) {
         for f in &cp.program.functions {
             for p in &f.params {
-                self.ty(&p.ty, Some(tuple_type(cp, p.span.start, p.span)));
+                self.ty_lazy(cp, &p.ty, Some((p.span.start, p.span)));
             }
             let end = f.params.last().map_or(f.span.start, |p| p.span.end);
-            self.ty(&f.return_ty, Some(tuple_type(cp, end, f.span)));
+            self.ty_lazy(cp, &f.return_ty, Some((end, f.span)));
             f.body.iter().for_each(|e| self.visit_expr(e));
             f.by_method
                 .iter()
@@ -268,63 +269,79 @@ impl Sizes {
         }
         for m in &cp.program.methods {
             for p in m.params.iter().chain(&m.returns) {
-                self.ty(&p.ty, Some(tuple_type(cp, p.span.start, p.span)));
+                self.ty_lazy(cp, &p.ty, Some((p.span.start, p.span)));
             }
             m.body.iter().flatten().for_each(|s| self.visit_stmt(s));
         }
         for c in &cp.program.consts {
-            self.ty(&c.ty, Some(tuple_type(cp, c.span.start, c.span)));
+            self.ty_lazy(cp, &c.ty, Some((c.span.start, c.span)));
             c.init.iter().for_each(|e| self.visit_expr(e));
         }
         for dt in &cp.program.datatypes {
             for field in dt.ctors.iter().flat_map(|c| &c.params) {
-                self.ty(&field.ty, Some(tuple_type(cp, dt.span.start, dt.span)));
+                self.ty_lazy(cp, &field.ty, Some((dt.span.start, dt.span)));
             }
         }
         let classes = cp.program.classes.iter().flat_map(|c| &c.fields);
         for field in classes.chain(cp.program.traits.iter().flat_map(|t| &t.fields)) {
-            self.ty(
-                &field.ty,
-                Some(tuple_type(cp, field.span.start, field.span)),
-            );
+            self.ty_lazy(cp, &field.ty, Some((field.span.start, field.span)));
         }
     }
 
-    fn ty(&mut self, ty: &Ty, at: Option<Span>) {
+    fn ty_lazy(&mut self, cp: &CompiledProgram<'_>, ty: &Ty, loc: Option<(u32, Span)>) {
+        let mut cached: Option<Span> = None;
+        self.ty_inner(ty, loc.map(|(start, span)| (cp, start, span)), &mut cached);
+    }
+
+    fn ty(&mut self, ty: &Ty, mut at: Option<Span>) {
+        self.ty_inner(ty, None, &mut at);
+    }
+
+    fn ty_inner(
+        &mut self,
+        ty: &Ty,
+        loc: Option<(&CompiledProgram<'_>, u32, Span)>,
+        cached: &mut Option<Span>,
+    ) {
         match ty {
             Ty::Tuple(items) => {
                 let size = items.iter().filter(|t| !matches!(t, Ty::Ghost(_))).count();
-                if let Some(at) = at
-                    && self.widest_tuple.is_none_or(|(widest, _)| size > widest)
-                {
-                    self.widest_tuple = Some((size, at));
+                if size > MAX_TUPLE && self.widest_tuple.is_none_or(|(widest, _)| size > widest) {
+                    if cached.is_none()
+                        && let Some((cp, start, decl_span)) = loc
+                    {
+                        *cached = Some(tuple_type(cp, start, decl_span));
+                    }
+                    if let Some(at) = *cached {
+                        self.widest_tuple = Some((size, at));
+                    }
                 }
                 for item in items {
-                    self.ty(item, at);
+                    self.ty_inner(item, loc, cached);
                 }
             }
             Ty::Arrow { params, ret, .. } => {
                 self.arity = self.arity.max(params.len());
                 for param in params {
-                    self.ty(param, at);
+                    self.ty_inner(param, loc, cached);
                 }
-                self.ty(ret, at);
+                self.ty_inner(ret, loc, cached);
             }
             Ty::Array { dims, elem, .. } => {
                 self.dims = self.dims.max(*dims);
-                self.ty(elem, at);
+                self.ty_inner(elem, loc, cached);
             }
             Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) | Ty::Ghost(t) => {
-                self.ty(t, at);
+                self.ty_inner(t, loc, cached);
             }
             Ty::Map(k, v) | Ty::IMap(k, v) => {
-                self.ty(k, at);
-                self.ty(v, at);
+                self.ty_inner(k, loc, cached);
+                self.ty_inner(v, loc, cached);
             }
             Ty::Datatype { args, .. }
             | Ty::Subset { args, .. }
             | Ty::Class { args, .. }
-            | Ty::Trait { args, .. } => args.iter().for_each(|t| self.ty(t, at)),
+            | Ty::Trait { args, .. } => args.iter().for_each(|t| self.ty_inner(t, loc, cached)),
             _ => {}
         }
     }

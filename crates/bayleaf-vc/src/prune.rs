@@ -44,6 +44,21 @@ impl BitSet {
             !was_set
         })
     }
+
+    fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(wi, &w)| {
+            let base = wi << 6;
+            let mut word = w;
+            std::iter::from_fn(move || {
+                if word == 0 {
+                    return None;
+                }
+                let tz = word.trailing_zeros() as usize;
+                word &= word - 1;
+                Some(base + tz)
+            })
+        })
+    }
 }
 
 /// Interned symbol table mapping trigger/declaration names to dense `u32` IDs.
@@ -163,17 +178,19 @@ impl<'a> TriggerIndex<'a> {
 
     fn decl_syms(&self, idx: usize, decl: &BoogieDecl) -> &[u32] {
         self.decl_syms[idx].get_or_init(|| {
-            // A fresh state, so that the result is independent of any VC.
-            let mut state = PruneState::new(self);
+            let mut state = PruneState::new_small(self);
             state.walk_decl(decl);
-            state.worklist.into_iter().collect()
+            let mut syms: Vec<u32> = state.worklist.into_iter().collect();
+            syms.sort_unstable();
+            syms.dedup();
+            syms.into_boxed_slice()
         })
     }
 }
 
 struct PruneState<'a, 'b> {
     index: &'b TriggerIndex<'a>,
-    seen_keys: BitSet,
+    seen_keys: Option<BitSet>,
     worklist: VecDeque<u32>,
 }
 
@@ -181,14 +198,34 @@ impl<'a, 'b> PruneState<'a, 'b> {
     fn new(index: &'b TriggerIndex<'a>) -> Self {
         Self {
             index,
-            seen_keys: BitSet::new(index.interner.count),
+            seen_keys: Some(BitSet::new(index.interner.count)),
+            worklist: VecDeque::new(),
+        }
+    }
+
+    /// Lightweight collector that avoids allocating an `O(S)` `BitSet` per declaration.
+    fn new_small(index: &'b TriggerIndex<'a>) -> Self {
+        Self {
+            index,
+            seen_keys: None,
             worklist: VecDeque::new(),
         }
     }
 
     #[inline]
+    fn contains_key(&self, id: u32) -> bool {
+        self.seen_keys
+            .as_ref()
+            .is_some_and(|b| b.contains(id as usize))
+    }
+
+    #[inline]
     fn push_id(&mut self, id: u32) {
-        if self.seen_keys.insert(id as usize) {
+        if let Some(ref mut seen) = self.seen_keys {
+            if seen.insert(id as usize) {
+                self.worklist.push_back(id);
+            }
+        } else {
             self.worklist.push_back(id);
         }
     }
@@ -399,10 +436,8 @@ pub fn prune_decls_with_index<'a>(
                 continue;
             }
             if let Some(gate_id) = index.decl_gate[idx]
-                && (!state.seen_keys.contains(gate_id as usize)
-                    || !index.decl_uses[idx]
-                        .iter()
-                        .any(|&u| state.seen_keys.contains(u as usize)))
+                && (!state.contains_key(gate_id)
+                    || !index.decl_uses[idx].iter().any(|&u| state.contains_key(u)))
             {
                 continue;
             }
@@ -419,11 +454,9 @@ pub fn prune_decls_with_index<'a>(
 
     let mut decls = Vec::new();
     let mut indices = Vec::new();
-    for (i, d) in all_decls.iter().enumerate() {
-        if included.contains(i) {
-            decls.push(d);
-            indices.push(i);
-        }
+    for i in included.iter_ones() {
+        decls.push(&all_decls[i]);
+        indices.push(i);
     }
     PrunedDecls { decls, indices }
 }
@@ -527,10 +560,8 @@ mod tests {
         while let Some(sym) = state.worklist.pop_front() {
             for &idx in &index.by_sym[sym as usize] {
                 let gated_out = index.decl_gate[idx].is_some_and(|gate| {
-                    !state.seen_keys.contains(gate as usize)
-                        || !index.decl_uses[idx]
-                            .iter()
-                            .any(|&u| state.seen_keys.contains(u as usize))
+                    !state.contains_key(gate)
+                        || !index.decl_uses[idx].iter().any(|&u| state.contains_key(u))
                 });
                 if included.contains(idx) || gated_out {
                     continue;
@@ -597,5 +628,56 @@ mod tests {
         }
         let binder_only = prune_decls_with_index(&decls, &index, &plans[0]);
         assert!(!binder_only.indices.contains(&(decls.len() - 2)));
+    }
+
+    #[test]
+    fn multiset_card_and_seq_length_do_not_pull_gated_from_seq_axioms() {
+        let decls = bayleaf_boogie::build_core_theory(true);
+        let fn_names = |sym| {
+            let plan = plan_referencing(sym);
+            let pruned = prune_decls(&decls, &plan);
+            pruned
+                .decls
+                .iter()
+                .filter_map(|d| match d {
+                    BoogieDecl::Function { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for sym in ["MultiSet#Card", "Seq#Length"] {
+            let names = fn_names(sym);
+            assert!(names.iter().any(|n| n == sym));
+            assert!(!names.iter().any(|n| n == "MultiSet#FromSeq"));
+            assert!(!names.iter().any(|n| n == "MultiSet#FromSet"));
+            assert!(!names.iter().any(|n| n == "Seq#FromArray"));
+        }
+        let gated_count = |syms: &[&str]| {
+            let mut plan = plan_referencing(syms[0]);
+            for sym in &syms[1..] {
+                plan.dsa_vars.push(((*sym).to_owned(), BoogieSort::Int));
+                plan.bool_defs
+                    .push(((*sym).to_owned(), BoogieExpr::app(*sym, Vec::new())));
+            }
+            prune_decls(&decls, &plan)
+                .decls
+                .iter()
+                .filter(|d| matches!(d, BoogieDecl::GatedAxiom { gate, .. } if gate == "MultiSet#FromSeq"))
+                .count()
+        };
+        assert_eq!(gated_count(&["Seq#Build"]), 0);
+        assert!(gated_count(&["MultiSet#FromSeq", "Seq#Build"]) > 0);
+    }
+
+    #[test]
+    fn bitset_iter_ones_matches_dense_scan() {
+        let mut bs = BitSet::new(200);
+        let expected = [0, 1, 63, 64, 65, 127, 128, 199];
+        for i in expected {
+            assert!(bs.insert(i));
+        }
+        assert!(!bs.insert(64));
+        let got: Vec<usize> = bs.iter_ones().collect();
+        assert_eq!(got, expected);
     }
 }

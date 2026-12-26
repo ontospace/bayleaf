@@ -72,13 +72,19 @@ impl Snapshot {
         ctx.induction_warnings.truncate(self.induction_warnings);
         ctx.pattern_errors.truncate(self.pattern_errors);
         // The next attempt uses the numbers of these variables again.
-        let is_kept = |id: &LocalId| id.0 < self.next_local_id;
-        ctx.inferred_locals.retain(is_kept);
-        ctx.open_vars.retain(|id, _| is_kept(id));
-        ctx.used_open_vars.borrow_mut().retain(is_kept);
-        ctx.typed_locals.retain(is_kept);
-        ctx.kept_vars.retain(is_kept);
-        ctx.array_elements.retain(|id, _| is_kept(id));
+        let cur_next = ctx.next_local_id();
+        if self.next_local_id < cur_next {
+            let mut used_open = ctx.used_open_vars.borrow_mut();
+            for i in self.next_local_id..cur_next {
+                let id = LocalId(i);
+                ctx.inferred_locals.remove(&id);
+                ctx.open_vars.remove(&id);
+                used_open.remove(&id);
+                ctx.typed_locals.remove(&id);
+                ctx.kept_vars.remove(&id);
+                ctx.array_elements.remove(&id);
+            }
+        }
         ctx.deferred_members.truncate(self.deferred_members);
         ctx.deferred_in_bounds.truncate(self.deferred_in_bounds);
         ctx.deferred_operands.truncate(self.deferred_operands);

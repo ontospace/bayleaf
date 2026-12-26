@@ -3434,7 +3434,23 @@ fn method_wf_proc(
 
 /// The fact of an item that another procedure checks.
 fn assume_wf_item(item: &WfItem) -> Option<BoogieCmd> {
-    item.clone().into_assumption().map(BoogieCmd::Assume)
+    match item {
+        WfItem::Assert(_, _, fact)
+        | WfItem::AssertType(_, _, fact)
+        | WfItem::Forced(_, _, fact)
+        | WfItem::Goal(Goal { whole: fact, .. }, ..)
+        | WfItem::Assume(fact)
+        | WfItem::TypeFact(fact) => Some(BoogieCmd::Assume(fact.clone())),
+        WfItem::Reads(..) | WfItem::ReadsOnly(..) => None,
+        WfItem::Guarded(cond, inner) => {
+            let then_cmds: Vec<_> = inner.iter().filter_map(assume_wf_item).collect();
+            (!then_cmds.is_empty()).then(|| BoogieCmd::If {
+                cond: Some(cond.clone()),
+                then_cmds,
+                else_cmds: Vec::new(),
+            })
+        }
+    }
 }
 
 pub(crate) fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
@@ -3845,7 +3861,7 @@ fn lower_rhs_with_alloc(
             }
 
             if let Some(cid) = ctor_id
-                && let Some(callee) = pb.ctx.methods_by_id.get(cid).copied().cloned()
+                && let Some(callee) = pb.ctx.methods_by_id.get(cid).copied()
             {
                 pb.ctx.has_call = true;
                 let heap = pb.ctx.cur_heap.clone();
@@ -3883,7 +3899,7 @@ fn lower_rhs_with_alloc(
                 let prev_this_sort = pb.ctx.cur_this_sort.replace(BoogieSort::Ref);
                 let prev_focal_preds = pb.ctx.focal_body_preds.take();
                 for req in &callee.requires {
-                    let cond = lower_call_requires(pb.ctx, &callee, &req.expr, &c_env);
+                    let cond = lower_call_requires(pb.ctx, callee, &req.expr, &c_env);
                     let meta = pb.ctx.alloc_assert(
                         rhs_expr.span,
                         Some(req.expr.span),
@@ -3892,8 +3908,8 @@ fn lower_rhs_with_alloc(
                     );
                     out.push(BoogieCmd::Assert(meta, cond));
                 }
-                check_callee_reads(pb, &callee, &c_env, rhs_expr.span, out);
-                check_recursive_call_decreases(pb.ctx, &callee, &c_env, None, rhs_expr.span, out);
+                check_callee_reads(pb, callee, &c_env, rhs_expr.span, out);
+                check_recursive_call_decreases(pb.ctx, callee, &c_env, None, rhs_expr.span, out);
                 out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
                 out.push(BoogieCmd::Assume(BoogieExpr::and(
                     BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
@@ -7260,7 +7276,7 @@ fn lower_method_call_stmt(
     site: &MethodCallSite<'_>,
     out: &mut Vec<BoogieCmd>,
 ) {
-    let Some(callee) = pb.ctx.methods_by_id.get(&site.method).copied().cloned() else {
+    let Some(callee) = pb.ctx.methods_by_id.get(&site.method).copied() else {
         return;
     };
     let callee_is_ghost = callee.is_ghost
@@ -7274,7 +7290,7 @@ fn lower_method_call_stmt(
     pb.ctx.has_call = true;
     let fuel = default_fuel();
     let call_k_callee_expr =
-        resolve_call_prefix_k(pb, &callee, site.prefix_k, site.span, Some(&fuel), out);
+        resolve_call_prefix_k(pb, callee, site.prefix_k, site.span, Some(&fuel), out);
     let twostate_label_prev_old = (callee.kind == bayleaf_syntax::MethodKind::TwostateLemma
         && site.at_label.is_some())
     .then(|| {
@@ -7285,17 +7301,17 @@ fn lower_method_call_stmt(
         std::mem::replace(&mut pb.ctx.old_heap, target_heap)
     });
     let (mut c_env, saved) =
-        bind_method_call_inputs(pb, &callee, site, call_k_callee_expr.as_ref(), out);
+        bind_method_call_inputs(pb, callee, site, call_k_callee_expr.as_ref(), out);
     let prepared_outs = prepare_parallel_lhs(pb, site.outs, Some(&fuel), out);
-    check_callee_reads(pb, &callee, &c_env, site.span, out);
-    let pre_h_opt = prepare_and_havoc_call_heap(pb, &callee, &c_env, &saved, site.span, out);
+    check_callee_reads(pb, callee, &c_env, site.span, out);
+    let pre_h_opt = prepare_and_havoc_call_heap(pb, callee, &c_env, &saved, site.span, out);
     // The previous `old_heap` is in `pre_h_opt`; `old_heap` is now the heap before the call.
     let call_pre_heap = pre_h_opt.as_ref().map(|_| pb.ctx.old_heap.clone());
     let prev_old_opt = pre_h_opt.or_else(|| {
         (callee.kind == bayleaf_syntax::MethodKind::TwostateLemma && site.at_label.is_none())
             .then(|| std::mem::replace(&mut pb.ctx.old_heap, pb.ctx.cur_heap.clone()))
     });
-    let out_writes = bind_call_out_vars(pb, &callee, site, &prepared_outs, &mut c_env, out);
+    let out_writes = bind_call_out_vars(pb, callee, site, &prepared_outs, &mut c_env, out);
     if let Some(reach) = &pb.ctx.reachability
         && reach.inline.contains(&callee.id)
     {

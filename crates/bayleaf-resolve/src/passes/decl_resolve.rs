@@ -1683,12 +1683,15 @@ fn propagate_export_fn_sigs_to_importers(ctx: &mut ResolverCtx) {
             .filter(|&v| ctx.modules.get(v).is_some_and(|m| m.is_export_view))
             .collect();
         for view_idx in imported_views {
-            for &((vm, fid), ref sig) in &fn_sigs_snapshot {
-                if vm == view_idx {
-                    ctx.export_fn_sigs
-                        .entry((mod_idx, fid))
-                        .or_insert_with(|| sig.clone());
+            let start = fn_sigs_snapshot.partition_point(|((vm, _), _)| *vm < view_idx);
+            let slice = fn_sigs_snapshot.get(start..).unwrap_or_default();
+            for &((vm, fid), ref sig) in slice {
+                if vm != view_idx {
+                    break;
                 }
+                ctx.export_fn_sigs
+                    .entry((mod_idx, fid))
+                    .or_insert_with(|| sig.clone());
             }
         }
     }

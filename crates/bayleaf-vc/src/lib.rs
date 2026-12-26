@@ -524,6 +524,18 @@ pub fn prepare_vcs_batched_for_ast<'a>(
     )
 }
 
+/// Prepare verification conditions and batches for cold solving while skipping procedures
+/// satisfied by an incremental member cache.
+#[must_use]
+pub fn prepare_vcs_batched_subset<'a, S: std::hash::BuildHasher>(
+    boogie: &'a BoogieProgram,
+    opts: &DafnyOptions,
+    sources: &SourceMap,
+    skip_proc_names: &HashSet<String, S>,
+) -> PreparedVerification<'a> {
+    prepare_vcs_batched_inner(boogie, opts, sources, &[], false, Some(skip_proc_names))
+}
+
 /// Prepare verification conditions and batches for in-process solving while skipping
 /// procedures satisfied by an incremental member cache.
 ///
@@ -738,7 +750,11 @@ fn batch_plans<'a>(
     opts: &DafnyOptions,
     text: ScriptText,
 ) -> PreparedVerification<'a> {
-    let (shared_indices, shared_set, eligible_shared) = compute_shared_decls(&plans, opts);
+    let (shared_indices, shared_set, eligible_shared) = if text == ScriptText::Nothing {
+        (Vec::new(), HashSet::new(), Vec::new())
+    } else {
+        compute_shared_decls(&plans, opts)
+    };
     let shared_preamble = if text == ScriptText::Nothing || shared_indices.is_empty() {
         String::new()
     } else {
@@ -750,14 +766,18 @@ fn batch_plans<'a>(
         emit_shared_preamble(&shared_indices, &decl_cache, opts, any_fp)
     };
 
+    let has_exists: Vec<bool> = plans
+        .iter()
+        .map(|(plan, _)| plan_has_exists(plan))
+        .collect();
     let mut groups: BTreeMap<(Option<u64>, Option<u64>, u8), Vec<usize>> = BTreeMap::new();
     let mut batch_groups: Vec<Vec<usize>> = Vec::new();
-    for (idx, (plan, _)) in plans.iter().enumerate() {
-        let vc = &vcs[idx];
-        if vc.member_name.starts_with("Vacuity_") || plan_has_exists(plan) {
+    for (idx, vc) in vcs.iter().enumerate() {
+        if vc.member_name.starts_with("Vacuity_") || has_exists[idx] {
             batch_groups.push(vec![idx]);
             continue;
         }
+        let plan = &plans[idx].0;
         let kind_bucket = u8::from(vc.kind != "well-formedness");
         groups
             .entry((plan.time_limit, plan.resource_limit, kind_bucket))
@@ -807,6 +827,7 @@ fn batch_plans<'a>(
             std::cmp::Reverse(p.bool_defs.len() + p.assertions.len())
         });
         let mut bins: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut retired_bins = 0_usize;
         for idx in idxs {
             let p = &plans[idx].0;
             let weight = (p.bool_defs.len() + p.assertions.len()).max(1);
@@ -820,18 +841,25 @@ fn batch_plans<'a>(
                 } else {
                     6_usize
                 };
-            let bins_len = bins.len();
-            if (bins_len >= max_batches || bins_len * max_per_batch >= plans.len())
-                && let Some(bin) = bins
-                    .iter_mut()
-                    .filter(|(_, members)| {
+            let total_bins = bins.len() + retired_bins;
+            if (total_bins >= max_batches || total_bins * max_per_batch >= plans.len())
+                && let Some(bin_pos) = bins
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, members))| {
                         members.len() < max_per_batch
                             && members.iter().all(|&m| !vc_conflicts(idx, m))
                     })
-                    .min_by_key(|(w, _)| *w)
+                    .min_by_key(|(_, (w, _))| *w)
+                    .map(|(p, _)| p)
             {
-                bin.0 += weight;
-                bin.1.push(idx);
+                bins[bin_pos].0 += weight;
+                bins[bin_pos].1.push(idx);
+                if bins[bin_pos].1.len() >= max_per_batch {
+                    let (_, full_members) = bins.swap_remove(bin_pos);
+                    batch_groups.push(full_members);
+                    retired_bins += 1;
+                }
             } else {
                 bins.push((weight, vec![idx]));
             }

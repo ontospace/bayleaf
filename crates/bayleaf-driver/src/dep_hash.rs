@@ -15,21 +15,35 @@ pub struct MemberDepHashes {
 }
 
 impl MemberDepHashes {
+    /// Strip known `CheckWellformed$$` / `Impl$$` procedure prefixes.
+    #[must_use]
+    pub fn strip_proc_prefix(proc_name: &str) -> &str {
+        proc_name
+            .strip_prefix("CheckWellformed$$")
+            .or_else(|| proc_name.strip_prefix("Impl$$"))
+            .unwrap_or(proc_name)
+    }
+
     /// Look up the transitive dependency hash for a `BoogieProc` name.
     ///
     /// Strips known `CheckWellformed$$` / `Impl$$` procedure prefixes.
     #[must_use]
     pub fn lookup_proc(&self, proc_name: &str) -> Option<&str> {
-        let base = proc_name
-            .strip_prefix("CheckWellformed$$")
-            .or_else(|| proc_name.strip_prefix("Impl$$"))
-            .unwrap_or(proc_name);
-        self.by_boogie_name.get(base).map(String::as_str)
+        self.by_boogie_name
+            .get(Self::strip_proc_prefix(proc_name))
+            .map(String::as_str)
     }
 
-    /// Compute transitive dependency hashes for every function and method in `prog`.
+    /// Compute transitive dependency hashes only for members whose `boogie_name` is in `needed`.
     #[must_use]
-    pub fn compute(prog: &ResolvedProgram, opts: &DafnyOptions) -> Self {
+    pub fn compute_for(
+        prog: &ResolvedProgram,
+        opts: &DafnyOptions,
+        needed: &std::collections::HashSet<String>,
+    ) -> Self {
+        if needed.is_empty() {
+            return Self::default();
+        }
         let def_names = build_def_name_map(prog);
         let ambient = compute_ambient(prog, opts, &def_names);
 
@@ -70,14 +84,20 @@ impl MemberDepHashes {
             def_names: &def_names,
         };
 
-        let mut by_boogie_name = HashMap::with_capacity(prog.functions.len() + prog.methods.len());
+        let mut by_boogie_name = HashMap::with_capacity(needed.len());
         for f in &prog.functions {
+            if !needed.contains(&f.boogie_name) {
+                continue;
+            }
             if let Some((_, summary)) = graph.functions.get(&f.id) {
                 let digest = graph.transitive_digest(f.id, summary, f.scc_id, f.by_method_scc_id);
                 by_boogie_name.insert(f.boogie_name.clone(), digest);
             }
         }
         for m in &prog.methods {
+            if !needed.contains(&m.boogie_name) {
+                continue;
+            }
             if let Some(summary) = graph.methods.get(&m.id) {
                 let digest = graph.transitive_digest(m.id, summary, m.scc_id, None);
                 by_boogie_name.insert(m.boogie_name.clone(), digest);
@@ -1831,4 +1851,33 @@ fn all_parent_traits(owner: DefId, extends: &HashMap<DefId, &[Ty]>) -> Vec<DefId
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemberDepHashes;
+
+    #[test]
+    fn strip_proc_prefix_handles_known_prefixes_and_preserves_suffixes() {
+        assert_eq!(
+            MemberDepHashes::strip_proc_prefix("CheckWellformed$$_module.Foo"),
+            "_module.Foo"
+        );
+        assert_eq!(
+            MemberDepHashes::strip_proc_prefix("Impl$$_module.Bar#split2"),
+            "_module.Bar#split2"
+        );
+        assert_eq!(
+            MemberDepHashes::strip_proc_prefix("_module.Baz"),
+            "_module.Baz"
+        );
+    }
+
+    #[test]
+    fn compute_for_empty_needed_returns_empty() {
+        let prog = bayleaf_resolve::ResolvedProgram::default();
+        let opts = bayleaf_core::DafnyOptions::default();
+        let hashes = MemberDepHashes::compute_for(&prog, &opts, &std::collections::HashSet::new());
+        assert!(hashes.lookup_proc("Impl$$_module.Foo").is_none());
+    }
 }

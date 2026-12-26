@@ -1570,11 +1570,19 @@ impl<'a> TypeArgCheck<'a> {
 
     /// The type of an expression that has the value of one of `branches`.
     fn joined(&self, branches: &[&TypedExpr], ty: &Ty) -> Option<Shape> {
-        let is_ctor = |e: &&&TypedExpr| matches!(e.kind, TypedExprKind::DatatypeCtor { .. });
-        // The old type system takes the type arguments of a constructor call.
-        let ctor = branches.iter().filter(is_ctor);
-        let ctor = ctor.filter(|_| !self.ctx.type_system_refresh);
-        let mut shapes = (ctor.chain(branches))
+        // Partition branches into constructors first (under the old type system) then the rest,
+        // so each branch's `origin_of` is evaluated at most once instead of twice per nesting level.
+        let ordered: Vec<&TypedExpr> = if self.ctx.type_system_refresh {
+            branches.to_vec()
+        } else {
+            let (ctors, rest): (Vec<&TypedExpr>, Vec<&TypedExpr>) = branches
+                .iter()
+                .copied()
+                .partition(|e| matches!(e.kind, TypedExprKind::DatatypeCtor { .. }));
+            ctors.into_iter().chain(rest).collect()
+        };
+        let mut shapes = ordered
+            .into_iter()
             .filter_map(|e| self.origin_of(e))
             .filter_map(|shape| shape.fit(ty));
         let first = shapes.next()?;

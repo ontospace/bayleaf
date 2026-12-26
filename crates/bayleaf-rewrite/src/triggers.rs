@@ -902,25 +902,35 @@ fn rewrite_matching_loop_arith(
 
     let mut ids = KeyIds::default();
     let keys: Vec<CandKeys> = cands.iter().map(|(c, _)| ids.cand(c)).collect();
+    let cand_has_arith: Vec<bool> = cands
+        .iter()
+        .map(|(c, _)| uses_matching_loop_arith(c, bound))
+        .collect();
 
     for ((cand, _), cand_keys) in cands.iter().zip(&keys) {
-        let Some(cand_args) = call_or_apply_args(cand) else {
+        let cand_args = loop_args(cand);
+        if cand_args.is_empty() {
             continue;
-        };
-        for ((other, _), other_keys) in cands.iter().zip(&keys) {
-            if !is_looping_pair((cand, cand_keys), (other, other_keys), bound, false) {
+        }
+        for (((other, _), other_keys), &other_has_arith) in
+            cands.iter().zip(&keys).zip(&cand_has_arith)
+        {
+            if !other_has_arith
+                || !is_looping_pair((cand, cand_keys), (other, other_keys), bound, true)
+            {
                 continue;
             }
-            let Some(other_args) = call_or_apply_args(other) else {
+            let other_args = loop_args(other);
+            if other_args.is_empty() {
                 continue;
-            };
+            }
             for (c_arg, o_arg) in cand_args.iter().zip(other_args.iter()) {
                 if let TypedExprKind::Local(v, _) = &c_arg.kind
                     && bound.contains(v)
-                    && uses_arith_on_bound(o_arg, bound)
+                    && uses_matching_loop_arith(o_arg, bound)
                 {
                     let mut arith_roots = Vec::new();
-                    collect_arith_roots(o_arg, bound, &mut arith_roots);
+                    collect_matching_loop_arith_roots(o_arg, bound, &mut arith_roots);
                     for arith in arith_roots {
                         let key = canonical_expr_key(&arith);
                         if !seen_keys.insert(key.clone()) {
@@ -1088,19 +1098,24 @@ fn is_numeric_arith_ty(ty: &Ty) -> bool {
     )
 }
 
-fn is_arith_root(expr: &TypedExpr) -> bool {
+/// Excludes `Div`/`Mod`, which Dafny treats as uninterpreted functions and does not lift.
+fn is_matching_loop_arith_root(expr: &TypedExpr) -> bool {
     is_numeric_arith_ty(&expr.ty)
         && matches!(
             &expr.kind,
             TypedExprKind::Binary {
-                op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+                op: BinOp::Add | BinOp::Sub | BinOp::Mul,
                 ..
             } | TypedExprKind::Unary { op: UnOp::Neg, .. }
         )
 }
 
-fn collect_arith_roots(expr: &TypedExpr, bound: &HashSet<LocalId>, out: &mut Vec<TypedExpr>) {
-    if is_arith_root(expr) && uses_arith_on_bound(expr, bound) {
+fn collect_matching_loop_arith_roots(
+    expr: &TypedExpr,
+    bound: &HashSet<LocalId>,
+    out: &mut Vec<TypedExpr>,
+) {
+    if is_matching_loop_arith_root(expr) && uses_matching_loop_arith(expr, bound) {
         out.push(expr.clone());
         return;
     }
@@ -1115,10 +1130,10 @@ fn collect_arith_roots(expr: &TypedExpr, bound: &HashSet<LocalId>, out: &mut Vec
         | TypedExprKind::MultiSetFrom(e)
         | TypedExprKind::MapMember { receiver: e, .. }
         | TypedExprKind::RealFloor(e)
-        | TypedExprKind::Old { expr: e, .. } => collect_arith_roots(e, bound, out),
+        | TypedExprKind::Old { expr: e, .. } => collect_matching_loop_arith_roots(e, bound, out),
         TypedExprKind::Binary { left, right, .. } => {
-            collect_arith_roots(left, bound, out);
-            collect_arith_roots(right, bound, out);
+            collect_matching_loop_arith_roots(left, bound, out);
+            collect_matching_loop_arith_roots(right, bound, out);
         }
         TypedExprKind::FunctionCall {
             receiver,
@@ -1127,25 +1142,25 @@ fn collect_arith_roots(expr: &TypedExpr, bound: &HashSet<LocalId>, out: &mut Vec
             ..
         } => {
             if let Some(k) = prefix_k {
-                collect_arith_roots(k, bound, out);
+                collect_matching_loop_arith_roots(k, bound, out);
             }
             if let Some(r) = receiver {
-                collect_arith_roots(r, bound, out);
+                collect_matching_loop_arith_roots(r, bound, out);
             }
             for a in args {
-                collect_arith_roots(a, bound, out);
+                collect_matching_loop_arith_roots(a, bound, out);
             }
         }
         TypedExprKind::Apply { callee, args } => {
-            collect_arith_roots(callee, bound, out);
+            collect_matching_loop_arith_roots(callee, bound, out);
             for a in args {
-                collect_arith_roots(a, bound, out);
+                collect_matching_loop_arith_roots(a, bound, out);
             }
         }
         TypedExprKind::Index { receiver, indices } => {
-            collect_arith_roots(receiver, bound, out);
+            collect_matching_loop_arith_roots(receiver, bound, out);
             for i in indices {
-                collect_arith_roots(i, bound, out);
+                collect_matching_loop_arith_roots(i, bound, out);
             }
         }
         TypedExprKind::DatatypeCtor { args, .. }
@@ -1153,7 +1168,7 @@ fn collect_arith_roots(expr: &TypedExpr, bound: &HashSet<LocalId>, out: &mut Vec
         | TypedExprKind::SeqDisplay(args)
         | TypedExprKind::FpBuiltin(_, _, args) => {
             for a in args {
-                collect_arith_roots(a, bound, out);
+                collect_matching_loop_arith_roots(a, bound, out);
             }
         }
         _ => {}
@@ -2447,28 +2462,9 @@ fn for_each_subterm_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
+fn contains_bound_var(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
     match &expr.kind {
-        TypedExprKind::Binary {
-            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
-            left,
-            right,
-        } if is_numeric_arith_ty(&expr.ty) => {
-            let mut vars = HashSet::new();
-            collect_free_locals(left, bound, &mut vars);
-            collect_free_locals(right, bound, &mut vars);
-            !vars.is_empty()
-                || uses_arith_on_bound(left, bound)
-                || uses_arith_on_bound(right, bound)
-        }
-        TypedExprKind::Unary {
-            op: UnOp::Neg,
-            expr: inner,
-        } => {
-            let mut vars = HashSet::new();
-            collect_free_locals(inner, bound, &mut vars);
-            !vars.is_empty() || uses_arith_on_bound(inner, bound)
-        }
+        TypedExprKind::Local(id, _) => bound.contains(id),
         TypedExprKind::Unary { expr: e, .. }
         | TypedExprKind::Cardinality(e)
         | TypedExprKind::Cast { expr: e, .. }
@@ -2484,44 +2480,20 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
         | TypedExprKind::Allocated(e)
         | TypedExprKind::Assigned(e)
         | TypedExprKind::FieldRead { receiver: e, .. }
-        | TypedExprKind::ArrayLength { receiver: e, .. } => uses_arith_on_bound(e, bound),
+        | TypedExprKind::ArrayLength { receiver: e, .. } => contains_bound_var(e, bound),
         TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::SeqComprehension {
             len: left,
             init: right,
-        } => uses_arith_on_bound(left, bound) || uses_arith_on_bound(right, bound),
-        TypedExprKind::ChainedRel { first, ops } => {
-            uses_arith_on_bound(first, bound)
-                || ops.iter().any(|(_, r)| uses_arith_on_bound(r, bound))
-        }
+        } => contains_bound_var(left, bound) || contains_bound_var(right, bound),
         TypedExprKind::PrefixEq { k, left, right, .. } => {
-            uses_arith_on_bound(k, bound)
-                || uses_arith_on_bound(left, bound)
-                || uses_arith_on_bound(right, bound)
+            contains_bound_var(k, bound)
+                || contains_bound_var(left, bound)
+                || contains_bound_var(right, bound)
         }
-        TypedExprKind::Index { receiver, indices } => {
-            uses_arith_on_bound(receiver, bound)
-                || indices.iter().any(|i| uses_arith_on_bound(i, bound))
-        }
-        TypedExprKind::IndexUpdate {
-            receiver,
-            index,
-            value,
-        } => {
-            uses_arith_on_bound(receiver, bound)
-                || uses_arith_on_bound(index, bound)
-                || uses_arith_on_bound(value, bound)
-        }
-        TypedExprKind::Slice {
-            receiver,
-            start,
-            end,
-        } => {
-            uses_arith_on_bound(receiver, bound)
-                || start
-                    .as_ref()
-                    .is_some_and(|s| uses_arith_on_bound(s, bound))
-                || end.as_ref().is_some_and(|e| uses_arith_on_bound(e, bound))
+        TypedExprKind::ChainedRel { first, ops } => {
+            contains_bound_var(first, bound)
+                || ops.iter().any(|(_, r)| contains_bound_var(r, bound))
         }
         TypedExprKind::FunctionCall {
             receiver,
@@ -2531,16 +2503,164 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
         } => {
             prefix_k
                 .as_ref()
-                .is_some_and(|k| uses_arith_on_bound(k, bound))
+                .is_some_and(|k| contains_bound_var(k, bound))
                 || receiver
                     .as_ref()
-                    .is_some_and(|r| uses_arith_on_bound(r, bound))
-                || args.iter().any(|a| uses_arith_on_bound(a, bound))
+                    .is_some_and(|r| contains_bound_var(r, bound))
+                || args.iter().any(|a| contains_bound_var(a, bound))
         }
         TypedExprKind::Apply { callee, args }
         | TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
-            uses_arith_on_bound(callee, bound) || args.iter().any(|a| uses_arith_on_bound(a, bound))
+            contains_bound_var(callee, bound) || args.iter().any(|a| contains_bound_var(a, bound))
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            contains_bound_var(receiver, bound)
+                || indices.iter().any(|i| contains_bound_var(i, bound))
+        }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => {
+            contains_bound_var(receiver, bound)
+                || contains_bound_var(index, bound)
+                || contains_bound_var(value, bound)
+        }
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            contains_bound_var(receiver, bound)
+                || start.as_ref().is_some_and(|s| contains_bound_var(s, bound))
+                || end.as_ref().is_some_and(|e| contains_bound_var(e, bound))
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            contains_bound_var(cond, bound)
+                || contains_bound_var(then_branch, bound)
+                || contains_bound_var(else_branch, bound)
+        }
+        TypedExprKind::Tuple(xs)
+        | TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::DatatypeCtor { args: xs, .. } => {
+            xs.iter().any(|x| contains_bound_var(x, bound))
+        }
+        TypedExprKind::MapDisplay { entries, .. } => entries
+            .iter()
+            .any(|(k, v)| contains_bound_var(k, bound) || contains_bound_var(v, bound)),
+        TypedExprKind::DatatypeUpdate {
+            receiver, updates, ..
+        } => {
+            contains_bound_var(receiver, bound)
+                || updates.iter().any(|(_, v)| contains_bound_var(v, bound))
+        }
+        TypedExprKind::ConstRef(_, _, Some(r), _) => contains_bound_var(r, bound),
+        _ => {
+            let mut vars = HashSet::new();
+            collect_free_locals(expr, bound, &mut vars);
+            !vars.is_empty()
+        }
+    }
+}
+
+fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
+    uses_arith_on_bound_inner(expr, bound, true)
+}
+
+fn uses_matching_loop_arith(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
+    uses_arith_on_bound_inner(expr, bound, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn uses_arith_on_bound_inner(
+    expr: &TypedExpr,
+    bound: &HashSet<LocalId>,
+    include_div_mod: bool,
+) -> bool {
+    let rec =
+        |e: &TypedExpr, b: &HashSet<LocalId>| uses_arith_on_bound_inner(e, b, include_div_mod);
+    match &expr.kind {
+        TypedExprKind::Binary {
+            op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod),
+            left,
+            right,
+        } if is_numeric_arith_ty(&expr.ty)
+            && (include_div_mod || !matches!(op, BinOp::Div | BinOp::Mod)) =>
+        {
+            contains_bound_var(left, bound)
+                || contains_bound_var(right, bound)
+                || rec(left, bound)
+                || rec(right, bound)
+        }
+        TypedExprKind::Unary {
+            op: UnOp::Neg,
+            expr: inner,
+        } => contains_bound_var(inner, bound) || rec(inner, bound),
+        TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Cardinality(e)
+        | TypedExprKind::Cast { expr: e, .. }
+        | TypedExprKind::IsType { expr: e, .. }
+        | TypedExprKind::TupleIndex { receiver: e, .. }
+        | TypedExprKind::DatatypeDiscriminator { receiver: e, .. }
+        | TypedExprKind::DatatypeDestructor { receiver: e, .. }
+        | TypedExprKind::MultiSetFrom(e)
+        | TypedExprKind::MapMember { receiver: e, .. }
+        | TypedExprKind::RealFloor(e)
+        | TypedExprKind::Old { expr: e, .. }
+        | TypedExprKind::Fresh { expr: e, .. }
+        | TypedExprKind::Allocated(e)
+        | TypedExprKind::Assigned(e)
+        | TypedExprKind::FieldRead { receiver: e, .. }
+        | TypedExprKind::ArrayLength { receiver: e, .. } => rec(e, bound),
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::SeqComprehension {
+            len: left,
+            init: right,
+        } => rec(left, bound) || rec(right, bound),
+        TypedExprKind::ChainedRel { first, ops } => {
+            rec(first, bound) || ops.iter().any(|(_, r)| rec(r, bound))
+        }
+        TypedExprKind::PrefixEq { k, left, right, .. } => {
+            rec(k, bound) || rec(left, bound) || rec(right, bound)
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            rec(receiver, bound) || indices.iter().any(|i| rec(i, bound))
+        }
+        TypedExprKind::IndexUpdate {
+            receiver,
+            index,
+            value,
+        } => rec(receiver, bound) || rec(index, bound) || rec(value, bound),
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            rec(receiver, bound)
+                || start.as_ref().is_some_and(|s| rec(s, bound))
+                || end.as_ref().is_some_and(|e| rec(e, bound))
+        }
+        TypedExprKind::FunctionCall {
+            receiver,
+            args,
+            prefix_k,
+            ..
+        } => {
+            prefix_k.as_ref().is_some_and(|k| rec(k, bound))
+                || receiver.as_ref().is_some_and(|r| rec(r, bound))
+                || args.iter().any(|a| rec(a, bound))
+        }
+        TypedExprKind::Apply { callee, args }
+        | TypedExprKind::ArrowRequires { callee, args }
+        | TypedExprKind::ArrowReads { callee, args } => {
+            rec(callee, bound) || args.iter().any(|a| rec(a, bound))
         }
         TypedExprKind::DatatypeCtor { args, .. }
         | TypedExprKind::Tuple(args)
@@ -2549,37 +2669,28 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
         | TypedExprKind::MultiSetDisplay(args)
         | TypedExprKind::NewObject { args, .. }
         | TypedExprKind::Unchanged { exprs: args, .. }
-        | TypedExprKind::FpBuiltin(_, _, args) => {
-            args.iter().any(|a| uses_arith_on_bound(a, bound))
+        | TypedExprKind::FpBuiltin(_, _, args) => args.iter().any(|a| rec(a, bound)),
+        TypedExprKind::MapDisplay { entries, .. } => {
+            entries.iter().any(|(k, v)| rec(k, bound) || rec(v, bound))
         }
-        TypedExprKind::MapDisplay { entries, .. } => entries
-            .iter()
-            .any(|(k, v)| uses_arith_on_bound(k, bound) || uses_arith_on_bound(v, bound)),
         TypedExprKind::DatatypeUpdate {
             receiver, updates, ..
-        } => {
-            uses_arith_on_bound(receiver, bound)
-                || updates.iter().any(|(_, v)| uses_arith_on_bound(v, bound))
-        }
+        } => rec(receiver, bound) || updates.iter().any(|(_, v)| rec(v, bound)),
         TypedExprKind::If {
             cond,
             then_branch,
             else_branch,
-        } => {
-            uses_arith_on_bound(cond, bound)
-                || uses_arith_on_bound(then_branch, bound)
-                || uses_arith_on_bound(else_branch, bound)
-        }
+        } => rec(cond, bound) || rec(then_branch, bound) || rec(else_branch, bound),
         TypedExprKind::Let {
             vars, rhs, body, ..
         } => {
-            if rhs.iter().any(|r| uses_arith_on_bound(r, bound)) {
+            if rhs.iter().any(|r| rec(r, bound)) {
                 return true;
             }
-            uses_arith_on_bound(body, &without_binders(bound, vars))
+            rec(body, &without_binders(bound, vars))
         }
         TypedExprKind::Match { scrutinee, cases } => {
-            if uses_arith_on_bound(scrutinee, bound) {
+            if rec(scrutinee, bound) {
                 return true;
             }
             cases.iter().any(|c| {
@@ -2587,22 +2698,19 @@ fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
                 collect_pattern_bound_locals(&c.pattern, &mut pat_ids);
                 let mut inner_bound = bound.clone();
                 inner_bound.retain(|id| !pat_ids.contains(id));
-                uses_arith_on_bound(&c.body, &inner_bound)
+                rec(&c.body, &inner_bound)
             })
         }
         TypedExprKind::MemLoc {
             receiver, indices, ..
         } => {
-            receiver
-                .as_ref()
-                .is_some_and(|r| uses_arith_on_bound(r, bound))
-                || indices.iter().any(|i| uses_arith_on_bound(i, bound))
+            receiver.as_ref().is_some_and(|r| rec(r, bound))
+                || indices.iter().any(|i| rec(i, bound))
         }
         TypedExprKind::NewArray { dims, init, .. } => {
-            dims.iter().any(|d| uses_arith_on_bound(d, bound))
-                || init.as_ref().is_some_and(|i| uses_arith_on_bound(i, bound))
+            dims.iter().any(|d| rec(d, bound)) || init.as_ref().is_some_and(|i| rec(i, bound))
         }
-        TypedExprKind::ConstRef(_, _, Some(r), _) => uses_arith_on_bound(r, bound),
+        TypedExprKind::ConstRef(_, _, Some(r), _) => rec(r, bound),
         TypedExprKind::Quantifier { .. }
         | TypedExprKind::Lambda { .. }
         | TypedExprKind::SetComprehension { .. }
@@ -3987,13 +4095,21 @@ fn select_trigger_groups(
         .iter()
         .map(|(c, _)| ids.strict_subterms(c))
         .collect();
+    let has_arith: Vec<bool> = candidates
+        .iter()
+        .map(|(c, _)| uses_arith_on_bound(c, bound))
+        .collect();
     let effective_index_loops = check_index_loops
         && !allow_matching_loop
-        && candidates.iter().zip(&keys).any(|((c, vars), k)| {
-            bound.iter().all(|b| vars.contains(b))
-                && !uses_arith_on_bound(c, bound)
-                && !is_looping_candidate((c, k), candidates, &keys, bound, true)
-        });
+        && candidates
+            .iter()
+            .zip(&keys)
+            .zip(&has_arith)
+            .any(|(((c, vars), k), &arith)| {
+                bound.iter().all(|b| vars.contains(b))
+                    && !arith
+                    && !is_looping_candidate((c, k), candidates, &keys, bound, true)
+            });
     let prefer_field_triggers = keep_field_triggers || effective_index_loops;
     let looping: Vec<bool> = candidates
         .iter()
@@ -4017,7 +4133,7 @@ fn select_trigger_groups(
                 if (looping[*i] || !looping[*j])
                     && (prefer_field_triggers || is_field_trigger(t) || !is_field_trigger(sub))
                     && strictly_contains(&keys[*i], &subterms[*i], &keys[*j])
-                    && !uses_arith_on_bound(sub, bound)
+                    && !has_arith[*j]
                 {
                     sub_cov.extend(sv.iter().copied());
                 }
@@ -4047,7 +4163,7 @@ fn select_trigger_groups(
         let no_arith: Vec<(usize, &TypedExpr)> = all_terms
             .iter()
             .copied()
-            .filter(|(_, t)| !uses_arith_on_bound(t, bound))
+            .filter(|(i, _)| !has_arith[*i])
             .collect();
         let no_arith = if no_arith.is_empty() {
             all_terms
@@ -4231,5 +4347,45 @@ mod tests {
             canonical_expr_key(&groups[0][0]),
             canonical_expr_key(&apply(1, vec![local(0)]))
         );
+    }
+
+    #[test]
+    fn matching_loop_arith_lifts_add_sub_but_excludes_div_mod() {
+        let int_expr = |kind| TypedExpr {
+            kind,
+            ty: Ty::Int,
+            span: Span::dummy(),
+        };
+        let i = int_expr(TypedExprKind::Local(LocalId(0), "i".to_owned()));
+        let two = int_expr(TypedExprKind::IntLit("2".to_owned()));
+        let bound = HashSet::from([LocalId(0)]);
+        for op in [BinOp::Add, BinOp::Sub, BinOp::Mul] {
+            let arith = int_expr(TypedExprKind::Binary {
+                op,
+                left: Box::new(i.clone()),
+                right: Box::new(two.clone()),
+            });
+            assert!(
+                is_matching_loop_arith_root(&arith),
+                "expected {op:?} to be lifted"
+            );
+            let mut roots = Vec::new();
+            collect_matching_loop_arith_roots(&arith, &bound, &mut roots);
+            assert_eq!(roots.len(), 1, "expected root for {op:?}");
+        }
+        for op in [BinOp::Div, BinOp::Mod] {
+            let arith = int_expr(TypedExprKind::Binary {
+                op,
+                left: Box::new(i.clone()),
+                right: Box::new(two.clone()),
+            });
+            assert!(
+                !is_matching_loop_arith_root(&arith),
+                "expected {op:?} to stay unlifted"
+            );
+            let mut roots = Vec::new();
+            collect_matching_loop_arith_roots(&arith, &bound, &mut roots);
+            assert!(roots.is_empty(), "expected no root for {op:?}");
+        }
     }
 }

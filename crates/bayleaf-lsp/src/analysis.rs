@@ -55,6 +55,21 @@ pub struct FrontEnd {
     pub outcome: FrontEndOutcome,
 }
 
+/// Cached `(mtime, byte_len)` metadata snapshot used to avoid re-reading unchanged files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
 /// One loaded file, in `SourceMap` order after the document itself.
 struct IncludedFile {
     path: PathBuf,
@@ -62,14 +77,16 @@ struct IncludedFile {
     reported_tokens: ReportedTokens,
     /// `false` for a library that is built into the binary.
     on_disk: bool,
+    stamp: Option<FileStamp>,
 }
 
 /// The parsed include closure of a document, kept so that an edit does not parse it again.
 pub struct IncludeSet {
     requested: Vec<PathBuf>,
-    /// Whether [`Self::is_current`] can see every input. It cannot look into `.doo` libraries.
+    /// Whether [`Self::is_current`] can see every input.
     checkable: bool,
     files: Vec<IncludedFile>,
+    libraries: Vec<(PathBuf, Option<FileStamp>)>,
     units: Vec<LoadedUnit>,
     /// The parser's warnings about the files.
     warnings: Vec<Diagnostic>,
@@ -103,11 +120,30 @@ impl IncludeSet {
             .files()
             .iter()
             .skip(1)
-            .map(|f| IncludedFile {
-                path: f.path.clone(),
-                text: f.text.clone(),
-                reported_tokens: f.reported_tokens.clone(),
-                on_disk: !library_ids.contains(&f.id),
+            .map(|f| {
+                let on_disk = !library_ids.contains(&f.id);
+                IncludedFile {
+                    stamp: on_disk.then(|| file_stamp(&f.path)).flatten(),
+                    path: f.path.clone(),
+                    text: f.text.clone(),
+                    reported_tokens: f.reported_tokens.clone(),
+                    on_disk,
+                }
+            })
+            .collect();
+        let libraries: Vec<(PathBuf, Option<FileStamp>)> = opts
+            .libraries
+            .iter()
+            .map(|p| {
+                // Only stamp regular files; directory mtime does not track edits inside.
+                let stamp = fs::metadata(p)
+                    .ok()
+                    .filter(fs::Metadata::is_file)
+                    .map(|meta| FileStamp {
+                        modified: meta.modified().ok(),
+                        len: meta.len(),
+                    });
+                (p.clone(), stamp)
             })
             .collect();
         // An include cycle can load the document from disk; the open text replaces that copy.
@@ -118,9 +154,10 @@ impl IncludeSet {
             unit.is_root = false;
         }
         let mut set = Self {
-            checkable: opts.libraries.is_empty() && requested.iter().all(is_plain),
+            checkable: requested.iter().all(is_plain) && libraries.iter().all(|(_, s)| s.is_some()),
             requested,
             files,
+            libraries,
             units,
             warnings: loaded.warnings,
             targets: Vec::new(),
@@ -161,12 +198,20 @@ impl IncludeSet {
     pub fn is_current(&self) -> bool {
         // A link that now points to another file changes the closure, not only the contents.
         self.checkable
-            && self.include_targets() == self.targets
             && self
-                .files
+                .libraries
                 .iter()
-                .filter(|f| f.on_disk)
-                .all(|f| read_source_text(&f.path).is_ok_and(|text| text == f.text))
+                .all(|(p, stamp)| stamp.is_some() && file_stamp(p) == *stamp)
+            && self.include_targets() == self.targets
+            && self.files.iter().filter(|f| f.on_disk).all(|f| {
+                if let Some(prev) = f.stamp
+                    && prev.modified.is_some()
+                    && file_stamp(&f.path) == Some(prev)
+                {
+                    return true;
+                }
+                read_source_text(&f.path).is_ok_and(|text| text == f.text)
+            })
     }
 }
 

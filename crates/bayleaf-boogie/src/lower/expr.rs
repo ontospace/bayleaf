@@ -2384,7 +2384,7 @@ fn inline_predicate<S: BuildHasher + Clone>(
         return (orig, None, None);
     };
     let func = *func;
-    let Some(f) = ctx.functions_by_id.get(&func).copied().cloned() else {
+    let Some(f) = ctx.functions_by_id.get(&func).copied() else {
         return (orig, None, None);
     };
     if ctx.contains_hide
@@ -3109,7 +3109,7 @@ fn lower_datatype_update<S: BuildHasher + Clone>(
     fuel: Option<&BoogieExpr>,
 ) -> BoogieExpr {
     let lr = lower_expr(ctx, receiver, env, fuel.cloned());
-    let Some(dt) = ctx.datatypes_by_id.get(&datatype).copied().cloned() else {
+    let Some(dt) = ctx.datatypes_by_id.get(&datatype).copied() else {
         return lr;
     };
     let mut upd_map = HashMap::new();
@@ -3133,7 +3133,7 @@ fn lower_datatype_update<S: BuildHasher + Clone>(
             .iter()
             .map(|p| {
                 upd_map.get(p.name.as_str()).map_or_else(
-                    || BoogieExpr::app(super::dt_destructor_name(&dt, &p.name), vec![lr.clone()]),
+                    || BoogieExpr::app(super::dt_destructor_name(dt, &p.name), vec![lr.clone()]),
                     |(val, rhs_ty)| ctx.coerce_to_expected_sort(val.clone(), rhs_ty, &p.ty),
                 )
             })
@@ -5808,7 +5808,9 @@ pub(super) fn close_wf_items(
 ) {
     let mut checks = Vec::new();
     fold_isolated_wf_items(items, &mut checks);
-    out.extend((checks.into_iter()).map(|item| item.map_expr(|g| close_over(qvars, guard, g))));
+    for item in checks {
+        item.push_mapped(&|g| close_over(qvars, guard, g), out);
+    }
 }
 
 /// Well-formedness of `expr`, with every obligation conditional on `guard`.
@@ -5823,10 +5825,14 @@ fn wf_expr_guarded<S: BuildHasher + Clone>(
 ) {
     let mut obs = Vec::new();
     wf_expr_inner(ctx, expr, env, current_fn, fuel, &mut obs);
-    out.extend(
-        obs.into_iter()
-            .map(|item| item.map_expr(|g| guard_with(guard, g))),
-    );
+    if obs.is_empty() {
+        return;
+    }
+    if let Some(g) = guard {
+        out.push(WfItem::Guarded(g.clone(), obs));
+    } else {
+        out.extend(obs);
+    }
 }
 
 /// Binds each var to a `{prefix}_{id}` variable in `q_env`; returns those
@@ -7174,58 +7180,185 @@ pub enum WfItem {
     /// the guard of later checks inside a binder.
     TypeFact(BoogieExpr),
     Assume(BoogieExpr),
+    /// Obligations guarded by a single condition (emitted as `if (cond) { ... }` to avoid
+    /// duplicating the guard across every leaf obligation).
+    Guarded(BoogieExpr, Vec<Self>),
 }
 
 impl WfItem {
-    pub(super) fn map_expr(self, f: impl Fn(BoogieExpr) -> BoogieExpr) -> Self {
+    pub(super) fn push_mapped(self, f: &dyn Fn(BoogieExpr) -> BoogieExpr, out: &mut Vec<Self>) {
         match self {
-            Self::Assert(sp, msg, g) => Self::Assert(sp, msg, f(g)),
-            Self::AssertType(sp, msg, g) => Self::AssertType(sp, msg, f(g)),
-            Self::Forced(sp, msg, g) => Self::Forced(sp, msg, f(g)),
+            Self::Assert(sp, msg, g) => out.push(Self::Assert(sp, msg, f(g))),
+            Self::AssertType(sp, msg, g) => out.push(Self::AssertType(sp, msg, f(g))),
+            Self::Forced(sp, msg, g) => out.push(Self::Forced(sp, msg, f(g))),
             Self::Goal(mut goal, msg, is_fact) => {
                 goal.whole = f(goal.whole);
                 for part in &mut goal.parts {
                     part.cond = f(std::mem::replace(&mut part.cond, BoogieExpr::BoolLit(true)));
                 }
-                Self::Goal(goal, msg, is_fact)
+                out.push(Self::Goal(goal, msg, is_fact));
             }
-            Self::Reads(sp, msg, g) => Self::Reads(sp, msg, f(g)),
-            Self::ReadsOnly(sp, msg, g) => Self::ReadsOnly(sp, msg, f(g)),
-            Self::TypeFact(g) => Self::TypeFact(f(g)),
-            Self::Assume(g) => Self::Assume(f(g)),
+            Self::Reads(sp, msg, g) => out.push(Self::Reads(sp, msg, f(g))),
+            Self::ReadsOnly(sp, msg, g) => out.push(Self::ReadsOnly(sp, msg, f(g))),
+            Self::TypeFact(g) => out.push(Self::TypeFact(f(g))),
+            Self::Assume(g) => out.push(Self::Assume(f(g))),
+            Self::Guarded(cond, items) => {
+                let mut inner = Vec::with_capacity(items.len());
+                for item in items {
+                    item.push_mapped(&|g| BoogieExpr::implies(cond.clone(), g), &mut inner);
+                }
+                for item in inner {
+                    item.push_mapped(f, out);
+                }
+            }
         }
     }
 
-    /// The condition that is checked or assumed, if it becomes an assumption outside this check.
-    pub(super) fn into_assumption(self) -> Option<BoogieExpr> {
+    pub(super) fn push_with_let(self, binds: &[(String, BoogieExpr)], out: &mut Vec<Self>) {
+        if binds.is_empty() {
+            out.push(self);
+            return;
+        }
+        match self {
+            Self::Assert(sp, msg, g) => {
+                out.push(Self::Assert(
+                    sp,
+                    msg,
+                    BoogieExpr::Let(binds.to_vec(), Box::new(g)),
+                ));
+            }
+            Self::AssertType(sp, msg, g) => {
+                out.push(Self::AssertType(
+                    sp,
+                    msg,
+                    BoogieExpr::Let(binds.to_vec(), Box::new(g)),
+                ));
+            }
+            Self::Forced(sp, msg, g) => {
+                out.push(Self::Forced(
+                    sp,
+                    msg,
+                    BoogieExpr::Let(binds.to_vec(), Box::new(g)),
+                ));
+            }
+            Self::Goal(mut goal, msg, is_fact) => {
+                goal.whole = BoogieExpr::Let(binds.to_vec(), Box::new(goal.whole));
+                for part in &mut goal.parts {
+                    let prev = std::mem::replace(&mut part.cond, BoogieExpr::BoolLit(true));
+                    part.cond = BoogieExpr::Let(binds.to_vec(), Box::new(prev));
+                }
+                out.push(Self::Goal(goal, msg, is_fact));
+            }
+            Self::Reads(sp, msg, g) => {
+                out.push(Self::Reads(
+                    sp,
+                    msg,
+                    BoogieExpr::Let(binds.to_vec(), Box::new(g)),
+                ));
+            }
+            Self::ReadsOnly(sp, msg, g) => {
+                out.push(Self::ReadsOnly(
+                    sp,
+                    msg,
+                    BoogieExpr::Let(binds.to_vec(), Box::new(g)),
+                ));
+            }
+            Self::TypeFact(g) => {
+                out.push(Self::TypeFact(BoogieExpr::Let(binds.to_vec(), Box::new(g))));
+            }
+            Self::Assume(g) => {
+                out.push(Self::Assume(BoogieExpr::Let(binds.to_vec(), Box::new(g))));
+            }
+            Self::Guarded(cond, items) => {
+                let mut inner = Vec::with_capacity(items.len());
+                for item in items {
+                    item.push_with_let(binds, &mut inner);
+                }
+                out.push(Self::Guarded(
+                    BoogieExpr::Let(binds.to_vec(), Box::new(cond)),
+                    inner,
+                ));
+            }
+        }
+    }
+
+    pub(super) fn into_assumed(self, out: &mut Vec<Self>) {
         match self {
             Self::Assert(_, _, g)
             | Self::AssertType(_, _, g)
             | Self::Forced(_, _, g)
             | Self::Goal(Goal { whole: g, .. }, ..)
-            | Self::TypeFact(g)
-            | Self::Assume(g) => Some(g),
-            Self::Reads(..) | Self::ReadsOnly(..) => None,
+            | Self::Assume(g)
+            | Self::TypeFact(g) => out.push(Self::Assume(g)),
+            Self::Reads(..) | Self::ReadsOnly(..) => {}
+            Self::Guarded(cond, items) => {
+                let mut inner = Vec::new();
+                for item in items {
+                    item.into_assumed(&mut inner);
+                }
+                if !inner.is_empty() {
+                    out.push(Self::Guarded(cond, inner));
+                }
+            }
         }
+    }
+
+    pub(super) fn unforce_mut(&mut self) {
+        match self {
+            Self::Forced(at, message, goal) => {
+                *self = Self::Assert(*at, std::mem::take(message), goal.clone());
+            }
+            Self::Guarded(_, items) => {
+                for item in items {
+                    item.unforce_mut();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn item_has_reads_check(item: &WfItem) -> bool {
+    match item {
+        WfItem::Reads(..) | WfItem::ReadsOnly(..) => true,
+        WfItem::Guarded(_, inner) => inner.iter().any(item_has_reads_check),
+        _ => false,
     }
 }
 
 /// Moves the checks of the `reads` clause from `items` to `postponed`. Dafny does these checks after
 /// all clauses of the same kind, so they can use the facts of the later clauses.
 pub(super) fn postpone_reads_checks(items: &mut Vec<WfItem>, postponed: &mut Vec<WfItem>) {
-    let (reads, others) = std::mem::take(items)
-        .into_iter()
-        .partition::<Vec<_>, _>(|item| matches!(item, WfItem::Reads(..) | WfItem::ReadsOnly(..)));
+    let mut others = Vec::with_capacity(items.len());
+    for item in std::mem::take(items) {
+        match item {
+            WfItem::Reads(..) | WfItem::ReadsOnly(..) => postponed.push(item),
+            WfItem::Guarded(cond, mut inner) => {
+                let mut inner_reads = Vec::new();
+                postpone_reads_checks(&mut inner, &mut inner_reads);
+                if !inner_reads.is_empty() {
+                    postponed.push(WfItem::Guarded(cond.clone(), inner_reads));
+                }
+                if !inner.is_empty() {
+                    others.push(WfItem::Guarded(cond, inner));
+                }
+            }
+            other => others.push(other),
+        }
+    }
     *items = others;
-    postponed.extend(reads);
 }
 
 /// Makes the reads checks in the condition of a statement no facts. Dafny gives the checks of
 /// such a condition the attribute `{:subsumption 0}`.
 pub(super) fn forget_reads_checks(items: &mut [WfItem]) {
     for item in items {
-        if let WfItem::Reads(sp, msg, goal) = item {
-            *item = WfItem::ReadsOnly(*sp, std::mem::take(msg), goal.clone());
+        match item {
+            WfItem::Reads(sp, msg, goal) => {
+                *item = WfItem::ReadsOnly(*sp, std::mem::take(msg), goal.clone());
+            }
+            WfItem::Guarded(_, inner) => forget_reads_checks(inner),
+            _ => {}
         }
     }
 }
@@ -7278,6 +7411,31 @@ pub fn emit_wf_cmds(
             WfItem::Assume(g) | WfItem::TypeFact(g) => {
                 out.push(crate::ir::ast::BoogieCmd::Assume(g));
             }
+            WfItem::Guarded(cond, inner) => {
+                let single_leaf = inner
+                    .iter()
+                    .filter(|i| !matches!(i, WfItem::Assume(_) | WfItem::TypeFact(_)))
+                    .count()
+                    <= 1
+                    && !inner.iter().any(|i| matches!(i, WfItem::Guarded(..)));
+                if single_leaf {
+                    let mut flattened = Vec::with_capacity(inner.len());
+                    for sub in inner {
+                        sub.push_mapped(&|g| BoogieExpr::implies(cond.clone(), g), &mut flattened);
+                    }
+                    emit_wf_cmds(ctx, flattened, out);
+                } else {
+                    let mut then_cmds = Vec::new();
+                    emit_wf_cmds(ctx, inner, &mut then_cmds);
+                    if !then_cmds.is_empty() {
+                        out.push(crate::ir::ast::BoogieCmd::If {
+                            cond: Some(cond),
+                            then_cmds,
+                            else_cmds: Vec::new(),
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -7310,9 +7468,13 @@ pub(super) fn wf_precondition<S: BuildHasher + Clone>(
 /// Gives the reads checks in `items` the fact `known`.
 fn assume_in_reads_checks(items: &mut [WfItem], known: &BoogieExpr) {
     for item in items {
-        if let WfItem::Reads(_, _, check) | WfItem::ReadsOnly(_, _, check) = item {
-            let goal = std::mem::replace(check, BoogieExpr::BoolLit(true));
-            *check = BoogieExpr::implies(known.clone(), goal);
+        match item {
+            WfItem::Reads(_, _, check) | WfItem::ReadsOnly(_, _, check) => {
+                let goal = std::mem::replace(check, BoogieExpr::BoolLit(true));
+                *check = BoogieExpr::implies(known.clone(), goal);
+            }
+            WfItem::Guarded(_, inner) => assume_in_reads_checks(inner, known),
+            _ => {}
         }
     }
 }
@@ -7345,7 +7507,7 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     if let Some(r) = receiver {
         wf_expr_inner(ctx, r, env, current_fn, fuel, out);
     }
-    let Some(callee) = ctx.methods_by_id.get(&method).copied().cloned() else {
+    let Some(callee) = ctx.methods_by_id.get(&method).copied() else {
         return;
     };
     for (i, a) in args.iter().enumerate() {
@@ -7406,14 +7568,14 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     for req in &callee.requires {
         let cond = lower_expr(ctx, &req.expr, &c_env, fuel.cloned());
         let message = CALL_PRECONDITION_ERROR.to_owned();
-        out.push(if ctx.is_refining_callee(&callee, stmt_span) {
+        out.push(if ctx.is_refining_callee(callee, stmt_span) {
             WfItem::Forced(stmt_span, message, cond)
         } else {
             WfItem::Assert(stmt_span, message, cond)
         });
     }
     if let Some((measure, condition)) =
-        crate::lower::stmt::method_call_termination(ctx, &callee, &c_env, None)
+        crate::lower::stmt::method_call_termination(ctx, callee, &c_env, None)
     {
         let message = measure.message().to_owned();
         out.push(if measure.is_forced() {
@@ -7447,10 +7609,18 @@ fn fold_isolated_wf_items(items: Vec<WfItem>, out: &mut Vec<WfItem>) {
                 });
             }
             WfItem::TypeFact(f) => out.push(WfItem::TypeFact(f)),
-            check => out.push(match &guard {
-                Some(p) => check.map_expr(|g| BoogieExpr::implies(p.clone(), g)),
-                None => check,
-            }),
+            check => match &guard {
+                Some(p) => {
+                    if let Some(WfItem::Guarded(prev_cond, prev_items)) = out.last_mut()
+                        && prev_cond == p
+                    {
+                        prev_items.push(check);
+                    } else {
+                        out.push(WfItem::Guarded(p.clone(), vec![check]));
+                    }
+                }
+                None => out.push(check),
+            },
         }
     }
 }
@@ -7546,8 +7716,12 @@ fn wf_branch_stmts_in_expr<S: BuildHasher + Clone>(
     wf_stmts_in_expr(ctx, stmts, &mut b_env, current_fn, fuel, &mut items);
     let mut asserts = Vec::new();
     fold_isolated_wf_items(items, &mut asserts);
-    for item in asserts {
-        out.push(item.map_expr(|g| guard_with(guard, g)));
+    if let Some(g) = guard {
+        if !asserts.is_empty() {
+            out.push(WfItem::Guarded(g.clone(), asserts));
+        }
+    } else {
+        out.extend(asserts);
     }
 }
 
@@ -7652,10 +7826,9 @@ fn wf_expr_assumed<S: BuildHasher + Clone>(
 ) {
     let mut obs = Vec::new();
     wf_expr_inner(ctx, expr, env, current_fn, fuel, &mut obs);
-    out.extend(
-        obs.into_iter()
-            .filter_map(|item| item.into_assumption().map(WfItem::Assume)),
-    );
+    for item in obs {
+        item.into_assumed(out);
+    }
 }
 
 /// The checks for the condition of a statement in an expression.
@@ -7715,21 +7888,38 @@ fn wf_stmts_in_expr<S: BuildHasher + Clone>(
             } => Some(BoogieExpr::var(format!("$reveal_lbl_{lbl}"))),
             _ => None,
         };
-        out.extend(items.into_iter().filter_map(|item| {
-            if matches!(
-                &item,
-                WfItem::Assert(_, msg, _) | WfItem::Forced(_, msg, _)
-                    if msg == CALL_PRECONDITION_ERROR
-            ) {
-                return None;
-            }
-            let cond = item.into_assumption()?;
-            let guarded = match &label_guard {
+        for item in items {
+            assume_non_precond(item, label_guard.as_ref(), out);
+        }
+    }
+}
+
+fn assume_non_precond(item: WfItem, label_guard: Option<&BoogieExpr>, out: &mut Vec<WfItem>) {
+    match item {
+        WfItem::Assert(_, msg, _) | WfItem::Forced(_, msg, _) if msg == CALL_PRECONDITION_ERROR => {
+        }
+        WfItem::Reads(..) | WfItem::ReadsOnly(..) => {}
+        WfItem::Assert(_, _, cond)
+        | WfItem::Forced(_, _, cond)
+        | WfItem::AssertType(_, _, cond)
+        | WfItem::Goal(Goal { whole: cond, .. }, ..)
+        | WfItem::Assume(cond)
+        | WfItem::TypeFact(cond) => {
+            let guarded = match label_guard {
                 Some(flag) => BoogieExpr::implies(flag.clone(), cond),
                 None => cond,
             };
-            Some(WfItem::Assume(guarded))
-        }));
+            out.push(WfItem::Assume(guarded));
+        }
+        WfItem::Guarded(cond, inner) => {
+            let mut mapped = Vec::new();
+            for sub in inner {
+                assume_non_precond(sub, label_guard, &mut mapped);
+            }
+            if !mapped.is_empty() {
+                out.push(WfItem::Guarded(cond, mapped));
+            }
+        }
     }
 }
 
@@ -8342,8 +8532,7 @@ fn wf_quantifier_expr<S: BuildHasher + Clone>(
         range_guard.as_ref(),
         &mut inner_obs,
     );
-    let is_reads_check = |item: &WfItem| matches!(item, WfItem::Reads(..) | WfItem::ReadsOnly(..));
-    if ctx.in_precondition && inner_obs.iter().any(is_reads_check) {
+    if ctx.in_precondition && inner_obs.iter().any(item_has_reads_check) {
         let body = lower_expr(ctx, body, &q_env, None);
         let known = match range_guard {
             Some(range) => BoogieExpr::and(range, body),
@@ -8498,13 +8687,13 @@ fn wf_let_tuple<S: BuildHasher + Clone>(
     }
     let mut b_obs = Vec::new();
     wf_expr_inner(ctx, body, &l_env, current_fn, fuel, &mut b_obs);
+    let outer_binds = [(tup_name, lr)];
     for item in b_obs {
-        out.push(item.map_expr(|g| {
-            BoogieExpr::Let(
-                vec![(tup_name.clone(), lr.clone())],
-                Box::new(BoogieExpr::Let(elem_binds.clone(), Box::new(g))),
-            )
-        }));
+        let mut wrapped = Vec::with_capacity(1);
+        item.push_with_let(&elem_binds, &mut wrapped);
+        for w in wrapped {
+            w.push_with_let(&outer_binds, out);
+        }
     }
 }
 
@@ -8578,13 +8767,7 @@ fn wf_let_expr<S: BuildHasher + Clone>(
     let mut b_obs = Vec::new();
     wf_expr_inner(ctx, body, &l_env, current_fn, fuel, &mut b_obs);
     for item in b_obs {
-        out.push(item.map_expr(|g| {
-            if binds.is_empty() {
-                g
-            } else {
-                BoogieExpr::Let(binds.clone(), Box::new(g))
-            }
-        }));
+        item.push_with_let(&binds, out);
     }
 }
 
@@ -9712,11 +9895,9 @@ fn wf_function_member_call<S: BuildHasher + Clone>(
     }
     let mut checks = Vec::new();
     check_function_value_reads(ctx, call.span, callee, call_args, current_fn, &mut checks);
-    out.extend(
-        checks
-            .into_iter()
-            .map(|item| item.map_expr(|goal| BoogieExpr::or(precondition.clone(), goal))),
-    );
+    for item in checks {
+        item.push_mapped(&|goal| BoogieExpr::or(precondition.clone(), goal), out);
+    }
 }
 
 fn wf_apply_expr<S: BuildHasher + Clone>(
@@ -10001,9 +10182,7 @@ fn wf_argument<S: BuildHasher + Clone>(
         arg.span.file != call.file || arg.span.start < call.start || call.end < arg.span.end;
     if is_default && arg.span.is_copy() {
         for item in out.iter_mut().skip(start) {
-            if let WfItem::Forced(at, message, goal) = item {
-                *item = WfItem::Assert(*at, std::mem::take(message), goal.clone());
-            }
+            item.unforce_mut();
         }
     }
 }
@@ -10764,5 +10943,39 @@ fn wf_seq_comp_expr<S: BuildHasher + Clone>(
                 BoogieExpr::implies(bounds, req_call),
             ),
         ));
+    }
+}
+
+#[cfg(test)]
+mod wf_item_tests {
+    use super::WfItem;
+    use crate::ir::ast::BoogieExpr;
+    use bayleaf_core::Span;
+
+    #[test]
+    fn push_with_let_preserves_guarded_structure() {
+        let item = WfItem::Guarded(
+            BoogieExpr::var("cond"),
+            vec![WfItem::Assert(
+                Span::dummy(),
+                "check".to_owned(),
+                BoogieExpr::var("v"),
+            )],
+        );
+        let binds = vec![("v".to_owned(), BoogieExpr::int(42))];
+        let mut out = Vec::new();
+        item.push_with_let(&binds, &mut out);
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            WfItem::Guarded(cond, inner) => {
+                assert!(matches!(cond, BoogieExpr::Let(..)));
+                assert_eq!(inner.len(), 1);
+                assert!(matches!(
+                    &inner[0],
+                    WfItem::Assert(_, _, BoogieExpr::Let(..))
+                ));
+            }
+            other => panic!("expected Guarded item, got {other:?}"),
+        }
     }
 }

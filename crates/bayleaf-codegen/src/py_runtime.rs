@@ -368,11 +368,17 @@ class _DafnySet:
     @classmethod
     def from_iter(cls, it):
         keys = _DafnyKeys()
+        seen = set()
+        small = True
         for e in it:
             key = _DafnyKey(e)
-            if key not in keys:
-                keys = _DafnyKeys(frozenset.union(keys, keys, _DafnyKeys([key])))
-        return cls._of(keys)
+            if key not in seen:
+                if small and len(seen) < 32:
+                    keys = _DafnyKeys(frozenset.union(keys, keys, _DafnyKeys([key])))
+                else:
+                    small = False
+                seen.add(key)
+        return cls._of(keys if small else seen)
     def __len__(self):
         return len(self._keys)
     def __contains__(self, x):
@@ -403,74 +409,94 @@ class _DafnySet:
     def __sub__(self, other): return self.diff(other)
 
 class _DafnyMultiSet:
-    __slots__ = ("_pairs",)
+    __slots__ = ("_counts",)
     def __init__(self, pairs=None):
-        arr = []
+        counts = {}
         if pairs is not None:
             for k, c in pairs:
                 if c > 0:
-                    _DafnyMultiSet._add_pair(arr, k, c)
-        self._pairs = arr
-    @staticmethod
-    def _add_pair(arr, k, c):
-        for idx, (ek, ec) in enumerate(arr):
-            if _dafny_eq(ek, k):
-                arr[idx] = (ek, ec + c)
-                return
-        arr.append((k, c))
-    # Takes ownership of a fresh list with unique keys. A key keeps its place when its count
-    # becomes zero.
+                    dk = _DafnyKey(k)
+                    prev = counts.get(dk)
+                    if prev is None:
+                        counts[dk] = (k, c)
+                    else:
+                        counts[dk] = (prev[0], prev[1] + c)
+        self._counts = counts
+    @property
+    def _pairs(self):
+        return list(self._counts.values())
+    # Takes ownership of a fresh dict mapping _DafnyKey -> (orig_key, count).
     @classmethod
-    def _from_unique(cls, arr):
+    def _from_counts(cls, counts):
         m = cls.__new__(cls)
-        m._pairs = arr
+        m._counts = counts
         return m
     @classmethod
     def from_iter(cls, it):
         return cls((x, 1) for x in it)
     def count(self, k):
-        for ek, ec in self._pairs:
-            if _dafny_eq(ek, k):
-                return ec
-        return 0
+        entry = self._counts.get(_DafnyKey(k))
+        return entry[1] if entry is not None else 0
     def update(self, k, n):
-        arr = list(self._pairs)
-        for idx, (ek, _) in enumerate(arr):
-            if _dafny_eq(ek, k):
-                arr[idx] = (ek, n)
-                break
-        else:
-            arr.append((k, n))
-        return _DafnyMultiSet._from_unique(arr)
+        counts = dict(self._counts)
+        dk = _DafnyKey(k)
+        prev = counts.get(dk)
+        # A key keeps its place and original representative when its count becomes zero.
+        counts[dk] = (prev[0] if prev is not None else k, n)
+        return _DafnyMultiSet._from_counts(counts)
     def __len__(self):
-        return sum(c for _, c in self._pairs)
+        return sum(c for _, c in self._counts.values())
     def __contains__(self, k):
         return self.count(k) > 0
     def __getitem__(self, k):
         return self.count(k)
     def __iter__(self):
-        for k, c in self._pairs:
+        for k, c in self._counts.values():
             for _ in range(c):
                 yield k
     def union(self, other):
-        arr = list(self._pairs)
-        for k, c in other._pairs:
-            _DafnyMultiSet._add_pair(arr, k, c)
-        return _DafnyMultiSet._from_unique([(k, c) for k, c in arr if c > 0])
+        counts = {dk: (k, c) for dk, (k, c) in self._counts.items() if c > 0}
+        for dk, (k, c) in other._counts.items():
+            if c <= 0:
+                continue
+            prev = counts.get(dk)
+            if prev is None:
+                counts[dk] = (k, c)
+            else:
+                counts[dk] = (prev[0], prev[1] + c)
+        return _DafnyMultiSet._from_counts(counts)
     def diff(self, other):
-        pairs = ((k, c - other.count(k)) for k, c in self._pairs)
-        return _DafnyMultiSet._from_unique([(k, c) for k, c in pairs if c > 0])
+        counts = {}
+        for dk, (k, c) in self._counts.items():
+            oc = other._counts.get(dk)
+            nc = c - (oc[1] if oc is not None else 0)
+            if nc > 0:
+                counts[dk] = (k, nc)
+        return _DafnyMultiSet._from_counts(counts)
     def inter(self, other):
-        pairs = ((k, min(c, other.count(k))) for k, c in self._pairs)
-        return _DafnyMultiSet._from_unique([(k, c) for k, c in pairs if c > 0])
+        counts = {}
+        for dk, (k, c) in self._counts.items():
+            oc = other._counts.get(dk)
+            if oc is not None:
+                nc = min(c, oc[1])
+                if nc > 0:
+                    counts[dk] = (k, nc)
+        return _DafnyMultiSet._from_counts(counts)
     def issubset(self, other, strict=False):
-        if not all(c <= other.count(k) for k, c in self._pairs):
-            return False
+        for dk, (_, c) in self._counts.items():
+            oc = other._counts.get(dk)
+            if c > (oc[1] if oc is not None else 0):
+                return False
         if strict:
             return len(self) < len(other)
         return True
     def isdisjoint(self, other):
-        return all(c == 0 or other.count(k) == 0 for k, c in self._pairs)
+        for dk, (_, c) in self._counts.items():
+            if c != 0:
+                oc = other._counts.get(dk)
+                if oc is not None and oc[1] != 0:
+                    return False
+        return True
     def __eq__(self, other):
         return isinstance(other, _DafnyMultiSet) and self.issubset(other, False) and other.issubset(self, False)
     def __ne__(self, other): return not self.__eq__(other)
@@ -483,63 +509,62 @@ class _DafnyMultiSet:
     def __gt__(self, other): return other.issubset(self, True)
 
 class _DafnyMap:
-    __slots__ = ("_entries",)
+    __slots__ = ("_map",)
     def __init__(self, entries=None):
-        arr = []
+        mp = {}
         if entries is not None:
             for k, v in entries:
-                _DafnyMap._put(arr, k, v)
-        self._entries = arr
-    # A later equal key replaces both the key and the value, in place.
-    @staticmethod
-    def _put(arr, k, v):
-        for idx, (ek, _) in enumerate(arr):
-            if _dafny_eq(ek, k):
-                arr[idx] = (k, v)
-                return
-        arr.append((k, v))
-    # Takes ownership of a fresh list with unique keys.
+                mp[_DafnyKey(k)] = (k, v)
+        self._map = mp
+    @property
+    def _entries(self):
+        return list(self._map.values())
+    # Takes ownership of a fresh dict mapping _DafnyKey -> (orig_key, val).
     @classmethod
-    def _from_unique(cls, arr):
+    def _from_map(cls, mp):
         m = cls.__new__(cls)
-        m._entries = arr
+        m._map = mp
         return m
     @classmethod
     def from_pairs(cls, it):
         return cls(it)
     def __len__(self):
-        return len(self._entries)
+        return len(self._map)
     def __contains__(self, k):
-        return any(_dafny_eq(ek, k) for ek, _ in self._entries)
+        return _DafnyKey(k) in self._map
     def __getitem__(self, k):
-        for ek, ev in self._entries:
-            if _dafny_eq(ek, k):
-                return ev
+        entry = self._map.get(_DafnyKey(k))
+        if entry is not None:
+            return entry[1]
         raise KeyError(k)
     def __iter__(self):
-        for ek, _ in self._entries:
+        for ek, _ in self._map.values():
             yield ek
     def keys(self):
-        return _DafnySet([ek for ek, _ in self._entries])
+        return _DafnySet([ek for ek, _ in self._map.values()])
     def values(self):
-        return _DafnySet(ev for _, ev in self._entries)
+        return _DafnySet(ev for _, ev in self._map.values())
     def items(self):
-        return _DafnySet([_DafnyTuple((ek, ev)) for ek, ev in self._entries])
+        return _DafnySet([_DafnyTuple((ek, ev)) for ek, ev in self._map.values()])
     def update(self, k, v):
-        arr = list(self._entries)
-        _DafnyMap._put(arr, k, v)
-        return _DafnyMap._from_unique(arr)
+        mp = dict(self._map)
+        mp[_DafnyKey(k)] = (k, v)
+        return _DafnyMap._from_map(mp)
     def union(self, other):
-        arr = list(self._entries)
-        for k, v in other.items():
-            _DafnyMap._put(arr, k, v)
-        return _DafnyMap._from_unique(arr)
+        mp = dict(self._map)
+        for dk, pair in other._map.items():
+            mp[dk] = pair
+        return _DafnyMap._from_map(mp)
     def diff(self, keys):
-        return _DafnyMap._from_unique([(ek, ev) for ek, ev in self._entries if ek not in keys])
+        return _DafnyMap._from_map({dk: pair for dk, pair in self._map.items() if pair[0] not in keys})
     def __eq__(self, other):
-        if not isinstance(other, _DafnyMap) or len(self._entries) != len(other._entries):
+        if not isinstance(other, _DafnyMap) or len(self._map) != len(other._map):
             return False
-        return all((ek in other) and _dafny_eq(other[ek], ev) for ek, ev in self._entries)
+        for dk, (_, ev) in self._map.items():
+            oentry = other._map.get(dk)
+            if oentry is None or not _dafny_eq(oentry[1], ev):
+                return False
+        return True
     def __ne__(self, other): return not self.__eq__(other)
     def __add__(self, other): return self.union(other)
     def __sub__(self, keys): return self.diff(keys)
