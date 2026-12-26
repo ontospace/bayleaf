@@ -75,8 +75,7 @@ pub struct LateWarnings {
 /// Reports the type parameters of members that hide a type parameter of the enclosing type, and
 /// puts all warnings in the order of Dafny.
 ///
-/// The result in `ctx.warnings` has also the errors, at
-/// their places between the warnings.
+/// The result in `ctx.warnings` has also the errors, at their places between the warnings.
 #[allow(clippy::too_many_lines)]
 pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWarnings) {
     let mut order = Order {
