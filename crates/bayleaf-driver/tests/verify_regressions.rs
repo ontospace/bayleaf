@@ -3722,3 +3722,19 @@ method Bad(x: int) returns (b: Boxed) {
         "out={out}"
     );
 }
+
+#[test]
+fn reveal_has_an_effect_through_an_object() {
+    let class = "class C {
+  opaque const k: int := 3
+  opaque function F(x: int): int { x }
+  method N() { reveal this.F(); assert this.F(3) == 3; }
+}
+";
+    for (revealed, asserted) in [("c.F()", "c.F(3)"), ("c.F", "c.F(3)"), ("c.k", "c.k")] {
+        let method =
+            |reveal: &str| format!("{class}method M(c: C) {{ {reveal} assert {asserted} == 3; }}");
+        assert_verify_ok(&[], &method(&format!("reveal {revealed};")), revealed);
+        assert_verify_err(&[], &method(""), asserted);
+    }
+}

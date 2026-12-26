@@ -2755,16 +2755,13 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
             },
             span: *span,
         },
-        Stmt::Label { label, stmt, span } => {
-            scope.assert_labels.insert(label.name.clone());
-            TypedStmt {
-                kind: TypedStmtKind::Label {
-                    label: label.name.clone(),
-                    stmt: Box::new(resolve_stmt(ctx, scope, stmt)),
-                },
-                span: *span,
-            }
-        }
+        Stmt::Label { label, stmt, span } => TypedStmt {
+            kind: TypedStmtKind::Label {
+                label: label.name.clone(),
+                stmt: Box::new(resolve_stmt(ctx, scope, stmt)),
+            },
+            span: *span,
+        },
         Stmt::Print { args, span } => {
             let r_args = args
                 .iter()
@@ -3964,28 +3961,37 @@ fn resolve_hide_or_reveal_stmt(
             }
             continue;
         }
-        let (lookup, const_ref) = resolve_reveal(ctx, scope, t);
+        // A label can also be a number.
+        if let Expr::Ident(bayleaf_syntax::Ident { name, .. }) | Expr::IntLit(name, _) = t
+            && scope.assert_labels.contains(name)
+        {
+            if is_reveal {
+                labels.push(name.clone());
+            }
+            continue;
+        }
+        let (lookup, const_ref) = if is_local_reveal_target(scope, t) {
+            resolve_revealed_member(ctx, scope, t, err_msg, span)
+        } else {
+            resolve_reveal(ctx, scope, t)
+        };
         match lookup {
             RevealLookup::Def(id) => {
                 ids.push(id);
                 consts.extend(const_ref);
             }
             RevealLookup::MethodError(sp) => ctx.error(sp, err_msg),
-            RevealLookup::Missing => {
-                if let Expr::Ident(id) = t {
-                    if scope.assert_labels.contains(&id.name) {
-                        if is_reveal {
-                            labels.push(id.name.clone());
-                        }
-                    } else if id.name == "*" {
-                        if !is_reveal {
-                            hide_all = true;
-                        }
-                    } else if !ctx.included_files.contains(&span.file.source()) {
-                        ctx.error(id.span, format!("unresolved identifier: {}", id.name));
+            RevealLookup::Reported => {}
+            RevealLookup::Missing => match t {
+                Expr::Ident(id) if id.name == "*" => hide_all |= !is_reveal,
+                _ => {
+                    let (lookup, const_ref) = resolve_revealed_member(ctx, scope, t, err_msg, span);
+                    if let RevealLookup::Def(id) = lookup {
+                        ids.push(id);
+                        consts.extend(const_ref);
                     }
                 }
-            }
+            },
         }
     }
     let kind = if is_reveal {
@@ -5319,7 +5325,7 @@ fn resolve_method_callee(
                     return Some((mid, None, None, owner_args));
                 }
                 if !shadowed_by_local
-                    && let Some(raw_t_mod) = ctx.lookup_module_path(scope.mod_idx, &mod_path)
+                    && let Some(raw_t_mod) = ctx.visible_module_path(scope.mod_idx, &mod_path)
                 {
                     let t_mod = ctx.effective_mod_view(scope.mod_idx, raw_t_mod);
                     if let Some(val) = ctx.lookup_value_in_mod(t_mod, &member.name) {
@@ -5600,6 +5606,20 @@ fn try_resolve_method_call(
         &substs,
         args,
     );
+    if let Expr::Call { span, .. } | Expr::Apply { span, .. } | Expr::PrefixCall { span, .. } = expr
+    {
+        let parenthesis = r_args.first().map_or_else(
+            || span.end.saturating_sub(2),
+            |arg| arg.span.start.saturating_sub(1),
+        );
+        ctx.call_positions.push((
+            m_id,
+            Span {
+                start: parenthesis,
+                ..*span
+            },
+        ));
+    }
     let raw_rets: Vec<Ty> = substs
         .export_sig
         .as_ref()
@@ -5706,6 +5726,8 @@ enum RevealLookup {
     Def(DefId),
     MethodError(bayleaf_core::Span),
     Missing,
+    /// The target has an error, or it is in an included file.
+    Reported,
 }
 
 /// The definition that `expr` names in a `reveal` or `hide`, with its `ConstRef` if it is a const.
@@ -5743,7 +5765,7 @@ fn resolve_reveal(
     let needs_expr = match lookup {
         RevealLookup::Def(id) => ctx.const_decl(id).is_some(),
         RevealLookup::Missing => is_value_member,
-        RevealLookup::MethodError(_) => false,
+        RevealLookup::MethodError(_) | RevealLookup::Reported => false,
     };
     if !needs_expr {
         return (lookup, None);
@@ -5810,7 +5832,7 @@ fn resolve_reveal_target(ctx: &ResolverCtx, scope: &LocalScope, expr: &Expr) -> 
     let target_mod = if segs.len() == 1 {
         scope.mod_idx
     } else {
-        let Some(tm) = ctx.lookup_module_path(scope.mod_idx, &segs[..segs.len() - 1]) else {
+        let Some(tm) = ctx.visible_module_path(scope.mod_idx, &segs[..segs.len() - 1]) else {
             return RevealLookup::Missing;
         };
         tm
@@ -5827,6 +5849,61 @@ fn resolve_reveal_target(ctx: &ResolverCtx, scope: &LocalScope, expr: &Expr) -> 
             .map_or(RevealLookup::Missing, RevealLookup::Def),
         _ => RevealLookup::Missing,
     }
+}
+
+/// Whether the target of `reveal` or `hide` is a local variable or parameter.
+fn is_local_reveal_target(scope: &LocalScope, target: &Expr) -> bool {
+    let name = match target {
+        Expr::Call { callee, .. } | Expr::Apply { callee, .. } => callee.as_ref(),
+        _ => target,
+    };
+    matches!(name, Expr::Ident(id) if scope.lookup(&id.name).is_some())
+}
+
+/// The function or constant that a target of `reveal` or `hide` names through an object, or an
+/// error if the target is something else.
+fn resolve_revealed_member(
+    ctx: &mut ResolverCtx,
+    scope: &LocalScope,
+    target: &Expr,
+    not_a_function: &str,
+    statement: Span,
+) -> (RevealLookup, Option<TypedExpr>) {
+    // Dafny forgets the name if there are parentheses after it.
+    let (target, is_call) = match target {
+        Expr::Call { callee, .. } | Expr::Apply { callee, .. } => (callee.as_ref(), true),
+        _ => (target, false),
+    };
+    if ctx.included_files.contains(&statement.file.source()) {
+        return (RevealLookup::Reported, None);
+    }
+    if !matches!(target, Expr::Ident(_) | Expr::Member { .. }) {
+        ctx.error(statement, "can't use parenthesis when hiding or revealing");
+        return (RevealLookup::Reported, None);
+    }
+    let position = reveal_expr_span(target);
+    let errors = ctx.diagnostics.len();
+    let resolved = resolve_expr(ctx, &mut scope.clone(), target, None);
+    match &resolved.kind {
+        TypedExprKind::FunctionCall { func, .. } => return (RevealLookup::Def(*func), None),
+        TypedExprKind::ConstRef(constant, ..) => {
+            return (RevealLookup::Def(*constant), Some(resolved));
+        }
+        _ if ctx.diagnostics.len() != errors => return (RevealLookup::Reported, None),
+        _ => {}
+    }
+    if let TypedExprKind::Local(_, name) = &resolved.kind {
+        let name = if is_call { "" } else { name };
+        ctx.error(
+            position,
+            format!(
+                "cannot reveal '{name}' because no revealable constant, function, assert label, or requires label in the current scope is named '{name}'"
+            ),
+        );
+    } else {
+        ctx.error(position, not_a_function);
+    }
+    (RevealLookup::Reported, None)
 }
 
 fn strip_reveal_prefix_expr(expr: &Expr) -> Option<Expr> {

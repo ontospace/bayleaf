@@ -83,6 +83,7 @@ pub fn resolve_units(
     if ctx.diagnostics.is_empty() {
         passes::refine_modules::check_replacements(&mut ctx, &pending);
     }
+    crate::validate::skip_dependent_modules(&mut ctx, &pending, units);
     ctx.program.next_def_id = ctx.next_def_id();
     ctx.program.next_local_id = ctx.next_local_id();
     let modules = &ctx.program.refining_modules;

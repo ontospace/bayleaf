@@ -55,6 +55,26 @@ pub enum ValueDef {
     Module(usize),
 }
 
+impl ValueDef {
+    fn meanings(&self) -> &[Self] {
+        match self {
+            Self::Overloaded(all) => all,
+            one => std::slice::from_ref(one),
+        }
+    }
+}
+
+fn distinct_constructors<'a>(values: impl Iterator<Item = &'a ValueDef>) -> Vec<ValueDef> {
+    let mut seen = HashSet::new();
+    values
+        .filter(|value| {
+            matches!(value, ValueDef::DatatypeCtor { datatype, ctor_idx, .. }
+                if seen.insert((*datatype, *ctor_idx)))
+        })
+        .cloned()
+        .collect()
+}
+
 impl ModuleScope {
     pub fn insert_value(&mut self, name: String, def: ValueDef) {
         let def = match self.values.remove(&name) {
@@ -77,6 +97,7 @@ pub struct ModuleScope {
     pub is_replaceable: bool,
     pub is_export_view: bool,
     pub export_source_mod: Option<usize>,
+    pub refined_module: Option<usize>,
     pub default_export_view: Option<usize>,
     pub compile_name: Option<String>,
     pub types: HashMap<String, TypeDef>,
@@ -84,6 +105,8 @@ pub struct ModuleScope {
     pub declared_datatypes: HashSet<DefId>,
     pub revealed_datatypes: HashSet<DefId>,
     pub submodules: HashMap<String, usize>,
+    /// The names in `submodules` that come from the refined module. An import cannot start with them.
+    pub inherited_submodules: HashSet<String>,
     pub opened_imports: Vec<usize>,
     pub alias_imports: HashMap<String, usize>,
     pub exports: Vec<ExportDecl>,
@@ -166,6 +189,10 @@ pub struct ResolverCtx {
     /// Tests of variables that got the type `real` from their first value. In the old resolver of
     /// Dafny the test can give such a variable another type, so the test is not an error.
     pub inferred_real_tests: HashSet<Span>,
+    /// The method and the position of each call: the parenthesis, or the name after `new`.
+    pub call_positions: Vec<(DefId, Span)>,
+    /// The names `T?` of traits, each with the error for a trait that is not a reference type.
+    pub nullable_traits: Vec<(DefId, Span, String)>,
     /// Errors that do not stop the later stages of Dafny.
     pub late_error_spans: HashSet<Span>,
     /// How many of `diagnostics` come from declarations. The others come from bodies.
@@ -220,6 +247,8 @@ impl ResolverCtx {
             report_unresolved_types: false,
             casts: Vec::new(),
             inferred_real_tests: HashSet::new(),
+            call_positions: Vec::new(),
+            nullable_traits: Vec::new(),
             late_error_spans: HashSet::new(),
             declaration_error_count: 0,
             assume_such_that_spans: HashSet::new(),
@@ -359,7 +388,27 @@ impl ResolverCtx {
         cur
     }
 
-    /// Look up a module path starting from `start_mod`, checking local scope and direct
+    /// The module that `path` names in a declaration of `module`. A declaration sees only the
+    /// nested and imported modules of its own module, but an import also sees the outer ones.
+    #[must_use]
+    pub fn visible_module_path(&self, module: usize, path: &[String]) -> Option<usize> {
+        if path.is_empty() {
+            return Some(module);
+        }
+        // `A._default` is the class with the functions and methods of the module `A`.
+        let path = match path.split_last() {
+            Some((last, outer)) if last == "_default" => outer,
+            _ => path,
+        };
+        if path.is_empty() {
+            return Some(module);
+        }
+        self.lookup_module_direct(module, path)
+            .or_else(|| self.lookup_module_via_opened_submodules(module, path))
+            .or_else(|| self.lookup_module_via_opened(module, path))
+    }
+
+    /// Look up the module path of an import starting from `start_mod`, checking local scope and direct
     /// sibling submodules first, then `opened_imports` and enclosing ancestor scopes.
     #[must_use]
     pub fn lookup_module_path(&self, start_mod: usize, path: &[String]) -> Option<usize> {
@@ -371,14 +420,20 @@ impl ResolverCtx {
         if !chain.contains(&0) {
             chain.push(0);
         }
-        if let Some(found) = self.lookup_module_direct(start_mod, path) {
+        let first = path.first()?;
+        chain.retain(|scope| {
+            let scope = self.modules.get(*scope);
+            !scope.is_some_and(|scope| scope.inherited_submodules.contains(first))
+        });
+        if chain.first() == Some(&start_mod)
+            && let Some(found) = self.lookup_module_direct(start_mod, path)
+        {
             return Some(found);
         }
         if let Some(found) = self.lookup_module_via_opened_submodules(start_mod, path) {
             return Some(found);
         }
         if let Some(&parent) = chain.get(1)
-            && let Some(first) = path.first()
             && self
                 .modules
                 .get(parent)
@@ -489,13 +544,13 @@ impl ResolverCtx {
     #[must_use]
     pub fn lookup_type_def(&self, mod_idx: usize, path: &[String]) -> Option<TypeDef> {
         let last = path.last()?;
-        let target_mod = if path.len() == 1 {
-            mod_idx
-        } else {
-            let m = self.lookup_module_path(mod_idx, path.get(..path.len() - 1).unwrap_or(&[]))?;
-            self.effective_mod_view(mod_idx, m)
-        };
-        self.lookup_type_direct(target_mod, last)
+        if path.len() == 1 {
+            return self.lookup_type_direct(mod_idx, last);
+        }
+        // The names of opened imports are not visible from other modules.
+        let module = self.visible_module_path(mod_idx, path.get(..path.len() - 1)?)?;
+        let target_mod = self.effective_mod_view(mod_idx, module);
+        self.modules.get(target_mod)?.types.get(last).cloned()
     }
 
     fn lookup_type_direct(&self, target_mod: usize, name: &str) -> Option<TypeDef> {
@@ -528,7 +583,7 @@ impl ResolverCtx {
         if scope.types.contains_key(name) {
             return;
         }
-        let check_opened_in = |m_idx: usize| -> Vec<(u8, u32)> {
+        let check_opened_in = |m_idx: usize| -> Vec<DefId> {
             let mut ids = Vec::new();
             let Some(sc) = self.modules.get(m_idx) else {
                 return ids;
@@ -536,13 +591,13 @@ impl ResolverCtx {
             for &opened in &sc.opened_imports {
                 if let Some(td) = self.modules.get(opened).and_then(|m| m.types.get(name)) {
                     let key = match td {
-                        TypeDef::Datatype(id) => (0, id.0),
-                        TypeDef::Subset(id) => (1, id.0),
-                        TypeDef::Opaque(id) => (2, id.0),
-                        TypeDef::Newtype { id, .. } => (3, id.0),
-                        TypeDef::Class { id, .. } => (4, id.0),
-                        TypeDef::Trait { id, .. } => (5, id.0),
-                        TypeDef::Synonym { id, .. } => (6, id.0),
+                        TypeDef::Datatype(id)
+                        | TypeDef::Subset(id)
+                        | TypeDef::Opaque(id)
+                        | TypeDef::Newtype { id, .. }
+                        | TypeDef::Class { id, .. }
+                        | TypeDef::Trait { id, .. }
+                        | TypeDef::Synonym { id, .. } => *id,
                     };
                     if !ids.contains(&key) {
                         ids.push(key);
@@ -610,18 +665,88 @@ impl ResolverCtx {
 
     #[must_use]
     pub fn lookup_value_in_mod(&self, mod_idx: usize, name: &str) -> Option<ValueDef> {
-        let find_from = |idx: usize| {
-            let scope = &self.modules[idx];
-            scope.values.get(name).or_else(|| {
-                scope
-                    .opened_imports
-                    .iter()
-                    .find_map(|&opened| self.modules[opened].values.get(name))
-            })
-        };
-        find_from(mod_idx)
-            .or_else(|| if mod_idx == 0 { None } else { find_from(0) })
+        let scope = &self.modules[mod_idx];
+        let mut opened = scope.opened_imports.iter();
+        (scope.values.get(name))
+            .or_else(|| opened.find_map(|opened| self.modules[*opened].values.get(name)))
             .cloned()
+    }
+
+    /// The meaning of `name` without a qualification in the module `mod_idx`: a member of the
+    /// module, else a constructor, which must be unique, else a name of an opened import.
+    pub fn lookup_bare_value(
+        &mut self,
+        mod_idx: usize,
+        name: &str,
+        span: Span,
+    ) -> Option<ValueDef> {
+        let scope = &self.modules[mod_idx];
+        let own = scope.values.get(name).map_or(&[][..], ValueDef::meanings);
+        let mut members: Vec<ValueDef> = (own.iter())
+            .filter(|value| !matches!(value, ValueDef::DatatypeCtor { .. } | ValueDef::Module(_)))
+            .cloned()
+            .collect();
+        if members.len() > 1 {
+            return Some(ValueDef::Overloaded(members));
+        }
+        if let Some(member) = members.pop() {
+            return Some(member);
+        }
+        let opened = (scope.opened_imports.iter())
+            .filter_map(|opened| self.modules[*opened].values.get(name))
+            .flat_map(ValueDef::meanings);
+        let constructors = distinct_constructors(own.iter().chain(opened));
+        if constructors.is_empty() {
+            self.check_value_ambiguity(mod_idx, name, span);
+            return self.lookup_value_in_mod(mod_idx, name);
+        }
+        Some(self.unique_constructor(constructors, name, "", span))
+    }
+
+    /// The meaning of `name` after the qualification with the module `mod_idx`: a constructor, which
+    /// must be unique, else another member.
+    pub fn lookup_qualified_value(
+        &mut self,
+        mod_idx: usize,
+        name: &str,
+        span: Span,
+    ) -> Option<ValueDef> {
+        let scope = &self.modules[mod_idx];
+        let own = scope.values.get(name).map_or(&[][..], ValueDef::meanings);
+        let constructors = distinct_constructors(own.iter());
+        if constructors.is_empty() {
+            // The names of opened imports are not visible from other modules.
+            return scope.values.get(name).cloned();
+        }
+        let module = scope.path.last().map_or("", String::as_str);
+        let place = format!(" in module {module}");
+        Some(self.unique_constructor(constructors, name, &place, span))
+    }
+
+    /// Reports the error if `name` denotes more than one of `constructors`.
+    fn unique_constructor(
+        &mut self,
+        mut constructors: Vec<ValueDef>,
+        name: &str,
+        place: &str,
+        span: Span,
+    ) -> ValueDef {
+        if constructors.len() == 1 {
+            return constructors.remove(0);
+        }
+        if let Some(ValueDef::DatatypeCtor { datatype, .. }) = constructors.first()
+            && self.report_unresolved_types
+            && !self.included_files.contains(&span.file.source())
+        {
+            let datatype = self.datatype(*datatype).map_or("", |d| &d.name).to_owned();
+            self.error(
+                span,
+                format!(
+                    "the name '{name}' denotes a datatype constructor{place}, but does not do so uniquely; add an explicit qualification (for example, '{datatype}.{name}')"
+                ),
+            );
+        }
+        ValueDef::Overloaded(constructors)
     }
 
     #[must_use]

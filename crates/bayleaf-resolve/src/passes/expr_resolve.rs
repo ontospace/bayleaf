@@ -313,6 +313,30 @@ fn type_param_mapping(tps: &[TypeParamHir], args: &[Ty]) -> Vec<(u32, Ty)> {
         .collect()
 }
 
+/// The trait `ty` and all its parents with their type arguments. A trait can occur more than once.
+#[must_use]
+pub fn all_implemented_traits(program: &ResolvedProgram, ty: &Ty) -> Vec<Ty> {
+    let mut found: Vec<Ty> = Vec::new();
+    // The types to visit, with their children. A trait that is its own parent is not visited again.
+    let mut work = std::collections::VecDeque::from([(ty.clone(), Vec::<DefId>::new())]);
+    while let Some((current, mut path)) = work.pop_front() {
+        let Ty::Trait { id, args, .. } = current.unwrap_subset_base() else {
+            continue;
+        };
+        if path.contains(id) || found.contains(&current) {
+            continue;
+        }
+        if let Some(decl) = program.traits.iter().find(|t| t.id == *id) {
+            let mut parents = std::collections::VecDeque::new();
+            push_substituted_extends(&decl.type_params, args, &decl.extends, &mut parents);
+            path.push(*id);
+            work.extend(parents.into_iter().map(|parent| (parent, path.clone())));
+        }
+        found.push(current);
+    }
+    found
+}
+
 fn push_substituted_extends(
     tps: &[TypeParamHir],
     args: &[Ty],
@@ -1624,7 +1648,7 @@ fn resolve_tuple_index_expr(
         let shadowed_by_local = mod_path.len() == 1 && scope.lookup(&mod_path[0]).is_some();
         if !shadowed_by_local
             && (ctx.lookup_type_def(scope.mod_idx, &mod_path).is_some()
-                || ctx.lookup_module_path(scope.mod_idx, &mod_path).is_some())
+                || ctx.visible_module_path(scope.mod_idx, &mod_path).is_some())
         {
             return resolve_member_expr(ctx, scope, receiver, index, &[], span, expected);
         }
@@ -1641,10 +1665,15 @@ fn resolve_tuple_index_expr(
         span,
     };
     if let Ty::Tuple(elems) = rec_ty.unwrap_subset_base() {
-        let ty = elems
-            .get(idx)
-            .map_or(Ty::Error, |t| t.unwrap_ghost().clone());
-        return tuple_index(rec, ty);
+        let ty = elems.get(idx).map(|t| t.unwrap_ghost().clone());
+        if ty.is_none() {
+            let message = format!(
+                "member '{index}' does not exist in datatype '_tuple#{}'",
+                elems.len()
+            );
+            ctx.error(last_name_span(span, index), message);
+        }
+        return tuple_index(rec, ty.unwrap_or(Ty::Error));
     }
     if !matches!(rec_ty, Ty::Proxy(_) | Ty::Error) {
         return resolve_member_on_resolved_rec(ctx, scope, rec, index, span);
@@ -3400,6 +3429,20 @@ fn resolve_new_object_expr(
             }
         }
     }
+    if let Some(ctor_id) = resolved_ctor_id {
+        let position = ctor.map_or_else(
+            || {
+                let length = stripped_ctor_name.as_ref().map(String::len);
+                let length = length.and_then(|length| u32::try_from(length).ok());
+                (length.zip(ty)).map_or(span, |(length, ty)| Span {
+                    start: ty.span().end.saturating_sub(length),
+                    ..ty.span()
+                })
+            },
+            |name| name.span,
+        );
+        ctx.call_positions.push((ctor_id, position));
+    }
     let out_ty = ctx.unifier.resolve(&out);
     let (class_id, ctor_id, type_args) = match &out_ty {
         Ty::Class { id, args, .. } => (Some(*id), resolved_ctor_id, args.clone()),
@@ -3495,8 +3538,7 @@ fn resolve_ident_expr(
     {
         return resolved;
     }
-    if let Some(val) = ctx.lookup_value_in_mod(scope.mod_idx, name) {
-        ctx.check_value_ambiguity(scope.mod_idx, name, span);
+    if let Some(val) = ctx.lookup_bare_value(scope.mod_idx, name, span) {
         return resolve_value_def(ctx, &val, type_args, span, expected);
     }
     if let Some(owner_id) = scope.enclosing_datatype {
@@ -3784,7 +3826,19 @@ fn resolve_value_def_in_mod(
             ty: ty.clone(),
             span,
         },
-        ValueDef::Method(_) | ValueDef::Module(_) => err_expr(span),
+        ValueDef::Method(id) => {
+            let name = ctx.method(*id).map_or("", |m| &m.name).to_owned();
+            let message = format!("expression is not allowed to invoke a method ({name})");
+            ctx.error(last_name_span(span, &name), message);
+            err_expr(span)
+        }
+        ValueDef::Module(module) => {
+            let name = ctx.modules[*module].path.last().cloned();
+            let name = name.unwrap_or_default();
+            let message = format!("name of module ({name}) is used as a variable");
+            ctx.error(last_name_span(span, &name), message);
+            err_expr(span)
+        }
     }
 }
 
@@ -4172,7 +4226,11 @@ fn resolve_module_member(
     spec: &MemberLookupSpec<'_>,
 ) -> Option<TypedExpr> {
     let target_mod = ctx.effective_mod_view(scope.mod_idx, raw_target_mod);
-    if let Some(val) = ctx.lookup_value_in_mod(target_mod, spec.member_name) {
+    if let Some(val) = ctx.lookup_qualified_value(
+        target_mod,
+        spec.member_name,
+        last_name_span(spec.span, spec.member_name),
+    ) {
         let resolved_ta = resolve_type_args(ctx, scope, spec.type_args);
         let mut res = resolve_value_def_in_mod(
             ctx,
@@ -4213,6 +4271,15 @@ fn apply_import_opaque_substs(
     }
 }
 
+/// The position of `name`, which is the last part of the expression at `span`.
+fn last_name_span(span: Span, name: &str) -> Span {
+    let length = u32::try_from(name.len()).unwrap_or_default();
+    Span {
+        start: span.end.saturating_sub(length).max(span.start),
+        ..span
+    }
+}
+
 /// Reports `name` as unresolved unless it can still name a type or a nested module.
 fn report_unknown_module_member(
     ctx: &mut ResolverCtx,
@@ -4227,7 +4294,8 @@ fn report_unknown_module_member(
         && !ctx.modules[target_mod].alias_imports.contains_key(name)
         && !ctx.included_files.contains(&span.file.source());
     if unknown {
-        ctx.error(span, format!("unresolved identifier: {name}"));
+        let position = last_name_span(span, name);
+        ctx.error(position, format!("unresolved identifier: {name}"));
     }
     unknown
 }
@@ -4445,7 +4513,7 @@ fn resolve_member_expr(
             {
                 return res;
             }
-            if let Some(raw_target_mod) = ctx.lookup_module_path(scope.mod_idx, &mod_path)
+            if let Some(raw_target_mod) = ctx.visible_module_path(scope.mod_idx, &mod_path)
                 && let Some(res) = resolve_module_member(ctx, scope, raw_target_mod, &spec)
             {
                 return res;
@@ -5148,13 +5216,18 @@ fn resolve_ident_call_expr(
             return Some(resolve_call_target(ctx, scope, &val, spec));
         }
     }
-    if let Some(val) = ctx.lookup_value_in_mod(scope.mod_idx, &id.name)
-        && !matches!(val, ValueDef::Module(_))
-    {
-        ctx.check_value_ambiguity(scope.mod_idx, &id.name, spec.span);
-        return Some(resolve_call_target(ctx, scope, &val, spec));
+    let val = ctx.lookup_bare_value(scope.mod_idx, &id.name, id.span)?;
+    if matches!(val, ValueDef::Module(_)) {
+        let message = format!("name of module ({}) is used as a function", id.name);
+        // The position is the parenthesis after the name.
+        let position = Span {
+            start: id.span.end,
+            ..id.span
+        };
+        ctx.error(position, message);
+        return Some(err_expr(spec.span));
     }
-    None
+    Some(resolve_call_target(ctx, scope, &val, spec))
 }
 
 fn resolve_this_ident_call(
@@ -5293,10 +5366,10 @@ fn resolve_member_call_expr(
             }
         }
         if !shadowed_by_local
-            && let Some(raw_target_mod) = ctx.lookup_module_path(scope.mod_idx, &mod_path)
+            && let Some(raw_target_mod) = ctx.visible_module_path(scope.mod_idx, &mod_path)
         {
             let target_mod = ctx.effective_mod_view(scope.mod_idx, raw_target_mod);
-            if let Some(val) = ctx.lookup_value_in_mod(target_mod, &member.name) {
+            if let Some(val) = ctx.lookup_qualified_value(target_mod, &member.name, member.span) {
                 let mut res = resolve_call_target_in_mod(
                     ctx,
                     scope,
@@ -5315,7 +5388,7 @@ fn resolve_member_call_expr(
                 target_mod,
                 &mod_path,
                 &member.name,
-                spec.span,
+                member.span,
             ) {
                 return err_expr(spec.span);
             }

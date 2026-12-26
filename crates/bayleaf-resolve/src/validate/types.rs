@@ -342,7 +342,7 @@ impl HirVisitor for PreFinalizeChecker<'_> {
     }
 }
 
-fn has_error_ty(ty: &Ty) -> bool {
+pub(super) fn has_error_ty(ty: &Ty) -> bool {
     match ty {
         Ty::Error => true,
         Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) | Ty::Array { elem: t, .. } => {
@@ -633,28 +633,47 @@ fn check_datatype_shared_destructors(
     pending: &PendingUnits,
     diags: &mut Vec<(Span, String)>,
 ) {
-    for dt in &ctx.program.datatypes {
+    for declared in &pending.datatypes {
+        let Some(dt) = ctx.datatype(declared.id) else {
+            continue;
+        };
         if is_inc(pending, dt.span) {
             continue;
         }
-        let mut field_tys: std::collections::HashMap<&str, &Ty> = std::collections::HashMap::new();
-        for c in &dt.ctors {
-            for p in &c.params {
-                if !p.name.is_empty() && !p.name.starts_with('_') {
-                    if let Some(&prev) = field_tys.get(p.name.as_str()) {
-                        if prev != &p.ty && !has_proxy_or_error(prev) && !has_proxy_or_error(&p.ty)
-                        {
-                            diags.push((
-                                dt.span,
-                                format!(
-                                    "shared destructors must have the same type for '{}'",
-                                    p.name
-                                ),
-                            ));
-                        }
-                    } else {
-                        field_tys.insert(p.name.as_str(), &p.ty);
-                    }
+        let mut first_uses = std::collections::HashMap::new();
+        for (ctor, declared) in dt.ctors.iter().zip(&declared.decl.ctors) {
+            for (param, declared) in ctor.params.iter().zip(&declared.params) {
+                let Some(name) = &declared.name else {
+                    continue;
+                };
+                let Some((first_ctor, first)) = first_uses.get(name.name.as_str()).copied() else {
+                    first_uses.insert(name.name.as_str(), (ctor, param));
+                    continue;
+                };
+                if first_ctor.name == ctor.name {
+                    continue;
+                }
+                let kind = |is_ghost: bool| if is_ghost { "ghost" } else { "non-ghost" };
+                if first.is_declared_ghost != param.is_declared_ghost {
+                    let message = format!(
+                        "shared destructors must agree on whether or not they are ghost, but '{}' is {} in constructor '{}' and {} in constructor '{}'",
+                        name.name,
+                        kind(first.is_declared_ghost),
+                        first_ctor.name,
+                        kind(param.is_declared_ghost),
+                        ctor.name
+                    );
+                    diags.push((name.span, message));
+                }
+                if first.ty != param.ty
+                    && !has_proxy_or_error(&first.ty)
+                    && !has_proxy_or_error(&param.ty)
+                {
+                    let message = format!(
+                        "shared destructors must have the same type, but '{}' has type '{}' in constructor '{}' and type '{}' in constructor '{}'",
+                        name.name, first.ty, first_ctor.name, param.ty, ctor.name
+                    );
+                    diags.push((name.span, message));
                 }
             }
         }
