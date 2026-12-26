@@ -1707,3 +1707,58 @@ method K() { var a := new C[] [null]; }
     let lines: Vec<usize> = found.iter().map(|(line, _)| *line).collect();
     assert_eq!(lines, [7, 8, 9, 10, 11, 12]);
 }
+
+/// Each value of a `return` statement has a check, with one and with several results.
+#[test]
+fn each_returned_value_has_a_check() {
+    let src = r"
+class C { constructor () { } }
+type Even = x: int | x % 2 == 0
+newtype Small = x: int | 0 <= x < 100
+method A1() returns (r: nat) { return -1; }
+method A2() returns (r: C) { return null; }
+method A3() returns (r: Even) { return 3; }
+method A4(x: int) returns (r: Small) { return x as Small; }
+method A5(c: C?) returns (r: C) { return c; }
+method B1() returns (r: nat, s: int) { return -1, 2; }
+method B2() returns (s: int, r: nat) { return 2, -1; }
+method B3() returns (s: int, r: C) { return 2, null; }
+method B4(x: int) returns (r: Even, s: nat, t: int) { return 4, x, 1; }
+method B5(x: int) returns (r: Even, s: nat, t: int) { return x, 1, x; }
+method B6(c: C?) returns (r: C?, s: C) { return c, c; }
+method Good(x: int, c: C?) returns (r: nat, s: C, t: Even) requires x > 0 && c != null { return x, c, 2 * x; }
+method Good2(x: int) returns (r: nat) { if x < 0 { return -x; } return x; }
+";
+    let expected = [
+        (5, "value does not satisfy the subset constraints of 'nat'"),
+        (
+            6,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (7, "value does not satisfy the subset constraints of 'Even'"),
+        (
+            8,
+            "result of operation might violate newtype constraint for 'Small'",
+        ),
+        (
+            9,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (10, "value does not satisfy the subset constraints of 'nat'"),
+        (11, "value does not satisfy the subset constraints of 'nat'"),
+        (
+            12,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (13, "value does not satisfy the subset constraints of 'nat'"),
+        (
+            14,
+            "value does not satisfy the subset constraints of 'Even'",
+        ),
+        (
+            15,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+    ];
+    check(&[], src, &expected);
+}

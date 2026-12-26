@@ -1648,7 +1648,7 @@ impl<'a> LowerCtx<'a> {
                     .zip(to)
                     .enumerate()
                     .filter_map(|(i, (from, to))| {
-                        let name = format!("_System.Tuple{}._{i}", size);
+                        let name = format!("_System.Tuple{size}._{i}");
                         let value = self.unbox_expr(BoogieExpr::app(name, vec![expr.clone()]), to);
                         self.type_argument_constraint(&value, from, to, depth + 1)
                     });
@@ -1813,6 +1813,7 @@ impl<'a> LowerCtx<'a> {
     ///
     /// Only a value with such a type can go without an obligation. For each other expression, a wrong
     /// type in the resolver must give a check that fails, and never a check that is missing.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn has_checked_type(&self, e: &TypedExpr) -> bool {
         let has_type = |part: &TypedExpr, ty: &Ty| {
             self.is_static_subtype(&part.ty, ty) && self.has_checked_type(part)
