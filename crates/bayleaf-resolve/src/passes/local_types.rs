@@ -1300,15 +1300,31 @@ fn has_inferred_type(ctx: &ResolverCtx, scope: &LocalScope, value: &TypedExpr) -
     match &value.kind {
         TypedExprKind::Local(id, _) => scope.unannotated_locals.contains(id),
         TypedExprKind::Index { .. } => true,
-        // A branch of type `object` does not decide the type: the target does.
-        TypedExprKind::If { .. } | TypedExprKind::Match { .. } => !matches!(
-            ctx.unifier.resolve(&value.ty).unwrap_subset_base(),
-            Ty::Object { .. }
-        ),
+        TypedExprKind::If { .. } | TypedExprKind::Match { .. } => !has_object_branch(ctx, value),
         TypedExprKind::FunctionCall { func, .. } => ctx
             .function(*func)
             .is_some_and(|f| is_own_type_param(&f.type_params, &f.return_ty)),
         _ => false,
+    }
+}
+
+/// Whether a branch of `value` has the type `object`. Such a branch does not decide the type of the
+/// value: the target does.
+pub fn has_object_branch(ctx: &ResolverCtx, value: &TypedExpr) -> bool {
+    match &value.kind {
+        TypedExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => has_object_branch(ctx, then_branch) || has_object_branch(ctx, else_branch),
+        TypedExprKind::Match { cases, .. } => {
+            (cases.iter()).any(|case| has_object_branch(ctx, &case.body))
+        }
+        TypedExprKind::Null => false,
+        _ => matches!(
+            ctx.unifier.resolve(&value.ty).unwrap_subset_base(),
+            Ty::Object { .. }
+        ),
     }
 }
 
