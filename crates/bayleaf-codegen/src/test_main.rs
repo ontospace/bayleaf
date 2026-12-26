@@ -153,6 +153,7 @@ fn call_stmts(
         }
     });
     stmts.push(stmt(TypedStmtKind::MethodCall {
+        at_label: None,
         method: method.id,
         owner_args: Vec::new(),
         type_args: Vec::new(),
@@ -187,6 +188,7 @@ fn is_failure_call(cp: &CompiledProgram<'_>, result: &TypedExpr) -> Option<Typed
         .find(|f| f.enclosing_datatype == Some(owner) && f.name == "IsFailure")?;
     Some(TypedExpr {
         kind: TypedExprKind::FunctionCall {
+            at_label: None,
             func: func.id,
             owner_args: Vec::new(),
             type_args: Vec::new(),

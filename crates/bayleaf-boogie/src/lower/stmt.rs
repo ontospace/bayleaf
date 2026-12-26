@@ -1938,6 +1938,7 @@ fn by_method_postcondition(
     };
     let call = typed(
         TypedExprKind::FunctionCall {
+            at_label: None,
             func: f.id,
             owner_args: f
                 .enclosing_datatype
@@ -8467,6 +8468,7 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
             lower_assign_such_that_stmt(pb, lhs, predicate, sp, out);
         }
         TypedStmtKind::MethodCall {
+            at_label: _,
             method,
             owner_args,
             type_args,

@@ -9,16 +9,17 @@ use bayleaf_syntax::{
 };
 
 use crate::model::hir::{
-    ResolvedProgram, SpecClauseHir, SpecKind, TypeParamHir, TypedAssignLhs, TypedAssignRhs,
-    TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt, TypedStmt,
-    TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
+    ResolvedProgram, SpecClauseHir, SpecKind, SubsetTypeHir, TypeParamHir, TypedAssignLhs,
+    TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt,
+    TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use crate::model::scope::{
     DeferredMemberCheck, FirstType, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
 };
-use crate::model::types::{DefId, LocalId, Ty};
+use crate::model::types::{DefId, LocalId, Ty, arrow_generality};
 use crate::passes::decl_resolve::{
-    PendingUnits, attr_bool, has_attr, make_local_scope_for_callable, resolve_local_type_expr,
+    PendingSubset, PendingUnits, attr_bool, has_attr, make_local_scope_for_callable,
+    resolve_local_type_expr,
 };
 use crate::passes::expr_resolve::check_index_type;
 use crate::passes::expr_resolve::{
@@ -549,6 +550,7 @@ fn make_not(expr: TypedExpr, span: Span) -> TypedExpr {
 fn make_valid_call_expr(valid_id: DefId, receiver: TypedExpr, span: Span) -> TypedExpr {
     TypedExpr {
         kind: TypedExprKind::FunctionCall {
+            at_label: None,
             func: valid_id,
             owner_args: match &receiver.ty {
                 Ty::Class { args, .. } | Ty::Trait { args, .. } => args.clone(),
@@ -866,9 +868,48 @@ fn resolve_witness(
     }
 }
 
+/// Infers the base type of `type T = x | P(x)`. A comparison with a value of a subset type gives
+/// `x` the base type of that subset type, not the subset type itself.
+fn infer_subset_base(
+    ctx: &mut ResolverCtx,
+    ps: &PendingSubset,
+    sub: &SubsetTypeHir,
+    constraint: &Expr,
+) {
+    let trial = ctx.unifier.fresh_proxy();
+    let mut scope = LocalScope::new(ps.mod_idx, ps.decl.span.file, false);
+    scope.type_params.clone_from(&ps.type_param_map);
+    scope.insert(
+        sub.binder.name.clone(),
+        LocalBinding {
+            id: sub.binder.id,
+            ty: trial.clone(),
+            is_ghost: false,
+            is_mutable: false,
+        },
+    );
+    // Only the type is of interest: the constraint is resolved again with the final base type.
+    let errors = ctx.diagnostics.len();
+    let warnings = ctx.warnings.len();
+    let members = ctx.deferred_members.len();
+    let in_bounds = ctx.deferred_in_bounds.len();
+    let casts = ctx.casts.len();
+    let _ = resolve_expr(ctx, &mut scope, constraint, Some(&Ty::Bool));
+    ctx.diagnostics.truncate(errors);
+    ctx.warnings.truncate(warnings);
+    ctx.deferred_members.truncate(members);
+    ctx.deferred_in_bounds.truncate(in_bounds);
+    ctx.casts.truncate(casts);
+    let inferred = ctx.unifier.resolve(&trial);
+    if matches!(inferred, Ty::Subset { .. }) {
+        let _ = ctx.unifier.unify(&sub.base, inferred.unwrap_subset_base());
+    }
+}
+
 fn resolve_subset_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     for ps in &pending.subsets {
         let Some(TypeSynonymRhs::Subset {
+            base,
             constraint,
             witness,
             ..
@@ -879,6 +920,9 @@ fn resolve_subset_constraints(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         let Some(sub) = ctx.subset(ps.id).cloned() else {
             continue;
         };
+        if base.is_none() {
+            infer_subset_base(ctx, ps, &sub, constraint);
+        }
         let mut scope = LocalScope::new(ps.mod_idx, ps.decl.span.file, false);
         scope.type_params.clone_from(&ps.type_param_map);
         scope.insert(
@@ -3816,6 +3860,9 @@ fn resolve_assign_exprs(
         }
         r_rhs.push(resolve_assign_rhs(ctx, scope, r, exp, op));
     }
+    for (l, r) in r_lhs.iter_mut().zip(&r_rhs) {
+        widen_arrow_local(ctx, scope, l, r);
+    }
     if let Some(AssignRhs::BindOrReturn(_)) = rhs.first()
         && let Some(TypedAssignRhs::Expr(e0)) = r_rhs.first()
     {
@@ -4665,6 +4712,7 @@ pub(crate) fn resolve_tmp_member(
         span,
     };
     let call_ast = Expr::Call {
+        at_label: None,
         callee: Box::new(member_ast.clone()),
         type_args: Vec::new(),
         args: Vec::new(),
@@ -4731,6 +4779,7 @@ fn store_member_stmt(member: TmpMemberResolved, lhs: TypedAssignLhs, span: Span)
         },
         TmpMemberResolved::Method(method, owner_args, type_args, receiver, args) => {
             TypedStmtKind::MethodCall {
+                at_label: None,
                 method,
                 owner_args,
                 type_args,
@@ -5401,6 +5450,7 @@ fn lookup_method_in_owner(
 
 #[derive(Clone)]
 struct ResolvedMethodCall {
+    at_label: Option<Box<str>>,
     method: DefId,
     owner_args: Vec<Ty>,
     type_args: Vec<Ty>,
@@ -5419,6 +5469,7 @@ impl ResolvedMethodCall {
     ) -> TypedStmt {
         TypedStmt {
             kind: TypedStmtKind::MethodCall {
+                at_label: self.at_label,
                 method: self.method,
                 owner_args: self.owner_args,
                 type_args: self.type_args,
@@ -5816,6 +5867,28 @@ fn resolve_method_call_args(
     r_args
 }
 
+/// The label of the call `expr` of the method `callee`, which must be a two-state lemma.
+fn two_state_lemma_label(ctx: &mut ResolverCtx, callee: DefId, expr: &Expr) -> Option<Box<str>> {
+    let Expr::Call {
+        at_label: Some(label),
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if ctx
+        .method(callee)
+        .is_none_or(|m| m.kind != bayleaf_syntax::MethodKind::TwostateLemma)
+    {
+        ctx.error(
+            label.span,
+            "an @-label can only be applied to a two-state lemma",
+        );
+    }
+    Some(label.name.as_str().into())
+}
+
+#[allow(clippy::too_many_lines)]
 fn try_resolve_method_call(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -5914,6 +5987,7 @@ fn try_resolve_method_call(
             .collect()
     });
     Some(ResolvedMethodCall {
+        at_label: two_state_lemma_label(ctx, m_id, expr),
         method: m_id,
         owner_args,
         type_args: targs.into_iter().map(|t| ctx.unifier.resolve(&t)).collect(),
@@ -6439,6 +6513,42 @@ fn with_known_nulls(ctx: &ResolverCtx, first: &Ty, value: &TypedExpr) -> Ty {
         (TypedExprKind::Null, _) if is_reference(first) => first.clone(),
         _ => resolve_failed_ty(&ctx.unifier, &value.ty),
     }
+}
+
+/// Gives a local without a declared type the more general arrow type if it is assigned a function
+/// with a precondition or with read effects.
+fn widen_arrow_local(
+    ctx: &ResolverCtx,
+    scope: &mut LocalScope,
+    lhs: &mut TypedAssignLhs,
+    rhs: &TypedAssignRhs,
+) {
+    let (TypedAssignLhs::Local(lid, _, lhs_ty, _), TypedAssignRhs::Expr(e)) = (lhs, rhs) else {
+        return;
+    };
+    if !scope.unannotated_locals.contains(lid) {
+        return;
+    }
+    let mut wide = ctx.unifier.resolve(lhs_ty);
+    let rt = ctx.unifier.resolve(&e.ty);
+    let (
+        Ty::Arrow { kind, params, .. },
+        Ty::Arrow {
+            kind: rhs_kind,
+            params: rhs_params,
+            ..
+        },
+    ) = (&mut wide, rt.unwrap_subset_base())
+    else {
+        return;
+    };
+    let more_general = arrow_generality(*rhs_kind) > arrow_generality(*kind);
+    if params.len() != rhs_params.len() || !more_general {
+        return;
+    }
+    *kind = *rhs_kind;
+    update_widened_local_binding(scope, *lid, &wide);
+    *lhs_ty = wide;
 }
 
 fn update_widened_local_binding(scope: &mut LocalScope, lid: LocalId, sup: &Ty) {

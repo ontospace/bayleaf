@@ -879,11 +879,18 @@ fn resolve_expr_inner(
         | Expr::SubseqLengths { .. }
         | Expr::DatatypeUpdate { .. } => resolve_access_or_cast_expr(ctx, scope, expr, expected),
         Expr::Call {
+            at_label,
             callee,
             type_args,
             args,
             span,
-        } => resolve_call_expr(ctx, scope, callee, type_args, args, *span, expected),
+        } => {
+            let call = resolve_call_expr(ctx, scope, callee, type_args, args, *span, expected);
+            match at_label {
+                Some(label) => call_at_label(ctx, call, label),
+                None => call,
+            }
+        }
         Expr::Apply { callee, args, span } => {
             resolve_apply_expr(ctx, scope, callee, args, *span, expected)
         }
@@ -901,6 +908,28 @@ fn resolve_expr_inner(
         | Expr::PrefixEq { .. }
         | Expr::PrefixCall { .. } => resolve_spec_expr(ctx, scope, expr, expected),
     }
+}
+
+/// Sets the previous state of a call of a two-state function.
+fn call_at_label(ctx: &mut ResolverCtx, mut call: TypedExpr, label: &Ident) -> TypedExpr {
+    match &mut call.kind {
+        TypedExprKind::FunctionCall { at_label, func, .. }
+            if ctx.function(*func).is_some_and(|f| {
+                matches!(
+                    f.kind,
+                    bayleaf_syntax::FunctionKind::TwostateFunction
+                        | bayleaf_syntax::FunctionKind::TwostatePredicate
+                )
+            }) =>
+        {
+            *at_label = Some(label.name.as_str().into());
+        }
+        _ => ctx.error(
+            label.span,
+            "an @-label can only be applied to a two-state function",
+        ),
+    }
+    call
 }
 
 fn resolve_collection_or_tuple_expr(
@@ -3178,10 +3207,18 @@ fn resolve_lambda_expr(
     }
     scope.in_ghost_or_spec = prev_ghost;
     let r_body = resolve_expr(ctx, scope, body, None);
+    // The value of an arithmetic operation has the base type, also if its operands are of type
+    // `nat`.
+    let ret = match r_body.kind {
+        TypedExprKind::Binary { .. } | TypedExprKind::Cardinality(_) if r_body.ty == Ty::Nat => {
+            Ty::Int
+        }
+        _ => r_body.ty.clone(),
+    };
     let arrow_ty = Ty::Arrow {
         kind: bayleaf_syntax::ArrowKind::Total,
         params: r_params.iter().map(|p| p.ty.clone()).collect(),
-        ret: Box::new(r_body.ty.clone()),
+        ret: Box::new(ret),
     };
     scope.pop_frame();
     TypedExpr {
@@ -3652,6 +3689,7 @@ fn resolve_ident_on_this(
         };
         return Some(TypedExpr {
             kind: TypedExprKind::FunctionCall {
+                at_label: None,
                 func: fid,
                 owner_args,
                 type_args: Vec::new(),
@@ -3919,6 +3957,7 @@ fn resolve_fn_value_def_in_mod(
     };
     TypedExpr {
         kind: TypedExprKind::FunctionCall {
+            at_label: None,
             func: fid,
             owner_args,
             type_args: targs,
@@ -4464,7 +4503,7 @@ fn report_unknown_module_member(
 }
 
 fn fn_arrow_kind(f: &crate::model::hir::FunctionHir) -> bayleaf_syntax::ArrowKind {
-    if !f.reads.is_empty() {
+    if f.reads_star || !f.reads.is_empty() {
         bayleaf_syntax::ArrowKind::Total
     } else if !f.requires.is_empty() {
         bayleaf_syntax::ArrowKind::Partial
@@ -4509,6 +4548,7 @@ fn resolve_fn_member_on_rec(
     };
     Some(TypedExpr {
         kind: TypedExprKind::FunctionCall {
+            at_label: None,
             func: fid,
             owner_args,
             type_args: Vec::new(),
@@ -6113,6 +6153,7 @@ fn resolve_fn_call_target_in_mod(
     };
     TypedExpr {
         kind: TypedExprKind::FunctionCall {
+            at_label: None,
             func: fid,
             owner_args,
             type_args: final_targs,
@@ -6389,6 +6430,7 @@ fn rewrite_default_kind(inst: &DefaultInstCtx<'_>, kind: &mut TypedExprKind) {
     };
     match kind {
         TypedExprKind::FunctionCall {
+            at_label: _,
             func,
             owner_args,
             type_args,

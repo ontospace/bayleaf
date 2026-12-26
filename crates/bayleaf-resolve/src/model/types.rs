@@ -99,6 +99,15 @@ pub enum Ty {
     Error,
 }
 
+/// The position of an arrow kind in `->`, `-->`, `~>`: each kind includes the ones before it.
+pub(crate) const fn arrow_generality(kind: ArrowKind) -> u8 {
+    match kind {
+        ArrowKind::Pure => 0,
+        ArrowKind::Partial => 1,
+        ArrowKind::Total => 2,
+    }
+}
+
 impl Ty {
     #[must_use]
     pub fn string() -> Self {

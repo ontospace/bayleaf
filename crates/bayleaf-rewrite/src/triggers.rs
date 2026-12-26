@@ -3491,6 +3491,7 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
             out.push(')');
         }
         TypedExprKind::FunctionCall {
+            at_label,
             func,
             owner_args,
             type_args,
@@ -3500,6 +3501,9 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
         } => {
             let _ = write!(out, "call({}", func.0);
             write_owner_args_key(out, owner_args);
+            if let Some(l) = at_label {
+                let _ = write!(out, "@{l}");
+            }
             out.push('[');
             write_ty_list_key(out, type_args);
             out.push_str("](");

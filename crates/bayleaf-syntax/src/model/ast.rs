@@ -837,6 +837,8 @@ pub enum Expr {
         span: Span,
     },
     Call {
+        /// The label `L` of a two-state call `f@L(...)`.
+        at_label: Option<Ident>,
         callee: Box<Self>,
         type_args: Vec<TypeExpr>,
         args: Vec<Self>,

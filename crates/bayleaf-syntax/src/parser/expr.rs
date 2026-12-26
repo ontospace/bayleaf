@@ -910,9 +910,9 @@ impl Parser<'_> {
         // An `@` that touches the name starts a call at a label; otherwise it starts an
         // attribute of the next declaration.
         if self.at(&TokenKind::At) && self.prev_span().end == self.la_span().start {
-            let _label = self.parse_optional_at_label();
+            let label = self.parse_optional_at_label();
             let args = self.parse_call_args();
-            return apply(expr, args, self.prev_span());
+            return at_label(apply(expr, args, self.prev_span()), label);
         }
         if !has_type_args && !may_follow_name(self.peek_kind(0)) {
             self.invalid(production);
@@ -1434,6 +1434,7 @@ impl Parser<'_> {
             let inner = self.parse_expr_with(true, true);
             let end = self.expect(&TokenKind::RParen);
             return Expr::Call {
+                at_label: None,
                 callee: Box::new(Expr::Ident(Ident {
                     name: "multiset".to_owned(),
                     span: start,
@@ -1847,6 +1848,7 @@ fn apply(callee: Expr, args: Vec<Expr>, end: Span) -> Expr {
             type_args,
             ..
         } => Expr::Call {
+            at_label: None,
             callee: Box::new(Expr::Member {
                 receiver,
                 member,
@@ -1860,6 +1862,7 @@ fn apply(callee: Expr, args: Vec<Expr>, end: Span) -> Expr {
         Expr::TypeAppliedIdent {
             ident, type_args, ..
         } => Expr::Call {
+            at_label: None,
             callee: Box::new(Expr::Ident(ident)),
             type_args,
             args,
@@ -1870,6 +1873,33 @@ fn apply(callee: Expr, args: Vec<Expr>, end: Span) -> Expr {
             args,
             span,
         },
+    }
+}
+
+/// The call `call` evaluated with `label` as its previous state.
+fn at_label(call: Expr, label: Option<Ident>) -> Expr {
+    match call {
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            span,
+            ..
+        } => Expr::Call {
+            at_label: label,
+            callee,
+            type_args,
+            args,
+            span,
+        },
+        Expr::Apply { callee, args, span } => Expr::Call {
+            at_label: label,
+            callee,
+            type_args: Vec::new(),
+            args,
+            span,
+        },
+        other => other,
     }
 }
 

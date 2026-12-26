@@ -401,6 +401,7 @@ impl<'a> ReachBuilder<'a> {
                 }
             }
             TypedExprKind::FunctionCall {
+                at_label: _,
                 func,
                 owner_args,
                 type_args,
@@ -5017,6 +5018,7 @@ fn collect_can_calls_walk(
     use bayleaf_resolve::TypedExprKind;
     match &expr.kind {
         TypedExprKind::FunctionCall {
+            at_label: _,
             func,
             owner_args,
             type_args,

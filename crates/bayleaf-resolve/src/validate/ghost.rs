@@ -461,6 +461,7 @@ fn check_expr_sem(
             }
         }
         TypedExprKind::FunctionCall {
+            at_label: _,
             func,
             type_args,
             receiver,
@@ -1209,6 +1210,7 @@ fn check_stmt_sem(
             check_expr_sem(ctx, meta, p_sc, ghosts, predicate, diags);
         }
         TypedStmtKind::MethodCall {
+            at_label: _,
             method,
             owner_args: _,
             type_args,

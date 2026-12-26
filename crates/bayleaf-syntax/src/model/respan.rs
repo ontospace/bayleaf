@@ -748,11 +748,13 @@ impl Respan for Expr {
                 span.respan(copy);
             }
             Self::Call {
+                at_label,
                 callee,
                 type_args,
                 args,
                 span,
             } => {
+                at_label.respan(copy);
                 callee.respan(copy);
                 type_args.respan(copy);
                 args.respan(copy);
