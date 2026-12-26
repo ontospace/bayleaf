@@ -103,6 +103,7 @@ struct Goal {
 struct Definitions {
     bool_defs: Vec<(String, BoogieExpr)>,
     goals: Vec<Goal>,
+    has_open_check: bool,
 }
 
 /// If `split_goals`, each check of a goal is an assertion.
@@ -111,6 +112,8 @@ fn definitions(dsa: &DsaResult, split_goals: bool) -> Definitions {
     let mut block_exit_reach: Vec<Option<String>> = vec![None; dsa.blocks.len()];
     let mut goals: Vec<Goal> = Vec::new();
     let mut step_counter = 0_usize;
+    // Checks that hold by their form are in the logs, but they need no query of their own.
+    let mut has_open_check = false;
 
     for &bb_id in &dsa.topo_order {
         let blk = &dsa.blocks[bb_id];
@@ -159,6 +162,8 @@ fn definitions(dsa: &DsaResult, split_goals: bool) -> Definitions {
             if let Some(first) = checks.first() {
                 let flag = format!("bayleaf_fail_{}", first.id);
                 let is_wf = first.kind == "well-formedness";
+                let is_reads_only = first.kind == AssertMeta::READS_CHECK_ONLY;
+                has_open_check |= *assumed != BoogieExpr::BoolLit(true);
                 bool_defs.push((
                     flag.clone(),
                     BoogieExpr::and(
@@ -167,7 +172,7 @@ fn definitions(dsa: &DsaResult, split_goals: bool) -> Definitions {
                     ),
                 ));
                 goals.push(Goal { checks, flag });
-                if is_wf && contains_quant(assumed, false) {
+                if is_reads_only || (is_wf && contains_quant(assumed, false)) {
                     continue;
                 }
             }
@@ -182,7 +187,11 @@ fn definitions(dsa: &DsaResult, split_goals: bool) -> Definitions {
         block_exit_reach[bb_id] = Some(cur_reach);
     }
 
-    Definitions { bool_defs, goals }
+    Definitions {
+        bool_defs,
+        goals,
+        has_open_check,
+    }
 }
 
 /// The plans for the solver. If `isolate_assertions`, each check of Dafny has its own plan.
@@ -191,14 +200,24 @@ pub fn generate_vc_plans(dsa: &Arc<DsaResult>, isolate_assertions: bool) -> Vec<
     let Definitions {
         bool_defs,
         mut goals,
+        has_open_check,
     } = definitions(dsa, isolate_assertions);
+    if !has_open_check {
+        return Vec::new();
+    }
     if goals.iter().flat_map(|g| &g.checks).any(|m| m.is_focus) {
         goals.retain(|g| g.checks.iter().any(|m| m.is_focus));
     }
 
     let mut groups: Vec<Vec<Goal>> = Vec::new();
-    for goal in goals {
-        let starts_group = isolate_assertions || goal.checks.iter().any(|m| m.is_split_here);
+    for mut goal in goals {
+        if isolate_assertions {
+            for meta in &mut goal.checks {
+                meta.is_path_split = false;
+            }
+        }
+        let starts_group =
+            isolate_assertions || (goal.checks.iter()).any(|m| m.is_split_here || m.is_path_split);
         match groups.last_mut() {
             Some(last) if !starts_group => last.push(goal),
             _ => groups.push(vec![goal]),

@@ -1,0 +1,9 @@
+specifications.dfy(1,139): Error: assertion might not hold
+specifications.dfy(2,89): Error: possible violation of yield-ensures condition
+specifications.dfy(2,52): Related location: this is the yield ensures that could not be proved
+specifications.dfy(3,54): Error: a postcondition could not be proved on this return path
+specifications.dfy(3,49): Related location: this is the postcondition that could not be proved
+specifications.dfy(5,48): Error: possible division by zero
+specifications.dfy(5,48): Error: possible division by zero
+specifications.dfy(6,53): Error: possible division by zero
+Dafny program verifier finished with 8 verified, 6 errors

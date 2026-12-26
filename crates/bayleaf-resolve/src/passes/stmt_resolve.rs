@@ -7,10 +7,12 @@ use bayleaf_syntax::{
     TypeSynonymRhs, UnOp, VarInit, Witness, error_token, expr_span,
 };
 
+use crate::model::datatypes::reference_traits;
 use crate::model::hir::{
-    NEXT_STMT_PROOF, ResolvedProgram, SpecClauseHir, SpecKind, SubsetTypeHir, TypeParamHir,
-    TypedAssignLhs, TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind,
-    TypedMatchCaseStmt, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
+    FieldHir, NEXT_STMT_PROOF, ResolvedProgram, SpecClauseHir, SpecKind, SubsetTypeHir,
+    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr,
+    TypedExprKind, TypedMatchCaseStmt, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness,
+    VarDeclHir,
 };
 use crate::model::scope::{
     DeferredMemberCheck, FirstType, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
@@ -23,8 +25,9 @@ use crate::passes::decl_resolve::{
 use crate::passes::expr_resolve::check_index_type;
 use crate::passes::expr_resolve::{
     conjoin_binder_ranges, fill_default_arg_slots, infer_omitted_type_args, is_assignable_subtype,
-    join_types, resolve_bound_vars, resolve_bound_vars_with_domains, resolve_expr,
-    resolve_failed_ty, resolve_frame, resolve_new_expr, resolve_pattern, try_extract_module_path,
+    is_assignable_subtype_opts, join_types, makes_collection, resolve_bound_vars,
+    resolve_bound_vars_with_domains, resolve_expr, resolve_failed_ty, resolve_frame,
+    resolve_new_expr, resolve_pattern, try_extract_module_path, without_number_constraints,
 };
 use crate::passes::local_types::{
     check_method_results, declare_open_var, inferred_type, is_display_with_type, is_reference,
@@ -36,20 +39,24 @@ use crate::passes::mismatch::{
 };
 use crate::passes::warnings::{warn_assert, warn_function, warn_method};
 
-pub fn resolve_all_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits, _opts: &DafnyOptions) {
+pub fn resolve_all_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &DafnyOptions) {
     ctx.declaration_error_count = ctx.diagnostics.len();
     resolve_newtype_constraints(ctx, pending);
     resolve_subset_constraints(ctx, pending);
     resolve_const_inits(ctx, pending);
     resolve_param_defaults(ctx, pending);
-    resolve_iterator_specs(ctx, pending);
+    resolve_iterator_specs(ctx, pending, opts);
+    for it in &pending.iterators {
+        resolve_iterator_body(ctx, it);
+    }
     let autocontracts = collect_autocontracts_owners(pending);
     resolve_function_bodies(ctx, pending, &autocontracts);
     resolve_method_bodies(ctx, pending, &autocontracts);
 }
 
 #[allow(clippy::too_many_lines)]
-fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
+fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &DafnyOptions) {
+    let reference_traits = reference_traits(&ctx.program.traits, opts.general_traits);
     for it in &pending.iterators {
         let Some(cls) = ctx.class_decl(it.class_id).cloned() else {
             continue;
@@ -63,7 +70,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         let Some(more_var) = mn_m.returns.first().cloned() else {
             continue;
         };
-        let sp = it.decl.span;
+        let sp = it.decl.name.span;
         let this_ty = Ty::Class {
             id: it.class_id,
             name: cls.name.clone(),
@@ -131,7 +138,10 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 });
             }
         }
-        let mut ctor_ensures = vec![synth_spec(SpecKind::Ensures, valid_call.clone(), sp)];
+        let (iterator_reads, _) = resolve_reads_clauses(ctx, &mut ctor_scope, &it.decl.specs);
+        let iterator_modifies = resolve_modifies_clauses(ctx, &mut ctor_scope, &it.decl.specs);
+        ctor_scope.in_ghost_or_spec = true;
+        let mut ctor_ensures = Vec::new();
         for p in &ctor_m.params {
             let f_expr = mk_field(&p.name, p.ty.clone());
             let p_expr = TypedExpr {
@@ -156,7 +166,16 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 ctor_ensures.push(synth_spec(SpecKind::Ensures, eq, sp));
             }
         }
+        ctor_ensures.push(synth_spec(SpecKind::Ensures, valid_call.clone(), sp));
         let new_ty = Ty::Set(Box::new(Ty::Object { nullable: true }));
+        for (name, frame) in [
+            ("_reads", &iterator_reads),
+            ("_modifies", &iterator_modifies),
+        ] {
+            let set = make_old(iterator_frame_set(frame, &new_ty, sp), sp);
+            let eq = make_bin_bool(BinOp::Eq, mk_field(name, new_ty.clone()), set, sp);
+            ctor_ensures.push(synth_spec(SpecKind::Ensures, eq, sp));
+        }
         let new_field = mk_field("_new", new_ty.clone());
         let empty_set = TypedExpr {
             kind: TypedExprKind::SetDisplay {
@@ -168,6 +187,36 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         };
         let eq = make_bin_bool(BinOp::Eq, new_field.clone(), empty_set, sp);
         ctor_ensures.push(synth_spec(SpecKind::Ensures, eq, sp));
+        let mut iterator_decreases =
+            resolve_iterator_decreases(ctx, &mut ctor_scope, &it.decl.specs);
+        let has_explicit_decreases = !iterator_decreases.is_empty();
+        if !has_explicit_decreases {
+            iterator_decreases = ctor_m
+                .params
+                .iter()
+                .filter(|p| is_ordered_ty(ctx, &p.ty, &reference_traits))
+                .map(|p| TypedExpr {
+                    kind: TypedExprKind::Local(p.id, p.name.clone()),
+                    ty: p.ty.clone(),
+                    span: p.span,
+                })
+                .collect();
+        }
+        let mut mn_decreases = Vec::new();
+        let mut decreases_fields = Vec::new();
+        for (idx, dec) in iterator_decreases.iter().enumerate() {
+            let name = format!("_decreases{idx}");
+            let measure = mk_field(&name, dec.ty.clone());
+            let eq = make_bin_bool(BinOp::Eq, measure.clone(), make_old(dec.clone(), sp), sp);
+            ctor_ensures.push(synth_spec(SpecKind::Ensures, eq, sp));
+            mn_decreases.push(TypedDecreases::Expr(measure));
+            decreases_fields.push(FieldHir {
+                name,
+                ty: dec.ty.clone(),
+                is_ghost: true,
+                span: sp,
+            });
+        }
         if let Some(cm) = ctx.method_mut(it.ctor_id) {
             cm.requires = ctor_requires;
             cm.ensures = ctor_ensures;
@@ -242,8 +291,15 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             ty: new_ty.clone(),
             span: sp,
         };
-        let new_diff = make_bin(BinOp::Sub, new_field, old_new, new_ty, sp);
+        let new_diff = make_bin(BinOp::Sub, new_field.clone(), old_new, new_ty.clone(), sp);
         mn_ensures.push(make_fresh_clause(new_diff, sp));
+        let null = TypedExpr {
+            kind: TypedExprKind::Null,
+            ty: Ty::Object { nullable: true },
+            span: sp,
+        };
+        let no_null = make_bin_bool(BinOp::NotIn, null, new_field.clone(), sp);
+        mn_ensures.push(synth_spec(SpecKind::Ensures, no_null, sp));
 
         let mut yield_ensures_raw = Vec::new();
         for spec in &it.decl.specs {
@@ -300,17 +356,31 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 _ => {}
             }
         }
-        let mut mn_modifies = vec![this_expr];
-        mn_modifies.extend(resolve_modifies_clauses(ctx, &mut mn_scope, &it.decl.specs));
+        let mn_modifies = vec![
+            this_expr.clone(),
+            mk_field("_modifies", new_ty.clone()),
+            new_field.clone(),
+        ];
+        let valid_reads = vec![this_expr.clone(), mk_field("_reads", new_ty), new_field];
+        if let Some(vf) = ctx.function_mut(it.valid_fn_id) {
+            vf.reads = valid_reads;
+            vf.reads_star = false;
+        }
         if let Some(mm) = ctx.method_mut(it.move_next_id) {
             mm.requires = mn_requires;
             mm.ensures = mn_ensures;
             mm.modifies = mn_modifies;
+            mm.decreases = mn_decreases;
+            mm.has_explicit_decreases = has_explicit_decreases;
         }
         if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
             ch.yield_ensures = yield_ensures_raw;
+            ch.iterator_reads = iterator_reads;
+            ch.iterator_modifies = iterator_modifies;
+            ch.iterator_decreases = iterator_decreases;
+            (ch.immutable_fields).extend(decreases_fields.iter().map(|f| f.name.clone()));
+            ch.fields.extend(decreases_fields);
         }
-        resolve_iterator_body(ctx, it);
     }
 }
 
@@ -342,45 +412,13 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
             body_scope.assert_labels.insert(l.name.clone());
         }
     }
-    let has_explicit_decreases = it
-        .decl
-        .specs
-        .iter()
-        .any(|s| matches!(s, SpecClause::Decreases { .. }));
-    let (reads, _) = resolve_reads_clauses(ctx, &mut body_scope, &it.decl.specs);
-    let mut decreases = Vec::new();
-    let decreases_tys: Vec<Ty> = if has_explicit_decreases {
-        body_scope.in_ghost_or_spec = true;
-        let mut tys = Vec::new();
-        for spec in &it.decl.specs {
-            if let SpecClause::Decreases { items, .. } = spec {
-                for item in items {
-                    if let DecreasesItem::Expr(e) = item {
-                        let re = resolve_expr(ctx, &mut body_scope, e, None);
-                        tys.push(ctx.unifier.resolve(&re.ty));
-                        decreases.push(re);
-                    }
-                }
-            }
-        }
-        tys
-    } else {
-        ctx.method(it.ctor_id)
-            .map_or_default(|m| m.params.iter().map(|p| p.ty.clone()).collect())
-    };
-    for (idx, ty) in decreases_tys.into_iter().enumerate() {
-        let id = ctx.alloc_local();
-        body_scope.insert(
-            format!("_decreases{idx}"),
-            LocalBinding {
-                id,
-                ty,
-                is_ghost: true,
-                is_mutable: false,
-            },
-        );
-    }
     body_scope.in_ghost_or_spec = false;
+    let fields = ctx.class_decl(it.class_id).map_or(&[][..], |c| &c.fields);
+    body_scope.yield_tys = (it.decl.yields.iter())
+        .filter_map(|y| y.name.as_ref())
+        .filter_map(|name| fields.iter().find(|f| f.name == name.name))
+        .map(|f| f.ty.clone())
+        .collect();
     let iter_body = it
         .decl
         .body
@@ -395,75 +433,77 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
         .collect();
     if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
         ch.iterator_body = iter_body;
+        ch.iterator_body_span = it.decl.body.as_ref().map(|b| b.span);
         ch.iterator_yields = iter_yields;
-        ch.iterator_reads = reads;
-        ch.iterator_decreases.clone_from(&decreases);
     }
-    set_move_next_decreases(
-        ctx,
-        it,
-        body_this.as_ref(),
-        decreases,
-        has_explicit_decreases,
-    );
 }
 
-/// Gives `MoveNext` the `decreases` clause of its iterator.
-///
-/// Dafny keeps the value of the clause in fields that the constructor sets. Here the clause itself
-/// is used. This gives the same value only if the heap cannot change it. In other cases
-/// `MoveNext` has no clause, and a recursive call of it then does not terminate.
-fn set_move_next_decreases(
+/// The measures of the `decreases` clauses of an iterator.
+fn resolve_iterator_decreases(
     ctx: &mut ResolverCtx,
-    it: &crate::passes::decl_resolve::PendingIterator,
-    this_param: Option<&VarDeclHir>,
-    mut decreases: Vec<TypedExpr>,
-    is_explicit: bool,
-) {
-    let params = ctx.method(it.ctor_id).map_or_default(|m| m.params.clone());
-    if !is_explicit && let Some(this) = this_param {
-        let receiver = TypedExpr {
-            kind: TypedExprKind::This,
-            ty: this.ty.clone(),
-            span: it.decl.span,
-        };
-        decreases = (params.iter())
-            .map(|p| TypedExpr {
-                kind: TypedExprKind::FieldRead {
-                    receiver: Box::new(receiver.clone()),
-                    owner: Some(it.class_id),
-                    field: p.name.clone(),
-                },
-                ty: p.ty.clone(),
-                span: p.span,
-            })
-            .collect();
-    }
-    let is_fixed = decreases.iter().all(|e| depends_only_on(e, &params));
-    if let Some(m) = ctx.method_mut(it.move_next_id) {
-        m.has_explicit_decreases = is_explicit;
-        if is_fixed {
-            m.decreases = decreases.into_iter().map(TypedDecreases::Expr).collect();
+    scope: &mut LocalScope,
+    specs: &[SpecClause],
+) -> Vec<TypedExpr> {
+    let mut decreases = Vec::new();
+    for spec in specs {
+        if let SpecClause::Decreases { items, .. } = spec {
+            for item in items {
+                if let DecreasesItem::Expr(e) = item {
+                    let mut measure = resolve_expr(ctx, scope, e, None);
+                    measure.ty = ctx.unifier.resolve(&measure.ty);
+                    decreases.push(measure);
+                }
+            }
         }
+    }
+    decreases
+}
+
+/// The set of the objects of a frame clause: `{r1, r2} + s1 + s2`.
+fn iterator_frame_set(frame: &[TypedExpr], set_ty: &Ty, span: Span) -> TypedExpr {
+    let (sets, elems): (Vec<_>, Vec<_>) = frame.iter().cloned().partition(|e| {
+        matches!(
+            e.ty.unwrap_newtype_and_subset_base(),
+            Ty::Set(_) | Ty::ISet(_) | Ty::Seq(_) | Ty::MultiSet(_)
+        )
+    });
+    let display = TypedExpr {
+        kind: TypedExprKind::SetDisplay {
+            is_iset: false,
+            elems,
+        },
+        ty: set_ty.clone(),
+        span,
+    };
+    sets.into_iter().fold(display, |acc, set| {
+        make_bin(BinOp::Add, acc, set, set_ty.clone(), span)
+    })
+}
+
+fn make_old(expr: TypedExpr, span: Span) -> TypedExpr {
+    TypedExpr {
+        ty: expr.ty.clone(),
+        kind: TypedExprKind::Old {
+            at_label: None,
+            expr: Box::new(expr),
+        },
+        span,
     }
 }
 
-/// Whether the value of `expr` depends only on the parameters `params` of its iterator.
-fn depends_only_on(expr: &TypedExpr, params: &[VarDeclHir]) -> bool {
-    match &expr.kind {
-        TypedExprKind::IntLit(_) | TypedExprKind::BoolLit(_) => true,
-        TypedExprKind::FieldRead {
-            receiver, field, ..
-        } => {
-            matches!(receiver.kind, TypedExprKind::This) && params.iter().any(|p| p.name == *field)
+/// Whether parameters of the type are part of a default `decreases` clause (`Type.IsOrdered`).
+fn is_ordered_ty(ctx: &ResolverCtx, ty: &Ty, reference_traits: &HashSet<DefId>) -> bool {
+    match ty.unwrap_newtype_and_subset_base() {
+        Ty::TypeParam { .. }
+        | Ty::Opaque { .. }
+        | Ty::Arrow { .. }
+        | Ty::IMap(..)
+        | Ty::ISet(_) => false,
+        Ty::Trait { id, .. } => reference_traits.contains(id),
+        Ty::Datatype { id, .. } => {
+            !(ctx.program.datatypes.iter()).any(|d| d.id == *id && d.is_codatatype)
         }
-        TypedExprKind::Unary { expr, .. } | TypedExprKind::Cardinality(expr) => {
-            depends_only_on(expr, params)
-        }
-        TypedExprKind::Binary { left, right, .. } => {
-            depends_only_on(left, params) && depends_only_on(right, params)
-        }
-        _ => false,
+        _ => true,
     }
 }
 
@@ -1342,35 +1382,52 @@ fn resolve_param_defaults(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         }
     }
     for pm in &pending.methods {
-        let Some(m) = ctx.method(pm.id).cloned() else {
+        resolve_method_defaults(
+            ctx,
+            pm.id,
+            pm.mod_idx,
+            &pm.decl.params,
+            pm.enclosing_datatype,
+        );
+    }
+    for it in &pending.iterators {
+        let class = Some(it.class_id);
+        resolve_method_defaults(ctx, it.ctor_id, it.mod_idx, &it.decl.params, class);
+    }
+}
+
+fn resolve_method_defaults(
+    ctx: &mut ResolverCtx,
+    method: DefId,
+    mod_idx: usize,
+    params: &[bayleaf_syntax::Param],
+    enclosing_type: Option<DefId>,
+) {
+    let Some(m) = ctx.method(method).cloned() else {
+        return;
+    };
+    for (pi, param) in params.iter().enumerate() {
+        let (Some(def_ast), Some(p_hir)) = (&param.default, m.params.get(pi)) else {
             continue;
         };
-        for (pi, param) in pm.decl.params.iter().enumerate() {
-            let Some(def_ast) = &param.default else {
-                continue;
-            };
-            let Some(p_hir) = m.params.get(pi) else {
-                continue;
-            };
-            let sib_params = params_except(&m.params, pi);
-            let mut scope = make_local_scope_for_callable(
-                ctx,
-                pm.mod_idx,
-                m.file_id,
-                m.is_included,
-                &m.type_params,
-                m.this_param.as_ref(),
-                &sib_params,
-                &[],
-                pm.enclosing_datatype,
-            );
-            scope.in_ghost_or_spec = p_hir.is_ghost || is_lemma_kind(m.kind);
-            let def_hir = resolve_expr(ctx, &mut scope, def_ast, Some(&p_hir.ty));
-            if let Some(target_m) = ctx.method_mut(pm.id)
-                && let Some(tp) = target_m.params.get_mut(pi)
-            {
-                tp.default = Some(Box::new(def_hir));
-            }
+        let sib_params = params_except(&m.params, pi);
+        let mut scope = make_local_scope_for_callable(
+            ctx,
+            mod_idx,
+            m.file_id,
+            m.is_included,
+            &m.type_params,
+            m.this_param.as_ref(),
+            &sib_params,
+            &[],
+            enclosing_type,
+        );
+        scope.in_ghost_or_spec = p_hir.is_ghost || is_lemma_kind(m.kind);
+        let def_hir = resolve_expr(ctx, &mut scope, def_ast, Some(&p_hir.ty));
+        if let Some(target_m) = ctx.method_mut(method)
+            && let Some(tp) = target_m.params.get_mut(pi)
+        {
+            tp.default = Some(Box::new(def_hir));
         }
     }
 }
@@ -2980,6 +3037,241 @@ fn return_var_lhs(scope: &LocalScope, var: &LocalBinding, span: Span) -> TypedAs
     TypedAssignLhs::Local(var.id, name, var.ty.clone(), span)
 }
 
+/// The parts of `new C.Name(args)` or `new T[dims]`.
+struct NewParts<'a> {
+    ty: Option<&'a TypeExpr>,
+    ctor: Option<&'a Ident>,
+    dims: &'a [Expr],
+    init: Option<&'a Expr>,
+    span: Span,
+    assign_span: Span,
+}
+
+impl<'a> NewParts<'a> {
+    fn of_expr(expr: &'a Expr) -> Option<Self> {
+        let Expr::New {
+            ty,
+            ctor,
+            dims,
+            init,
+            span,
+            assign_span,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        Some(Self {
+            ty: ty.as_ref(),
+            ctor: ctor.as_ref(),
+            dims,
+            init: init.as_deref(),
+            span: *span,
+            assign_span: *assign_span,
+        })
+    }
+
+    fn of_rhs(rhs: &'a AssignRhs) -> Option<Self> {
+        let AssignRhs::New {
+            ty,
+            ctor,
+            dims,
+            init,
+            span,
+            assign_span,
+            ..
+        } = rhs
+        else {
+            return None;
+        };
+        Some(Self {
+            ty: ty.as_ref(),
+            ctor: ctor.as_ref(),
+            dims,
+            init: init.as_ref(),
+            span: *span,
+            assign_span: *assign_span,
+        })
+    }
+}
+
+const EFFECT_IN_ASSIGNMENT: &str =
+    "an update statement is allowed an effectful RHS only if there is just one RHS";
+const EFFECT_IN_RETURN: &str = "cannot have effectful parameter in multi-return statement.";
+
+/// Reports a constructor call in a list of values. Dafny then does not compare the types.
+fn has_effect_in_list<'a>(
+    ctx: &mut ResolverCtx,
+    values: impl ExactSizeIterator<Item = Option<NewParts<'a>>>,
+    message: &str,
+) -> bool {
+    if values.len() < 2 {
+        return false;
+    }
+    let calls_constructor = |new: &NewParts<'_>| {
+        new.dims.is_empty()
+            && new
+                .init
+                .is_some_and(|init| !matches!(init, Expr::SeqDisplay(..)))
+    };
+    let Some(first) = values.flatten().find(calls_constructor) else {
+        return false;
+    };
+    ctx.error(first.span, message.to_owned());
+    true
+}
+
+/// Whether the verifier compares the types of an array element and its value, and not the resolver.
+fn is_element_checked_later(ctx: &ResolverCtx, got: &Ty, want: &Ty) -> bool {
+    let (got, want) = (ctx.unifier.resolve(got), ctx.unifier.resolve(want));
+    if !is_reference(&got) || !is_reference(&want) {
+        return false;
+    }
+    let needs_check = needs_downcast(&ctx.program, &got, &want);
+    match (got.unwrap_subset_base(), want.unwrap_subset_base()) {
+        (Ty::Class { id: a, args: x, .. }, Ty::Class { id: b, args: y, .. }) if a == b => x == y,
+        (
+            Ty::Array {
+                dims: a, elem: x, ..
+            },
+            Ty::Array {
+                dims: b, elem: y, ..
+            },
+        ) if a == b => x == y,
+        (_, Ty::Trait { .. }) if ctx.type_system_refresh => !needs_check,
+        (Ty::Trait { id, .. }, want) if ctx.type_system_refresh => {
+            crate::passes::pretype::implements_trait(&ctx.program, want, *id)
+        }
+        _ => true,
+    }
+}
+
+/// Whether the target is an element of an array with one dimension.
+fn is_array_element(ctx: &ResolverCtx, target: Option<&TypedAssignLhs>) -> bool {
+    matches!(
+        target,
+        Some(TypedAssignLhs::Index { receiver, .. }) if matches!(
+            ctx.unifier.resolve(&receiver.ty).unwrap_newtype_and_subset_base(),
+            Ty::Array { dims: 1, .. }
+        )
+    )
+}
+
+/// Resolves a new object or array for a target of the type `expected`.
+fn resolve_new_value(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    new: &NewParts<'_>,
+    expected: Option<&Ty>,
+    op: Option<Span>,
+    is_element: bool,
+) -> TypedExpr {
+    let start = ctx.diagnostics.len();
+    // The text for an array has the type that `new` names, so compare the types only here.
+    let is_typed_array = new.ty.is_some() && !new.dims.is_empty();
+    let value = resolve_new_expr(
+        ctx,
+        scope,
+        new.ty,
+        new.ctor,
+        new.dims,
+        new.init,
+        expected.filter(|_| !is_typed_array),
+        new.span,
+        new.assign_span,
+    );
+    if let Some(expected) = expected
+        && ctx.diagnostics.len() == start
+        && !(is_element && is_element_checked_later(ctx, &value.ty, expected))
+    {
+        infer_omitted_type_args(ctx, &value.ty, expected, false);
+        check_value(ctx, scope, &value, expected);
+        if ctx.diagnostics.len() == start {
+            check_new_type(ctx, &value, expected);
+        }
+    }
+    retarget(ctx, scope, start, &value, &Target::New { op });
+    value
+}
+
+/// Resolves a value for an element of an array with one dimension.
+fn resolve_element_value(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    expr: &Expr,
+    expected: Option<&Ty>,
+    op: Option<Span>,
+) -> TypedExpr {
+    let start = ctx.diagnostics.len();
+    let value = resolve_value(ctx, scope, expr, expected, &Target::Element);
+    let is_type_error = ctx.diagnostics.len() == start + 1
+        && (ctx.mismatches.last())
+            .is_some_and(|last| last.diagnostic == start && last.span == value.span);
+    if is_type_error
+        && let Some(want) = expected
+        && let Some(got) = ctx.mismatches.last().map(|last| last.got.clone())
+        && is_element_checked_later(ctx, &got, want)
+    {
+        ctx.mismatches.pop();
+        ctx.diagnostics.truncate(start);
+    }
+    retarget(ctx, scope, start, &value, &Target::Assignment { op });
+    value
+}
+
+/// The type of a new object is known, so each other class or type is an error.
+fn check_new_type(ctx: &mut ResolverCtx, value: &TypedExpr, expected: &Ty) {
+    let got = resolve_failed_ty(&ctx.unifier, &value.ty);
+    let want = resolve_failed_ty(&ctx.unifier, expected);
+    if matches!(got, Ty::Error | Ty::Proxy(_)) || matches!(want, Ty::Error | Ty::Proxy(_)) {
+        return;
+    }
+    if needs_downcast(&ctx.program, &got, &want)
+        || !ctx.unifier.unify(&got, &want)
+            && !is_assignable_subtype_opts(ctx.type_system_refresh, &ctx.program, &got, &want)
+    {
+        report_value(ctx, value, &got, &want);
+    }
+}
+
+/// `yield e;` assigns the values to the yield parameters.
+fn resolve_yield_values(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    values: &[Expr],
+    span: Span,
+) -> Vec<TypedExpr> {
+    let mut tys = scope.yield_tys.clone();
+    let keyword = super::warnings::keyword(span, "yield");
+    if !values.is_empty() && values.len() != tys.len() {
+        let (found, expected) = (values.len(), tys.len());
+        ctx.error(
+            keyword,
+            format!(
+                "number of yield parameters does not match declaration (found {found}, expected {expected})"
+            ),
+        );
+        tys.clear();
+    }
+    if has_effect_in_list(ctx, values.iter().map(NewParts::of_expr), EFFECT_IN_RETURN) {
+        tys.clear();
+    }
+    // With one value, the error is at `yield`. With more, it is at the value.
+    let is_single = values.len() == 1;
+    let resolve = |(i, value): (usize, &Expr)| {
+        let at = if is_single { keyword } else { value.span() };
+        if let Some(new) = NewParts::of_expr(value) {
+            return resolve_new_value(ctx, scope, &new, tys.get(i), Some(at), false);
+        }
+        if matches!(value, Expr::Wildcard(_)) {
+            return resolve_expr(ctx, scope, value, None);
+        }
+        let target = Target::Assignment { op: Some(at) };
+        resolve_value(ctx, scope, value, tys.get(i), &target)
+    };
+    values.iter().enumerate().map(resolve).collect()
+}
+
 /// `return *, e;` is `x, y := *, e; return;`, where `x` and `y` are the out-parameters.
 fn resolve_return_havoc(
     ctx: &mut ResolverCtx,
@@ -3052,14 +3344,19 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
             resolve_return_havoc(ctx, scope, values, *span)
         }
         Stmt::Return { values, span } => {
-            let ret_tys: Vec<Ty> = scope.return_vars.iter().map(|r| r.ty.clone()).collect();
-            let target = Target::Return {
-                stmt: (values.len() == 1 || ctx.type_system_refresh).then_some(*span),
-            };
+            let mut ret_tys: Vec<Ty> = scope.return_vars.iter().map(|r| r.ty.clone()).collect();
+            if has_effect_in_list(ctx, values.iter().map(NewParts::of_expr), EFFECT_IN_RETURN) {
+                ret_tys.clear();
+            }
+            let stmt = (values.len() == 1 || ctx.type_system_refresh).then_some(*span);
+            let target = Target::Return { stmt };
             let r_vals = values
                 .iter()
                 .enumerate()
-                .map(|(idx, v)| resolve_value(ctx, scope, v, ret_tys.get(idx), &target))
+                .map(|(idx, v)| match NewParts::of_expr(v) {
+                    Some(new) => resolve_new_value(ctx, scope, &new, ret_tys.get(idx), stmt, false),
+                    None => resolve_value(ctx, scope, v, ret_tys.get(idx), &target),
+                })
                 .collect();
             TypedStmt {
                 kind: TypedStmtKind::Return { values: r_vals },
@@ -3108,16 +3405,10 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
                 span: *span,
             }
         }
-        Stmt::Yield { values, span } => {
-            let r_vals = values
-                .iter()
-                .map(|v| resolve_expr(ctx, scope, v, None))
-                .collect();
-            TypedStmt {
-                kind: TypedStmtKind::Yield(r_vals),
-                span: *span,
-            }
-        }
+        Stmt::Yield { values, span } => TypedStmt {
+            kind: TypedStmtKind::Yield(resolve_yield_values(ctx, scope, values, *span)),
+            span: *span,
+        },
         Stmt::New(span) => {
             ctx.new_phase_spans.insert(*span);
             TypedStmt {
@@ -3467,12 +3758,14 @@ fn resolve_var_decl_rhs_list(
     let mut is_bind0 = false;
     if let Some(VarInit::Assign(rhs_list)) = init {
         let op = assign_op(ctx, span, rhs_list.len());
+        let news = rhs_list.iter().map(NewParts::of_rhs);
+        let has_effect = has_effect_in_list(ctx, news, EFFECT_IN_ASSIGNMENT);
         for (idx, r) in rhs_list.iter().enumerate() {
             if idx == 0 {
                 is_bind0 = matches!(r, AssignRhs::BindOrReturn(..) | AssignRhs::Expect { .. });
             }
-            let exp = pre_exps.get(idx).and_then(Option::as_ref);
-            pre_rhs.push(resolve_assign_rhs(ctx, scope, r, exp, op));
+            let exp = (pre_exps.get(idx).and_then(Option::as_ref)).filter(|_| !has_effect);
+            pre_rhs.push(resolve_assign_rhs(ctx, scope, r, exp, op, false));
         }
         if let Some(rhs0) = rhs_list.first()
             && let Some(TypedAssignRhs::Expr(e0)) = pre_rhs.first()
@@ -3996,7 +4289,7 @@ fn try_resolve_unannotated_local_rhs(
     if !is_value && !is_new {
         return None;
     }
-    let TypedAssignRhs::Expr(rr) = resolve_assign_rhs(ctx, scope, rhs, None, op) else {
+    let TypedAssignRhs::Expr(rr) = resolve_assign_rhs(ctx, scope, rhs, None, op, false) else {
         return None;
     };
     let mut lt = ctx.unifier.resolve(lhs_ty);
@@ -4136,6 +4429,56 @@ fn is_typed_constructor(
             .is_some_and(|first| first.is_known)
 }
 
+fn wider_collection_hint(
+    ctx: &ResolverCtx,
+    lhs: Option<&TypedAssignLhs>,
+    rhs: &AssignRhs,
+) -> Option<Ty> {
+    match (lhs, rhs) {
+        (Some(TypedAssignLhs::Index { indices, ty, .. }), AssignRhs::Expr(e))
+            if indices.len() == 1 && !ctx.type_system_refresh && makes_collection(e) =>
+        {
+            Some(without_number_constraints(ctx, &ctx.unifier.resolve(ty)))
+        }
+        _ => None,
+    }
+}
+
+fn is_same_element_array_local(
+    ctx: &ResolverCtx,
+    scope: &LocalScope,
+    lhs_ty: Option<&Ty>,
+    rhs: &AssignRhs,
+) -> bool {
+    if ctx.type_system_refresh {
+        return false;
+    }
+    let (AssignRhs::Expr(Expr::Ident(rid)), Some(lhs_ty)) = (rhs, lhs_ty) else {
+        return false;
+    };
+    let Ty::Array {
+        dims: d1, elem: e1, ..
+    } = ctx.unifier.resolve(lhs_ty)
+    else {
+        return false;
+    };
+    let Some(rb) = scope.lookup(&rid.name) else {
+        return false;
+    };
+    if !scope.unannotated_locals.contains(&rb.id) {
+        return false;
+    }
+    let Ty::Array {
+        dims: d2, elem: e2, ..
+    } = ctx.unifier.resolve(&rb.ty)
+    else {
+        return false;
+    };
+    d1 == d2
+        && is_assignable_subtype(&ctx.program, &e2, &e1)
+        && is_assignable_subtype(&ctx.program, &e1, &e2)
+}
+
 fn resolve_assign_exprs(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -4149,6 +4492,8 @@ fn resolve_assign_exprs(
         .collect();
     let mut r_rhs = Vec::with_capacity(rhs.len());
     let op = assign_op(ctx, span, rhs.len());
+    let has_effect =
+        has_effect_in_list(ctx, rhs.iter().map(NewParts::of_rhs), EFFECT_IN_ASSIGNMENT);
     for (idx, r) in rhs.iter().enumerate() {
         if let Some(resolved) =
             try_resolve_unannotated_local_rhs(ctx, scope, r_lhs.get_mut(idx), r, op)
@@ -4167,26 +4512,24 @@ fn resolve_assign_exprs(
                 *lhs_ty = sup;
             }
         }
-        let exp = r_lhs.get(idx).map(TypedAssignLhs::ty);
-        if !ctx.type_system_refresh
-            && let AssignRhs::Expr(e @ Expr::Ident(rid)) = r
-            && let Some(lhs_ty) = exp
-            && let Ty::Array {
-                dims: d1, elem: e1, ..
-            } = ctx.unifier.resolve(lhs_ty)
-            && let Some(rb) = scope.lookup(&rid.name)
-            && scope.unannotated_locals.contains(&rb.id)
-            && let Ty::Array {
-                dims: d2, elem: e2, ..
-            } = ctx.unifier.resolve(&rb.ty)
-            && d1 == d2
-            && is_assignable_subtype(&ctx.program, &e2, &e1)
-            && is_assignable_subtype(&ctx.program, &e1, &e2)
+        let exp = (r_lhs.get(idx).map(TypedAssignLhs::ty)).filter(|_| !has_effect);
+        if is_same_element_array_local(ctx, scope, exp, r)
+            && let AssignRhs::Expr(e) = r
         {
             r_rhs.push(TypedAssignRhs::Expr(resolve_expr(ctx, scope, e, None)));
             continue;
         }
-        r_rhs.push(resolve_assign_rhs(ctx, scope, r, exp, op));
+        // As in Dafny, the element type of an array does not decide the type of a new collection.
+        let wider = wider_collection_hint(ctx, r_lhs.get(idx), r);
+        let is_element = is_array_element(ctx, r_lhs.get(idx));
+        r_rhs.push(resolve_assign_rhs(
+            ctx,
+            scope,
+            r,
+            wider.as_ref().or(exp),
+            op,
+            is_element,
+        ));
     }
     for (l, r) in r_lhs.iter_mut().zip(&r_rhs) {
         widen_arrow_local(ctx, scope, l, r);
@@ -4743,14 +5086,8 @@ fn resolve_assign_lhs(
         Expr::Ident(id) => {
             if let Some(b) = scope.lookup(&id.name).cloned() {
                 if !b.is_mutable {
-                    ctx.error(
-                        id.span,
-                        format!(
-                            "LHS of assignment must denote a mutable variable ('{}' is immutable)",
-                            id.name
-                        ),
-                    );
-                    return None;
+                    let message = "LHS of assignment must denote a mutable variable";
+                    ctx.error(id.span, message.to_owned());
                 }
                 return Some(TypedAssignLhs::Local(b.id, id.name.clone(), b.ty, id.span));
             }
@@ -4899,41 +5236,22 @@ fn resolve_assign_rhs(
     rhs: &AssignRhs,
     expected: Option<&Ty>,
     op: Option<Span>,
+    is_element: bool,
 ) -> TypedAssignRhs {
+    if let Some(new) = NewParts::of_rhs(rhs) {
+        let value = resolve_new_value(ctx, scope, &new, expected, op, is_element);
+        return TypedAssignRhs::Expr(value);
+    }
     match rhs {
         AssignRhs::Expr(e) => {
+            if is_element {
+                return TypedAssignRhs::Expr(resolve_element_value(ctx, scope, e, expected, op));
+            }
             let target = Target::Assignment { op };
             TypedAssignRhs::Expr(resolve_value(ctx, scope, e, expected, &target))
         }
         AssignRhs::Havoc(sp) => TypedAssignRhs::Havoc(*sp),
-        AssignRhs::New {
-            ty,
-            ctor,
-            dims,
-            init,
-            span,
-            ..
-        } => {
-            let start = ctx.diagnostics.len();
-            let value = resolve_new_expr(
-                ctx,
-                scope,
-                ty.as_ref(),
-                ctor.as_ref(),
-                dims,
-                init.as_ref(),
-                expected,
-                *span,
-            );
-            if let Some(expected) = expected
-                && ctx.diagnostics.len() == start
-            {
-                infer_omitted_type_args(ctx, &value.ty, expected, false);
-                check_value(ctx, scope, &value, expected);
-            }
-            retarget(ctx, scope, start, &value, &Target::New { op });
-            TypedAssignRhs::Expr(value)
-        }
+        AssignRhs::New { span, .. } => TypedAssignRhs::Havoc(*span),
         AssignRhs::Expect { expr, msg, .. } => {
             let re = resolve_failure_rhs(ctx, scope, expr, expected);
             if let Some(m) = msg {

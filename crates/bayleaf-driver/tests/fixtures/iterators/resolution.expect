@@ -1,0 +1,4 @@
+resolution.dfy(6,69): Error: return statement is allowed only in method
+resolution.dfy(8,54): Error: a possibly infinite loop is allowed only if the enclosing method is declared (with 'decreases *') to be possibly non-terminating
+resolution.dfy(11,14): Error: a possibly infinite loop is allowed only if the enclosing method is declared (with 'decreases *') to be possibly non-terminating
+3 resolution/type errors detected in resolution.dfy

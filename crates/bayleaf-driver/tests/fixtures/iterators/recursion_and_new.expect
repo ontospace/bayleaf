@@ -1,0 +1,3 @@
+recursion_and_new.dfy(2,81): Error: cannot prove termination; try supplying a decreases clause
+recursion_and_new.dfy(4,43): Error: an assignment to _new is only allowed to shrink the set
+Dafny program verifier finished with 6 verified, 2 errors

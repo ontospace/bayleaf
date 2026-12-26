@@ -657,8 +657,12 @@ pub enum AssignRhs {
         ty: Option<TypeExpr>,
         ctor: Option<Ident>,
         dims: Vec<Expr>,
+        /// Without dimensions, a tuple of the arguments, or the only argument. `None` if there are
+        /// no parentheses.
         init: Option<Expr>,
         span: Span,
+        /// The `:=`, `return` or `yield` before the keyword.
+        assign_span: Span,
     },
     Expect {
         attrs: Vec<Attribute>,
@@ -1012,8 +1016,12 @@ pub enum Expr {
         ty: Option<TypeExpr>,
         ctor: Option<Ident>,
         dims: Vec<Self>,
+        /// Without dimensions, a tuple of the arguments, or the only argument. `None` if there are
+        /// no parentheses.
         init: Option<Box<Self>>,
         span: Span,
+        /// The `:=`, `return` or `yield` before the keyword.
+        assign_span: Span,
     },
 }
 

@@ -495,7 +495,15 @@ mod tests {
             &["Vacuity_"],
             &["-"],
         ] {
-            let eager_program = lowered(&src, &opts, SESSION);
+            let mut eager_program = lowered(&src, &opts, SESSION);
+            for cmd in eager_program
+                .boogie
+                .procs
+                .iter_mut()
+                .flat_map(|p| &mut p.body)
+            {
+                cmd.split_goals();
+            }
             let mut program = lowered(&src, &opts, SESSION);
             let sources = &eager_program.sources;
             let mut eager =

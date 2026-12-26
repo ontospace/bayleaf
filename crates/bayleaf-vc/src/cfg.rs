@@ -308,6 +308,7 @@ mod tests {
             message: format!("a{id}"),
             kind: "assertion",
             is_split_here: false,
+            is_path_split: false,
             is_focus: false,
             is_forced: false,
         }

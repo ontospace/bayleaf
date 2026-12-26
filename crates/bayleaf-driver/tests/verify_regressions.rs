@@ -2062,6 +2062,7 @@ method CopySeq<T(0)>(s: seq<T>) returns (res: seq<T>)
   res := [];
   while true
     invariant it.Valid()
+    invariant fresh(it._new)
     invariant |it.xs| <= |s|
     invariant it.xs == s[..|it.xs|]
     invariant res == it.xs

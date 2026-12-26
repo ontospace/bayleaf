@@ -1,0 +1,4 @@
+new_array_without_size.dfy(5,26): Error: array type array does not have an anonymous constructor
+new_array_without_size.dfy(6,22): Error: new can be applied only to class types (got array?<int>)
+new_array_without_size.dfy(7,26): Error: array type array2 does not have an anonymous constructor
+3 resolution/type errors detected in new_array_without_size.dfy

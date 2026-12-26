@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
+use std::rc::Rc;
 
 use bayleaf_core::Span;
 use bayleaf_resolve::{
@@ -16,15 +17,22 @@ use crate::ir::ast::{
 };
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
-    WfItem, array_dim_length_fn, array_index_field, contains_hide, emit_wf_cmds,
-    expr_contains_hide, fold_isolated_wf_items, lower_assert_expr, lower_expr, lower_fact_expr,
-    lower_frame_expr, obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
+    WfItem, array_dim_length_fn, array_index_field, close_wf_items, contains_hide, emit_wf_cmds,
+    expr_contains_hide, forget_reads_checks, lower_assert_expr, lower_expr, lower_fact_expr,
+    lower_frame_expr, obj_in_lowered_frames, postpone_reads_checks, wf_expr,
+    wf_expr_with_callee_decreases, wf_precondition,
 };
 use crate::lower::goals::{Goal, GoalError, GoalPart, body_results, push_goal, split_goal};
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
     measure_of_call, measure_of_override, sequence_rank_fact, with_rank_fact,
 };
+use crate::lower::reads::{ReadsFrame, check_callee_frame};
+
+#[path = "iterator.rs"]
+mod iterator;
+
+pub use iterator::lower_iterator;
 
 fn quantifier_fuel(ctx: &LowerCtx<'_>, fuel: Option<&BoogieExpr>) -> Option<BoogieExpr> {
     if ctx.def_rec_scc.is_none() && fuel.is_some() {
@@ -1322,7 +1330,10 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     ctx.has_call = false;
     // Set only while the postcondition is lowered.
     let own_call = ctx.can_call.self_call.take();
-    let uses_heap = ctx.heap_funcs.contains(&f.id);
+    let uses_heap = ctx.heap_funcs.contains(&f.id)
+        || default_values(&f.params).any(|(value, _)| {
+            crate::lower::decls::expr_uses_heap(value, &ctx.heap_funcs, &ctx.heap_methods)
+        });
     let is_twostate = crate::lower::decls::is_twostate_fn(f);
     let prev_old_heap = ctx.old_heap.clone();
     let prev_heap_in_scope = ctx.heap_in_scope;
@@ -1469,22 +1480,12 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         &env,
     )
     .map(std::rc::Rc::new);
-    if uses_heap && !f.reads_star {
-        let frames = f
-            .reads
-            .iter()
-            .filter(|r| {
-                !matches!(
-                    &r.kind,
-                    TypedExprKind::FieldRead { receiver, field, .. }
-                        if field == "reads"
-                            && matches!(receiver.ty.unwrap_subset_base(), Ty::Arrow { .. })
-                )
-            })
-            .map(|r| lower_frame_expr(ctx, r, &env, None))
-            .collect();
-        ctx.cur_reads_frames = Some(frames);
-    }
+    let reads_frame = if f.reads_star {
+        ReadsFrame::all()
+    } else {
+        ReadsFrame::new(ctx, &f.reads, f.enclosing_datatype, &env, None)
+    };
+    ctx.cur_reads_frames = Some(Rc::new(reads_frame));
     if ctx.auto_reveal_opacity {
         let mut seeds = HashSet::new();
         for (value, _) in default_values(&f.params) {
@@ -1512,9 +1513,11 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     }
     check_default_values(ctx, default_values(&f.params), &env, None, &mut body);
     check_trait_override_function_requires(ctx, f, &env, &mut body);
+    let mut reads_checks = Vec::new();
     for req in &f.requires {
         let mut req_obs = Vec::new();
-        wf_expr(ctx, &req.expr, &env, None, &mut req_obs);
+        wf_precondition(ctx, &req.expr, &env, None, &mut req_obs);
+        postpone_reads_checks(&mut req_obs, &mut reads_checks);
         emit_wf_cmds(ctx, req_obs, &mut body);
         let req_expr = lower_expr(ctx, &req.expr, &env, None);
         if let Some(lbl) = &req.label {
@@ -1530,13 +1533,17 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             body.push(BoogieCmd::Assume(req_expr));
         }
     }
+    emit_wf_cmds(ctx, reads_checks, &mut body);
     // The preconditions are known in the `reads` clause.
     if uses_heap && !f.reads_star {
+        let mut r_obs = Vec::new();
         for r in &f.reads {
-            let mut r_obs = Vec::new();
             wf_expr(ctx, r, &env, None, &mut r_obs);
-            emit_wf_cmds(ctx, r_obs, &mut body);
         }
+        let mut reads_checks = Vec::new();
+        postpone_reads_checks(&mut r_obs, &mut reads_checks);
+        r_obs.extend(reads_checks);
+        emit_wf_cmds(ctx, r_obs, &mut body);
     }
     check_trait_override_reads(ctx, f, &env, &mut body);
     check_concurrent_fn(ctx, f, &env, &mut body);
@@ -1635,7 +1642,10 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             }
         }
 
-        if let Some(tc) = ctx.value_constraint(&BoogieExpr::var(&ret_var), fbody, &f.return_ty) {
+        let result_expr = BoogieExpr::var(&ret_var);
+        let fact = ctx.widened_arrow_fact(&result_expr, fbody, &f.return_ty);
+        body.extend(fact.map(BoogieCmd::Assume));
+        if let Some(tc) = ctx.value_constraint(&result_expr, fbody, &f.return_ty) {
             let message = ctx.type_check_message(&ctx.own_type(fbody), &f.return_ty);
             let mut parts = Vec::with_capacity(results.len());
             for result in &results {
@@ -2238,7 +2248,8 @@ struct ProcBuilder<'a, 'b> {
     loop_modifies: Option<LoopModifies>,
     /// The proof for the checks of the next statement.
     next_proof: Option<Vec<TypedStmt>>,
-    yield_ensures: Option<(&'a ClassHir, &'a [SpecClauseHir])>,
+    /// The state of an iterator whose body or specification is lowered.
+    iterator: Option<iterator::IteratorState>,
 }
 
 impl ProcBuilder<'_, '_> {
@@ -2330,6 +2341,9 @@ impl ProcBuilder<'_, '_> {
         if p.is_default_argument(arg) {
             return;
         }
+        let param_ty = p.ty.substitute_params(type_args);
+        let fact = self.ctx.widened_arrow_fact(value, arg, &param_ty);
+        out.extend(fact.map(BoogieCmd::Assume));
         let Some(c) = self.ctx.argument_constraint(value, arg, &p.ty, type_args) else {
             return;
         };
@@ -2385,11 +2399,20 @@ impl ProcBuilder<'_, '_> {
         emit_wf_cmds(self.ctx, obs, out);
     }
 
+    /// Like `emit_wf`, for a condition of a statement: its reads checks are not facts.
+    fn emit_wf_condition(&mut self, expr: &TypedExpr, out: &mut Vec<BoogieCmd>) {
+        let fuel = default_fuel();
+        let mut obs = Vec::new();
+        wf_expr(self.ctx, expr, &self.env, Some(&fuel), &mut obs);
+        forget_reads_checks(&mut obs);
+        emit_wf_cmds(self.ctx, obs, out);
+    }
+
     fn emit_wf_assumed(&mut self, expr: &TypedExpr, out: &mut Vec<BoogieCmd>) {
         let fuel = default_fuel();
         let mut obs = Vec::new();
         wf_expr(self.ctx, expr, &self.env, Some(&fuel), &mut obs);
-        out.extend(obs.iter().map(assume_wf_item));
+        out.extend(obs.iter().filter_map(assume_wf_item));
     }
 
     /// Capture a state for `find-dead-code`. Normal verification has no captured states.
@@ -2749,182 +2772,12 @@ fn mark_lhs_defass(
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
-    let Some(stmts) = &cls.iterator_body else {
-        return;
-    };
-    if cls.yield_ensures.is_empty() {
-        return;
-    }
-    let Some(mm) = cls
-        .methods
-        .iter()
-        .filter_map(|mid| ctx.methods_by_id.get(mid).copied())
-        .find(|m| m.name == "MoveNext")
-    else {
-        return;
-    };
-    ctx.fix_type_params(Some(cls.id), &mm.type_params);
-    let prev_heap_in_scope = ctx.heap_in_scope;
-    let prev_old_heap = ctx.old_heap.clone();
-    let prev_cur_heap = ctx.cur_heap.clone();
-    let prev_this = ctx.cur_this.clone();
-    let prev_this_sort = ctx.cur_this_sort.clone();
-    ctx.heap_in_scope = true;
-    ctx.cur_heap = BoogieExpr::var("$Heap");
-    ctx.old_heap = BoogieExpr::var("$Heap_old");
-
-    let locals = vec![
-        ("$Heap".to_owned(), BoogieSort::Heap),
-        ("$Heap_old".to_owned(), BoogieSort::Heap),
-    ];
-    let mut params = Vec::new();
-    let mut env = HashMap::new();
-    let mut pre_cmds = vec![
-        BoogieCmd::Assume(BoogieExpr::app(
-            "$IsGoodHeap",
-            vec![BoogieExpr::var("$Heap")],
-        )),
-        BoogieCmd::Assign(vec![("$Heap_old".to_owned(), BoogieExpr::var("$Heap"))]),
-        BoogieCmd::Assume(BoogieExpr::app(
-            "$IsHeapAnchor",
-            vec![BoogieExpr::var("$Heap")],
-        )),
-    ];
-    if let Some(tp) = &mm.this_param {
-        let tname = format!("v_{}", tp.id.0);
-        let tsort = ctx.sort_of_ty(&tp.ty);
-        params.push((tname.clone(), tsort.clone()));
-        let tvar = BoogieExpr::var(&tname);
-        env.insert(tp.id, tvar.clone());
-        ctx.cur_this = Some(tvar.clone());
-        ctx.cur_this_sort = Some(tsort);
-        assume_var_constraints(ctx, &tvar, &tp.ty, &mut pre_cmds);
-        pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
-            "Unbox_Bool",
-            vec![BoogieExpr::app(
-                "read",
-                vec![
-                    BoogieExpr::var("$Heap"),
-                    tvar.clone(),
-                    BoogieExpr::var("alloc"),
-                ],
-            )],
-        )));
-        for yname in &cls.iterator_yields {
-            let hname = format!("{yname}s");
-            if cls.fields.iter().any(|f| f.name == hname) {
-                let h_fld = format!("{}.{hname}", cls.boogie_name);
-                pre_cmds.push(BoogieCmd::Assume(BoogieExpr::eq(
-                    BoogieExpr::app(
-                        "Unbox_Seq",
-                        vec![BoogieExpr::app(
-                            "read",
-                            vec![
-                                BoogieExpr::var("$Heap"),
-                                tvar.clone(),
-                                BoogieExpr::var(h_fld),
-                            ],
-                        )],
-                    ),
-                    BoogieExpr::app("Seq#Empty", Vec::new()),
-                )));
-            }
-        }
-        if let Some(ctor) = cls
-            .methods
-            .iter()
-            .filter_map(|mid| ctx.methods_by_id.get(mid).copied())
-            .find(|m| matches!(m.kind, bayleaf_syntax::MethodKind::Constructor))
-        {
-            let mut c_env = HashMap::new();
-            if let Some(ctp) = &ctor.this_param {
-                c_env.insert(ctp.id, tvar.clone());
-            }
-            for p in &ctor.params {
-                if cls.fields.iter().any(|f| f.name == p.name) {
-                    let pfld = format!("{}.{}", cls.boogie_name, p.name);
-                    let raw = BoogieExpr::app(
-                        "read",
-                        vec![
-                            BoogieExpr::var("$Heap"),
-                            tvar.clone(),
-                            BoogieExpr::var(pfld),
-                        ],
-                    );
-                    c_env.insert(p.id, ctx.unbox_expr(raw, &p.ty));
-                }
-            }
-            for req in &ctor.requires {
-                let lr = lower_expr(ctx, &req.expr, &c_env, None);
-                pre_cmds.push(BoogieCmd::Assume(lr));
-            }
-        }
-    }
-    ctx.caller = CallerMeasure::new(
-        ctx,
-        (mm.id, mm.scc_id),
-        (&mm.decreases, mm.has_explicit_decreases),
-        None,
-        mm.this_param.as_ref(),
-        &[],
-        &env,
-    )
-    .map(std::rc::Rc::new);
-    let mut pb = ProcBuilder {
-        ctx,
-        locals,
-        local_tys: HashMap::new(),
-        env,
-        method: mm,
-        ensures_list: Vec::new(),
-        return_vars: Vec::new(),
-        tracked_defass: BTreeMap::new(),
-        return_trackers: BTreeMap::new(),
-        ctor_consts: Vec::new(),
-        k_param_ref: None,
-        loop_labels: Vec::new(),
-        loop_modifies: None,
-        next_proof: None,
-        yield_ensures: Some((cls, &cls.yield_ensures)),
-    };
-    pb.ctx.in_ghost_wf = false;
-    for s in stmts {
-        lower_stmt(&mut pb, s, &mut pre_cmds);
-    }
-    if pre_cmds.iter().any(cmd_has_assert) {
-        ensure_reveal_lbl_locals(&pre_cmds, &mut pb.locals);
-        pb.ctx.push_proc(BoogieProc {
-            name: format!("Impl$${}.__iterator_body", cls.boogie_name),
-            verbose_name: format!("{} (iterator body)", cls.name),
-            member_name: cls.name.clone(),
-            kind: "correctness",
-            file_id: mm.file_id,
-            is_included: false,
-            resource_limit: mm.resource_limit,
-            time_limit: mm.time_limit,
-            span: cls.span,
-            params,
-            locals: pb.locals,
-            body: pre_cmds,
-            has_call: pb.ctx.has_call,
-        });
-    }
-    ctx.caller = None;
-    ctx.contains_hide = false;
-    ctx.heap_in_scope = prev_heap_in_scope;
-    ctx.old_heap = prev_old_heap;
-    ctx.cur_heap = prev_cur_heap;
-    ctx.cur_this = prev_this;
-    ctx.cur_this_sort = prev_this_sort;
-    ctx.release_type_params();
-}
-
 pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     ctx.fix_type_params(m.enclosing_datatype, &m.type_params);
     lower_method_procs(ctx, m);
     ctx.release_type_params();
     ctx.caller = None;
+    ctx.cur_reads_frames = None;
     ctx.contains_hide = false;
 }
 
@@ -3024,6 +2877,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         caller.prefix_k = (k_param_ref.as_ref()).map(|(_, k, _)| BoogieExpr::var(k));
         std::rc::Rc::new(caller)
     });
+    ctx.cur_reads_frames = ReadsFrame::of_method(ctx, m, &env);
     if uses_heap {
         if is_twostate {
             pre_cmds.push(assume_heap_pred("$IsGoodHeap", &ctx.old_heap));
@@ -3163,6 +3017,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     );
     check_trait_override_method_requires(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
     let mut seen_reveal_lbls = HashSet::new();
+    let mut reads_checks = Vec::new();
     for req in &m.requires {
         let eff_req = if is_least_lemma && let Some((_, _, k_ref)) = &k_param_ref {
             crate::lower::coinduction::rewrite_least_focal(ctx, &req.expr, k_ref)
@@ -3170,7 +3025,8 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             req.expr.clone()
         };
         let mut req_obs = Vec::new();
-        wf_expr(ctx, &eff_req, &env, fuel.as_ref(), &mut req_obs);
+        wf_precondition(ctx, &eff_req, &env, fuel.as_ref(), &mut req_obs);
+        postpone_reads_checks(&mut req_obs, &mut reads_checks);
         emit_wf_cmds(ctx, req_obs, wf_cmds.as_mut().unwrap_or(&mut pre_cmds));
         let mut req_expr = lower_fact_expr(ctx, &eff_req, &env, fuel.clone());
         // A label hides the clause only from the body.
@@ -3189,11 +3045,23 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         TypedDecreases::Expr(e) => Some(e),
         TypedDecreases::Star(_) => None,
     });
-    for spec in m.modifies.iter().chain(measures) {
-        let mut spec_obs = Vec::new();
-        wf_expr(ctx, spec, &env, fuel.as_ref(), &mut spec_obs);
-        emit_wf_cmds(ctx, spec_obs, wf_cmds.as_mut().unwrap_or(&mut pre_cmds));
+    let mut spec_obs = reads_checks;
+    for frames in [&m.reads, &m.modifies] {
+        let mut frame_obs = Vec::new();
+        for frame in frames {
+            wf_expr(ctx, frame, &env, fuel.as_ref(), &mut frame_obs);
+        }
+        let mut reads_checks = Vec::new();
+        postpone_reads_checks(&mut frame_obs, &mut reads_checks);
+        spec_obs.extend(frame_obs);
+        spec_obs.extend(reads_checks);
     }
+    // Dafny does not check the `reads` clause for the `decreases` and `ensures` clauses.
+    let reads_frame = ctx.cur_reads_frames.take();
+    for measure in measures {
+        wf_expr(ctx, measure, &env, fuel.as_ref(), &mut spec_obs);
+    }
+    emit_wf_cmds(ctx, spec_obs, wf_cmds.as_mut().unwrap_or(&mut pre_cmds));
     if uses_heap
         && matches!(m.kind, bayleaf_syntax::MethodKind::Constructor)
         && let Some(tp) = &m.this_param
@@ -3294,6 +3162,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         }
     }
 
+    ctx.cur_reads_frames = reads_frame;
     let focal_preds = if is_greatest_lemma {
         crate::lower::coinduction::collect_focal_preds(ctx, &m.ensures, true)
     } else if is_least_lemma {
@@ -3392,7 +3261,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         loop_labels: Vec::new(),
         loop_modifies: None,
         next_proof: None,
-        yield_ensures: None,
+        iterator: None,
     };
 
     pb.ctx.in_ghost_wf = m.is_ghost
@@ -3501,8 +3370,8 @@ fn method_wf_proc(
 }
 
 /// The fact of an item that another procedure checks.
-fn assume_wf_item(item: &WfItem) -> BoogieCmd {
-    BoogieCmd::Assume(item.clone().into_condition())
+fn assume_wf_item(item: &WfItem) -> Option<BoogieCmd> {
+    item.clone().into_assumption().map(BoogieCmd::Assume)
 }
 
 pub(crate) fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
@@ -3545,15 +3414,15 @@ struct LoopModifies {
 }
 
 /// An expression of a frame: an object or a collection of objects, or only one field of them.
-struct FrameItem {
-    value: BoogieExpr,
-    ty: Ty,
-    field: Option<String>,
+pub(super) struct FrameItem {
+    pub(super) value: BoogieExpr,
+    pub(super) ty: Ty,
+    pub(super) field: Option<String>,
 }
 
 /// The part of an object that a question about a frame is about.
 #[derive(Clone, Copy)]
-enum FrameTarget<'a> {
+pub(super) enum FrameTarget<'a> {
     SomeField,
     WholeObject,
     Field(&'a str),
@@ -3608,7 +3477,7 @@ fn frames_with<'a>(
     Cow::Owned(m.modifies.iter().filter(|e| includes(e)).cloned().collect())
 }
 
-fn obj_in_items(
+pub(super) fn obj_in_items(
     ctx: &LowerCtx<'_>,
     obj: &BoogieExpr,
     items: &[FrameItem],
@@ -3960,6 +3829,7 @@ fn lower_rhs_with_alloc(
                     );
                     out.push(BoogieCmd::Assert(meta, cond));
                 }
+                check_callee_reads(pb, &callee, &c_env, rhs_expr.span, out);
                 check_recursive_call_decreases(pb.ctx, &callee, &c_env, None, rhs_expr.span, out);
                 out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
                 out.push(BoogieCmd::Assume(BoogieExpr::and(
@@ -3983,7 +3853,7 @@ fn lower_rhs_with_alloc(
                 }
                 let cur_heap = pb.ctx.cur_heap.clone();
                 emit_heap_frame_preservation(&pre_h_e, &cur_heap, skip, out);
-                let prev_old = std::mem::replace(&mut pb.ctx.old_heap, pre_h_e);
+                let prev_old = std::mem::replace(&mut pb.ctx.old_heap, pre_h_e.clone());
                 for ens in &callee.ensures {
                     let le = lower_expr(pb.ctx, &ens.expr, &c_env, fuel.clone());
                     out.push(BoogieCmd::Assume(le));
@@ -3993,8 +3863,10 @@ fn lower_rhs_with_alloc(
                 pb.ctx.cur_this_sort = prev_this_sort;
                 pb.ctx.active_type_param_tags = prev_tags;
                 pb.ctx.focal_body_preds = prev_focal_preds;
+                iterator::record_new_objects(pb, &pre_h_e, out);
             } else {
                 mark_allocated(pb.ctx, &nw_e, out);
+                iterator::record_new_object(pb, &nw_e, out);
                 out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
             }
             nw_e
@@ -4065,6 +3937,7 @@ fn lower_rhs_with_alloc(
                 }
             }
             mark_allocated(pb.ctx, &nw_e, out);
+            iterator::record_new_object(pb, &nw_e, out);
 
             if dim_exprs.len() == 1
                 && let Some(init_e) = init
@@ -4211,7 +4084,7 @@ fn stmt_mutates_heap(loops: &LoopFrames, stmt: &TypedStmt) -> bool {
                 TypedAssignLhs::Field { .. } | TypedAssignLhs::Index { .. }
             )
         }),
-        TypedStmtKind::MethodCall { .. } => true,
+        TypedStmtKind::MethodCall { .. } | TypedStmtKind::Yield(_) => true,
         TypedStmtKind::Modify { is_block_start, .. } => !is_block_start,
         TypedStmtKind::If {
             then_branch,
@@ -4251,8 +4124,8 @@ fn stmt_mutates_heap(loops: &LoopFrames, stmt: &TypedStmt) -> bool {
         | TypedStmtKind::Return { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Continue { .. }
-        | TypedStmtKind::Print(_)
-        | TypedStmtKind::Yield(_) => false,
+        | TypedStmtKind::Print(_) => false,
+        // The caller of the iterator runs at a `yield`.
     }
 }
 
@@ -4379,6 +4252,7 @@ fn emit_lowered_field_write(
     out: &mut Vec<BoogieCmd>,
 ) {
     emit_field_write_checks(pb, &lr, &fname, lhs_span, fuel, out);
+    iterator::check_new_shrinks(pb, &lr, &fname, &lv, lhs_span, out);
     let boxed = pb.ctx.box_expr(lv, ty);
     out.push(assign_heap(
         &pb.ctx.cur_heap,
@@ -4675,6 +4549,8 @@ fn eval_parallel_rhs(
             );
             out.push(BoogieCmd::Assert(meta, tc));
         }
+        let fact = pb.ctx.widened_arrow_fact(&coerced, e, &target_ty);
+        out.extend(fact.map(BoogieCmd::Assume));
         let rtmp = pb.ctx.fresh_var("assign_rhs");
         pb.locals
             .push((rtmp.clone(), pb.ctx.sort_of_ty(&target_ty)));
@@ -4753,22 +4629,9 @@ fn emit_quantified_such_that_wf(
     let fuel = default_fuel();
     let mut pred_obs = Vec::new();
     wf_expr(pb.ctx, pred, q_env, Some(&fuel), &mut pred_obs);
-    let mut folded_pred = Vec::new();
-    fold_isolated_wf_items(pred_obs, &mut folded_pred);
-    for item in folded_pred {
-        let wrapped = item.map_expr(|g| {
-            let body_g = match type_guard {
-                Some(t) => BoogieExpr::implies(t.clone(), g),
-                None => g,
-            };
-            if qvars.is_empty() {
-                body_g
-            } else {
-                BoogieExpr::forall(qvars.to_vec(), Vec::new(), None, body_g)
-            }
-        });
-        emit_wf_cmds(pb.ctx, vec![wrapped], out);
-    }
+    let mut checks = Vec::new();
+    close_wf_items(pred_obs, qvars, type_guard, &mut checks);
+    emit_wf_cmds(pb.ctx, checks, out);
 }
 
 fn lower_var_decl_havoc(
@@ -4871,6 +4734,8 @@ fn lower_var_decl_assign_init(
                 TypedAssignRhs::Expr(e) => {
                     let le = lower_rhs_with_alloc(pb, e, fuel.clone(), out);
                     let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, vty);
+                    let fact = pb.ctx.widened_arrow_fact(&coerced, e, vty);
+                    out.extend(fact.map(BoogieCmd::Assume));
                     if let Some(tc) = pb.ctx.value_constraint(&coerced, e, vty) {
                         let meta = pb.ctx.alloc_assert(
                             e.span,
@@ -5534,6 +5399,8 @@ fn lower_assign_local_item(
     } else if let Some(TypedAssignRhs::Expr(e)) = rhs_item {
         let le = lower_rhs_with_alloc(pb, e, fuel, out);
         let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, lty);
+        let fact = pb.ctx.widened_arrow_fact(&coerced, e, lty);
+        out.extend(fact.map(BoogieCmd::Assume));
         if let Some(tc) = pb.ctx.value_constraint(&coerced, e, lty) {
             let meta = pb.ctx.alloc_assert(
                 e.span,
@@ -6536,7 +6403,7 @@ pub fn emit_ctor_defaults_wf(
     let scc_id = ctx.prog.program.datatype_sccs.get(&dt.id).copied();
     ctx.caller = CallerMeasure::new(ctx, (dt.id, scc_id), (&[], true), None, None, &[], &env)
         .map(std::rc::Rc::new);
-    let reads_frames = ctx.cur_reads_frames.replace(Vec::new());
+    let reads_frames = ctx.cur_reads_frames.replace(Rc::default());
     if ctx.auto_reveal_opacity {
         let mut seeds = HashSet::new();
         for value in ctor.params.iter().filter_map(|p| p.default.as_deref()) {
@@ -7038,6 +6905,35 @@ fn assert_callee_modifies(
     }
 }
 
+/// A method with a `reads` clause can call only methods that read no more than this clause.
+fn check_callee_reads(
+    pb: &mut ProcBuilder<'_, '_>,
+    callee: &MethodHir,
+    c_env: &HashMap<LocalId, BoogieExpr>,
+    sp: Span,
+    out: &mut Vec<BoogieCmd>,
+) {
+    if pb.ctx.cur_reads_frames.is_none() || is_lemma_kind(callee.kind) {
+        return;
+    }
+    let owner = callee.enclosing_datatype;
+    let frame = (callee.has_explicit_reads && !callee.reads_star)
+        .then(|| ReadsFrame::new(pb.ctx, &callee.reads, owner, c_env, None));
+    let message = "insufficient reads clause to call";
+    let check = check_callee_frame(pb.ctx, sp, message, frame.as_ref());
+    emit_wf_cmds(pb.ctx, check.into_iter().collect(), out);
+}
+
+fn is_lemma_kind(kind: bayleaf_syntax::MethodKind) -> bool {
+    matches!(
+        kind,
+        bayleaf_syntax::MethodKind::Lemma
+            | bayleaf_syntax::MethodKind::TwostateLemma
+            | bayleaf_syntax::MethodKind::LeastLemma
+            | bayleaf_syntax::MethodKind::GreatestLemma
+    )
+}
+
 fn prepare_and_havoc_call_heap(
     pb: &mut ProcBuilder<'_, '_>,
     callee: &MethodHir,
@@ -7047,14 +6943,8 @@ fn prepare_and_havoc_call_heap(
     out: &mut Vec<BoogieCmd>,
 ) -> Option<BoogieExpr> {
     let this_uses_heap = method_uses_heap(pb.ctx, pb.method.id);
-    let is_lemma = matches!(
-        callee.kind,
-        bayleaf_syntax::MethodKind::Lemma
-            | bayleaf_syntax::MethodKind::TwostateLemma
-            | bayleaf_syntax::MethodKind::LeastLemma
-            | bayleaf_syntax::MethodKind::GreatestLemma
-    );
-    let advances_heap = !is_lemma && (method_uses_heap(pb.ctx, callee.id) || !callee.is_ghost);
+    let advances_heap =
+        !is_lemma_kind(callee.kind) && (method_uses_heap(pb.ctx, callee.id) || !callee.is_ghost);
     if !(this_uses_heap && advances_heap) {
         return None;
     }
@@ -7216,6 +7106,14 @@ fn lower_method_call_stmt(
     let Some(callee) = pb.ctx.methods_by_id.get(&site.method).copied().cloned() else {
         return;
     };
+    let callee_is_ghost = callee.is_ghost
+        || matches!(
+            callee.kind,
+            bayleaf_syntax::MethodKind::Lemma
+                | bayleaf_syntax::MethodKind::TwostateLemma
+                | bayleaf_syntax::MethodKind::LeastLemma
+                | bayleaf_syntax::MethodKind::GreatestLemma
+        );
     pb.ctx.has_call = true;
     let fuel = default_fuel();
     let call_k_callee_expr =
@@ -7223,6 +7121,7 @@ fn lower_method_call_stmt(
     let (mut c_env, saved) =
         bind_method_call_inputs(pb, &callee, site, call_k_callee_expr.as_ref(), out);
     let prepared_outs = prepare_parallel_lhs(pb, site.outs, Some(&fuel), out);
+    check_callee_reads(pb, &callee, &c_env, site.span, out);
     let pre_h_opt = prepare_and_havoc_call_heap(pb, &callee, &c_env, &saved, site.span, out);
     // The previous `old_heap` is in `pre_h_opt`; `old_heap` is now the heap before the call.
     let call_pre_heap = pre_h_opt.as_ref().map(|_| pb.ctx.old_heap.clone());
@@ -7267,15 +7166,16 @@ fn lower_method_call_stmt(
             Some(fuel.clone()),
         )));
     }
-    if let Some(prev_old) = prev_old_opt {
-        pb.ctx.old_heap = prev_old;
-    }
+    let callee_old = prev_old_opt.map(|prev| std::mem::replace(&mut pb.ctx.old_heap, prev));
     pb.ctx.cur_this = saved.this;
     pb.ctx.cur_this_sort = saved.this_sort;
     pb.ctx.active_type_param_tags = saved.tp_tags;
     pb.ctx.active_type_param_tys = saved.tp_tys;
     pb.ctx.focal_body_preds = saved.focal_preds;
     write_call_outs(pb, out_writes, &fuel, out);
+    if let Some(before) = callee_old.filter(|_| !callee_is_ghost) {
+        iterator::record_new_objects(pb, &before, out);
+    }
     mark_lhs_defass(pb, site.outs, &[], out);
 }
 
@@ -7335,7 +7235,7 @@ fn lower_opaque_stmt(
     let prev_ghost = pb.ctx.in_ghost_wf;
     pb.ctx.in_ghost_wf = true;
     for ens in ensures {
-        pb.emit_wf(&ens.expr, &mut check_branch);
+        pb.emit_wf_condition(&ens.expr, &mut check_branch);
         let cond = lower_expr(pb.ctx, &ens.expr, &pb.env, Some(fuel.clone()));
         let meta = pb.ctx.alloc_assert(
             ens.span,
@@ -7458,7 +7358,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             if *assume_wf {
                 pb.emit_wf_assumed(expr, out);
             } else if !is_synth_induction {
-                pb.emit_wf(expr, out);
+                pb.emit_wf_condition(expr, out);
             }
             let eff_fuel = if is_synth_induction {
                 Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]))
@@ -7478,11 +7378,11 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             pb.ctx.in_ghost_wf = prev_ghost;
         }
         TypedStmtKind::Expect { expr, msg } => {
-            pb.emit_wf(expr, out);
+            pb.emit_wf_condition(expr, out);
             let cond = lower_expr(pb.ctx, expr, &pb.env, fuel);
             if let Some(m) = msg {
                 let mut msg_cmds = Vec::new();
-                pb.emit_wf(m, &mut msg_cmds);
+                pb.emit_wf_condition(m, &mut msg_cmds);
                 if !msg_cmds.is_empty() {
                     out.push(BoogieCmd::If {
                         cond: Some(BoogieExpr::not(cond.clone())),
@@ -7495,118 +7395,10 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
         }
         TypedStmtKind::Print(args) => {
             for a in args {
-                pb.emit_wf(a, out);
+                pb.emit_wf_condition(a, out);
             }
         }
-        TypedStmtKind::Yield(values) => {
-            for v in values {
-                pb.emit_wf(v, out);
-            }
-            if let Some(BoogieExpr::Var(count)) = yield_count(pb) {
-                let next =
-                    BoogieExpr::bin(BBinOp::Add, BoogieExpr::var(&count), BoogieExpr::int(1));
-                out.push(BoogieCmd::Assign(vec![(count, next)]));
-            }
-            if let Some((cls, y_ensures)) = pb.yield_ensures {
-                if let Some(this_e) = pb.ctx.cur_this.clone() {
-                    for (idx, val_e) in values.iter().enumerate() {
-                        if let Some(yname) = cls.iterator_yields.get(idx) {
-                            let yty = cls
-                                .fields
-                                .iter()
-                                .find(|f| f.name == *yname)
-                                .map_or_else(|| val_e.ty.clone(), |f| f.ty.clone());
-                            let lv = lower_expr(pb.ctx, val_e, &pb.env, fuel.clone());
-                            let coerced = pb.ctx.coerce_to_expected_sort(lv, &val_e.ty, &yty);
-                            check_returned_value(pb, val_e, &coerced, &yty, out);
-                            let fname = format!("{}.{yname}", cls.boogie_name);
-                            out.push(BoogieCmd::Assign(vec![(
-                                "$Heap".to_owned(),
-                                BoogieExpr::app(
-                                    "update",
-                                    vec![
-                                        pb.ctx.cur_heap.clone(),
-                                        this_e.clone(),
-                                        BoogieExpr::var(fname),
-                                        pb.ctx.box_expr(coerced, &yty),
-                                    ],
-                                ),
-                            )]));
-                        }
-                    }
-                    for yname in &cls.iterator_yields {
-                        let hname = format!("{yname}s");
-                        if cls.fields.iter().any(|f| f.name == hname) {
-                            let y_fld = format!("{}.{yname}", cls.boogie_name);
-                            let h_fld = format!("{}.{hname}", cls.boogie_name);
-                            let cur_h = BoogieExpr::app(
-                                "Unbox_Seq",
-                                vec![BoogieExpr::app(
-                                    "read",
-                                    vec![
-                                        pb.ctx.cur_heap.clone(),
-                                        this_e.clone(),
-                                        BoogieExpr::var(&h_fld),
-                                    ],
-                                )],
-                            );
-                            let cur_v = BoogieExpr::app(
-                                "read",
-                                vec![
-                                    pb.ctx.cur_heap.clone(),
-                                    this_e.clone(),
-                                    BoogieExpr::var(y_fld),
-                                ],
-                            );
-                            out.push(BoogieCmd::Assign(vec![(
-                                "$Heap".to_owned(),
-                                BoogieExpr::app(
-                                    "update",
-                                    vec![
-                                        pb.ctx.cur_heap.clone(),
-                                        this_e.clone(),
-                                        BoogieExpr::var(h_fld),
-                                        BoogieExpr::app(
-                                            "Box_Seq",
-                                            vec![BoogieExpr::app("Seq#Build", vec![cur_h, cur_v])],
-                                        ),
-                                    ],
-                                ),
-                            )]));
-                        }
-                    }
-                    out.push(assume_heap_pred("$IsGoodHeap", &pb.ctx.cur_heap));
-                }
-                let mut ye_env = pb.env.clone();
-                if let Some(tp) = pb.method.this_param.as_ref()
-                    && let Some(this_e) = pb.ctx.cur_this.clone()
-                {
-                    ye_env.insert(tp.id, this_e);
-                }
-                for ye in y_ensures {
-                    if let Some(mm) = cls
-                        .methods
-                        .iter()
-                        .filter_map(|mid| pb.ctx.methods_by_id.get(mid).copied())
-                        .find(|m| m.name == "MoveNext")
-                        && let Some(mm_this) = &mm.this_param
-                        && let Some(this_e) = pb.ctx.cur_this.clone()
-                    {
-                        ye_env.insert(mm_this.id, this_e);
-                    }
-                    let mut obs = Vec::new();
-                    wf_expr(pb.ctx, &ye.expr, &ye_env, fuel.as_ref(), &mut obs);
-                    emit_wf_cmds(pb.ctx, obs, out);
-                    let lowered = lower_assert_expr(pb.ctx, &ye.expr, &ye_env, fuel.clone());
-                    let error = GoalError {
-                        at: Some(stmt.span),
-                        message: "a yield ensures clause could not be proved at this yield statement",
-                        kind: "yield-ensures violation",
-                    };
-                    split_goal(pb.ctx, &ye.expr, lowered).emit(pb.ctx, &error, out, |_| {});
-                }
-            }
-        }
+        TypedStmtKind::Yield(values) => iterator::lower_yield(pb, values, sp, out),
         TypedStmtKind::ExprStmt(expr) => {
             pb.emit_wf(expr, out);
         }
@@ -7686,7 +7478,7 @@ fn lower_stmt_assert(
         pb.ctx.in_ghost_wf = prev_ghost;
         return;
     }
-    pb.emit_wf(expr, out);
+    pb.emit_wf_condition(expr, out);
     let le = lower_assert_expr(pb.ctx, expr, &pb.env, fuel.cloned());
     // `assert ...;` stands for the proposition of the refined module.
     let refined = (expr.span.is_copy() && !sp.is_copy()).then(|| expr.span.in_copy(0));
@@ -7773,6 +7565,8 @@ fn check_returned_value(
     rty: &Ty,
     out: &mut Vec<BoogieCmd>,
 ) {
+    let fact = pb.ctx.widened_arrow_fact(coerced, val, rty);
+    out.extend(fact.map(BoogieCmd::Assume));
     let own = pb.ctx.own_type(val);
     if let Some(fits) = pb.ctx.value_constraint(coerced, val, rty) {
         let meta = pb.ctx.alloc_assert(
@@ -8303,7 +8097,7 @@ fn lower_assert_forall_induction(
         _ => &[],
     };
     if emit_wf {
-        pb.emit_wf(full_expr, out);
+        pb.emit_wf_condition(full_expr, out);
     }
     let uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
     let mut then_cmds = Vec::new();
@@ -8840,9 +8634,12 @@ fn lower_with_proof(
     });
     replace_checks(&mut cmds, &|meta| match meta.kind {
         "postcondition violation" => Check::Keep,
-        "well-formedness" | "read" | "assertion violation" | AssertMeta::TYPE_CHECK => {
-            Check::Assume
-        }
+        "well-formedness"
+        | "read"
+        | "assertion violation"
+        | AssertMeta::TYPE_CHECK
+        | AssertMeta::READS_CHECK
+        | AssertMeta::READS_CHECK_ONLY => Check::Assume,
         "modifies violation" if meta.message != CALL_FRAME_ERROR => Check::Assume,
         _ => Check::Remove,
     });
@@ -9112,7 +8909,7 @@ fn mark_first_assert_split_here(cmds: &mut [BoogieCmd]) -> bool {
     for cmd in cmds {
         match cmd {
             BoogieCmd::Assert(meta, _) => {
-                meta.is_split_here = true;
+                meta.is_path_split = true;
                 return true;
             }
             BoogieCmd::Block(inner) | BoogieCmd::Goal { parts: inner, .. } => {
@@ -9191,7 +8988,7 @@ struct LoopMeasure {
 /// The variable of an iterator body that counts the `yield` statements.
 fn yield_count(pb: &mut ProcBuilder<'_, '_>) -> Option<BoogieExpr> {
     const NAME: &str = "$_yieldCount";
-    pb.yield_ensures?;
+    pb.iterator.as_ref()?;
     if !pb.locals.iter().any(|(name, _)| name == NAME) {
         pb.locals.push((NAME.to_owned(), BoogieSort::Int));
     }
@@ -9692,6 +9489,7 @@ fn lower_while_iter_branch(
         );
     }
 
+    iterator::assert_new_is_fresh(pb, spec.span, &mut iter_cmds);
     for inv in invariants {
         emit_invariant_checks(
             pb,
@@ -9904,6 +9702,7 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
         }),
         None => out.append(&mut entry_checks),
     }
+    iterator::assert_new_is_fresh(pb, spec.span, out);
 
     let measure = loop_measure(pb, spec, bound.is_some());
     let is_seq = |e: &TypedExpr| matches!(e.ty.unwrap_newtype_and_subset_base(), Ty::Seq(_));
@@ -9921,6 +9720,7 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     );
     let mut head = Vec::new();
     let havoc_vars = havoc_while_state(pb, spec, &modified_ids, out, &mut head);
+    iterator::assume_loop_head(pb, spec, &mut head);
     capture_loop_head(pb, spec, &mut head);
 
     let head_facts = head.len();
@@ -9957,7 +9757,7 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     let mut invariant_wf = facts.clone();
     pb.ctx.in_ghost_wf = true;
     for inv in invariants {
-        pb.emit_wf(&inv.expr, &mut invariant_wf);
+        pb.emit_wf_condition(&inv.expr, &mut invariant_wf);
         let holds = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
         invariant_wf.push(BoogieCmd::Assume(holds));
     }

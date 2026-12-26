@@ -1510,6 +1510,7 @@ impl Parser<'_> {
 
     /// The rest of `new ...` after the keyword.
     pub(crate) fn parse_new_parts(&mut self) -> NewParts {
+        let assign_span = self.prev_span();
         let start = self.advance().span; // new
         let mut parts = NewParts {
             attrs: Vec::new(),
@@ -1518,6 +1519,7 @@ impl Parser<'_> {
             dims: Vec::new(),
             init: None,
             span: start,
+            assign_span,
         };
         if self.at(&TokenKind::LBracket) {
             self.parse_new_array(&mut parts, start);
@@ -1534,8 +1536,9 @@ impl Parser<'_> {
             } else if self.at(&TokenKind::LParen) {
                 let (_, mut args) = self.parse_call_args();
                 parts.init = match args.as_slice() {
-                    [] => None,
-                    [Expr::SeqDisplay(..)] => Some(Expr::Paren(Box::new(args.remove(0)), start)),
+                    [Expr::SeqDisplay(..) | Expr::Tuple(..)] => {
+                        Some(Expr::Paren(Box::new(args.remove(0)), start))
+                    }
                     [_] => Some(args.remove(0)),
                     _ => Some(Expr::Tuple(args, start)),
                 };
@@ -1994,6 +1997,7 @@ pub(crate) struct NewParts {
     pub(crate) dims: Vec<Expr>,
     pub(crate) init: Option<Expr>,
     pub(crate) span: Span,
+    pub(crate) assign_span: Span,
 }
 
 impl Expr {

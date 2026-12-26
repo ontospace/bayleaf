@@ -1,0 +1,2 @@
+yield_ghost_new.dfy(2,42): Error: only ghost methods can be called from this context
+1 resolution/type errors detected in yield_ghost_new.dfy

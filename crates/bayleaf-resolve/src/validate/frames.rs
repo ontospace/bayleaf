@@ -45,9 +45,8 @@ pub(super) fn validate_frames(
             continue;
         }
         check.frame(Frame::Reads, &method.reads);
-        if iterator_methods.contains(&method.id) {
-            check.iterator_frame(Frame::Modifies, &method.modifies);
-        } else {
+        // The frame of `MoveNext` comes from the iterator, which has its own check.
+        if !iterator_methods.contains(&method.id) {
             check.frame(Frame::Modifies, &method.modifies);
         }
         for clause in method.requires.iter().chain(&method.ensures) {
@@ -59,6 +58,7 @@ pub(super) fn validate_frames(
     for class in iterators() {
         if !is_inc(pending, class.span) {
             check.iterator_frame(Frame::Reads, &class.iterator_reads);
+            check.iterator_frame(Frame::Modifies, &class.iterator_modifies);
             let body = class.iterator_body.iter().flatten();
             body.for_each(|s| check.visit_stmt(s));
         }

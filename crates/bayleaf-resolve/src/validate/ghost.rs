@@ -311,23 +311,6 @@ fn check_bodies_semantic(
         let Some(cls) = ctx.class_decl(it.class_id) else {
             continue;
         };
-        for y in &it.decl.yields {
-            if y.is_ghost {
-                continue;
-            }
-            if let Some(n) = &y.name
-                && let Some(field) = cls.fields.iter().find(|f| f.name == n.name)
-                && !super::types::supports_auto_init(ctx, meta, &field.ty)
-            {
-                diags.push((
-                    y.span,
-                    format!(
-                        "yield parameter '{}' of iterator '{}' has type '{}' which does not have a known auto-initializer",
-                        n.name, it.decl.name.name, field.ty
-                    ),
-                ));
-            }
-        }
         let body_sc = SemCtx {
             is_static: false,
             in_ghost: false,
@@ -338,9 +321,10 @@ fn check_bodies_semantic(
             may_diverge: it.decl.specs.iter().any(|spec| matches!(spec, bayleaf_syntax::SpecClause::Decreases { items, .. } if items.iter().any(|item| matches!(item, bayleaf_syntax::DecreasesItem::Star(_))))),
             owner: Owner::Iterator,
         };
+        let yield_ghost_slots: Vec<bool> = it.decl.yields.iter().map(|p| p.is_ghost).collect();
         let ret_meta = ReturnMeta {
             ids: &HashSet::new(),
-            ghost_slots: &[],
+            ghost_slots: &yield_ghost_slots,
         };
         for s in cls.iterator_body.iter().flatten() {
             check_stmt_sem(ctx, meta, body_sc, &ret_meta, ghosts, s, diags);
@@ -1852,7 +1836,7 @@ fn check_stmt_sem(
                 check_expr_sem(ctx, meta, sc, ghosts, m, diags);
             }
         }
-        TypedStmtKind::Return { values } => {
+        TypedStmtKind::Return { values } | TypedStmtKind::Yield(values) => {
             for (idx, v) in values.iter().enumerate() {
                 let r_ghost = ret_meta.ghost_slots.get(idx).copied().unwrap_or(false);
                 let v_sc = if r_ghost {
@@ -1869,7 +1853,7 @@ fn check_stmt_sem(
         TypedStmtKind::Label { stmt: inner, .. } => {
             check_stmt_sem(ctx, meta, sc, ret_meta, ghosts, inner, diags);
         }
-        TypedStmtKind::Print(args) | TypedStmtKind::Yield(args) => {
+        TypedStmtKind::Print(args) => {
             for a in args {
                 check_expr_sem(ctx, meta, sc, ghosts, a, diags);
             }

@@ -184,6 +184,7 @@ impl BoogieExpr {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AssertMeta {
     pub id: usize,
     pub span: Span,
@@ -194,6 +195,8 @@ pub struct AssertMeta {
     pub message: String,
     pub kind: &'static str,
     pub is_split_here: bool,
+    /// Starts a new query for a branch of `if *`. For Dafny, it is the same verification condition.
+    pub is_path_split: bool,
     pub is_focus: bool,
     /// Whether the check stays when the code comes from a refined module.
     pub is_forced: bool,
@@ -202,8 +205,17 @@ pub struct AssertMeta {
 impl AssertMeta {
     /// The kind of a check that a value has a type.
     pub const TYPE_CHECK: &'static str = "type check";
+    /// The kind of a check of the `reads` clause.
+    pub const READS_CHECK: &'static str = "reads check";
+    /// The kind of a check of the `reads` clause that is not a fact after the check.
+    pub const READS_CHECK_ONLY: &'static str = "reads check without a fact";
     /// The kind of a check of a loop invariant.
     pub const INVARIANT: &'static str = "invariant violation";
+
+    #[must_use]
+    pub fn is_reads_check(&self) -> bool {
+        self.kind == Self::READS_CHECK || self.kind == Self::READS_CHECK_ONLY
+    }
 
     /// Boogie sees a type test or an implication here, not the condition.
     #[must_use]
@@ -436,19 +448,21 @@ pub struct BoogieProc {
 pub const TRACKER_PREFIX: &str = "$defass_";
 
 impl BoogieProc {
-    /// The procedure asserts that a variable has a value.
+    /// The procedure asserts that a variable has a value, or it has a check that is literally true.
+    /// There is no query for these checks, but Boogie counts the procedure.
     #[must_use]
-    pub fn asserts_an_assignment(&self) -> bool {
-        fn is_tracker(e: &BoogieExpr) -> bool {
+    pub fn has_known_check(&self) -> bool {
+        fn is_known(e: &BoogieExpr) -> bool {
             match e {
                 BoogieExpr::Var(name) => name.starts_with(TRACKER_PREFIX),
-                BoogieExpr::Binary(BBinOp::Implies, _, e) => is_tracker(e),
+                BoogieExpr::BoolLit(value) => *value,
+                BoogieExpr::Binary(BBinOp::Implies, _, e) => is_known(e),
                 _ => false,
             }
         }
         fn in_cmds(cmds: &[BoogieCmd]) -> bool {
             cmds.iter().any(|cmd| match cmd {
-                BoogieCmd::Assert(_, e) => is_tracker(e),
+                BoogieCmd::Assert(_, e) => is_known(e),
                 BoogieCmd::Goal { parts, .. } => in_cmds(parts),
                 BoogieCmd::Block(body) | BoogieCmd::LoopScope { body, .. } => in_cmds(body),
                 BoogieCmd::If {

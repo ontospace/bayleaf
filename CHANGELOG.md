@@ -2,11 +2,19 @@
 
 ## [Unreleased]
 
+- Wrapped bit-vector-to-integer conversions in Dafny's `nat_from_bvN` helper with its range axiom, and avoided eager `dtype` instantiations for collection elements and redundant field refinement checks. This fixes the `SchorrWaite-stages` verification timeout regression from PR #36 and speeds up `comp/rust/newtypes`.
+- Checked nested arrow types inside collections and maps, and matched Dafny's default collection-element type inference on array assignments.
 - Fixed false proofs: a function could use its own postcondition before its termination check, for example in a lambda expression or in `seq(3, i => F(i))`. As in Dafny, facts about a call are now known only where the call is well-formed.
 - Fixed false proofs: a cast, an assignment, an argument or a result that goes from a parent type to a child type now needs a proof of the dynamic type, and a type test is no longer true for each object. The same check exists for type arguments, elements of displays and arrays, `return` of a value outside of a subset type, and casts between numbers. Programs without such a proof no longer verify, as in Dafny.
 - A function with a precondition or a `reads` clause is not a value of type `A -> B`, and `requires` and `reads` of a function value are ghost. The constraint of a subset type or newtype must be well-formed.
 - The checks and preconditions contain the bodies of the predicates, as in Dafny. Some programs that had a time-out now verify.
 - Options that had no effect now work as in Dafny: `--warn-shadowing`, `--warn-missing-constructor-parentheses`, `--find-project`, and `--methods-to-test`. An unknown key or a wrong value type in `[options]` of `dfyconfig.toml` gives the message of Dafny.
+- Fixed false proofs: a function, lambda expression, constant or type constraint could call a function that reads more than the `reads` clause permits. The clause now also applies to the fields that it names, and to methods with `--reads-clauses-on-methods`.
+- The body of an iterator is always checked, and `yield`, `yield requires`, `yield ensures`, `Valid()` and `MoveNext()` follow the rules of Dafny. The parameters and the yield histories of an iterator cannot be assigned.
+- `yield` checks the number and the types of its values, and an iterator cannot assign its own parameters. An error in a postcondition of an iterator is at its body.
+- `f.requires(x)` and `f.reads(x)` of a function value need the same `reads` clause as `f(x)`, also in the form `(f.requires)(x)`. An argument of type `-->` or `->` reads nothing.
+- The branches of `if *` count as one verified part.
+- `new` finds the anonymous constructor and uses its default values, and the default values of iterator parameters work.
 - `--enforce-determinism` applies the rules of Dafny, and gives exit code `1` together with `--relax-definite-assignment`.
 - Added the warnings of Dafny about redundant `match` branches, unusual indentation, and methods in failure types. All warnings are in the order of Dafny. These warnings give exit code `2` without `--allow-warnings`.
 - `audit`, `format`, `measure-complexity`, and `--log-format text|csv|trx` write the reports of Dafny. `--no-verify` shows that nothing was verified.
