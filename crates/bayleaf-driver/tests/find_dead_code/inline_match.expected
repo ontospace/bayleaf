@@ -1,0 +1,20 @@
+exit 0
+Code at inline_match.dfy(12,11) is reachable.
+Code at inline_match.dfy(6,7) is reachable.
+Code at inline_match.dfy(5,15) is reachable.
+Code at inline_match.dfy(13,2) is reachable.
+Code at inline_match.dfy(4,55):initialstate is reachable.
+Code at inline_match.dfy(3,42):initialstate is reachable.
+Code at inline_match.dfy(3,62) is reachable.
+Code at inline_match.dfy(3,92) is reachable.
+Code at inline_match.dfy(6,17)#thenBranch is reachable.
+Code at inline_match.dfy(8,25) is reachable.
+Code at inline_match.dfy(10,62) is potentially unreachable.
+Code at inline_match.dfy(10,42)#elseBranch is potentially unreachable.
+Code at inline_match.dfy(10,47)#thenBranch is potentially unreachable.
+Code at inline_match.dfy(10,37) is potentially unreachable.
+Code at inline_match.dfy(9,61) is potentially unreachable.
+Code at inline_match.dfy(9,44) is potentially unreachable.
+Code at inline_match.dfy(6,37) is potentially unreachable.
+Code at inline_match.dfy(6,12)#elseBranch is potentially unreachable.
+Out of 18 basic blocks, 10 are reachable.

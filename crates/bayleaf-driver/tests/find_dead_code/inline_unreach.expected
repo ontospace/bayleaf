@@ -1,0 +1,7 @@
+exit 2
+(0,-1): Error: Test generation returned 1 errors. Fix them to proceed:
+inline_unreach.dfy(4,25): Error: {:testInline} attribute on the M.H0 method/function can only take one argument, which must be a positive integer specifying the recursion unrolling limit (absence of such an argument or 1 means no unrolling)
+(0,-1): Warning: Test generation returned 3 warnings:
+inline_unreach.dfy(2,23): Warning: Method Help will not be inlined because it is not reachable from any of the {:testEntry}-annotated methods or functions
+inline_unreach.dfy(3,25): Warning: Function HF will not be inlined because it is not reachable from any of the {:testEntry}-annotated methods or functions
+inline_unreach.dfy(4,25): Warning: Method H0 will not be inlined because it is not reachable from any of the {:testEntry}-annotated methods or functions

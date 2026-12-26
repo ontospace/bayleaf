@@ -1,0 +1,37 @@
+resolve warn/prefix-1.dfy --warn-shadowing
+prefix-1.dfy(2,11): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(3,2): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(2,11): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(3,2): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(5,11): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(7,12): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(6,10): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(8,2): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(8,26): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(8,44): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(8,70): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(5,11): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(7,12): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(9,31): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+prefix-1.dfy(9,31): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(9,31): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(10,39): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(10,39): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(11,31): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions
+prefix-1.dfy(11,120): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+prefix-1.dfy(8,59): Warning: this loop has no body
+prefix-1.dfy(11,170): Warning: this loop has no body
+prefix-1.dfy(6,10): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(8,2): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(8,26): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(8,44): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(8,70): Warning: assume statement has no {:axiom} annotation
+prefix-1.dfy(4,18): Warning: Shadowed local-variable name: x
+prefix-1.dfy(8,59): Warning: this loop has no body
+prefix-1.dfy(11,31): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions
+prefix-1.dfy(11,120): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+prefix-1.dfy(11,170): Warning: this loop has no body
+prefix-1.dfy(11,50): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+prefix-1.dfy(11,63): Warning: You have written an assert statement with a negated condition, but the lack of whitespace between 'assert' and '!' suggests you may be used to Rust and have accidentally negated the asserted condition. If you did not intend the negation, remove the '!' and the parentheses; if you do want the negation, please add a space between the 'assert' and '!'.
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

@@ -1,0 +1,30 @@
+resolve warn/prefix-2.dfy
+prefix-2.dfy(2,11): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(4,12): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(3,10): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(5,2): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(5,28): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(4,12): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(3,10): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(8,10): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+prefix-2.dfy(9,10): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+prefix-2.dfy(7,11): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(10,12): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(8,10): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(9,10): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(7,11): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(10,12): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(12,24): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(5,17): Warning: this loop has no body
+prefix-2.dfy(5,43): Warning: this loop has no body
+prefix-2.dfy(12,13): Warning: this loop has no body
+prefix-2.dfy(2,11): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(5,2): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(5,28): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(5,17): Warning: this loop has no body
+prefix-2.dfy(5,43): Warning: this loop has no body
+prefix-2.dfy(8,10): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(9,10): Warning: assume statement has no {:axiom} annotation
+prefix-2.dfy(12,46): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

@@ -4,7 +4,7 @@ pub mod prune;
 pub mod smt2;
 pub mod wp;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use bayleaf_boogie::AssertMeta;
 use bayleaf_boogie::{BoogieCmd, BoogieDecl, BoogieProc, BoogieProgram};
@@ -704,12 +704,30 @@ pub fn generate_isolated_vcs_for_proc(
     proc_name: &str,
     opts: &DafnyOptions,
 ) -> Vec<VerificationCondition> {
-    let Some(proc_decl) = program.procs.iter().find(|p| p.name == proc_name) else {
-        return Vec::new();
-    };
+    let vcs = generate_vcs_for_procs(program, &[proc_name], opts, true);
+    vcs.into_iter().flatten().collect()
+}
+
+/// The conditions of each procedure in `names`, with one condition for each assertion if
+/// `split_every_assert`.
+#[must_use]
+pub fn generate_vcs_for_procs(
+    program: &BoogieProgram,
+    names: &[&str],
+    opts: &DafnyOptions,
+    split_every_assert: bool,
+) -> Vec<Vec<VerificationCondition>> {
     let trigger_index = TriggerIndex::build(&program.decls);
     let decl_cache = DeclSmtCache::new(&program.decls);
-    lower_proc_to_vcs(program, &trigger_index, &decl_cache, proc_decl, opts, true)
+    let by_name: HashMap<&str, &BoogieProc> =
+        program.procs.iter().map(|p| (p.name.as_str(), p)).collect();
+    let lower = |name: &&str| {
+        by_name.get(name).map_or_else(Vec::new, |proc| {
+            let (index, cache) = (&trigger_index, &decl_cache);
+            lower_proc_to_vcs(program, index, cache, proc, opts, split_every_assert)
+        })
+    };
+    names.iter().map(lower).collect()
 }
 
 /// Check whether `body` contains any `split_here` or `focus` assertion marker.
@@ -726,7 +744,9 @@ pub fn proc_has_split_or_focus(body: &[BoogieCmd]) -> bool {
             proc_has_split_or_focus(cmds)
         }
         BoogieCmd::Label(_, inner) => proc_has_split_or_focus(std::slice::from_ref(inner.as_ref())),
-        BoogieCmd::Assume(_)
+        BoogieCmd::Capture(_)
+        | BoogieCmd::Inline(_)
+        | BoogieCmd::Assume(_)
         | BoogieCmd::Assign(_)
         | BoogieCmd::Havoc(_)
         | BoogieCmd::Return

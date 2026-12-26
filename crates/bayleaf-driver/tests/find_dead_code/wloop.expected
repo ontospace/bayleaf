@@ -1,0 +1,20 @@
+exit 0
+Code at wloop.dfy(24,21) is reachable.
+Code at wloop.dfy(8,10) is reachable.
+Code at wloop.dfy(7,14) is reachable.
+Code at wloop.dfy(6,10) is reachable.
+Code at wloop.dfy(26,2) is reachable.
+Code at wloop.dfy(5,2):initialstate is reachable.
+Code at wloop.dfy(8,19)#thenBranch is reachable.
+Code at wloop.dfy(8,4):aftersomeloopiterations is reachable.
+Code at wloop.dfy(19,11) is reachable.
+Code at wloop.dfy(20,4):aftersomeloopiterations is reachable.
+Code at wloop.dfy(23,13) is reachable.
+Code at wloop.dfy(18,23) is potentially unreachable.
+Code at wloop.dfy(8,14)#elseBranch is reachable.
+Code at wloop.dfy(12,16) is reachable.
+Code at wloop.dfy(14,24) is reachable.
+Code at wloop.dfy(16,37)#elseBranch is reachable.
+Code at wloop.dfy(16,39) is reachable.
+Code at wloop.dfy(16,30)#thenBranch is reachable.
+Out of 18 basic blocks, 17 are reachable.

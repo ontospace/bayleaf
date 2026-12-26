@@ -1,4 +1,4 @@
-use bayleaf_core::Span;
+use bayleaf_core::{Diagnostic, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ident {
@@ -24,7 +24,20 @@ pub struct Include {
 pub struct Program {
     pub includes: Vec<Include>,
     pub decls: Vec<TopDecl>,
+    /// The locations of all `_` in the text. Dafny numbers them in this order.
+    pub wildcards: Vec<u32>,
+    /// The operators before and after each `null` that compare it with another value.
+    pub null_operators: Vec<Span>,
+    /// The warnings about unusual indentation. `lint_precedence` finds them.
+    pub precedence_warnings: Vec<PrecedenceWarning>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecedenceWarning {
+    pub warning: Diagnostic,
+    /// The part is on the right. Dafny does not show these warnings for included files.
+    pub is_right: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,6 +379,8 @@ pub enum SpecClause {
         is_free: bool,
         is_yield: bool,
         expr: Expr,
+        /// The part of `expr` that has the position of the clause, such as its operator.
+        origin: Span,
         span: Span,
     },
     Reads {
@@ -422,14 +437,26 @@ pub enum Stmt {
     },
     Assign {
         lhs: Vec<Expr>,
+        /// The `:=` or `:-`, where Dafny reports errors of the assignment.
+        op: Span,
         rhs: Vec<AssignRhs>,
         span: Span,
     },
+    /// An assignment or a declaration with a proof of its checks: `x := e by { ... }`.
+    ByProof {
+        stmt: Box<Self>,
+        proof: BlockStmt,
+    },
     AssignSuchThat {
         lhs: Vec<Expr>,
+        /// The `:|` token.
+        op: Span,
         attrs: Vec<Attribute>,
-        has_assume: bool,
+        /// The location of `assume` after `:|`.
+        assume: Option<Span>,
         predicate: Expr,
+        /// The statement from `:|` to its end.
+        op_span: Span,
         span: Span,
     },
     CallOrExpr {
@@ -556,6 +583,7 @@ impl Stmt {
     #[must_use]
     pub const fn span(&self) -> Span {
         match self {
+            Self::ByProof { stmt, .. } => stmt.span(),
             Self::Block(b) => b.span,
             Self::VarDecl { span, .. }
             | Self::Assign { span, .. }
@@ -597,9 +625,14 @@ pub enum ForDir {
 pub enum VarInit {
     Assign(Vec<AssignRhs>),
     SuchThat {
+        /// The `:|` token.
+        op: Span,
         attrs: Vec<Attribute>,
-        has_assume: bool,
-        pred: Expr,
+        /// The location of `assume` after `:|`.
+        assume: Option<Span>,
+        pred: Box<Expr>,
+        /// The statement from `:|` to its end.
+        op_span: Span,
     },
 }
 
@@ -627,10 +660,12 @@ pub enum AssignRhs {
         kind: ExpectKind,
         expr: Expr,
         msg: Option<Expr>,
-        by_block: Option<BlockStmt>,
+        /// The statement from `:-` to its end.
+        op_span: Span,
         span: Span,
     },
-    BindOrReturn(Expr),
+    /// The value after `:-`, and the statement from `:-` to its end.
+    BindOrReturn(Expr, Span),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -837,11 +872,15 @@ pub enum Expr {
         callee: Box<Self>,
         type_args: Vec<TypeExpr>,
         args: Vec<Self>,
+        /// The `(` before the arguments, where Dafny reports errors of the call.
+        open: Span,
         span: Span,
     },
     Apply {
         callee: Box<Self>,
         args: Vec<Self>,
+        /// The `(` before the arguments, where Dafny reports errors of the call.
+        open: Span,
         span: Span,
     },
     Index {
@@ -957,6 +996,8 @@ pub enum Expr {
         type_args: Vec<TypeExpr>,
         k: Box<Self>,
         args: Vec<Self>,
+        /// The `(` before the arguments, where Dafny reports errors of the call.
+        open: Span,
         span: Span,
     },
     New {

@@ -1,0 +1,10 @@
+resolve failure/m2.dfy
+m2.dfy(8,8): Error: expression is not allowed to invoke a method (IsFailure)
+m2.dfy(8,8): Error: method call is not allowed to be used in an expression context (IsFailure)
+m2.dfy(8,8): Error: Member 'IsFailure' in type 'Old?' (used indirectly via a :- statement) is expected to be a function
+m2.dfy(9,8): Error: expression is not allowed to invoke a method (IsFailure)
+m2.dfy(9,8): Error: method call is not allowed to be used in an expression context (IsFailure)
+m2.dfy(9,8): Error: Member 'IsFailure' in type 'Old?' (used indirectly via a :- statement) is expected to be a function
+m2.dfy(12,40): Error: member IsFailure does not exist in C?, in :- statement
+7 resolution/type errors detected in m2.dfy
+[exit 2]

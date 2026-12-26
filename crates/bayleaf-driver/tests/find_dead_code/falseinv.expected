@@ -1,0 +1,9 @@
+exit 0
+Code at falseinv.dfy(10,10) is potentially unreachable.
+Code at falseinv.dfy(11,11) is potentially unreachable.
+Code at falseinv.dfy(8,16) is potentially unreachable.
+Code at falseinv.dfy(5,4):aftersomeloopiterations is reachable.
+Code at falseinv.dfy(4,14) is reachable.
+Code at falseinv.dfy(12,2) is reachable.
+Code at falseinv.dfy(3,2):initialstate is reachable.
+Out of 7 basic blocks, 4 are reachable.

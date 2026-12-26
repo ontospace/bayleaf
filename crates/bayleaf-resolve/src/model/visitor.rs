@@ -1,7 +1,10 @@
+use bayleaf_core::Span;
+
 use crate::model::hir::{
     FunctionHir, MethodHir, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr,
     TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
+use crate::model::types::LocalId;
 
 /// Exhaustive visitor over typed HIR expressions, statements, patterns, and L-values.
 pub trait HirVisitor {
@@ -322,6 +325,7 @@ pub fn walk_stmt<V: HirVisitor + ?Sized>(visitor: &mut V, stmt: &TypedStmt) {
             prefix_k,
             args,
             outs,
+            by_block,
             ..
         } => {
             if let Some(r) = receiver {
@@ -335,6 +339,9 @@ pub fn walk_stmt<V: HirVisitor + ?Sized>(visitor: &mut V, stmt: &TypedStmt) {
             }
             for o in outs {
                 visitor.visit_assign_lhs(o);
+            }
+            for s in by_block.iter().flatten() {
+                visitor.visit_stmt(s);
             }
         }
         TypedStmtKind::ExprStmt(e)
@@ -571,7 +578,7 @@ pub fn walk_decreases<V: HirVisitor + ?Sized>(visitor: &mut V, dec: &TypedDecrea
 }
 
 /// Visits the specification and the body of a function, but not its `by method` body.
-pub(super) fn walk_function(v: &mut (impl HirVisitor + ?Sized), f: &FunctionHir) {
+pub fn walk_function(v: &mut (impl HirVisitor + ?Sized), f: &FunctionHir) {
     let clauses = f.requires.iter().chain(&f.ensures).map(|c| &c.expr);
     for e in clauses.chain(&f.reads).chain(&f.body) {
         v.visit_expr(e);
@@ -582,7 +589,7 @@ pub(super) fn walk_function(v: &mut (impl HirVisitor + ?Sized), f: &FunctionHir)
 }
 
 /// Visits the specification and the body of a method.
-pub(super) fn walk_method(v: &mut (impl HirVisitor + ?Sized), m: &MethodHir) {
+pub fn walk_method(v: &mut (impl HirVisitor + ?Sized), m: &MethodHir) {
     let clauses = m.requires.iter().chain(&m.ensures).map(|c| &c.expr);
     for e in clauses.chain(&m.reads).chain(&m.modifies) {
         v.visit_expr(e);
@@ -592,5 +599,33 @@ pub(super) fn walk_method(v: &mut (impl HirVisitor + ?Sized), m: &MethodHir) {
     }
     for stmt in m.body.iter().flatten() {
         v.visit_stmt(stmt);
+    }
+}
+
+/// The variables of `if x :| P { body }`, which resolution declares at the start of `body`.
+pub fn guard_vars(body: &[TypedStmt], guard: Span) -> impl Iterator<Item = LocalId> {
+    let vars = match body.first() {
+        Some(TypedStmt {
+            kind:
+                TypedStmtKind::VarDecl {
+                    vars,
+                    init: Some(TypedVarInit::SuchThat { .. }),
+                },
+            span,
+        }) if *span == guard => vars.as_slice(),
+        _ => &[],
+    };
+    vars.iter().map(|v| v.id)
+}
+
+pub struct PatternVars(pub Vec<(LocalId, String)>);
+
+impl HirVisitor for PatternVars {
+    fn visit_pattern(&mut self, pat: &TypedPattern) {
+        walk_pattern(self, pat);
+    }
+
+    fn visit_var_decl(&mut self, var: &VarDeclHir) {
+        self.0.push((var.id, var.name.clone()));
     }
 }

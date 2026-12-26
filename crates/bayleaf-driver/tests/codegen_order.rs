@@ -50,7 +50,7 @@ method Main() { print 1, A(2), "\n"; print A(1), A(2), [A(3)], "\n"; print "befo
 "#;
     for target in ALL {
         let (exit, out) = audit_support::run_target(target, &[], &format!("{TRACED}{src}"));
-        let shown = "1a2 2\na1 1a2 2a3 [3]\nbefore stop ";
+        let shown = "\nDafny program verifier did not attempt verification\n1a2 2\na1 1a2 2a3 [3]\nbefore stop ";
         assert!(out.starts_with(shown), "target {target}: {out}");
         assert_eq!(exit, ExitValue::CompileError, "target {target}");
     }
@@ -82,7 +82,10 @@ fn searches_use_direct_bounds_only() {
 "#;
     let (exit, out) = audit_support::run_target("js", &[], src);
     let sets = "{(0, 1, 1), (0, 1, 2), (0, 2, 2), (1, 2, 2)}\n";
-    let expected = format!("19 18 13\n1 8\n0 4 8\n5 6\n4 3\n{sets}");
+    let expected = format!(
+        "{}19 18 13\n1 8\n0 4 8\n5 6\n4 3\n{sets}",
+        audit_support::NOT_VERIFIED
+    );
     assert_eq!((exit, out), (ExitValue::Success, expected));
     let (src, _) = src.split_once("  print set").expect("the last statement");
     check(

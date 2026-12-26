@@ -1,0 +1,2 @@
+exit 2
+unresolved.dfy(4,13): Error: unresolved identifier: z

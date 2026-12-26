@@ -1,0 +1,32 @@
+exit 0
+Code at nested_expr.dfy(10,11) is reachable.
+Code at nested_expr.dfy(11,2) is reachable.
+Code at nested_expr.dfy(3,2):initialstate is reachable.
+Code at nested_expr.dfy(4,57)#elseBranch is reachable.
+Code at nested_expr.dfy(5,13) is reachable.
+Code at nested_expr.dfy(4,58) is reachable.
+Code at nested_expr.dfy(5,17)#elseBranch is reachable.
+Code at nested_expr.dfy(5,29) is reachable.
+Code at nested_expr.dfy(7,29) is reachable.
+Code at nested_expr.dfy(8,13) is reachable.
+Code at nested_expr.dfy(7,78) is reachable.
+Code at nested_expr.dfy(8,18)#elseBranch is reachable.
+Code at nested_expr.dfy(9,7) is reachable.
+Code at nested_expr.dfy(8,41) is reachable.
+Code at nested_expr.dfy(9,7)#elseBranch is reachable.
+Code at nested_expr.dfy(9,28) is potentially unreachable.
+Code at nested_expr.dfy(9,12)#thenBranch is reachable.
+Code at nested_expr.dfy(4,49)#elseBranch is reachable.
+Code at nested_expr.dfy(4,50) is reachable.
+Code at nested_expr.dfy(5,23)#thenBranch is reachable.
+Code at nested_expr.dfy(7,63)#elseBranch is reachable.
+Code at nested_expr.dfy(7,41) is reachable.
+Code at nested_expr.dfy(8,24) is reachable.
+Code at nested_expr.dfy(8,29)#elseBranch is reachable.
+Code at nested_expr.dfy(8,40) is reachable.
+Code at nested_expr.dfy(8,34)#thenBranch is reachable.
+Code at nested_expr.dfy(7,56)#thenBranch is reachable.
+Code at nested_expr.dfy(7,75) is reachable.
+Code at nested_expr.dfy(6,19) is potentially unreachable.
+Code at nested_expr.dfy(4,42)#thenBranch is potentially unreachable.
+Out of 30 basic blocks, 27 are reachable.

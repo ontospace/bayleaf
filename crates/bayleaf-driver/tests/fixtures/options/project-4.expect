@@ -1,0 +1,4 @@
+audit p2/dfyconfig.toml
+dfyconfig.toml(1,0): Error: could not parse value 'maybe' for option 'enforce-determinism' that has type 'Boolean'
+dfyconfig.toml(1,0): Error: could not parse value '9' for option 'function-syntax' that has type 'String'
+[exit 1]

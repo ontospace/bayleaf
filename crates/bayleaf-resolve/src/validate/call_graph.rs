@@ -11,7 +11,6 @@ use bayleaf_syntax::{FunctionKind, MethodKind};
 
 use super::frames::call_parenthesis;
 use super::meta::is_inc;
-use super::visitor::{HirVisitor, walk_expr, walk_method, walk_stmt};
 use crate::model::hir::{
     ClassHir, ConstHir, FunctionHir, MethodHir, ResolvedProgram, TypedDecreases, TypedExpr,
     TypedExprKind, TypedStmt, TypedStmtKind, TypedWitness, VarDeclHir,
@@ -19,6 +18,7 @@ use crate::model::hir::{
 use crate::model::scc::tarjan_scc;
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
+use crate::model::visitor::{HirVisitor, walk_expr, walk_method, walk_stmt};
 use crate::passes::decl_resolve::PendingUnits;
 
 /// A declaration can have more than one node.

@@ -12,7 +12,7 @@ use super::call_graph::CallGraph;
 use super::casts::CastRules;
 use super::frames::call_parenthesis;
 use super::meta::{ValidationMeta, is_inc};
-use super::visitor::{HirVisitor, walk_expr, walk_function, walk_pattern};
+use crate::model::visitor::{HirVisitor, walk_expr, walk_function, walk_pattern};
 
 /// Gives the errors for `as` and `is`, which Dafny finds in an earlier stage than the other errors.
 pub(super) fn validate_expressions(

@@ -1,0 +1,7 @@
+exit 0
+Code at ens_false.dfy(10,11) is reachable.
+Code at ens_false.dfy(6,10) is reachable.
+Code at ens_false.dfy(11,2) is reachable.
+Code at ens_false.dfy(5,2):initialstate is reachable.
+Code at ens_false.dfy(8,12) is reachable.
+Out of 5 basic blocks, 5 are reachable.

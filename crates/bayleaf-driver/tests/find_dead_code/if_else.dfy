@@ -1,0 +1,9 @@
+module M {
+  method {:testEntry} Abs(x: int) returns (r: int) {
+    if x < 0 {
+      r := -x;
+    } else {
+      r := x;
+    }
+  }
+}

@@ -690,6 +690,9 @@ pub struct TypedCalcLine {
     pub hints: Vec<Vec<TypedStmt>>,
 }
 
+/// The label of an assertion whose proof is for the next statement: `x := e by { ... }`.
+pub const NEXT_STMT_PROOF: &str = "$next";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum TypedStmtKind {
@@ -753,6 +756,7 @@ pub enum TypedStmtKind {
         scrutinee: TypedExpr,
         cases: Vec<TypedMatchCaseStmt>,
     },
+    /// With the label [`NEXT_STMT_PROOF`], `by_block` proves the checks of the next statement.
     Assert {
         label: Option<String>,
         expr: TypedExpr,
@@ -854,6 +858,12 @@ pub struct ResolvedProgram {
     pub methods: Vec<MethodHir>,
     pub type_param_bounds: std::collections::HashMap<u32, Vec<Ty>>,
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
+    /// The names of the modules in the order in which Dafny resolves them.
+    pub module_order: Vec<Span>,
+    /// The names of the functions and methods with a parameter of a subset type.
+    pub subset_inputs: std::collections::HashSet<Span>,
+    /// The names of the functions and methods with a result of a subset type.
+    pub subset_outputs: std::collections::HashSet<Span>,
     /// The name of the refining module that each copy of declarations is for. The copy 1 is the first.
     pub refining_modules: Vec<Span>,
     /// The path of the module of each copy.

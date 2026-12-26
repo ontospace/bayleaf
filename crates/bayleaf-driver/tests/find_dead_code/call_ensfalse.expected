@@ -1,0 +1,9 @@
+exit 0
+Code at call_ensfalse.dfy(15,11) is reachable.
+Code at call_ensfalse.dfy(9,10) is reachable.
+Code at call_ensfalse.dfy(16,2) is reachable.
+Code at call_ensfalse.dfy(8,2):initialstate is reachable.
+Code at call_ensfalse.dfy(11,11) is potentially unreachable.
+Code at call_ensfalse.dfy(12,12) is potentially unreachable.
+Code at call_ensfalse.dfy(13,13) is potentially unreachable.
+Out of 7 basic blocks, 4 are reachable.

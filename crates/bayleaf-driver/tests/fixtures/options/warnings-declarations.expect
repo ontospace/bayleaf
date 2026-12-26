@@ -1,0 +1,14 @@
+resolve warn/declarations.dfy
+declarations.dfy(8,28): Warning: this export set is empty (did you perhaps forget the 'provides' or 'reveals' keyword?)
+declarations.dfy(1,9): Warning: because of cyclic dependencies among constructor argument types, no instances of datatype 'A' can be constructed
+declarations.dfy(1,31): Warning: because of cyclic dependencies among constructor argument types, no instances of datatype 'B' can be constructed
+declarations.dfy(2,9): Warning: because of cyclic dependencies among constructor argument types, no instances of datatype 'L' can be constructed
+declarations.dfy(3,9): Warning: because of cyclic dependencies among constructor argument types, no instances of datatype 'G' can be constructed
+declarations.dfy(7,9): Warning: because of cyclic dependencies among constructor argument types, no instances of datatype 'Tu' can be constructed
+declarations.dfy(10,21): Warning: lemma parameters given as :induction arguments must be given in the same order as in the lemma; ignoring attribute
+declarations.dfy(11,18): Warning: invalid :induction attribute argument; expected 'false' or 'true' or lemma parameter; ignoring attribute
+declarations.dfy(13,56): Warning: bound variables given as :induction arguments must be given in the same order as in the quantifier; ignoring attribute
+declarations.dfy(14,45): Warning: invalid :induction attribute argument; expected 'false' or 'true' or bound variable; ignoring attribute
+declarations.dfy(12,32): Warning: lemma parameters given as :induction arguments must be given in the same order as in the lemma; ignoring attribute
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

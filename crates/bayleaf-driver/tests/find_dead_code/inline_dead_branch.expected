@@ -1,0 +1,8 @@
+exit 0
+Code at inline_dead_branch.dfy(8,16) is reachable.
+Code at inline_dead_branch.dfy(9,2) is reachable.
+Code at inline_dead_branch.dfy(7,2):initialstate is reachable.
+Code at inline_dead_branch.dfy(2,53):initialstate is reachable.
+Code at inline_dead_branch.dfy(3,38) is reachable.
+Code at inline_dead_branch.dfy(3,21) is potentially unreachable.
+Out of 6 basic blocks, 5 are reachable.

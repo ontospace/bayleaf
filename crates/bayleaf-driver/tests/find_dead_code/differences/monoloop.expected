@@ -1,0 +1,11 @@
+exit 0
+Code at monoloop.dfy(12,11) is reachable.
+Code at monoloop.dfy(5,10) is reachable.
+Code at monoloop.dfy(4,14) is reachable.
+Code at monoloop.dfy(13,2) is reachable.
+Code at monoloop.dfy(3,2):initialstate is reachable.
+Code at monoloop.dfy(6,4):aftersomeloopiterations is reachable.
+Code at monoloop.dfy(11,22) is potentially unreachable.
+Code at monoloop.dfy(9,16) is reachable.
+Code at monoloop.dfy(8,25) is potentially unreachable.
+Out of 9 basic blocks, 7 are reachable.

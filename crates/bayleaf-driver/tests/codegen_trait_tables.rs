@@ -269,7 +269,8 @@ method Main() { var c := new C(); Obj(c); }
         assert_eq!(
             out,
             format!(
-                "(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from {coercion}</i> not yet implemented\n"
+                "{}(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from {coercion}</i> not yet implemented\n",
+                audit_support::NOT_VERIFIED
             )
         );
         assert_eq!(exit, ExitValue::CompileError);

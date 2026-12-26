@@ -1,0 +1,4 @@
+format --check f2/bad.dfy
+bad.dfy(2,0): Error: rbrace expected
+All files are correctly formatted
+[exit 2]

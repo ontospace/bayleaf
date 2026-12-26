@@ -11,7 +11,7 @@ use crate::passes::decl_resolve::PendingUnits;
 
 use super::bounds::frame_span;
 use super::meta::{ValidationMeta, is_inc};
-use super::visitor::{HirVisitor, walk_expr, walk_stmt};
+use crate::model::visitor::{HirVisitor, walk_expr, walk_stmt};
 
 pub(super) fn validate_frames(
     ctx: &ResolverCtx,

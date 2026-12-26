@@ -1,0 +1,6 @@
+resolve --enforce-determinism gx.dfy
+gx.dfy(4,27): Error: assign-such-that statement forbidden by the --enforce-determinism option
+gx.dfy(4,44): Error: assign-such-that statement forbidden by the --enforce-determinism option
+gx.dfy(4,84): Error: assign-such-that statement forbidden by the --enforce-determinism option
+3 resolution/type errors detected in gx.dfy
+[exit 2]

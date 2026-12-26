@@ -1,0 +1,23 @@
+resolve --warn-shadowing --warn-missing-constructor-parentheses cp2.dfy
+cp2.dfy(3,69): Warning: Constructor name 'P' should be followed by parentheses
+cp2.dfy(25,8): Warning: Shadowed local-variable name: c
+cp2.dfy(28,27): Warning: Shadowed local-variable name: x
+cp2.dfy(18,11): Warning: Constructor name 'Green' should be followed by parentheses
+cp2.dfy(18,42): Warning: Constructor name 'Red' should be followed by parentheses
+cp2.dfy(21,64): Warning: Constructor name 'Red' should be followed by parentheses
+cp2.dfy(22,18): Warning: Constructor name 'Red' should be followed by parentheses
+cp2.dfy(22,17): Warning: Constructor name '_#Make2(Red, 1)' should be followed by parentheses
+cp2.dfy(22,35): Warning: Constructor name 'Green' should be followed by parentheses
+cp2.dfy(22,34): Warning: Constructor name '_#Make2(Green, n)' should be followed by parentheses
+cp2.dfy(23,23): Warning: Constructor name 'Red' should be followed by parentheses
+cp2.dfy(23,28): Warning: Constructor name 'Green' should be followed by parentheses
+cp2.dfy(23,22): Warning: Constructor name '_#Make2(Red, Green)' should be followed by parentheses
+cp2.dfy(26,23): Warning: Constructor name 'Red' should be followed by parentheses
+cp2.dfy(7,11): Warning: Constructor name 'Red' should be followed by parentheses
+cp2.dfy(10,15): Warning: Constructor name 'Red' should be followed by parentheses
+cp2.dfy(8,23): Warning: Constructor name 'Red' should be followed by parentheses
+cp2.dfy(8,35): Warning: Constructor name 'Green' should be followed by parentheses
+cp2.dfy(8,53): Warning: Constructor name 'Red' should be followed by parentheses
+cp2.dfy(8,62): Warning: Constructor name 'Green' should be followed by parentheses
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

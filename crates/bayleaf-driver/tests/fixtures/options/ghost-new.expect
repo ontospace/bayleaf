@@ -1,0 +1,8 @@
+resolve mine/ghost-new.dfy
+ghost-new.dfy(1,64): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+ghost-new.dfy(4,35): Error: only ghost methods can be called from this context
+ghost-new.dfy(5,35): Error: only ghost methods can be called from this context
+ghost-new.dfy(6,44): Error: only ghost methods can be called from this context
+ghost-new.dfy(8,33): Error: a lemma is not allowed to use 'new'
+4 resolution/type errors detected in ghost-new.dfy
+[exit 2]

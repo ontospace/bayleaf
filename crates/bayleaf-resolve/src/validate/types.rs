@@ -17,7 +17,7 @@ use crate::model::unify::TypeUnifier;
 use crate::passes::decl_resolve::PendingUnits;
 
 use super::meta::{ValidationMeta, WitnessKind, is_inc};
-use super::visitor::{HirVisitor, walk_expr, walk_pattern, walk_stmt};
+use crate::model::visitor::{HirVisitor, walk_expr, walk_pattern, walk_stmt};
 
 /// Pre-finalization check flagging remaining unsolved non-numeric type proxies.
 #[allow(clippy::too_many_lines)]

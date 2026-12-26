@@ -50,7 +50,14 @@ method Main() {
             None,
         );
         assert_eq!(exit, ExitValue::Success, "translate {target} failed: {out}");
-        let code = fs::read_to_string(&out_file).expect("read translated code");
+        let code_file = match target {
+            "rs" => dir.join("out_rs-rust/src/out_rs.rs"),
+            "py" => dir.join("out_py-py/__main__.py"),
+            "go" => dir.join("out_go-go/src/out_go.go"),
+            "java" => dir.join("out_java-java/out_java.java"),
+            _ => out_file,
+        };
+        let code = fs::read_to_string(&code_file).expect("read translated code");
         assert!(
             code.contains(marker),
             "target {target} missing '{marker}' in:\n{code}"
@@ -104,7 +111,7 @@ method Main() {
   print "Arr=", arr[0], ",", arr[1], ",", arr.Length, "\n";
 }
 "#;
-    let expected = "Hello, Dafny! true -3 2\nFib(7)=13 Sum(5)=15\nCounter=15\nArr=4,9,3\n";
+    let expected = "\nDafny program verifier did not attempt verification\nHello, Dafny! true -3 2\nFib(7)=13 Sum(5)=15\nCounter=15\nArr=4,9,3\n";
 
     for target in ["rs", "js", "py", "java", "cs", "go"] {
         let (exit, out_s) = run(
@@ -133,7 +140,10 @@ method Main() {
             Some(dt_src),
         );
         assert_eq!(exit, ExitValue::Success, "target={target}, out={out_s}");
-        assert_eq!(out_s, "43 true 42 3 20 2 77\n", "target={target}");
+        assert_eq!(
+            out_s, "\nDafny program verifier did not attempt verification\n43 true 42 3 20 2 77\n",
+            "target={target}"
+        );
     }
 }
 
@@ -228,8 +238,8 @@ method {:test} FailingTest() {
                 "--no-verify",
                 "-t",
                 target,
-                "--filter-symbol",
-                "Passing",
+                "--methods-to-test",
+                "^Pass.*Test$",
                 "--stdin",
             ],
             Some(test_src),
@@ -270,7 +280,7 @@ fn codegen_run_cs_executes_with_dotnet_or_reports_hint() {
     );
     if has_dotnet {
         assert_eq!(exit, ExitValue::Success, "msg={msg}");
-        assert_eq!(msg, "hi\n", "msg={msg}");
+        assert!(msg.ends_with("verification\nhi\n"), "msg={msg}");
     } else {
         assert_eq!(exit, ExitValue::CompileError, "msg={msg}");
         assert!(msg.contains("build cs"), "msg={msg}");

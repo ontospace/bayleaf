@@ -40,20 +40,19 @@ fn cases(text: &str) -> Vec<Case<'_>> {
     cases
 }
 
-/// The lines of `output` without the warnings, which the fixture does not have, and without the
-/// empty lines, because the snippets of Dafny have an empty line after them.
-fn errors(output: &str) -> impl Iterator<Item = &str> {
-    let mut in_warning = false;
-    output.lines().filter(move |line| {
-        let is_snippet =
-            line.starts_with([' ', '|']) || line.starts_with(|c: char| c.is_ascii_digit());
-        if line.contains("): Warning: ") {
-            in_warning = true;
-        } else if !is_snippet && !line.trim().is_empty() && !line.contains("): Related location") {
-            in_warning = false;
+/// EXT-40: the program does not give the warnings about triggers yet.
+fn without_trigger_warnings(messages: &str) -> Vec<&str> {
+    let mut is_trigger_warning = false;
+    let lines = messages.lines().filter(|line| {
+        // The part of a snippet before the bar is empty or a line number.
+        let margin = line.split_once('|').map(|(margin, _)| margin.trim());
+        let is_snippet = margin.is_some_and(|m| m.chars().all(|c| c.is_ascii_digit()));
+        if !is_snippet {
+            is_trigger_warning = line.contains(": Warning: Could not find a trigger");
         }
-        !in_warning && !line.trim().is_empty()
-    })
+        !is_trigger_warning
+    });
+    lines.collect()
 }
 
 #[test]
@@ -84,7 +83,9 @@ fn refusals_are_those_of_dafny() {
         let is_correct = if case.messages.is_empty() {
             exit == ExitValue::Success
         } else {
-            exit == ExitValue::CompileError && errors(&output).eq(case.messages.lines())
+            // The snippets of Dafny have an empty line after them.
+            let lines = output.lines().filter(|l| !l.trim().is_empty());
+            exit == ExitValue::CompileError && lines.eq(without_trigger_warnings(&case.messages))
         };
         if !is_correct {
             let (target, name, expected) = (case.target, case.name, &case.messages);

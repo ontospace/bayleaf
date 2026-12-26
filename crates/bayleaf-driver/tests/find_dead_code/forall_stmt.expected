@@ -1,0 +1,12 @@
+exit 0
+Code at forall_stmt.dfy(13,11) is reachable.
+Code at forall_stmt.dfy(5,19) is reachable.
+Code at forall_stmt.dfy(14,2) is reachable.
+Code at forall_stmt.dfy(4,2):initialstate is reachable.
+Code at forall_stmt.dfy(11,12) is reachable.
+Code at forall_stmt.dfy(10,65) is reachable.
+Code at forall_stmt.dfy(12,22) is potentially unreachable.
+Code at forall_stmt.dfy(10,63) is potentially unreachable.
+Code at forall_stmt.dfy(7,12) is potentially unreachable.
+Code at forall_stmt.dfy(8,13) is potentially unreachable.
+Out of 10 basic blocks, 6 are reachable.

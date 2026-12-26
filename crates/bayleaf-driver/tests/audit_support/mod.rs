@@ -26,6 +26,9 @@ pub fn required_flags(target: &str) -> &'static [&'static str] {
     }
 }
 
+/// The line of Dafny for a program that `--no-verify` does not verify.
+pub const NOT_VERIFIED: &str = "\nDafny program verifier did not attempt verification\n";
+
 pub fn run_target(target: &str, flags: &[&str], src: &str) -> (ExitValue, String) {
     let mut args = vec!["run", "--no-verify", "--allow-warnings", "--target", target];
     args.extend(required_flags(target));
@@ -36,6 +39,7 @@ pub fn run_target(target: &str, flags: &[&str], src: &str) -> (ExitValue, String
 
 /// Runs `src` on each target and compares the program output.
 pub fn check_with(targets: &[&str], flags: &[&str], src: &str, expected: &str) {
+    let expected = [NOT_VERIFIED, expected].concat();
     for target in targets {
         let (exit, out) = run_target(target, flags, src);
         assert_eq!(out, expected, "target {target}");
@@ -64,6 +68,13 @@ pub fn check_files(
     for (name, src) in files {
         std::fs::write(dir.join(name), src).expect("write source");
     }
+    // Dafny does not come to this line when the program has errors.
+    let has_line = expected.contains("did not attempt verification");
+    let expected = if has_line || expected.contains(" detected in ") {
+        expected.to_owned()
+    } else {
+        [NOT_VERIFIED, expected].concat()
+    };
     let main = dir.join(files[0].0).to_string_lossy().into_owned();
     for target in targets {
         let mut args = vec![cmd, "--no-verify", "--allow-warnings", "--target", target];

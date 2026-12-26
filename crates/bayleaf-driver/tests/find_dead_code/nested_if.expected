@@ -1,0 +1,9 @@
+exit 0
+Code at nested_if.dfy(18,11) is reachable.
+Code at nested_if.dfy(5,10) is reachable.
+Code at nested_if.dfy(19,2) is reachable.
+Code at nested_if.dfy(4,2):initialstate is reachable.
+Code at nested_if.dfy(11,14) is reachable.
+Code at nested_if.dfy(14,16) is potentially unreachable.
+Code at nested_if.dfy(9,16) is potentially unreachable.
+Out of 7 basic blocks, 5 are reachable.

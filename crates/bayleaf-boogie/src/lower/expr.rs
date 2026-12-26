@@ -3,8 +3,8 @@ use std::hash::BuildHasher;
 
 use bayleaf_core::Span;
 use bayleaf_resolve::{
-    DefId, LocalId, MapMemberKind, Ty, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind,
-    TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+    DefId, LocalId, MapMemberKind, NEXT_STMT_PROOF, Ty, TypedAssignLhs, TypedAssignRhs, TypedExpr,
+    TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, FunctionKind, QuantKind, UnOp};
 
@@ -6371,6 +6371,8 @@ pub(crate) fn ty_contains_type_param(ty: &Ty) -> bool {
     }
 }
 
+const CALL_PRECONDITION_ERROR: &str = "a precondition for this call could not be proved";
+
 #[derive(Debug, Clone)]
 pub enum WfItem {
     Assert(Span, String, BoogieExpr),
@@ -6512,7 +6514,7 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     }
     for req in &callee.requires {
         let cond = lower_expr(ctx, &req.expr, &c_env, fuel.cloned());
-        let message = "a precondition for this call could not be proved".to_owned();
+        let message = CALL_PRECONDITION_ERROR.to_owned();
         out.push(if ctx.is_refining_callee(&callee, stmt_span) {
             WfItem::Forced(stmt_span, message, cond)
         } else {
@@ -6653,9 +6655,7 @@ fn wf_branch_stmts_in_expr<S: BuildHasher + Clone>(
 ) {
     let mut b_env = env.clone();
     let mut items = Vec::new();
-    for s in stmts {
-        wf_stmt_in_expr(ctx, s, &mut b_env, current_fn, fuel, &mut items);
-    }
+    wf_stmts_in_expr(ctx, stmts, &mut b_env, current_fn, fuel, &mut items);
     let mut asserts = Vec::new();
     fold_isolated_wf_items(items, &mut asserts);
     for item in asserts {
@@ -6773,6 +6773,56 @@ fn wf_expr_assumed<S: BuildHasher + Clone>(
     }
 }
 
+/// Like `wf_stmt_in_expr` for each statement, with the proof that a marker holds for the next one.
+fn wf_stmts_in_expr<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    stmts: &[TypedStmt],
+    env: &mut HashMap<LocalId, BoogieExpr, S>,
+    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) {
+    let mut next_proof = None;
+    for stmt in stmts {
+        if let TypedStmtKind::Assert {
+            label: Some(label),
+            by_block: Some(proof),
+            ..
+        } = &stmt.kind
+            && label == NEXT_STMT_PROOF
+        {
+            next_proof = Some(proof);
+            continue;
+        }
+        let own_proof = match &stmt.kind {
+            TypedStmtKind::MethodCall { by_block, .. } => by_block.as_ref(),
+            _ => None,
+        };
+        let Some(proof) = next_proof.take().or(own_proof) else {
+            wf_stmt_in_expr(ctx, stmt, env, current_fn, fuel, out);
+            continue;
+        };
+        let mut checked = Vec::new();
+        wf_stmts_in_expr(ctx, proof, &mut env.clone(), current_fn, fuel, &mut checked);
+        let mut items = Vec::new();
+        wf_stmt_in_expr(ctx, stmt, env, current_fn, fuel, &mut items);
+        checked.extend(items.iter().cloned());
+        fold_isolated_wf_items(checked, out);
+        // As for a statement outside an expression, the precondition of a call stays unknown.
+        out.extend(items.into_iter().filter_map(|item| match item {
+            WfItem::Assert(_, msg, _) | WfItem::Forced(_, msg, _)
+                if msg == CALL_PRECONDITION_ERROR =>
+            {
+                None
+            }
+            WfItem::Assert(_, _, cond)
+            | WfItem::Forced(_, _, cond)
+            | WfItem::AssertType(_, _, cond)
+            | WfItem::Assume(cond) => Some(WfItem::Assume(cond)),
+        }));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wf_stmt_in_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
@@ -6783,6 +6833,14 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
     out: &mut Vec<WfItem>,
 ) {
     match &stmt.kind {
+        TypedStmtKind::Assert {
+            expr: e,
+            by_block: Some(_),
+            ..
+        } => {
+            wf_expr_inner(ctx, e, env, current_fn, fuel, out);
+            out.push(WfItem::Assume(lower_expr(ctx, e, env, fuel.cloned())));
+        }
         TypedStmtKind::Assert { expr: e, .. } => {
             wf_expr_inner(ctx, e, env, current_fn, fuel, out);
             let assert_lc = lower_assert_expr(ctx, e, env, None);
@@ -6810,9 +6868,7 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
         }
         TypedStmtKind::Block(stmts) | TypedStmtKind::Opaque { body: stmts, .. } => {
             let mut block_env = env.clone();
-            for s in stmts {
-                wf_stmt_in_expr(ctx, s, &mut block_env, current_fn, fuel, out);
-            }
+            wf_stmts_in_expr(ctx, stmts, &mut block_env, current_fn, fuel, out);
         }
         TypedStmtKind::Label { stmt: inner_s, .. } => {
             wf_stmt_in_expr(ctx, inner_s, env, current_fn, fuel, out);
@@ -6876,9 +6932,7 @@ fn wf_calc_or_match_in_expr<S: BuildHasher + Clone>(
             for line in lines {
                 let mut hint_env = env.clone();
                 for hint_blk in &line.hints {
-                    for s in hint_blk {
-                        wf_stmt_in_expr(ctx, s, &mut hint_env, current_fn, fuel, out);
-                    }
+                    wf_stmts_in_expr(ctx, hint_blk, &mut hint_env, current_fn, fuel, out);
                 }
                 wf_expr_inner(ctx, &line.expr, env, current_fn, fuel, out);
             }
@@ -6888,9 +6942,7 @@ fn wf_calc_or_match_in_expr<S: BuildHasher + Clone>(
             for c in cases {
                 let mut c_env = env.clone();
                 wf_bind_pat_locals(ctx, &c.pattern, &mut c_env, out);
-                for s in &c.body {
-                    wf_stmt_in_expr(ctx, s, &mut c_env, current_fn, fuel, out);
-                }
+                wf_stmts_in_expr(ctx, &c.body, &mut c_env, current_fn, fuel, out);
             }
         }
         _ => {}
@@ -8757,7 +8809,8 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
             let was_co = ctx.in_codatatype_ctor;
             ctx.in_codatatype_ctor = false;
             let mut stmt_env = env.clone();
-            wf_stmt_in_expr(ctx, stmt, &mut stmt_env, current_fn, fuel, out);
+            let stmts = std::slice::from_ref(stmt.as_ref());
+            wf_stmts_in_expr(ctx, stmts, &mut stmt_env, current_fn, fuel, out);
             ctx.in_codatatype_ctor = was_co;
             wf_expr_inner(ctx, inner, &stmt_env, current_fn, fuel, out);
         }

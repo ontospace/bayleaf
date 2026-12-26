@@ -3,16 +3,16 @@ mod bounds;
 mod call_graph;
 mod casts;
 mod decls;
+mod determinism;
 mod exprs;
 mod frames;
 mod ghost;
+mod locality;
 mod meta;
-mod modify;
 mod refinement;
 mod stmts;
 mod traits;
 mod types;
-pub mod visitor;
 
 use bayleaf_core::{DafnyOptions, Span};
 
@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use crate::model::scope::ResolverCtx;
 use crate::passes::decl_resolve::PendingUnits;
 
+pub use crate::model::visitor::{HirVisitor, walk_expr, walk_stmt};
 pub use types::validate_pre_finalize;
 
 /// Post-resolution semantic validation pass over non-included user declarations.
@@ -57,7 +58,9 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     let mut ghost_errors = Vec::new();
     let ghost_locals =
         ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
-    modify::check_modified_frames(ctx, pending, &meta, &mut ghost_errors);
+    let proof_errors = locality::validate_locality(ctx, pending, &meta);
+    ghost_errors.retain(|(span, msg)| !proof_errors.replaces(*span, msg));
+    ghost_errors.extend(proof_errors.diags);
     ctx.program.by_method_calls = meta.by_method_calls.take();
     let graph = call_graph::CallGraph::new(&ctx.program, &ctx.typed_locals);
     let mut reported_cycles = HashSet::new();
