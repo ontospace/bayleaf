@@ -136,6 +136,7 @@ impl Prober<'_> {
             message: String::new(),
             kind: "reachability",
             is_split_here: false,
+            is_path_split: false,
             is_focus: false,
             is_forced: false,
         };

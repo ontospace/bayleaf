@@ -1,0 +1,2 @@
+by_method_default.dfy(1,21): Error: value does not satisfy the subset constraints of 'nat'
+Dafny program verifier finished with 1 verified, 1 error

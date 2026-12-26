@@ -252,6 +252,8 @@ pub struct ResolverCtx {
     pub warn_shadowing: bool,
     /// The warnings about the clauses of members without a body, with the places of the members.
     pub clause_warnings: Vec<(Span, Diagnostic)>,
+    /// The `new` expressions without a call of a constructor: the assignment and the class.
+    pub direct_allocations: Vec<(Span, DefId)>,
     /// The warnings about `{:induction}`.
     pub induction_warnings: Vec<Diagnostic>,
     /// The place of the pattern that is resolved now.
@@ -355,6 +357,7 @@ impl ResolverCtx {
             allow_external_contracts: false,
             warn_shadowing: false,
             clause_warnings: Vec::new(),
+            direct_allocations: Vec::new(),
             induction_warnings: Vec::new(),
             pattern_place: PatternPlace::default(),
             pattern_errors: Vec::new(),
@@ -1033,6 +1036,8 @@ pub struct LocalScope {
     pub type_params: HashMap<String, u32>,
     pub frames: Vec<HashMap<String, LocalBinding>>,
     pub return_vars: Vec<LocalBinding>,
+    /// The types of the yield parameters in the body of an iterator.
+    pub yield_tys: Vec<Ty>,
     pub unannotated_locals: HashSet<LocalId>,
     pub widened_locals: HashMap<LocalId, Ty>,
     /// The first value of each local variable without a declared type.
@@ -1064,6 +1069,7 @@ impl LocalScope {
             type_params: HashMap::new(),
             frames: vec![HashMap::new()],
             return_vars: Vec::new(),
+            yield_tys: Vec::new(),
             unannotated_locals: HashSet::new(),
             widened_locals: HashMap::new(),
             first_types: HashMap::new(),

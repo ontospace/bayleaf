@@ -1,0 +1,7 @@
+new_generic.dfy(3,17): Error: class E0 does not have an anonymous constructor
+new_generic.dfy(4,17): Error: class E1 does not have an anonymous constructor
+new_generic.dfy(5,17): Error: member 'Q' does not exist in class 'E1'
+new_generic.dfy(6,17): Error: member 'R' does not exist in class 'E1'
+new_generic.dfy(7,20): Error: member 'Z' does not exist in type 'E1' or cannot be part of type name
+new_generic.dfy(7,11): Error: new can be applied only to class types (got A.E1.Z)
+6 resolution/type errors detected in new_generic.dfy

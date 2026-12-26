@@ -1,0 +1,4 @@
+new_without_call.dfy(7,8): Error: when allocating an object of type 'E2', one of its constructor methods must be called
+new_without_call.dfy(8,8): Error: when allocating an object of type 'E3', one of its constructor methods must be called
+new_without_call.dfy(9,8): Error: when allocating an object of type 'It', one of its constructor methods must be called
+3 resolution/type errors detected in new_without_call.dfy

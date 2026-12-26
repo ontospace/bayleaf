@@ -1,0 +1,9 @@
+new_anonymous.dfy(17,15): Error: class E0 does not have an anonymous constructor
+new_anonymous.dfy(19,12): Error: wrong number of arguments (got 0, but constructor '_ctor' expects 1: (n: int))
+new_anonymous.dfy(20,15): Error: class E4 does not have an anonymous constructor
+new_anonymous.dfy(21,18): Error: member 'Named' does not exist in type 'E4' or cannot be part of type name
+new_anonymous.dfy(21,11): Error: new can be applied only to class types (got E4.Named)
+new_anonymous.dfy(22,19): Error: member 'N' does not exist in type 'E2' or cannot be part of type name
+new_anonymous.dfy(22,12): Error: new can be applied only to class types (got E2.N)
+new_anonymous.dfy(23,15): Error: class E5 does not have an anonymous constructor
+8 resolution/type errors detected in new_anonymous.dfy

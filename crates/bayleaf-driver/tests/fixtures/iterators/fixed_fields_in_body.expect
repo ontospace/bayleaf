@@ -1,0 +1,4 @@
+fixed_fields_in_body.dfy(4,2): Error: LHS of assignment must denote a mutable field
+fixed_fields_in_body.dfy(6,2): Error: LHS of assignment must denote a mutable field
+fixed_fields_in_body.dfy(7,2): Error: LHS of assignment must denote a mutable field
+3 resolution/type errors detected in fixed_fields_in_body.dfy

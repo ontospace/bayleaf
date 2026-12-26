@@ -5,8 +5,8 @@ use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{ArrowKind, Expr, MethodKind, SpecClause, Stmt};
 
 use crate::model::hir::{
-    TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind,
-    TypedVarInit,
+    ClassHir, FieldHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt,
+    TypedStmtKind, TypedVarInit,
 };
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
@@ -118,6 +118,34 @@ impl HirVisitor for StmtHirValidator<'_> {
     }
 }
 
+fn check_iterator_bodies(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    meta: &ValidationMeta,
+    diags: &mut Vec<(Span, String)>,
+) {
+    for c in &ctx.program.classes {
+        if is_inc(pending, c.span) {
+            continue;
+        }
+        if let Some(stmts) = &c.iterator_body {
+            let bctx = BodyContext {
+                in_first_division: Cell::new(false),
+                pure_lambda_locals: collect_pure_lambda_locals(stmts, meta),
+            };
+            let mut validator = StmtHirValidator {
+                ctx,
+                meta,
+                bctx: &bctx,
+                diags,
+            };
+            for s in stmts {
+                validator.visit_stmt(s);
+            }
+        }
+    }
+}
+
 fn check_resolved_stmts(
     ctx: &ResolverCtx,
     pending: &PendingUnits,
@@ -189,6 +217,7 @@ fn check_resolved_stmts(
             }
         }
     }
+    check_iterator_bodies(ctx, pending, meta, diags);
     for m in &ctx.program.methods {
         if m.is_included || is_inc(pending, m.span) {
             continue;
@@ -434,8 +463,8 @@ fn is_mutable_member_on_ty(
     match base {
         Ty::Class { id, .. } => {
             if let Some(c) = ctx.class_decl(*id) {
-                if c.fields.iter().any(|f| f.name == member) {
-                    return true;
+                if let Some(field) = c.fields.iter().find(|f| f.name == member) {
+                    return !(c.is_iterator && is_fixed_iterator_field(c, field));
                 }
                 if allow_const && has_unset_const_named(ctx, &c.consts, member) {
                     return true;
@@ -484,6 +513,15 @@ fn is_mutable_member_on_ty(
         }
         _ => true,
     }
+}
+
+/// Only an iterator itself changes the history of a yield parameter, and nothing changes its
+/// parameters, frames and measures.
+fn is_fixed_iterator_field(iterator: &ClassHir, field: &FieldHir) -> bool {
+    let is_history_of = |y: &FieldHir| {
+        y.span == field.span && field.name.strip_suffix('s') == Some(y.name.as_str())
+    };
+    iterator.immutable_fields.contains(&field.name) || iterator.fields.iter().any(is_history_of)
 }
 
 fn has_const_named(ctx: &ResolverCtx, consts: &[DefId], name: &str) -> bool {

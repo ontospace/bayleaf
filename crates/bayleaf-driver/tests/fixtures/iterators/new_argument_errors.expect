@@ -1,0 +1,7 @@
+new_argument_errors.dfy(2,22): Error: wrong number of arguments (got 0, but constructor '_ctor' expects at least 1: (n: int, k: int))
+new_argument_errors.dfy(2,36): Error: wrong number of arguments (got 3, but constructor '_ctor' expects at most 2: (n: int, k: int))
+new_argument_errors.dfy(2,63): Error: the binding named 'q' does not correspond to any formal parameter
+new_argument_errors.dfy(2,57): Error: constructor parameter 'n' at index 0 requires an argument of type int
+new_argument_errors.dfy(2,77): Error: constructor parameter 'n' at index 0 requires an argument of type int
+new_argument_errors.dfy(2,106): Error: the parameter named 'n' is already given positionally
+6 resolution/type errors detected in new_argument_errors.dfy

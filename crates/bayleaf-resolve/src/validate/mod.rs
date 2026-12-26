@@ -24,7 +24,7 @@ mod types;
 mod underspecified;
 mod written_types;
 
-use bayleaf_core::{DafnyOptions, Span};
+use bayleaf_core::{DafnyOptions, Severity, Span};
 pub use skipped_modules::skip_dependent_modules;
 
 use std::collections::HashSet;
@@ -38,10 +38,68 @@ pub(crate) use bound_inference::solve_type_bounds;
 pub use types::validate_pre_finalize;
 pub use underspecified::underspecified_types;
 
+/// Dafny checks the types of yield parameters with the signatures, before all bodies.
+fn add_yield_type_errors(
+    ctx: &mut ResolverCtx,
+    pending: &PendingUnits,
+    meta: &meta::ValidationMeta,
+) {
+    let mut errors = Vec::new();
+    for it in &pending.iterators {
+        let Some(class) = ctx.class_decl(it.class_id) else {
+            continue;
+        };
+        if meta::is_inc(pending, it.decl.span) {
+            continue;
+        }
+        for param in &it.decl.yields {
+            let name = param.name.as_ref().map(|name| &name.name);
+            let Some(field) = class.fields.iter().find(|field| Some(&field.name) == name) else {
+                continue;
+            };
+            let has_value = if param.is_ghost {
+                types::supports_nonempty(ctx, meta, &field.ty)
+            } else {
+                types::supports_auto_init(ctx, meta, &field.ty)
+            };
+            if !has_value {
+                let message = format!(
+                    "type of yield-parameter must support auto-initialization (got '{}')",
+                    field.ty
+                );
+                errors.push((
+                    param.name.as_ref().map_or(param.span, |name| name.span),
+                    message,
+                ));
+            }
+        }
+    }
+    // Dafny does not check the bodies of a module after an error in a signature.
+    let failed: HashSet<usize> = (errors.iter())
+        .map(|(span, _)| pending.module_spans.module_at(*span))
+        .collect();
+    let bodies = ctx.diagnostics.split_off(ctx.declaration_error_count);
+    ctx.diagnostics.extend((bodies.into_iter()).filter(|error| {
+        error.severity != Severity::Error
+            || !failed.contains(&pending.module_spans.module_at(error.span))
+    }));
+    for (span, message) in errors {
+        let count = ctx.diagnostics.len();
+        ctx.error(span, message);
+        if ctx.diagnostics.len() > count
+            && let Some(error) = ctx.diagnostics.pop()
+        {
+            ctx.diagnostics.insert(ctx.declaration_error_count, error);
+            ctx.declaration_error_count += 1;
+        }
+    }
+}
+
 /// Post-resolution semantic validation pass over non-included user declarations.
 pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &DafnyOptions) {
     let mut meta = meta::ValidationMeta::collect(ctx, pending, opts);
     let mut diags: Vec<(Span, String)> = Vec::new();
+    add_yield_type_errors(ctx, pending, &meta);
 
     decls::validate_declarations(ctx, pending, &mut diags);
     traits::validate_traits_and_overrides(ctx, pending, opts, &mut diags);
@@ -50,15 +108,8 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     // Dafny checks a module in stages and stops after a stage with errors.
     let mut expr_errors = Vec::new();
     let mut cast_errors = exprs::validate_expressions(ctx, pending, &meta, &mut expr_errors);
-    let failed_names: Vec<usize> = (ctx.diagnostics.iter())
-        .filter(|d| !ctx.late_error_spans.contains(&d.span))
-        .map(|d| pending.module_spans.module_at(d.span))
-        .collect();
-    let failed_declarations: HashSet<usize> = (ctx.diagnostics.iter())
-        .take(ctx.declaration_error_count)
-        .filter(|d| !ctx.late_error_spans.contains(&d.span))
-        .map(|d| pending.module_spans.module_at(d.span))
-        .collect();
+    let failed_names = modules_of_early_errors(ctx, pending, usize::MAX);
+    let failed_declarations = modules_of_early_errors(ctx, pending, ctx.declaration_error_count);
     cast_errors
         .retain(|(span, _)| !failed_declarations.contains(&pending.module_spans.module_at(*span)));
     let nullable_errors = traits::check_nullable_traits(ctx, &meta);
@@ -82,6 +133,9 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     let bounds_errors = bounds::validate_bounds(ctx, pending, &meta);
     meta.fail_modules(&bounds_errors);
     diags.extend(bounds_errors);
+    let constructor_errors = decls::check_direct_allocations(ctx, pending, &meta);
+    meta.fail_modules(&constructor_errors);
+    diags.extend(constructor_errors);
     let mut ghost_errors = Vec::new();
     let ghost = ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
     let proof_errors = locality::validate_locality(ctx, pending, &meta);
@@ -142,6 +196,18 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     for (span, msg) in diags {
         ctx.error(span, msg);
     }
+}
+
+/// The modules of the first `count` errors of the resolver, without the errors of a later stage.
+fn modules_of_early_errors(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    count: usize,
+) -> HashSet<usize> {
+    (ctx.diagnostics.iter().take(count))
+        .filter(|d| !ctx.late_error_spans.contains(&d.span))
+        .map(|d| pending.module_spans.module_at(d.span))
+        .collect()
 }
 
 /// Adds the modules that import, contain or refine a module with errors. Dafny does not check them.

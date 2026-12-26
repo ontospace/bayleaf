@@ -12,6 +12,13 @@ pub fn dafny_member_name(program: &ResolvedProgram, proc_name: &str) -> String {
     let is_extreme = |kind| matches!(kind, MethodKind::LeastLemma | MethodKind::GreatestLemma);
     let is_prefix_lemma =
         (program.methods.iter()).any(|m| is_extreme(m.kind) && m.boogie_name == name);
+    // The body of `by method` has the name of its function.
+    let is_by_method =
+        |of: &str| (program.functions.iter()).any(|f| f.by_method.is_some() && f.boogie_name == of);
+    let name = (name
+        .strip_suffix("_by_method")
+        .filter(|of| is_by_method(of)))
+    .unwrap_or(name);
     let name = name
         .strip_prefix("Subset#")
         .or_else(|| name.strip_prefix("Newtype#"))

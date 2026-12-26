@@ -7,10 +7,12 @@ mod instance;
 mod intervals;
 pub mod lambda_canon;
 mod loop_measure;
+mod reads;
 pub mod stmt;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_resolve::datatypes::{DatatypeRules, DefaultValue, DefaultValues, has_default};
@@ -81,7 +83,7 @@ pub struct LowerCtx<'a> {
     /// The same for `Reads`.
     reading_arrow_arities: std::cell::Cell<u32>,
     pub reads_arities: BTreeSet<usize>,
-    pub cur_reads_frames: Option<Vec<(BoogieExpr, Ty)>>,
+    pub(crate) cur_reads_frames: Option<Rc<reads::ReadsFrame>>,
     /// In the postcondition of a function with a body, where Dafny does not check `reads`.
     pub skips_reads_checks: bool,
     pub can_call: can_call::CanCallSymbols,
@@ -117,6 +119,9 @@ pub struct LowerCtx<'a> {
     /// A ghost method, loop or `modify` statement of the program can change the heap.
     pub(super) has_ghost_frames: bool,
     pub in_old_wf: bool,
+    /// The next expression is a precondition or a part of one that Dafny also assumes. See
+    /// [`expr::wf_precondition`].
+    pub(super) in_precondition: bool,
     pub alloc_datatypes: HashSet<DefId>,
     pub type_tags: std::cell::RefCell<HashMap<String, i64>>,
     pub type_ctor_decls: std::cell::RefCell<BTreeMap<String, usize>>,
@@ -256,6 +261,9 @@ fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
     if let (Some(src), Some(dst)) = (element_type(src), element_type(dst)) {
         return narrows_arrow(src, dst);
     }
+    if let (Ty::Map(_, src), Ty::Map(_, dst)) = (src, dst) {
+        return narrows_arrow(src, dst);
+    }
     let arrow = |ty: &Ty| match unwrap_ghost_ty(ty) {
         Ty::Arrow { kind, .. } => Some(arrow_freedom(*kind)),
         _ => None,
@@ -305,6 +313,36 @@ fn is_value_subtype(a: &Ty, b: &Ty) -> bool {
         (Ty::Nat, Ty::Int) => true,
         _ if a == b => true,
         (Ty::Subset { base, .. }, _) => is_value_subtype(base, b),
+        _ => false,
+    }
+}
+
+/// As [`LowerCtx::has_checked_type`], but `e` is a function. There is no check of the arrow types in the type
+/// arguments of a datatype, a class or a tuple, so the part of such a value is not in this list. The
+/// text for a lambda expression has all that is known about it.
+fn has_checked_arrow_type(e: &TypedExpr) -> bool {
+    let has_no_arguments = |receiver: &TypedExpr| {
+        matches!(
+            unwrap_ghost_ty(&receiver.ty),
+            Ty::Datatype { args, .. } | Ty::Class { args, .. } | Ty::Trait { args, .. }
+                if args.is_empty()
+        )
+    };
+    match &e.kind {
+        TypedExprKind::Local(..)
+        | TypedExprKind::ConstRef(..)
+        | TypedExprKind::FunctionCall { .. } => true,
+        TypedExprKind::FieldRead { receiver, .. }
+        | TypedExprKind::DatatypeDestructor { receiver, .. } => has_no_arguments(receiver),
+        TypedExprKind::Index { receiver, .. } => {
+            matches!(
+                receiver.ty.unwrap_subset_base(),
+                Ty::Seq(_) | Ty::Map(..) | Ty::Array { .. }
+            ) && has_checked_arrow_type(receiver)
+        }
+        TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. } => {
+            body.ty == e.ty && has_checked_arrow_type(body)
+        }
         _ => false,
     }
 }
@@ -639,6 +677,7 @@ impl<'a> LowerCtx<'a> {
                     .iter()
                     .any(|m| m.is_ghost && !m.modifies.is_empty()),
             in_old_wf: false,
+            in_precondition: false,
             alloc_datatypes: HashSet::new(),
             type_tags: std::cell::RefCell::new(HashMap::new()),
             type_ctor_decls: std::cell::RefCell::new(BTreeMap::new()),
@@ -695,6 +734,7 @@ impl<'a> LowerCtx<'a> {
             message,
             kind,
             is_split_here,
+            is_path_split: false,
             is_focus,
             is_forced: false,
         }
@@ -1899,6 +1939,21 @@ impl<'a> LowerCtx<'a> {
         if matches!(src, Ty::MultiSet(_)) {
             return None;
         }
+        if let (Ty::Map(_, src), Ty::Map(_, dst)) = (src, dst) {
+            let key = BoogieExpr::var("$elem");
+            let part = |name: &str| {
+                let part = BoogieExpr::app(name, vec![expr.clone()]);
+                BoogieExpr::Select(Box::new(part), Box::new(key.clone()))
+            };
+            let (is_in, value) = (part("Map#Domain"), part("Map#Elements"));
+            let fits = self.arrow_constraint(&self.unbox_expr(value.clone(), dst), src, dst)?;
+            return Some(BoogieExpr::forall(
+                vec![("$elem".to_owned(), BoogieSort::Box)],
+                vec![vec![is_in.clone()], vec![value]],
+                None,
+                BoogieExpr::implies(is_in, fits),
+            ));
+        }
         let is_seq = matches!(src, Ty::Seq(_));
         if let (Some(src), Some(dst)) = (element_type(src), element_type(dst)) {
             let elem = BoogieExpr::var("$elem");
@@ -2214,6 +2269,51 @@ impl<'a> LowerCtx<'a> {
             return None;
         }
         self.assert_type_constraint(value, &own, dst_ty, self.has_checked_type(e))
+    }
+
+    /// What the arrow type of `e` says about its lowered form `value`, where `e` becomes a value of
+    /// the arrow type `dst_ty`, which says less: a function of type `->` has no precondition, and
+    /// only a function of type `~>` can read the heap.
+    pub(super) fn widened_arrow_fact(
+        &self,
+        value: &BoogieExpr,
+        e: &TypedExpr,
+        dst_ty: &Ty,
+    ) -> Option<BoogieExpr> {
+        let own = self.own_type(e);
+        let (Ty::Arrow { kind, params, .. }, Ty::Arrow { kind: to, .. }) =
+            (unwrap_ghost_ty(&own), unwrap_ghost_ty(dst_ty))
+        else {
+            return None;
+        };
+        if arrow_freedom(*to) <= arrow_freedom(*kind) || !has_checked_arrow_type(e) {
+            return None;
+        }
+        let requires = self.total_arrow_fact(value, &own);
+        let reads = (*to == bayleaf_syntax::ArrowKind::Total)
+            .then(|| self.reads_nothing_fact(value, params.len()));
+        [requires, reads]
+            .into_iter()
+            .flatten()
+            .reduce(BoogieExpr::and)
+    }
+
+    /// The fact that the function `value` reads nothing for each argument.
+    fn reads_nothing_fact(&self, value: &BoogieExpr, arity: usize) -> BoogieExpr {
+        let used = &self.reading_arrow_arities;
+        used.set(used.get() | 1 << arity);
+        let names = (0..arity).map(|index| format!("$arg_{index}"));
+        let vars: Vec<_> = names.map(|name| (name, BoogieSort::Box)).collect();
+        let args = vars.iter().map(|(name, _)| BoogieExpr::var(name));
+        let args = std::iter::once(value.clone()).chain(args).collect();
+        let reads = BoogieExpr::app(format!("Reads#{arity}"), args);
+        let nothing = BoogieExpr::app("Set#Empty", Vec::new());
+        let body = BoogieExpr::app("Set#Equal", vec![reads.clone(), nothing]);
+        if vars.is_empty() {
+            body
+        } else {
+            BoogieExpr::forall(vars, vec![vec![reads]], None, body)
+        }
     }
 
     /// The type of `e`. As in Dafny, the clauses of a lambda expression and of a function decide

@@ -1,0 +1,2 @@
+loops.dfy(4,50): Error: cannot prove termination; try supplying a decreases clause for the loop
+Dafny program verifier finished with 11 verified, 1 error

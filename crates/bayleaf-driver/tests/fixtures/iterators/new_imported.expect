@@ -1,0 +1,6 @@
+new_imported.dfy(5,8): Error: when allocating an object of imported type 'E0', one of its constructor methods must be called
+new_imported.dfy(6,8): Error: when allocating an object of type 'E1', one of its constructor methods must be called
+new_imported.dfy(7,8): Error: when allocating an object of type 'E6', one of its constructor methods must be called
+new_imported.dfy(9,4): Error: when allocating an object of type 'E6', one of its constructor methods must be called
+new_imported.dfy(12,12): Error: when allocating an object of type 'E6', one of its constructor methods must be called
+5 resolution/type errors detected in new_imported.dfy

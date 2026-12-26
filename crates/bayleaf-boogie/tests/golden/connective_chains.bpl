@@ -824,11 +824,11 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   assume ((v_75 != null) ==> (dtype(v_75) == 1));
   assume ((v_75 == null) || Unbox_Bool(read($Heap, v_75, alloc)));
   assert {:msg "target object might be null"} (!((v_75 == null)) ==> (v_75 != null));
-  assert {:msg "insufficient reads clause to read field"} (!((v_75 == null)) ==> ((v_75 == v_74) || (v_75 == v_75)));
+  assert {:msg "insufficient reads clause to read field"} true;
   assert {:msg "target object might be null"} ((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) ==> (v_74 != null));
-  assert {:msg "insufficient reads clause to read field"} ((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) ==> ((v_74 == v_74) || (v_74 == v_75)));
+  assert {:msg "insufficient reads clause to read field"} true;
   assert {:msg "target object might be null"} ((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) ==> (v_75 != null));
-  assert {:msg "insufficient reads clause to read field"} ((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) ==> ((v_75 == v_74) || (v_75 == v_75)));
+  assert {:msg "insufficient reads clause to read field"} true;
   assert {:msg "possible division by zero"} ((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) ==> (Unbox_Int(read($Heap, v_75, _module.Cell.data)) != 0));
   assert {:msg "index out of range"} (((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_76))));
   assert {:msg "function precondition could not be proved"} (((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_76, LitInt(2)))));
@@ -854,7 +854,7 @@ procedure {:verboseName "TwoState (well-formedness)"} CheckWellformed$$_module._
   assert {:msg "target object might be null"} (v_78 != null);
   assert {:msg "target object might not be allocated in the old state"} ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc)));
   assert {:msg "target object might be null"} ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> (v_78 != null));
-  assert {:msg "insufficient reads clause to read field"} ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> (v_78 == v_78));
+  assert {:msg "insufficient reads clause to read field"} true;
   assert {:msg "target object might be null"} ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> (v_78 != null));
   assert {:msg "target object might not be allocated in the old state"} ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc))));
   assert {:msg "possible division by zero"} ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> (Unbox_Int(read($Heap_old, v_78, _module.Cell.data)) != 0));

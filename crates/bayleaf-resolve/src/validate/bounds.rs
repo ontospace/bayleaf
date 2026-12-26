@@ -575,6 +575,53 @@ pub(super) fn not_enumerable_in_range<'a>(
     not_enumerable(ordered.into_iter().zip(bounds).collect())
 }
 
+impl BoundsCheck<'_> {
+    fn methods_and_iterators(&mut self, pending: &PendingUnits) {
+        let ctx = self.ctx;
+        let iterators = || ctx.program.classes.iter().filter(|c| c.is_iterator);
+        let iterator_methods: HashSet<DefId> =
+            iterators().flat_map(|c| c.methods.clone()).collect();
+        let iterator_ctors: HashSet<DefId> = iterators()
+            .filter_map(|c| c.methods.first().copied())
+            .collect();
+        for method in &ctx.program.methods {
+            if is_inc(pending, method.span) {
+                continue;
+            }
+            for _ in 0..spec_visits(iterator_methods.contains(&method.id)) {
+                self.params(&method.params);
+                self.clauses(&method.requires);
+                self.frame(&method.reads);
+                self.frame(&method.modifies);
+                // The constructor of an iterator repeats its frame clauses and measures in `ensures`.
+                if !iterator_ctors.contains(&method.id) {
+                    self.clauses(&method.ensures);
+                }
+                self.decreases(&method.decreases);
+            }
+            method
+                .body
+                .iter()
+                .flatten()
+                .for_each(|s| self.visit_stmt(s));
+        }
+        for class in iterators() {
+            if !is_inc(pending, class.span) {
+                for _ in 0..spec_visits(true) {
+                    self.frame(&class.iterator_modifies);
+                    self.frame(&class.iterator_reads);
+                    (class.iterator_decreases.iter()).for_each(|d| self.visit_expr(d));
+                }
+                class
+                    .iterator_body
+                    .iter()
+                    .flatten()
+                    .for_each(|s| self.visit_stmt(s));
+            }
+        }
+    }
+}
+
 /// Checks the two rules, and gives the errors.
 ///
 /// Dafny checks a module in stages and stops after a stage with errors. So this check gives no
@@ -638,39 +685,7 @@ pub(super) fn validate_bounds(
                 .for_each(|d| check.visit_expr(d));
         }
     }
-    let iterators = || ctx.program.classes.iter().filter(|c| c.is_iterator);
-    let iterator_methods: HashSet<DefId> = iterators().flat_map(|c| c.methods.clone()).collect();
-    for method in &ctx.program.methods {
-        if is_inc(pending, method.span) {
-            continue;
-        }
-        for _ in 0..spec_visits(iterator_methods.contains(&method.id)) {
-            check.params(&method.params);
-            check.clauses(&method.requires);
-            check.frame(&method.reads);
-            check.frame(&method.modifies);
-            check.clauses(&method.ensures);
-            check.decreases(&method.decreases);
-        }
-        method
-            .body
-            .iter()
-            .flatten()
-            .for_each(|s| check.visit_stmt(s));
-    }
-    for class in iterators() {
-        if !is_inc(pending, class.span) {
-            for _ in 0..spec_visits(true) {
-                check.frame(&class.iterator_reads);
-                (class.iterator_decreases.iter()).for_each(|d| check.visit_expr(d));
-            }
-            class
-                .iterator_body
-                .iter()
-                .flatten()
-                .for_each(|s| check.visit_stmt(s));
-        }
-    }
+    check.methods_and_iterators(pending);
     let BoundsCheck { early, diags, .. } = check;
     let module_at = |span| pending.module_spans.module_at(span);
     let failed: HashSet<usize> = early

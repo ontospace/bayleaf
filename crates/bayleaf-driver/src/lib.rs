@@ -544,7 +544,7 @@ fn verify_collecting_logs(
         let Some(vc_idxs) = dirty_by_proc.remove(proc_decl.name.as_str()) else {
             // Boogie also counts a procedure that has a call or an assertion, but nothing to prove.
             // Dafny does not write each assertion of ours, so only the known case is here.
-            if (proc_decl.has_call || proc_decl.asserts_an_assignment())
+            if (proc_decl.has_call || proc_decl.has_known_check())
                 && proc_matches_filters(proc_decl, opts, sources)
             {
                 verified_count += 1;
@@ -558,8 +558,13 @@ fn verify_collecting_logs(
             }
             continue;
         };
+        // The queries for the branches of `if *` count as one verification condition.
+        let (mut is_counted, mut has_failed) = (false, false);
         for vc_idx in vc_idxs {
             let vc = &vcs[vc_idx];
+            if !vc.assertions.first().is_some_and(|a| a.is_path_split) {
+                (is_counted, has_failed) = (false, false);
+            }
             let res = &report.results[vc_idx];
             let assertions_desc: Vec<String> = vc
                 .assertions
@@ -576,13 +581,16 @@ fn verify_collecting_logs(
             };
 
             let outcome = match res.status {
-                Z3Status::Unsat => {
-                    verified_count += 1;
-                    LogMemberOutcome::Correct
-                }
+                Z3Status::Unsat => LogMemberOutcome::Correct,
                 Z3Status::Sat => {
                     let mut vc_errors = 0_usize;
+                    // The proof of an `assert` and the code after it can have the same check.
+                    let mut reads_errors = HashSet::new();
                     for meta in failing.iter().filter_map(|&idx| vc.assertions.get(idx)) {
+                        if meta.is_reads_check() && !reads_errors.insert((meta.span, &meta.message))
+                        {
+                            continue;
+                        }
                         vc_errors += 1;
                         let mut diag = Diagnostic::error(meta.span, meta.message.clone());
                         if let Some(rel) = meta.related {
@@ -635,6 +643,14 @@ fn verify_collecting_logs(
                     LogMemberOutcome::Inconclusive
                 }
             };
+
+            has_failed |= !matches!(outcome, LogMemberOutcome::Correct);
+            if has_failed && is_counted {
+                verified_count -= 1;
+            } else if !has_failed && !is_counted {
+                verified_count += 1;
+            }
+            is_counted = !has_failed;
 
             let assertion_details: Vec<LogAssertionDetail> = vc
                 .assertions
