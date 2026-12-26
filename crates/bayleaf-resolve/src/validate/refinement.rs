@@ -159,7 +159,7 @@ fn declared_type(ctx: &ResolverCtx, definition: &TypeDef) -> Option<Ty> {
             }
         }
         TypeDef::Opaque(id) => {
-            let o = program.opaques.iter().find(|o| o.id == *id)?;
+            let o = program.find_opaque(*id)?;
             Ty::Opaque {
                 id: *id,
                 name: o.name.clone(),
@@ -169,13 +169,13 @@ fn declared_type(ctx: &ResolverCtx, definition: &TypeDef) -> Option<Ty> {
         TypeDef::Class { id, name } => Ty::Class {
             id: *id,
             name: name.clone(),
-            args: args(&program.classes.iter().find(|c| c.id == *id)?.type_params),
+            args: args(&program.find_class(*id)?.type_params),
             nullable: false,
         },
         TypeDef::Trait { id, name } => Ty::Trait {
             id: *id,
             name: name.clone(),
-            args: args(&program.traits.iter().find(|t| t.id == *id)?.type_params),
+            args: args(&program.find_trait(*id)?.type_params),
             nullable: false,
         },
     })

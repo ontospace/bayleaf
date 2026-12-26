@@ -18,8 +18,8 @@ use crate::model::scope::{
 use crate::model::types::{DefId, LocalId, Ty, arrow_generality};
 use crate::passes::decl_resolve::resolve_local_type_expr;
 use crate::passes::local_types::{
-    check_inferred_operand, declare_open_var, inferred_type, is_display_with_type, is_reference,
-    join_references, join_values, needs_downcast, resolve_call_args, variance_of,
+    check_inferred_operand, declare_open_var, has_kept_type, inferred_type, is_display_with_type,
+    is_reference, join_references, join_values, needs_downcast, resolve_call_args, variance_of,
 };
 use crate::passes::mismatch::{Callee, Target, report, report_value, resolve_value, retarget};
 use crate::passes::stmt_resolve::ty_has_proxy;
@@ -350,7 +350,7 @@ pub fn all_implemented_traits(program: &ResolvedProgram, ty: &Ty) -> Vec<Ty> {
         if path.contains(id) || found.contains(&current) {
             continue;
         }
-        if let Some(decl) = program.traits.iter().find(|t| t.id == *id) {
+        if let Some(decl) = program.find_trait(*id) {
             let mut parents = std::collections::VecDeque::new();
             push_substituted_extends(&decl.type_params, args, &decl.extends, &mut parents);
             path.push(*id);
@@ -404,22 +404,22 @@ fn collect_implemented_traits(
             ..
         } => {
             nullable = *n;
-            if let Some(cl) = program.classes.iter().find(|c| c.id == *id) {
+            if let Some(cl) = program.find_class(*id) {
                 push_substituted_extends(&cl.type_params, args, &cl.extends, &mut work);
             }
         }
         Ty::Datatype { id, args, .. } => {
-            if let Some(d) = program.datatypes.iter().find(|d| d.id == *id) {
+            if let Some(d) = program.find_datatype(*id) {
                 push_substituted_extends(&d.type_params, args, &d.extends, &mut work);
             }
         }
         Ty::Newtype { id, .. } => {
-            if let Some(n) = program.newtypes.iter().find(|n| n.id == *id) {
+            if let Some(n) = program.find_newtype(*id) {
                 work.extend(n.extends.iter().cloned());
             }
         }
         Ty::Opaque { id, args, .. } => {
-            if let Some(o) = program.opaques.iter().find(|o| o.id == *id) {
+            if let Some(o) = program.find_opaque(*id) {
                 push_substituted_extends(&o.type_params, args, &o.extends, &mut work);
             }
         }
@@ -431,7 +431,7 @@ fn collect_implemented_traits(
             && visited.insert(*id)
         {
             out.push((*id, name.clone(), args.clone()));
-            if let Some(tr) = program.traits.iter().find(|t| t.id == *id) {
+            if let Some(tr) = program.find_trait(*id) {
                 push_substituted_extends(&tr.type_params, args, &tr.extends, &mut work);
             }
         }
@@ -2787,6 +2787,8 @@ fn declare_let_vars(
             ctx.typed_locals.insert(id);
         } else if is_open {
             declare_open_var(ctx, scope, id, bv.name.span);
+        } else if value.is_some_and(|v| has_kept_type(ctx, v)) {
+            ctx.kept_vars.insert(id);
         }
         let eff_ghost = spec.is_ghost || is_let_var_field_ghost(ctx, spec, bv, idx, r_rhs);
         let zero_ctor = if !spec.is_such_that && bv.destruct_path.is_some() && bv.ty.is_none() {
@@ -3448,6 +3450,9 @@ fn resolve_new_array_with_dims(
     expected: Option<&Ty>,
     span: Span,
 ) -> TypedExpr {
+    if ty.is_some() {
+        ctx.explicit_type_args.insert(span);
+    }
     let elem_ty = new_array_elem_ty(ctx, scope, ty, expected);
     let r_init = init.map(|init_expr| {
         if matches!(init_expr, Expr::SeqDisplay(..)) {

@@ -11,8 +11,8 @@ use bayleaf_syntax::BinOp;
 
 use super::visitor::{HirVisitor, walk_expr, walk_stmt};
 use crate::model::hir::{
-    ResolvedProgram, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind,
-    TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt,
+    TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, Ty};
@@ -24,18 +24,18 @@ use crate::passes::mismatch::{inferred, without_numbers};
 /// The errors for underspecified types, which Dafny gives only when there is no other error.
 #[must_use]
 pub fn underspecified_types(ctx: &ResolverCtx, pending: &PendingUnits) -> Vec<(Span, String)> {
-    if !ctx.diagnostics.is_empty() {
+    if !ctx.diagnostics.is_empty() || !ctx.unifier.has_open_proxies() {
         return Vec::new();
     }
     let program = &ctx.program;
     let mut uses = Uses {
-        program,
+        ctx,
         unifier: &ctx.unifier,
         determined: HashSet::new(),
     };
     uses.visit_program();
     let mut checker = Checker {
-        program,
+        ctx,
         unifier: &ctx.unifier,
         assign_ops: &ctx.assign_ops,
         refresh: ctx.type_system_refresh,
@@ -79,7 +79,7 @@ pub fn underspecified_types(ctx: &ResolverCtx, pending: &PendingUnits) -> Vec<(S
 }
 
 struct Checker<'a> {
-    program: &'a ResolvedProgram,
+    ctx: &'a ResolverCtx,
     unifier: &'a TypeUnifier,
     assign_ops: &'a HashMap<Span, Span>,
     refresh: bool,
@@ -92,6 +92,9 @@ struct Checker<'a> {
 /// The type variables of a type. A number has a default type.
 fn open_variables(unifier: &TypeUnifier, ty: &Ty) -> HashSet<u32> {
     let mut open = HashSet::new();
+    if !unifier.is_open(ty) {
+        return open;
+    }
     unifier.resolve(ty).collect_proxy_ids(&mut open);
     open.retain(|id| !unifier.is_numeric_proxy(*id));
     open
@@ -108,19 +111,19 @@ fn mentions(ty: &Ty, param: u32) -> bool {
 
 /// Collects the type variables that occur where a type can be determined.
 struct Uses<'a> {
-    program: &'a ResolvedProgram,
+    ctx: &'a ResolverCtx,
     unifier: &'a TypeUnifier,
     determined: HashSet<u32>,
 }
 
 impl Uses<'_> {
     fn visit_program(&mut self) {
-        for c in &self.program.consts {
+        for c in &self.ctx.program.consts {
             if let Some(init) = &c.init {
                 self.value(init, &c.ty);
             }
         }
-        for f in &self.program.functions {
+        for f in &self.ctx.program.functions {
             self.signature(f.params.iter());
             self.determine(&f.return_ty);
             for expr in f
@@ -140,7 +143,7 @@ impl Uses<'_> {
                 .flatten()
                 .for_each(|s| self.visit_stmt(s));
         }
-        for m in &self.program.methods {
+        for m in &self.ctx.program.methods {
             self.signature(m.params.iter().chain(&m.returns));
             for expr in m
                 .requires
@@ -248,8 +251,8 @@ impl Uses<'_> {
                 type_args,
                 args,
             } => {
-                let class = self.program.classes.iter().find(|c| c.id == *class);
-                let ctor = self.program.methods.iter().find(|m| m.id == *ctor);
+                let class = self.ctx.class_decl(*class);
+                let ctor = self.ctx.method(*ctor);
                 if let (Some(class), Some(ctor)) = (class, ctor) {
                     self.type_args(&class.type_params, type_args, &ctor.params);
                     for arg in args {
@@ -275,7 +278,7 @@ impl Uses<'_> {
                 prefix_k: None,
                 args,
                 ..
-            } if let Some(f) = self.program.functions.iter().find(|f| f.id == *func) => {
+            } if let Some(f) = self.ctx.function(*func) => {
                 self.type_args(&f.type_params, type_args, &f.params);
                 self.results(std::iter::once(&expr.ty), type_args);
                 for e in receiver.iter().map(|e| &**e).chain(args) {
@@ -367,7 +370,7 @@ impl HirVisitor for Uses<'_> {
             }
             TypedExprKind::FunctionCall {
                 func, type_args, ..
-            } => match self.program.functions.iter().find(|f| f.id == *func) {
+            } => match self.ctx.function(*func) {
                 Some(f) => self.type_args(&f.type_params, type_args, &f.params),
                 None => type_args.iter().for_each(|ty| self.determine(ty)),
             },
@@ -404,7 +407,7 @@ impl HirVisitor for Uses<'_> {
                 by_block: None,
                 ..
             } if local_types(outs).is_some()
-                && let Some(m) = self.program.methods.iter().find(|m| m.id == *method) =>
+                && let Some(m) = self.ctx.method(*method) =>
             {
                 self.type_args(&m.type_params, type_args, &m.params);
                 for e in receiver.iter().chain(args) {
@@ -499,7 +502,7 @@ impl Checker<'_> {
     }
 
     fn method_call(&mut self, stmt: &TypedStmt, method: DefId, args: &[Ty], has_outs: bool) {
-        let Some(method) = self.program.methods.iter().find(|m| m.id == method) else {
+        let Some(method) = self.ctx.method(method) else {
             return;
         };
         let start = match self.assign_ops.get(&stmt.span) {
@@ -556,7 +559,7 @@ impl HirVisitor for Checker<'_> {
             TypedExprKind::FunctionCall {
                 func, type_args, ..
             } => {
-                if let Some(function) = self.program.functions.iter().find(|f| f.id == *func) {
+                if let Some(function) = self.ctx.function(*func) {
                     let what = format!("in the function call to '{}'", function.name);
                     self.type_args(expr.span, &function.type_params, type_args, &what);
                 }
@@ -567,8 +570,8 @@ impl HirVisitor for Checker<'_> {
                 type_args,
                 ..
             } => {
-                let class = self.program.classes.iter().find(|c| c.id == *class);
-                let ctor = self.program.methods.iter().find(|m| m.id == *ctor);
+                let class = self.ctx.class_decl(*class);
+                let ctor = self.ctx.method(*ctor);
                 if let (Some(class), Some(ctor)) = (class, ctor) {
                     let what = format!("to the constructor '{}'", ctor.name);
                     // After `new `.

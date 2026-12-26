@@ -241,35 +241,6 @@ fn accepts_arguments(src: &Ty, dst: &Ty) -> bool {
     }
 }
 
-/// Whether the constraint of `ty` says all that a value of a wider type needs to be a value of `ty`.
-///
-/// It does not for a function, whose precondition is not in the constraint, and for a reference,
-/// whose class is not in the constraint. Nor does it for a type that is nested too deep.
-fn has_complete_constraint(ty: &Ty, depth: usize) -> bool {
-    let all = |parts: &[Ty]| {
-        (parts.iter()).all(|part| depth < 3 && has_complete_constraint(part, depth + 1))
-    };
-    let one = |part: &Ty| all(std::slice::from_ref(part));
-    match ty {
-        Ty::Bool
-        | Ty::Int
-        | Ty::Nat
-        | Ty::Real
-        | Ty::Char
-        | Ty::BitVec(_)
-        | Ty::Ordinal
-        | Ty::TypeParam { .. } => true,
-        Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) | Ty::Ghost(elem) => {
-            one(elem)
-        }
-        Ty::Map(key, value) | Ty::IMap(key, value) => one(key) && one(value),
-        Ty::Tuple(args) | Ty::Datatype { args, .. } => all(args),
-        Ty::Subset { base, args, .. } => one(base) && all(args),
-        Ty::Newtype { base, .. } => one(base),
-        _ => false,
-    }
-}
-
 /// `src` is an arrow type that allows more preconditions or more `reads` than the arrow type `dst`,
 /// or that accepts fewer arguments.
 fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
@@ -1746,11 +1717,42 @@ impl<'a> LowerCtx<'a> {
         })
     }
 
+    /// Whether the constraint of `ty` says all that a value of a wider type needs to be a value of
+    /// `ty`. Only these types are sure to have such a constraint:
+    ///
+    /// - A scalar type, and a newtype or subset type of it without type parameters. The constraint
+    ///   does not have the type arguments.
+    /// - A built-in collection or a tuple of such types, if it is not nested too deep.
+    fn has_complete_constraint(&self, ty: &Ty, depth: usize) -> bool {
+        let is_scalar = |ty: &Ty| {
+            matches!(
+                ty,
+                Ty::Bool | Ty::Int | Ty::Nat | Ty::Real | Ty::Char | Ty::BitVec(_) | Ty::Ordinal
+            )
+        };
+        let part = |part: &Ty| depth < 3 && self.has_complete_constraint(part, depth + 1);
+        let is_named_scalar = |base: &Ty| {
+            is_scalar(base)
+                || matches!(base, Ty::Subset { .. } | Ty::Newtype { .. })
+                    && self.has_complete_constraint(base, depth)
+        };
+        match ty {
+            Ty::Subset { base, args, .. } => args.is_empty() && is_named_scalar(base),
+            Ty::Newtype { id, base, .. } => {
+                self.type_params_of(*id).is_empty() && is_named_scalar(base)
+            }
+            Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) => part(elem),
+            Ty::Map(key, value) | Ty::IMap(key, value) => part(key) && part(value),
+            Ty::Tuple(parts) => parts.iter().all(part),
+            _ => is_scalar(ty),
+        }
+    }
+
     /// The fact that the function `value` of type `->` has no precondition. A proof needs it where
     /// this function is also a value of a type `-->` or `~>`.
     ///
     /// The fact is only for arguments of the declared parameter types. There is no fact if our text
-    /// cannot state the type of a parameter in full: see [`has_complete_constraint`].
+    /// cannot state the type of a parameter in full: see [`Self::has_complete_constraint`].
     pub(super) fn total_arrow_fact(&self, value: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
         let Ty::Arrow {
             params,
@@ -1760,7 +1762,7 @@ impl<'a> LowerCtx<'a> {
         else {
             return None;
         };
-        if !params.iter().all(|ty| has_complete_constraint(ty, 0)) {
+        if !params.iter().all(|ty| self.has_complete_constraint(ty, 0)) {
             return None;
         }
         let mut vars = Vec::new();
