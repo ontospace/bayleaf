@@ -53,17 +53,22 @@ test.describe("bayleaf playground", () => {
     await expect(page.getByText(/verified/i).first()).toBeVisible()
   })
 
-  test("shows a trap of the WASM module as an error and verifies again after it", async ({ page }) => {
+  test("shows each trap of the WASM module as an error, verifies again, and releases the memory", async ({
+    page,
+  }) => {
     await page.addInitScript(() => {
-      const keep = (result: unknown) => {
-        const exports = (result as WebAssembly.WebAssemblyInstantiatedSource).instance.exports
-        const state = window as unknown as { coreMemory?: unknown }
-        if ("compile_project_to_vcs_session" in exports) state.coreMemory ??= exports.memory
-        return result
-      }
-      const { instantiateStreaming } = WebAssembly
-      WebAssembly.instantiateStreaming = (async (...args: Parameters<typeof instantiateStreaming>) =>
-        keep(await instantiateStreaming(...args))) as typeof instantiateStreaming
+      const { Instance } = WebAssembly
+      const state = window as unknown as { coreMemories: WeakRef<WebAssembly.Memory>[] }
+      state.coreMemories = []
+      WebAssembly.Instance = new Proxy(Instance, {
+        construct(target, args) {
+          const instance = Reflect.construct(target, args) as WebAssembly.Instance
+          if ("compile_project_to_vcs_session" in instance.exports) {
+            state.coreMemories.push(new WeakRef(instance.exports.memory as WebAssembly.Memory))
+          }
+          return instance
+        },
+      })
     })
     await page.goto("")
     await page.getByRole("button", { name: "Examples" }).click()
@@ -72,15 +77,34 @@ test.describe("bayleaf playground", () => {
     await verify.click()
     await expect(page.getByText(/3 verified/).first()).toBeVisible()
 
-    await page.evaluate(() => {
-      const { coreMemory } = window as unknown as { coreMemory: WebAssembly.Memory }
-      new Uint8Array(coreMemory.buffer).fill(0xff)
-    })
-    await verify.click()
-    await expect(page.getByText(/Internal error in bayleaf/).first()).toBeVisible()
-    await verify.click()
-    await expect(page.getByText(/Rust Fast-Path/).first()).toBeVisible()
-    await expect(page.getByText(/Internal error in bayleaf/)).toHaveCount(0)
+    const memories = () =>
+      page.evaluate(() => {
+        const { coreMemories } = window as unknown as { coreMemories: WeakRef<WebAssembly.Memory>[] }
+        return { started: coreMemories.length, alive: coreMemories.filter((ref) => ref.deref()).length }
+      })
+    for (let trap = 1; trap <= 3; trap += 1) {
+      await page.evaluate(() => {
+        const { coreMemories } = window as unknown as { coreMemories: WeakRef<WebAssembly.Memory>[] }
+        const memory = coreMemories.at(-1)?.deref()
+        if (!memory) throw new Error("no running instance")
+        new Uint8Array(memory.buffer).fill(0xff)
+      })
+      await verify.click()
+      await expect(page.getByText(/Internal error in bayleaf/).first()).toBeVisible()
+      // One new instance for each dead instance.
+      expect((await memories()).started).toBe(trap + 1)
+      await verify.click()
+      await expect(page.getByText(/3 verified/).first()).toBeVisible()
+      await expect(page.getByText(/Internal error in bayleaf/)).toHaveCount(0)
+      expect((await memories()).started).toBe(trap + 1)
+    }
+    const devtools = await page.context().newCDPSession(page)
+    await expect
+      .poll(async () => {
+        await devtools.send("HeapProfiler.collectGarbage")
+        return (await memories()).alive
+      })
+      .toBe(1)
   })
 
   test("verifies binary search with Z3 WASM and shows counterexample on broken proof", async ({

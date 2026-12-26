@@ -6,6 +6,8 @@ import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { registerHooks } from "node:module"
 import { fileURLToPath } from "node:url"
+import { setFlagsFromString } from "node:v8"
+import { runInNewContext } from "node:vm"
 
 const SOURCE = "method Inc(x: int) returns (y: int) requires x >= 0 ensures y > x { y := x + 1; }"
 const WASM_URL = new URL("../wasm/pkg/bayleaf_wasm_bg.wasm", import.meta.url)
@@ -83,6 +85,32 @@ const scenarios = {
     new Uint8Array(first.memory.buffer).fill(0xff)
     assert.throws(() => bayleaf.compileToVcs(SOURCE), /^Error: internal error in bayleaf: /)
     assertWorks(bayleaf)
+  },
+
+  async repeatedTrapsStartOneInstanceEachAndReleaseTheMemory() {
+    const { bayleaf, first } = await load()
+    const memories = []
+    const { Instance } = WebAssembly
+    WebAssembly.Instance = function (...args) {
+      const instance = new Instance(...args)
+      memories.push(new WeakRef(instance.exports.memory))
+      return instance
+    }
+    const breakInstance = (memory) => new Uint8Array(memory.buffer).fill(0xff)
+    breakInstance(first.memory)
+    for (let trap = 1; trap <= 3; trap += 1) {
+      assert.throws(() => bayleaf.compileToVcs(SOURCE), /internal error in bayleaf/)
+      assertWorks(bayleaf)
+      assert.equal(memories.length, trap)
+      if (trap < 3) breakInstance(memories.at(-1).deref())
+    }
+    setFlagsFromString("--expose-gc")
+    const collectGarbage = runInNewContext("gc")
+    for (let i = 0; i < 20 && memories.filter((ref) => ref.deref()).length > 1; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      collectGarbage()
+    }
+    assert.equal(memories.filter((ref) => ref.deref()).length, 1)
   },
 
   async withoutAModuleTheNextCallIsAClearError() {

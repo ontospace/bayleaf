@@ -49,6 +49,7 @@ pub struct Shape {
 enum OutputError {
     TooLarge(usize),
     OutOfMemory,
+    MissingScript,
 }
 
 impl OutputError {
@@ -57,6 +58,9 @@ impl OutputError {
             Self::TooLarge(limit) => format!(
                 "the verification conditions need more than {limit} bytes of output, which does not fit in one string; get them in parts with compile_to_vcs_session_parts, or select fewer members with a prefix filter"
             ),
+            Self::MissingScript => {
+                "internal error: a verification condition or a batch has no script".to_owned()
+            }
             Self::OutOfMemory => "out of memory while the verification conditions were made; get them in parts with compile_to_vcs_session_parts, or select fewer members with a prefix filter".to_owned(),
         }
     }
@@ -383,7 +387,7 @@ impl Writer<'_> {
             prepared.vc_smt2(i, self.opts)
         };
         out.push("\"smt2\":")?;
-        out.push_json_string(&script.unwrap_or_default())?;
+        out.push_json_string(&script.ok_or(OutputError::MissingScript)?)?;
         let flag_names = json_array(vc.flag_names.iter().map(|f| json_string(f)));
         let assertions = json_array(vc.assertions.iter().map(|a| {
             let null = || "null".to_owned();
@@ -419,7 +423,7 @@ impl Writer<'_> {
         }
         let script = prepared.session_batch_smt2(batch, session && batch.uses_shared, self.opts);
         out.push("\"smt2\":")?;
-        out.push_json_string(&script.unwrap_or_default())?;
+        out.push_json_string(&script.ok_or(OutputError::MissingScript)?)?;
         out.push("}")
     }
 }
@@ -553,6 +557,18 @@ mod tests {
                 assert_eq!(strings(&result, "vcs"), Vec::<&str>::new());
             }
         }
+    }
+
+    #[test]
+    fn a_batch_without_a_script_is_an_error() {
+        let opts = default_opts(10);
+        let mut program = lowered(&generated_program(4), &opts, SESSION);
+        let (writer, boogie) = program.split();
+        let mut prepared = writer.prepare(boogie, &[]).expect("has memory");
+        let missing = prepared.vcs.len();
+        prepared.batches[0].vc_indices = vec![missing];
+        let result = writer.write_all(&prepared, MAX_JS_STRING);
+        assert_eq!(result, Err(OutputError::MissingScript));
     }
 
     #[test]
