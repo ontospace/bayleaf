@@ -8,8 +8,9 @@
 //! has the same arguments as the call, and it includes the calls of inlined predicates.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
-use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr};
+use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieSort};
 use crate::lower::expr::boogie_expr_mentions_var;
 
 /// How to write `#canCall` for a function symbol.
@@ -28,6 +29,8 @@ pub struct SelfCall {
     pub boogie_name: String,
     /// The parameters, without the arguments that `#canCall` does not have.
     pub args: Vec<BoogieExpr>,
+    /// The whole call.
+    pub app: BoogieExpr,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -179,6 +182,13 @@ impl CanCallSymbols {
                 ..
             } => {
                 if let Some(part) = self.assumption(body) {
+                    let added;
+                    let triggers = if triggers.is_empty() {
+                        added = self.call_triggers(vars, body);
+                        &added
+                    } else {
+                        triggers
+                    };
                     push_new(out, close_over(vars, triggers, part));
                 }
             }
@@ -243,6 +253,137 @@ impl CanCallSymbols {
         }
     }
 
+    /// The assumption for the calls in the body of a lifted symbol. An axiom cannot name the
+    /// parameters of the function that is checked, so its own calls give no fact.
+    pub fn lifted_assumption(&mut self, body: &BoogieExpr) -> Option<BoogieExpr> {
+        let own_call = self.self_call.take();
+        let own_symbol =
+            (own_call.as_ref()).and_then(|call| self.symbols.remove_entry(&call.boogie_name));
+        let fact = self.assumption(body);
+        self.symbols.extend(own_symbol);
+        self.self_call = own_call;
+        fact
+    }
+
+    /// Triggers for a quantifier about the calls in `body`: each call that has all of `vars`, or
+    /// else calls that have them together.
+    #[must_use]
+    pub fn call_triggers(
+        &self,
+        vars: &[(String, BoogieSort)],
+        body: &BoogieExpr,
+    ) -> Vec<Vec<BoogieExpr>> {
+        let mut calls = Vec::new();
+        self.collect_calls(body, &mut Vec::new(), &mut calls);
+        let has = |call: &BoogieExpr, name: &str| boogie_expr_mentions_var(call, name);
+        let whole: Vec<_> = (calls.iter())
+            .filter(|call| vars.iter().all(|(name, _)| has(call, name)))
+            .map(|call| vec![(*call).clone()])
+            .collect();
+        if !whole.is_empty() {
+            return whole;
+        }
+        let mut open: Vec<&str> = vars.iter().map(|(name, _)| name.as_str()).collect();
+        let mut terms = Vec::new();
+        for call in calls {
+            let count = open.len();
+            open.retain(|name| !has(call, name));
+            if open.len() < count {
+                terms.push(call.clone());
+            }
+        }
+        if open.is_empty() && !terms.is_empty() {
+            vec![terms]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The calls in `expr` that can be a trigger.
+    fn collect_calls<'e>(
+        &self,
+        expr: &'e BoogieExpr,
+        inner: &mut Vec<&'e str>,
+        out: &mut Vec<&'e BoogieExpr>,
+    ) {
+        if let BoogieExpr::App(name, args) = expr
+            && (self.symbols.contains_key(name) || name.starts_with("Apply#"))
+            && !name.ends_with(".pred")
+            && args.iter().all(is_trigger_term)
+            && !inner
+                .iter()
+                .any(|name| boogie_expr_mentions_var(expr, name))
+            && !out.contains(&expr)
+        {
+            out.push(expr);
+        }
+        let scope = inner.len();
+        match expr {
+            BoogieExpr::Quant { vars, .. } => inner.extend(vars.iter().map(|(n, _)| n.as_str())),
+            BoogieExpr::Let(binds, _) => inner.extend(binds.iter().map(|(n, _)| n.as_str())),
+            _ => {}
+        }
+        for part in parts(expr) {
+            self.collect_calls(part, inner, out);
+        }
+        inner.truncate(scope);
+    }
+
+    /// `goal` with the assumption inside each `forall` that has no trigger. The solver proves such
+    /// a goal for one arbitrary value, and this gives it `#canCall` for that value.
+    fn guarded_goal(&self, goal: BoogieExpr) -> BoogieExpr {
+        match goal {
+            BoogieExpr::Binary(op @ BBinOp::And, left, right) => BoogieExpr::Binary(
+                op,
+                Box::new(self.guarded_goal(*left)),
+                Box::new(self.guarded_goal(*right)),
+            ),
+            BoogieExpr::Binary(op @ BBinOp::Implies, left, right) => {
+                BoogieExpr::Binary(op, left, Box::new(self.guarded_goal(*right)))
+            }
+            BoogieExpr::Quant {
+                is_forall: true,
+                vars,
+                triggers,
+                weight,
+                body,
+            } if triggers.is_empty() => {
+                let can_calls = self.assumption(&body);
+                let body = self.guarded_goal(*body);
+                BoogieExpr::Quant {
+                    is_forall: true,
+                    vars,
+                    triggers,
+                    weight,
+                    body: Box::new(match can_calls {
+                        Some(can_calls) => BoogieExpr::implies(can_calls, body),
+                        None => body,
+                    }),
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Like `assume_in` for the procedure that checks a function. Only the commands in
+    /// `own_contract` give no fact for a call of the function itself.
+    pub fn assume_in_function(
+        &mut self,
+        cmds: Vec<BoogieCmd>,
+        own_call: Option<SelfCall>,
+        own_contract: &[Range<usize>],
+    ) -> Vec<BoogieCmd> {
+        let mut out = Vec::with_capacity(cmds.len());
+        for (index, cmd) in cmds.into_iter().enumerate() {
+            let is_own = own_contract.iter().any(|range| range.contains(&index));
+            self.self_call = own_call.clone().filter(|_| is_own);
+            out.extend(self.assume_in(vec![cmd]));
+        }
+        self.self_call = None;
+        self.is_done = true;
+        out
+    }
+
     /// Puts the assumption for each command in front of this command.
     #[must_use]
     pub fn assume_in(&self, cmds: Vec<BoogieCmd>) -> Vec<BoogieCmd> {
@@ -266,6 +407,7 @@ impl CanCallSymbols {
             }
             out.extend(parts.into_iter().map(BoogieCmd::Assume));
             out.push(match cmd {
+                BoogieCmd::Assert(meta, goal) => BoogieCmd::Assert(meta, self.guarded_goal(goal)),
                 BoogieCmd::If {
                     cond,
                     then_cmds,
@@ -338,7 +480,7 @@ fn negate(expr: &BoogieExpr) -> BoogieExpr {
 /// A `forall` over the variables that `part` or the triggers use. Without such a variable in `part`
 /// there is no quantifier.
 fn close_over(
-    vars: &[(String, crate::ir::ast::BoogieSort)],
+    vars: &[(String, BoogieSort)],
     triggers: &[Vec<BoogieExpr>],
     part: BoogieExpr,
 ) -> BoogieExpr {
@@ -365,5 +507,45 @@ fn close_over(
 fn push_new(out: &mut Vec<BoogieExpr>, part: BoogieExpr) {
     if !out.contains(&part) {
         out.push(part);
+    }
+}
+
+/// Triggers cannot have logical or arithmetic operators.
+fn is_trigger_term(expr: &BoogieExpr) -> bool {
+    match expr {
+        BoogieExpr::App(_, args) => args.iter().all(is_trigger_term),
+        BoogieExpr::Select(map, key) => is_trigger_term(map) && is_trigger_term(key),
+        BoogieExpr::Var(_)
+        | BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(..) => true,
+        _ => false,
+    }
+}
+
+/// The direct parts of an expression.
+fn parts(expr: &BoogieExpr) -> Vec<&BoogieExpr> {
+    match expr {
+        BoogieExpr::Var(_)
+        | BoogieExpr::BoolLit(_)
+        | BoogieExpr::IntLit(_)
+        | BoogieExpr::RealLit(_)
+        | BoogieExpr::BvLit(..) => Vec::new(),
+        BoogieExpr::App(_, args) => args.iter().collect(),
+        BoogieExpr::Unary(_, inner)
+        | BoogieExpr::BvZeroExtend(_, inner)
+        | BoogieExpr::BvExtract(_, _, inner)
+        | BoogieExpr::BvToInt(inner)
+        | BoogieExpr::IntToBv(_, inner)
+        | BoogieExpr::ConstArray(_, _, inner) => vec![inner],
+        BoogieExpr::Binary(_, left, right) | BoogieExpr::Select(left, right) => vec![left, right],
+        BoogieExpr::Store(map, key, value) => vec![map, key, value],
+        BoogieExpr::Ite(cond, then_branch, else_branch) => vec![cond, then_branch, else_branch],
+        BoogieExpr::Let(binds, body) => {
+            let values = binds.iter().map(|(_, value)| value);
+            values.chain(std::iter::once(&**body)).collect()
+        }
+        BoogieExpr::Quant { body, .. } => vec![body],
     }
 }

@@ -3542,7 +3542,7 @@ fn emit_witness_wf_proc(
     display_name: &str,
     boogie_prefix: &str,
     pred_fn: Option<&str>,
-    constraint: Option<(&VarDeclHir, &TypedExpr)>,
+    constraint: Option<(&bayleaf_resolve::VarDeclHir, &TypedExpr)>,
     base: &Ty,
     witness: &bayleaf_resolve::TypedWitness,
     file_id: bayleaf_core::FileId,
@@ -3630,13 +3630,13 @@ fn push_default_witness_checks(
     base: &Ty,
     span: bayleaf_core::Span,
     cmds: &mut Vec<BoogieCmd>,
-) -> bool {
+) {
     match default_witness_expr(ctx, base) {
-        DefaultWitness::Skip => return false,
+        DefaultWitness::Skip => return,
         DefaultWitness::SomeExpr(w) => {
             let base_tc = ctx.is_constraint(&w, base);
             if base_tc.is_none() && pred_fn.is_none() {
-                return false;
+                return;
             }
             if let Some(tc) = base_tc {
                 let meta = ctx.alloc_assert(
@@ -3663,7 +3663,7 @@ fn push_default_witness_checks(
             let base_tc = ctx.is_constraint(&d, base);
             let pred_check = pred_fn.map(|pfn| BoogieExpr::app(pfn, vec![d]));
             let body = match (base_tc, pred_check) {
-                (None, None) => return false,
+                (None, None) => return,
                 (Some(a), None) | (None, Some(a)) => a,
                 (Some(a), Some(b)) => BoogieExpr::and(a, b),
             };
@@ -3686,7 +3686,6 @@ fn push_default_witness_checks(
             ));
         }
     }
-    true
 }
 
 fn emit_const_type_constraint(
@@ -4688,7 +4687,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             params: req_params.clone(),
             ret: BoogieSort::Bool,
             body: None,
-            uses: uses.clone(),
+            uses: Vec::new(),
         });
 
         let reveal_name = format!("reveal_{}", f.boogie_name);
@@ -4711,6 +4710,17 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         let self_call = super::can_call::SelfCall {
             boogie_name: f.boogie_name.clone(),
             args: req_args.clone(),
+            app: BoogieExpr::app(&f.boogie_name, {
+                let layer = BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]);
+                (f.is_recursive.then_some(layer).into_iter())
+                    .chain(
+                        params
+                            .iter()
+                            .skip(usize::from(f.is_recursive))
+                            .map(|(n, _)| BoogieExpr::var(n)),
+                    )
+                    .collect()
+            }),
         };
         let req_app = BoogieExpr::app(&req_fn, req_args);
 

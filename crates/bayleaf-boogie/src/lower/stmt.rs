@@ -1332,6 +1332,8 @@ fn check_ensures_for_each_result(
 #[allow(clippy::too_many_lines)]
 pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     ctx.has_call = false;
+    // Set only while the postcondition is lowered.
+    let own_call = ctx.can_call.self_call.take();
     let uses_heap = ctx.heap_funcs.contains(&f.id);
     let is_twostate = crate::lower::decls::is_twostate_fn(f);
     let prev_old_heap = ctx.old_heap.clone();
@@ -1581,6 +1583,8 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     };
     check_trait_override_decreases(ctx, f, &env, &dec_exprs, &dec_tys, &mut body);
 
+    // The commands about the postcondition of `f`, where a call of `f` itself gives no fact.
+    let mut own_contract = Vec::new();
     let ret_var = format!("res_{}", f.id.0);
     locals.push((ret_var.clone(), ctx.sort_of_ty(&f.return_ty)));
     if let Some(fbody) = &f.body {
@@ -1588,6 +1592,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         let reads_frames = ctx.cur_reads_frames.take();
         let mut ensures_wf = Vec::new();
         ctx.set_caller_part(CallerPart::Postcondition);
+        ctx.can_call.self_call.clone_from(&own_call);
         check_ensures_for_each_result(
             ctx,
             f,
@@ -1596,7 +1601,10 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             BoogieExpr::var(&ret_var),
             &mut ensures_wf,
         );
+        ctx.can_call.self_call = None;
+        let start = body.len();
         body.extend(separate_check(ensures_wf));
+        own_contract.push(start..body.len());
         ctx.cur_reads_frames = reads_frames;
 
         ctx.in_ghost_wf = f.is_ghost;
@@ -1667,6 +1675,14 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             .is_recursive
             .then(|| BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
         ctx.set_caller_part(CallerPart::Postcondition);
+        // Like Dafny, the postcondition can use that the call of `f` gives this result.
+        if let Some(own_call) = &own_call {
+            let fact = BoogieExpr::eq(own_call.app.clone(), BoogieExpr::var(&ret_var));
+            ctx.can_call.plain_facts.push(fact.clone());
+            body.push(BoogieCmd::Assume(fact));
+        }
+        let start = body.len();
+        ctx.can_call.self_call.clone_from(&own_call);
         for ens in &f.ensures {
             ctx.in_ghost_wf = true;
             let mut replaced = ens.expr.clone();
@@ -1693,8 +1709,12 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             }
             body.push(BoogieCmd::Assume(e_assume));
         }
+        ctx.can_call.self_call = None;
+        own_contract.push(start..body.len());
     }
     if f.body.is_none() {
+        let start = body.len();
+        ctx.can_call.self_call.clone_from(&own_call);
         ctx.set_caller_part(CallerPart::Postcondition);
         check_ensures_for_each_result(
             ctx,
@@ -1704,12 +1724,17 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             BoogieExpr::var(ret_var),
             &mut body,
         );
+        ctx.can_call.self_call = None;
+        own_contract.push(start..body.len());
     }
     ctx.caller = None;
     check_trait_override_function_contracts(ctx, f, &env, &mut body);
 
     if ctx.has_call || body.iter().any(cmd_has_assert) {
         ensure_reveal_lbl_locals(&body, &mut locals);
+        let body = ctx
+            .can_call
+            .assume_in_function(body, own_call, &own_contract);
         ctx.push_proc(BoogieProc {
             name: format!("CheckWellformed$${}", f.boogie_name),
             verbose_name: format!("{} (well-formedness)", f.full_name),

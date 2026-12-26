@@ -229,7 +229,7 @@ fn emit_lifted_can_call(
     body: &BoogieExpr,
     uses: Vec<String>,
 ) {
-    let Some(can_calls) = ctx.can_call.assumption(body) else {
+    let Some(can_calls) = ctx.can_call.lifted_assumption(body) else {
         return;
     };
     let name = format!("{symbol}#canCall");
@@ -249,6 +249,16 @@ fn emit_lifted_can_call(
             uses: uses.clone(),
         }
     });
+    let mut triggers = triggers;
+    if !bound.is_empty() {
+        let app = (!params.is_empty()).then(|| apply_or_var(symbol.to_owned(), param_vars(params)));
+        for calls in ctx.can_call.call_triggers(bound, body) {
+            let trigger = app.iter().cloned().chain(calls).collect();
+            if !triggers.contains(&trigger) {
+                triggers.push(trigger);
+            }
+        }
+    }
     ctx.can_call.insert(symbol, name.clone(), 0);
     let fact = BoogieExpr::implies(apply_or_var(name, param_vars(params)), can_calls);
     let qvars = [params, bound].concat();
@@ -2713,6 +2723,8 @@ fn ensure_handle_arity_decl(
 }
 
 fn ensure_apply_decl(ctx: &mut LowerCtx<'_>, arity: usize) -> String {
+    // `#canCall` of an application is `Requires`.
+    ensure_requires_decl(ctx, arity);
     ensure_handle_arity_decl(
         &mut ctx.apply_arities,
         &mut ctx.decls,
