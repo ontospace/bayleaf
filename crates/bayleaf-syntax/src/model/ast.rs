@@ -24,6 +24,9 @@ pub struct Include {
 pub struct Program {
     pub includes: Vec<Include>,
     pub decls: Vec<TopDecl>,
+    /// The position of `:=` in each assignment and declaration of variables, by the position of
+    /// the statement.
+    pub assign_ops: std::collections::HashMap<Span, Span>,
     /// The locations of all `_` in the text. Dafny numbers them in this order.
     pub wildcards: Vec<u32>,
     /// The operators before and after each `null` that compare it with another value.
@@ -869,6 +872,8 @@ pub enum Expr {
         span: Span,
     },
     Call {
+        /// The label `L` of a two-state call `f@L(...)`.
+        at_label: Option<Ident>,
         callee: Box<Self>,
         type_args: Vec<TypeExpr>,
         args: Vec<Self>,

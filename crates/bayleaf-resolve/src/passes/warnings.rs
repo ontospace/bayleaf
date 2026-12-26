@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use bayleaf_core::{Diagnostic, FileId, Span};
 use bayleaf_syntax::{
     ArrowKind, Attribute, BinOp, BlockStmt, Expr, FunctionDecl, FunctionKind, LoadedUnit,
-    MethodDecl, MethodKind, SpecClause, Stmt, UnOp,
+    MethodDecl, MethodKind, SpecClause, Stmt, TypeCharacteristic, TypeParam, UnOp,
 };
 
 use crate::model::hir::{
@@ -42,6 +42,17 @@ struct Callable<'a> {
     span: Span,
 }
 
+/// Warns about each `(==)` of a ghost member: only compiled code needs it.
+fn warn_equality_params(ctx: &mut ResolverCtx, kind: &str, name: &str, params: &[TypeParam]) {
+    let is_equality = |c: &TypeCharacteristic| matches!(c, TypeCharacteristic::Equality);
+    for param in params {
+        if param.characteristics.iter().any(is_equality) {
+            let tp = &param.name;
+            ctx.warning(tp.span, format!("type parameter {} of ghost {kind} {name} is declared (==), which is unnecessary because the {kind} doesn't contain any compiled code", tp.name));
+        }
+    }
+}
+
 pub fn warn_function(ctx: &mut ResolverCtx, module: usize, decl: &FunctionDecl, f: &FunctionHir) {
     let kind = match decl.kind {
         FunctionKind::Function | FunctionKind::FunctionMethod => "function",
@@ -68,6 +79,9 @@ pub fn warn_function(ctx: &mut ResolverCtx, module: usize, decl: &FunctionDecl, 
     );
     if needs_axiom {
         warn_bodyless(ctx, "function", decl.span, &decl.specs);
+    }
+    if f.is_ghost {
+        warn_equality_params(ctx, kind, &decl.name.name, &decl.type_params);
     }
 }
 
@@ -96,6 +110,11 @@ pub fn warn_method(ctx: &mut ResolverCtx, module: usize, decl: &MethodDecl, m: &
     };
     if warn_callable(ctx, &callable) {
         warn_bodyless(ctx, "method", decl.span, &decl.specs);
+    }
+    if m.is_ghost
+        && let Some(name) = &decl.name
+    {
+        warn_equality_params(ctx, kind, &name.name, &decl.type_params);
     }
     if m.is_ghost && decl.body.is_some() && m.returns.is_empty() {
         let names: Vec<&str> = m.params.iter().map(|param| param.name.as_str()).collect();
@@ -136,8 +155,8 @@ fn warn_callable(ctx: &mut ResolverCtx, callable: &Callable<'_>) -> bool {
         ctx.warning(span, format!("The {{:verify false}} attribute should only be used during development. Consider using a bodyless {kind} together with the {{:axiom}} attribute instead"));
         return false;
     }
-    let is_virtual = !callable.is_static
-        && (callable.owner).is_some_and(|id| ctx.program.traits.iter().any(|t| t.id == id));
+    let is_virtual =
+        !callable.is_static && (callable.owner).is_some_and(|id| ctx.trait_decl(id).is_some());
     let is_abstract = (ctx.modules.get(callable.module))
         .is_some_and(|module| module.is_abstract || module.is_replaceable);
     !(callable.has_body
@@ -320,7 +339,7 @@ fn is_obviously_empty(ctx: &ResolverCtx, ty: &Ty, visited: &mut HashSet<DefId>) 
         }
         Ty::Tuple(parts) => parts.iter().any(|ty| is_obviously_empty(ctx, ty, visited)),
         Ty::Datatype { id, args, .. } => {
-            let Some(datatype) = ctx.program.datatypes.iter().find(|d| d.id == *id) else {
+            let Some(datatype) = ctx.program.find_datatype(*id) else {
                 return false;
             };
             if datatype.is_codatatype {
@@ -748,15 +767,12 @@ fn is_mutable_field(ctx: &ResolverCtx, receiver: &Ty, owner: Option<DefId>, name
         _ => None,
     });
     let has = |fields: &[FieldHir]| fields.iter().any(|field| field.name == name);
-    if let Some(class) = (ctx.program.classes.iter()).find(|class| Some(class.id) == owner)
+    if let Some(class) = owner.and_then(|id| ctx.class_decl(id))
         && has(&class.fields)
     {
         return !class.immutable_fields.iter().any(|field| field == name);
     }
-    let is_reference = |id: &DefId| {
-        (ctx.program.classes.iter()).any(|class| class.id == *id)
-            || ctx.program.traits.iter().any(|t| t.id == *id)
-    };
+    let is_reference = |id: &DefId| ctx.class_decl(*id).is_some() || ctx.trait_decl(*id).is_some();
     owner.as_ref().is_some_and(is_reference) && ctx.program.traits.iter().any(|t| has(&t.fields))
 }
 

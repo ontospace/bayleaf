@@ -1,5 +1,6 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::hash::BuildHasher;
 
 use bayleaf_core::{DafnyOptions, FileId, Span};
@@ -15,7 +16,9 @@ use crate::model::hir::{
     MethodHir, NewtypeHir, OpaqueTypeHir, SubsetTypeHir, TraitHir, TypeParamHir, TypedExpr,
     TypedExprKind, VarDeclHir,
 };
-use crate::model::scope::{LocalBinding, LocalScope, ModuleScope, ResolverCtx, TypeDef, ValueDef};
+use crate::model::scope::{
+    LocalBinding, LocalScope, ModuleScope, ResolverCtx, TypeDef, ValueDef, WrittenType,
+};
 use crate::model::types::{DefId, Ty};
 use crate::passes::module_dependencies::missing_module;
 use crate::passes::pretype::type_param_mapping;
@@ -366,9 +369,10 @@ fn register_module(
     pending.module_spans.declare(m.span, child_mod);
     if !is_included && !pending.declared_modules.insert(child_mod) {
         let leaf = segs.last().map_or("module", String::as_str);
-        pending
-            .pre_validation_diags
-            .push((m.span, format!("Duplicate module name: {leaf}")));
+        pending.pre_validation_diags.push((
+            m.name.last().map_or(m.span, |name| name.span),
+            format!("Duplicate module name: {leaf}"),
+        ));
     }
     if m.is_abstract {
         ctx.modules[child_mod].is_abstract = true;
@@ -568,7 +572,9 @@ fn register_datatype(
                 |id_n| id_n.name.clone(),
             );
             if p.name.is_some() && !seen_fields.insert(name.clone()) {
-                ctx.error(p.span, format!("Duplicate parameter name: {name}"));
+                let message =
+                    format!("Duplicate use of deconstructor name in the same constructor: {name}");
+                ctx.error(c.name.span, message);
             }
             fields.push(DatatypeFieldHir {
                 id: ctx.alloc_local(),
@@ -1281,7 +1287,7 @@ pub fn resolve_all_imports_and_exports(ctx: &mut ResolverCtx, pending: &mut Pend
     let (resolved_flags, pending_abstract_isolations) =
         resolve_imports_fixed_point(ctx, pending, &imports);
 
-    report_unresolved_imports(ctx, &imports, &resolved_flags);
+    report_unresolved_imports(ctx, &pending.inherited_imports, &imports, &resolved_flags);
     apply_abstract_import_isolations(ctx, pending_abstract_isolations);
 
     // Precompute default export views for submodules accessed directly without an explicit import.
@@ -1338,7 +1344,7 @@ fn resolve_imports_fixed_point(
                 if !ctx.modules[target_idx].exports.is_empty() || !imp.export_sets.is_empty() {
                     let set_names: Vec<String> =
                         imp.export_sets.iter().map(|i| i.name.clone()).collect();
-                    build_export_view_for_module(ctx, target_idx, &set_names, Some(imp.span))
+                    build_export_view_for_module(ctx, target_idx, &set_names, Some(imp))
                 } else {
                     target_idx
                 };
@@ -1397,16 +1403,60 @@ fn resolve_imports_fixed_point(
     (resolved_flags, pending_abstract_isolations)
 }
 
+/// Reports the part of the path at `position`, which follows an import with an error.
+fn report_after_failed_import(ctx: &mut ResolverCtx, import: &ImportDecl, position: usize) {
+    if let Some(part) = import.target.get(position) {
+        let message = missing_module(&import.target, position) + " because of previous error";
+        ctx.error(part.span, message);
+    }
+}
+
 fn report_unresolved_imports(
     ctx: &mut ResolverCtx,
+    inherited: &HashSet<(usize, Span)>,
     imports: &[(usize, usize, ImportDecl)],
     resolved_flags: &[bool],
 ) {
-    for (idx, (_, lookup_mod, imp)) in imports.iter().enumerate() {
+    let local_name = |imp: &ImportDecl| {
+        let name = imp.local_name.as_ref().or_else(|| imp.target.last());
+        name.map(|name| name.name.clone())
+    };
+    let failed: HashSet<(usize, String)> = (imports.iter().zip(resolved_flags))
+        .filter(|(_, is_resolved)| !**is_resolved)
+        .filter_map(|((module, _, imp), _)| Some((*module, local_name(imp)?)))
+        .collect();
+    let mut earlier: HashSet<(usize, String)> = HashSet::new();
+    for (idx, (module, lookup_mod, imp)) in imports.iter().enumerate() {
+        // A refining module has the imports of its base; the error is given for the base.
+        if inherited.contains(&(*module, imp.span)) {
+            continue;
+        }
+        // `import Y = Q.R` has no error of its own if there is an error for `import Q`.
+        let depends_on_failed = imp.target.first().is_some_and(|first| {
+            let import = (*module, first.name.clone());
+            let is_itself = imp.local_name.is_none() && imp.target.len() == 1;
+            failed.contains(&import) && (!is_itself || earlier.contains(&import))
+        });
+        if let Some(name) = local_name(imp) {
+            earlier.insert((*module, name));
+        }
+        if depends_on_failed {
+            report_after_failed_import(ctx, imp, 1);
+            continue;
+        }
         if !resolved_flags[idx] {
             let target_segs: Vec<String> = imp.target.iter().map(|i| i.name.clone()).collect();
             let missing_pos = find_first_missing_segment(ctx, *lookup_mod, &target_segs);
             let position = missing_pos.saturating_sub(1);
+            let outer = target_segs.get(..position).unwrap_or_default();
+            if position > 0
+                && let Some(missing) = imp.target.get(position)
+                && let Some(outer) = ctx.lookup_module_path(*lookup_mod, outer)
+                && failed.contains(&(outer, missing.name.clone()))
+            {
+                report_after_failed_import(ctx, imp, position + 1);
+                continue;
+            }
             let at = imp.target.get(position).map_or(imp.span, |part| part.span);
             ctx.error(at, missing_module(&imp.target, position));
         }
@@ -1773,7 +1823,7 @@ fn build_export_view_for_module(
     ctx: &mut ResolverCtx,
     target_mod: usize,
     requested_sets: &[String],
-    imp_span: Option<Span>,
+    import: Option<&ImportDecl>,
 ) -> usize {
     if let Some(&cached) = ctx.modules[target_mod]
         .cached_export_views
@@ -1793,7 +1843,7 @@ fn build_export_view_for_module(
     ctx.modules[target_mod]
         .cached_export_views
         .insert(requested_sets.to_vec(), view_idx);
-    populate_export_view(ctx, target_mod, view_idx, requested_sets, imp_span);
+    populate_export_view(ctx, target_mod, view_idx, requested_sets, import);
     view_idx
 }
 
@@ -1802,7 +1852,7 @@ fn collect_active_export_indices(
     exports: &[ExportDecl],
     mod_short: &str,
     requested_sets: &[String],
-    imp_span: Option<Span>,
+    import: Option<&ImportDecl>,
 ) -> Vec<usize> {
     let mut active_indices = Vec::new();
     if requested_sets.is_empty() {
@@ -1814,7 +1864,7 @@ fn collect_active_export_indices(
         }
         if active_indices.is_empty()
             && !exports.is_empty()
-            && let Some(sp) = imp_span
+            && let Some(sp) = import.map(|import| import.span)
             && !ctx.included_files.contains(&sp.file.source())
         {
             ctx.error(
@@ -1831,10 +1881,12 @@ fn collect_active_export_indices(
                     matched = true;
                 }
             }
-            if !matched && let Some(sp) = imp_span {
+            if !matched && let Some(import) = import {
                 ctx.error(
-                    sp,
-                    format!("module '{mod_short}' does not declare an export set '{req}'"),
+                    (import.export_sets.iter())
+                        .find(|set| set.name == *req)
+                        .map_or(import.span, |set| set.span),
+                    format!("no export set '{req}' in module '{mod_short}'"),
                 );
             }
         }
@@ -1889,13 +1941,13 @@ fn apply_export_provides_item(
                 TypeDef::Datatype(id) => TypeDef::Datatype(*id),
                 TypeDef::Opaque(id)
                 | TypeDef::Subset(id)
+                | TypeDef::Synonym { id, .. }
                 | TypeDef::Newtype { id, .. }
                 | TypeDef::Trait { id, .. } => TypeDef::Opaque(*id),
                 TypeDef::Class { id, name } => TypeDef::Class {
                     id: *id,
                     name: name.clone(),
                 },
-                TypeDef::Synonym { .. } => continue,
             };
             view_types.insert(k.clone(), td);
         }
@@ -1941,7 +1993,7 @@ fn apply_export_reveals_item(
 ) {
     if item.all_members && item.path.is_empty() {
         for (k, v) in target_types {
-            if let TypeDef::Datatype(dt_id) = v {
+            if let TypeDef::Datatype(dt_id) | TypeDef::Newtype { id: dt_id, .. } = v {
                 view_revealed_dts.insert(*dt_id);
             }
             view_types.insert(k.clone(), v.clone());
@@ -1955,7 +2007,7 @@ fn apply_export_reveals_item(
         return;
     };
     if let Some(td) = target_types.get(first) {
-        if let TypeDef::Datatype(dt_id) = td {
+        if let TypeDef::Datatype(dt_id) | TypeDef::Newtype { id: dt_id, .. } = td {
             view_revealed_dts.insert(*dt_id);
             if let Some(dt) = ctx.datatype(*dt_id) {
                 expose_ctors(dt, target_vals, view_values);
@@ -2035,7 +2087,7 @@ fn populate_export_view(
     target_mod: usize,
     view_idx: usize,
     requested_sets: &[String],
-    imp_span: Option<Span>,
+    import: Option<&ImportDecl>,
 ) {
     let exports = ctx.modules[target_mod].exports.clone();
     let mod_short = ctx.modules[target_mod]
@@ -2048,8 +2100,7 @@ fn populate_export_view(
         return;
     }
 
-    let expanded =
-        collect_active_export_indices(ctx, &exports, &mod_short, requested_sets, imp_span);
+    let expanded = collect_active_export_indices(ctx, &exports, &mod_short, requested_sets, import);
 
     let mut view_types = HashMap::new();
     let mut view_values = HashMap::new();
@@ -2545,7 +2596,8 @@ fn resolve_type_synonyms_pass(
         if let Some(TypeSynonymRhs::Synonym(rhs_te)) = &pt.decl.rhs
             && let Some((tp_hirs, tp_map)) = syn_params.get(&pt.id)
         {
-            let rhs = resolve_type_expr(ctx, pt.mod_idx, tp_map, rhs_te);
+            let params = &pt.decl.type_params;
+            let rhs = resolve_definition_type(ctx, pt.mod_idx, tp_map, params, rhs_te);
             ctx.modules[pt.mod_idx].types.insert(
                 pt.decl.name.name.clone(),
                 TypeDef::Synonym {
@@ -2674,7 +2726,8 @@ fn resolve_datatype_ctors_and_extends(ctx: &mut ResolverCtx, pending: &PendingUn
                 let ty =
                     p.ty.as_ref()
                         .map_or(Ty::Error, |t| {
-                            resolve_type_expr(ctx, pd.mod_idx, &pd.type_param_map, t)
+                            let params = &pd.decl.type_params;
+                            resolve_definition_type(ctx, pd.mod_idx, &pd.type_param_map, params, t)
                         })
                         .substitute_opaques(&pd_subst);
                 let name = p.name.as_ref().map_or_else(
@@ -2762,6 +2815,9 @@ fn register_newtype(
         methods: Vec::new(),
         span: nt.span,
     });
+    ctx.datatype_owner_mod.insert(id, mod_idx);
+    ctx.modules[mod_idx].declared_datatypes.insert(id);
+    ctx.modules[mod_idx].revealed_datatypes.insert(id);
     pending.newtypes.push(PendingNewtype {
         id,
         mod_idx,
@@ -2840,15 +2896,8 @@ fn enclosing_type_name(ctx: &ResolverCtx, type_id: DefId) -> Option<String> {
 
 fn validate_function_params(ctx: &mut ResolverCtx, f: &FunctionDecl) {
     check_incompatible_attrs(ctx, &f.attrs);
-    let is_pred = is_predicate_kind(f.kind);
     let mut seen_params = HashSet::new();
     for p in &f.params {
-        if p.is_older && !is_pred {
-            ctx.late_error(
-                p.span,
-                "only predicates and two-state predicates are allowed 'older' parameters",
-            );
-        }
         if let Some(n) = &p.name
             && !seen_params.insert(n.name.clone())
         {
@@ -3165,7 +3214,22 @@ fn build_this_param(ctx: &mut ResolverCtx, type_id: DefId, span: Span) -> Option
     })
 }
 
+/// The declaration with this ID, if the declarations are in the order of their IDs.
+pub fn find_sorted<T>(items: &[T], id: DefId, id_of: impl Fn(&T) -> DefId) -> Option<&T> {
+    let position = items.binary_search_by_key(&id, id_of).ok()?;
+    items.get(position)
+}
+
 fn type_param_map_for_owner(pending: &PendingUnits, owner: DefId) -> HashMap<String, u32> {
+    let sorted = find_sorted(&pending.datatypes, owner, |d| d.id)
+        .map(|d| &d.type_param_map)
+        .or_else(|| find_sorted(&pending.classes, owner, |d| d.id).map(|d| &d.type_param_map))
+        .or_else(|| find_sorted(&pending.traits, owner, |d| d.id).map(|d| &d.type_param_map))
+        .or_else(|| find_sorted(&pending.newtypes, owner, |d| d.id).map(|d| &d.type_param_map))
+        .or_else(|| find_sorted(&pending.opaques, owner, |d| d.id).map(|d| &d.type_param_map));
+    if let Some(map) = sorted {
+        return map.clone();
+    }
     if let Some(d) = pending.datatypes.iter().find(|d| d.id == owner) {
         return d.type_param_map.clone();
     }
@@ -3203,6 +3267,19 @@ pub fn populate_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     }
     for po in &pending.opaques {
         register_type_param_bounds(ctx, po.mod_idx, &po.type_param_map, &po.decl.type_params);
+    }
+    for ps in &pending.subsets {
+        register_type_param_bounds(ctx, ps.mod_idx, &ps.type_param_map, &ps.decl.type_params);
+    }
+    for pn in &pending.newtypes {
+        register_type_param_bounds(ctx, pn.mod_idx, &pn.type_param_map, &pn.decl.type_params);
+    }
+    for pt in &pending.types {
+        let types = &ctx.modules[pt.mod_idx].types;
+        if let Some(TypeDef::Synonym { params, .. }) = types.get(&pt.decl.name.name) {
+            let ids = params.iter().map(|p| (p.name.clone(), p.id)).collect();
+            register_type_param_bounds(ctx, pt.mod_idx, &ids, &pt.decl.type_params);
+        }
     }
 }
 
@@ -3529,6 +3606,14 @@ fn populate_function_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             pf.enclosing_datatype
                 .and_then(|eid| build_this_param(ctx, eid, pf.decl.span))
         };
+        if ctx.unifier.resolve(&return_ty) != Ty::Bool {
+            for param in pf.decl.params.iter().filter(|param| param.is_older) {
+                ctx.late_error(
+                    param.name.as_ref().map_or(param.span, |name| name.span),
+                    "only predicates and two-state predicates are allowed 'older' parameters",
+                );
+            }
+        }
         if let Some(f) = ctx.function_mut(pf.id) {
             if !extra_tps.is_empty() {
                 f.type_params.extend(extra_tps);
@@ -3653,23 +3738,7 @@ pub fn check_extends_and_overrides(
     _opts: &DafnyOptions,
 ) {
     let mut errors: Vec<(Span, String)> = Vec::new();
-    check_trait_cycles_and_revealed_extends(ctx, pending, &mut errors);
-
-    let program = &ctx.program;
-    let classes = program.classes.iter();
-    let datatypes = program.datatypes.iter();
-    let newtypes = program.newtypes.iter();
-    let opaques = program.opaques.iter();
-    let traits = program.traits.iter();
-    let owners = classes
-        .map(|t| (t.span, &t.extends, &t.functions, &t.methods))
-        .chain(datatypes.map(|t| (t.span, &t.extends, &t.functions, &t.methods)))
-        .chain(newtypes.map(|t| (t.span, &t.extends, &t.functions, &t.methods)))
-        .chain(opaques.map(|t| (t.span, &t.extends, &t.functions, &t.methods)))
-        .chain(traits.map(|t| (t.span, &t.extends, &t.functions, &t.methods)));
-    for (span, extends, functions, methods) in owners {
-        check_type_trait_overrides(ctx, span, extends, functions, methods, &mut errors);
-    }
+    check_trait_cycles(ctx, &mut errors);
 
     for (sp, msg) in errors {
         ctx.error(sp, msg);
@@ -3682,11 +3751,7 @@ pub fn check_extends_and_overrides(
     }
 }
 
-fn check_trait_cycles_and_revealed_extends(
-    ctx: &ResolverCtx,
-    pending: &PendingUnits,
-    errors: &mut Vec<(Span, String)>,
-) {
+fn check_trait_cycles(ctx: &ResolverCtx, errors: &mut Vec<(Span, String)>) {
     let trait_map: HashMap<DefId, Vec<DefId>> = ctx
         .program
         .traits
@@ -3715,89 +3780,9 @@ fn check_trait_cycles_and_revealed_extends(
             errors,
         );
     }
-
-    for pt in &pending.traits {
-        if ctx.included_files.contains(&pt.decl.span.file.source()) {
-            continue;
-        }
-        let Some(tr) = ctx.trait_decl(pt.id) else {
-            continue;
-        };
-        for ext in &tr.extends {
-            if let Ty::Opaque { id: oid, name, .. } = ext {
-                let is_known_trait = |m_idx: usize| {
-                    ctx.modules.get(m_idx).is_some_and(|m| {
-                        m.types
-                            .values()
-                            .any(|td| matches!(td, TypeDef::Trait { id, .. } if id == oid))
-                    })
-                };
-                let revealed_in_mod = is_known_trait(pt.mod_idx)
-                    || ctx.modules[pt.mod_idx]
-                        .opened_imports
-                        .iter()
-                        .any(|&m| is_known_trait(m))
-                    || ctx.modules[pt.mod_idx]
-                        .alias_imports
-                        .values()
-                        .any(|&m| is_known_trait(m));
-                if !revealed_in_mod {
-                    errors.push((
-                        pt.decl.span,
-                        format!("parent type '{name}' is not known to be a trait"),
-                    ));
-                }
-            }
-        }
-    }
 }
 
-fn check_type_trait_overrides(
-    ctx: &ResolverCtx,
-    span: Span,
-    extends: &[Ty],
-    functions: &[DefId],
-    methods: &[DefId],
-    errors: &mut Vec<(Span, String)>,
-) {
-    if ctx.included_files.contains(&span.file.source()) {
-        return;
-    }
-    for ext in extends {
-        let Ty::Trait {
-            id: tid,
-            args: ext_args,
-            ..
-        } = ext
-        else {
-            continue;
-        };
-        let Some(tr) = ctx.trait_decl(*tid) else {
-            continue;
-        };
-        let ext_map = type_param_mapping(&tr.type_params, ext_args);
-        check_trait_fn_overrides(ctx, &tr.functions, functions, &ext_map, errors);
-        check_trait_method_overrides(ctx, &tr.methods, methods, &ext_map, errors);
-    }
-}
-
-/// `ext_map` plus the renaming of the trait member's type parameters to the override's.
-fn override_mapping(
-    ext_map: &[(u32, Ty)],
-    trait_tps: &[TypeParamHir],
-    impl_tps: &[TypeParamHir],
-) -> Vec<(u32, Ty)> {
-    let mut mapping = ext_map.to_vec();
-    mapping.extend(
-        trait_tps
-            .iter()
-            .map(|tp| tp.id)
-            .zip(type_param_args(impl_tps)),
-    );
-    mapping
-}
-
-fn type_param_args(type_params: &[TypeParamHir]) -> Vec<Ty> {
+pub(crate) fn type_param_args(type_params: &[TypeParamHir]) -> Vec<Ty> {
     type_params
         .iter()
         .map(|tp| Ty::TypeParam {
@@ -3805,143 +3790,6 @@ fn type_param_args(type_params: &[TypeParamHir]) -> Vec<Ty> {
             name: tp.name.clone(),
         })
         .collect()
-}
-
-fn check_trait_fn_overrides(
-    ctx: &ResolverCtx,
-    trait_fns: &[DefId],
-    impl_fns: &[DefId],
-    ext_map: &[(u32, Ty)],
-    errors: &mut Vec<(Span, String)>,
-) {
-    for &tfn_id in trait_fns {
-        let Some(tfn) = ctx.function(tfn_id) else {
-            continue;
-        };
-        for &cfn_id in impl_fns {
-            let Some(cfn) = ctx.function(cfn_id) else {
-                continue;
-            };
-            if cfn.name != tfn.name {
-                continue;
-            }
-            if cfn.params.len() != tfn.params.len() {
-                errors.push((
-                    cfn.span,
-                    format!(
-                        "function '{}' is declared with a different number of parameters ({} instead of {})",
-                        cfn.name,
-                        cfn.params.len(),
-                        tfn.params.len()
-                    ),
-                ));
-                continue;
-            }
-            let fn_map = override_mapping(ext_map, &tfn.type_params, &cfn.type_params);
-            for (idx, (cp, tp)) in cfn.params.iter().zip(tfn.params.iter()).enumerate() {
-                let c_ty = ctx.unifier.resolve(&cp.ty);
-                let t_ty = ctx.unifier.resolve(&tp.ty.substitute_params(&fn_map));
-                if c_ty != t_ty {
-                    errors.push((
-                        cp.span,
-                        format!(
-                            "parameter {idx} of '{}' has type '{c_ty}', which does not match trait type '{t_ty}'",
-                            cfn.name
-                        ),
-                    ));
-                }
-            }
-            let c_ret = ctx.unifier.resolve(&cfn.return_ty);
-            let t_ret = ctx
-                .unifier
-                .resolve(&tfn.return_ty.substitute_params(&fn_map));
-            if !is_override_return_compat(ctx, &c_ret, &t_ret) {
-                errors.push((
-                    cfn.span,
-                    format!(
-                        "return type of '{}' ({c_ret}) is not assignable to trait return type ({t_ret})",
-                        cfn.name
-                    ),
-                ));
-            }
-        }
-    }
-}
-
-fn check_trait_method_overrides(
-    ctx: &ResolverCtx,
-    trait_methods: &[DefId],
-    impl_methods: &[DefId],
-    ext_map: &[(u32, Ty)],
-    errors: &mut Vec<(Span, String)>,
-) {
-    for &tm_id in trait_methods {
-        let Some(tm) = ctx.method(tm_id) else {
-            continue;
-        };
-        if tm.name.is_empty() {
-            continue;
-        }
-        for &cm_id in impl_methods {
-            let Some(cm) = ctx.method(cm_id) else {
-                continue;
-            };
-            if cm.name != tm.name {
-                continue;
-            }
-            if cm.params.len() != tm.params.len() {
-                errors.push((
-                    cm.span,
-                    format!(
-                        "method '{}' is declared with a different number of parameters ({} instead of {})",
-                        cm.name,
-                        cm.params.len(),
-                        tm.params.len()
-                    ),
-                ));
-                continue;
-            }
-            let m_map = override_mapping(ext_map, &tm.type_params, &cm.type_params);
-            for (idx, (cp, tp)) in cm.params.iter().zip(tm.params.iter()).enumerate() {
-                let c_ty = ctx.unifier.resolve(&cp.ty);
-                let t_ty = ctx.unifier.resolve(&tp.ty.substitute_params(&m_map));
-                if c_ty != t_ty {
-                    errors.push((
-                        cp.span,
-                        format!(
-                            "in-parameter {idx} of '{}' has type '{c_ty}', which does not match trait type '{t_ty}'",
-                            cm.name
-                        ),
-                    ));
-                }
-            }
-            if cm.returns.len() == tm.returns.len() {
-                for (idx, (cr, tr_p)) in cm.returns.iter().zip(tm.returns.iter()).enumerate() {
-                    let c_ty = ctx.unifier.resolve(&cr.ty);
-                    let t_ty = ctx.unifier.resolve(&tr_p.ty.substitute_params(&m_map));
-                    if !is_override_return_compat(ctx, &c_ty, &t_ty) {
-                        errors.push((
-                            cr.span,
-                            format!(
-                                "out-parameter {idx} of '{}' has type '{c_ty}', which does not match trait type '{t_ty}'",
-                                cm.name
-                            ),
-                        ));
-                    }
-                }
-            } else {
-                errors.push((
-                    cm.span,
-                    format!(
-                        "method '{}' is declared with a different number of out-parameters ({} instead of {})",
-                        cm.name,
-                        cm.returns.len(),
-                        tm.returns.len()
-                    ),
-                ));
-            }
-        }
-    }
 }
 
 fn check_variance_constraints(
@@ -4143,51 +3991,6 @@ fn args_violate_variance(
     })
 }
 
-fn is_override_return_compat(ctx: &ResolverCtx, sub: &Ty, sup: &Ty) -> bool {
-    if sub == sup
-        || matches!(sub, Ty::Error | Ty::Proxy(_))
-        || matches!(sup, Ty::Error | Ty::Proxy(_))
-    {
-        return true;
-    }
-    match (sub, sup) {
-        (Ty::Nat, Ty::Int) => true,
-        (Ty::Subset { base, .. }, _) => is_override_return_compat(ctx, base, sup),
-        (
-            Ty::Class {
-                id: i1,
-                args: a1,
-                nullable: n1,
-                ..
-            },
-            Ty::Class {
-                id: i2,
-                args: a2,
-                nullable: n2,
-                ..
-            },
-        ) if i1 == i2 && a1 == a2 => !*n1 || *n2,
-        (
-            Ty::Trait {
-                id: i1,
-                args: a1,
-                nullable: n1,
-                ..
-            },
-            Ty::Trait {
-                id: i2,
-                args: a2,
-                nullable: n2,
-                ..
-            },
-        ) if i1 == i2 && a1 == a2 => !*n1 || *n2,
-        _ => {
-            crate::passes::expr_resolve::is_assignable_subtype(&ctx.program, sub, sup)
-                && !matches!((sub, sup), (Ty::Int, Ty::Nat) | (_, Ty::Subset { .. }))
-        }
-    }
-}
-
 fn detect_trait_cycle(
     tid: DefId,
     span: Span,
@@ -4254,6 +4057,21 @@ pub fn resolve_type_expr<S: BuildHasher>(
     resolve_type_expr_impl(ctx, mod_idx, &mut tp_copy, None, Some(&[]), te)
 }
 
+/// Resolves a type in the definition of a datatype or a synonym. There, omitted type arguments are
+/// the first type parameters of the definition.
+fn resolve_definition_type<S: BuildHasher>(
+    ctx: &mut ResolverCtx,
+    mod_idx: usize,
+    type_params: &HashMap<String, u32, S>,
+    params: &[TypeParam],
+    te: &TypeExpr,
+) -> Ty {
+    let mut tp_copy: HashMap<String, u32> =
+        type_params.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    let ordered = declared_type_param_ids(params, &tp_copy);
+    resolve_type_expr_impl(ctx, mod_idx, &mut tp_copy, None, Some(&ordered), te)
+}
+
 /// Resolves a type in a body or a specification. There, omitted type arguments are inferred. In
 /// a declaration they are the type parameters of the declaration.
 pub fn resolve_local_type_expr<S: BuildHasher>(
@@ -4267,46 +4085,51 @@ pub fn resolve_local_type_expr<S: BuildHasher>(
     resolve_type_expr_impl(ctx, mod_idx, &mut type_params, None, None, te)
 }
 
+/// The type parameter for the omitted type argument with this index in a signature. Dafny gives
+/// the parameters `_T0`, `_T1`, ... to a declaration that has no type parameters.
+fn implicit_type_param(
+    ctx: &mut ResolverCtx,
+    type_params: &mut HashMap<String, u32>,
+    implicit_tps: &mut Vec<TypeParamHir>,
+    index: usize,
+) -> Ty {
+    let name = format!("_T{index}");
+    let id = *type_params.entry(name.clone()).or_insert_with(|| {
+        let id = ctx.alloc_type_param();
+        implicit_tps.push(TypeParamHir {
+            id,
+            name: name.clone(),
+            is_no_ref: false,
+            is_auto_init: false,
+            is_nonempty: false,
+        });
+        id
+    });
+    Ty::TypeParam { id, name }
+}
+
 fn fill_omitted_named_args(
     ctx: &mut ResolverCtx,
-    expected_tps: &[TypeParamHir],
+    count: usize,
     resolved_args: &mut Vec<Ty>,
     type_params: &mut HashMap<String, u32>,
     mut implicit_tps: Option<&mut Vec<TypeParamHir>>,
     ordered_tps: Option<&[(String, u32)]>,
 ) {
-    for (arg_idx, tp) in expected_tps.iter().enumerate().skip(resolved_args.len()) {
-        let Some(ordered_tps) = ordered_tps else {
-            resolved_args.push(ctx.unifier.fresh_proxy());
-            continue;
-        };
-        if let Some(&id) = type_params.get(&tp.name) {
-            resolved_args.push(Ty::TypeParam {
-                id,
-                name: tp.name.clone(),
-            });
-        } else if let Some(ref mut extra) = implicit_tps {
-            let id = ctx.alloc_type_param();
-            type_params.insert(tp.name.clone(), id);
-            extra.push(TypeParamHir {
-                id,
-                name: tp.name.clone(),
-                is_no_ref: tp.is_no_ref,
-                is_auto_init: tp.is_auto_init,
-                is_nonempty: tp.is_nonempty,
-            });
-            resolved_args.push(Ty::TypeParam {
-                id,
-                name: tp.name.clone(),
-            });
-        } else if let Some((pname, pid)) = ordered_tps.get(arg_idx) {
-            resolved_args.push(Ty::TypeParam {
-                id: *pid,
-                name: pname.clone(),
-            });
-        } else {
-            resolved_args.push(ctx.unifier.fresh_proxy());
-        }
+    for index in resolved_args.len()..count {
+        let declared = ordered_tps.and_then(|params| params.get(index));
+        resolved_args.push(
+            if let (Some(_), Some(extra)) = (ordered_tps, &mut implicit_tps) {
+                implicit_type_param(ctx, type_params, extra, index)
+            } else if let Some((name, id)) = declared {
+                Ty::TypeParam {
+                    id: *id,
+                    name: name.clone(),
+                }
+            } else {
+                ctx.unifier.fresh_proxy()
+            },
+        );
     }
 }
 
@@ -4326,18 +4149,78 @@ fn keyword_type(ctx: &ResolverCtx, name: &str) -> Option<Ty> {
     }
 }
 
+/// Dafny's error for the name of a type that is not in scope.
+pub(crate) fn undeclared_type(name: &str) -> String {
+    format!(
+        "Type or type parameter is not declared in this scope: {name} (did you forget to qualify a name or declare a module import 'opened'?) (note that names in outer modules are not visible in contained modules)"
+    )
+}
+
+fn reports_type_name(ctx: &ResolverCtx, span: Span) -> bool {
+    ctx.report_unresolved_types
+        && span != Span::dummy()
+        && !ctx.included_files.contains(&span.file.source())
+}
+
+/// The error for the first part of `path` that is not a module or a type, and its position.
+fn unknown_type_name(
+    ctx: &ResolverCtx,
+    mod_idx: usize,
+    path: &[bayleaf_syntax::Ident],
+) -> Option<(Span, String)> {
+    let segs: Vec<String> = path.iter().map(|part| part.name.clone()).collect();
+    let is_module = |count: &usize| {
+        let prefix = segs.get(..*count).unwrap_or_default();
+        ctx.visible_module_path(mod_idx, prefix).is_some()
+    };
+    let modules = (0..path.len()).rev().find(is_module).unwrap_or(0);
+    let unknown = path.get(modules)?;
+    let is_type = |prefix: &[String]| ctx.lookup_type_def(mod_idx, prefix).is_some();
+    if let Some(member) = path.get(modules + 1)
+        && segs.get(..=modules).is_some_and(is_type)
+    {
+        let message = format!(
+            "member '{}' does not exist in type '{}' or cannot be part of type name",
+            member.name, unknown.name
+        );
+        return Some((member.span, message));
+    }
+    let module = modules.checked_sub(1).and_then(|index| path.get(index));
+    let message = module.map_or_else(
+        || undeclared_type(&unknown.name),
+        |module| {
+            format!(
+                "module '{}' does not declare a type '{}'",
+                module.name, unknown.name
+            )
+        },
+    );
+    Some((unknown.span, message))
+}
+
+/// The definition of a type that one import of the module hides and another import reveals.
+fn revealed_type(ctx: &ResolverCtx, mod_idx: usize, td: TypeDef) -> TypeDef {
+    let (TypeDef::Opaque(hidden), Some(module)) = (&td, ctx.modules.get(mod_idx)) else {
+        return td;
+    };
+    let mut imports: Vec<usize> = (module.opened_imports.iter())
+        .chain(module.alias_imports.values())
+        .copied()
+        .collect();
+    imports.sort_unstable();
+    let types = imports.iter().filter_map(|import| ctx.modules.get(*import));
+    let revealed = types
+        .flat_map(|import| import.types.values())
+        .find(|other| matches!(other, TypeDef::Trait { id, .. } if id == hidden));
+    revealed.cloned().unwrap_or(td)
+}
+
 fn resolve_primitive_type(ctx: &mut ResolverCtx, name: &str, span: Span) -> Ty {
     keyword_type(ctx, name)
         .or_else(|| parse_bv_type(name))
         .unwrap_or_else(|| {
-            if ctx.report_unresolved_types
-                && span != Span::dummy()
-                && !ctx.included_files.contains(&span.file.source())
-            {
-                ctx.error(
-                    span,
-                    format!("Type or type parameter is not declared in this scope: {name}"),
-                );
+            if reports_type_name(ctx, span) {
+                ctx.error(span, undeclared_type(name));
             }
             Ty::Error
         })
@@ -4354,7 +4237,6 @@ fn resolve_builtin_type_name(
     ctx: &mut ResolverCtx,
     name: &str,
     resolved_args: &[Ty],
-    implicit_tps: Option<&mut Vec<TypeParamHir>>,
 ) -> Option<Ty> {
     if let Some(ty) = keyword_type(ctx, name) {
         return Some(ty);
@@ -4374,8 +4256,7 @@ fn resolve_builtin_type_name(
             let v = arg_or_proxy(ctx, resolved_args, 1);
             Some(Ty::IMap(Box::new(k), Box::new(v)))
         }
-        other => parse_bv_type(other)
-            .or_else(|| parse_array_type(ctx, other, resolved_args, implicit_tps)),
+        other => parse_bv_type(other).or_else(|| parse_array_type(ctx, other, resolved_args)),
     }
 }
 
@@ -4398,7 +4279,7 @@ fn resolve_ref_type_def(
             } else {
                 fill_omitted_named_args(
                     ctx,
-                    &tps,
+                    tps.len(),
                     &mut resolved_args,
                     type_params,
                     implicit_tps,
@@ -4418,7 +4299,7 @@ fn resolve_ref_type_def(
                 .map_or_else(Vec::new, |c| c.type_params.clone());
             fill_omitted_named_args(
                 ctx,
-                &tps,
+                tps.len(),
                 &mut resolved_args,
                 type_params,
                 implicit_tps,
@@ -4437,7 +4318,7 @@ fn resolve_ref_type_def(
                 .map_or_else(Vec::new, |t| t.type_params.clone());
             fill_omitted_named_args(
                 ctx,
-                &tps,
+                tps.len(),
                 &mut resolved_args,
                 type_params,
                 implicit_tps,
@@ -4473,7 +4354,7 @@ fn resolve_named_type_def(
             );
             fill_omitted_named_args(
                 ctx,
-                &tps,
+                tps.len(),
                 &mut resolved_args,
                 type_params,
                 implicit_tps,
@@ -4492,7 +4373,7 @@ fn resolve_named_type_def(
             );
             fill_omitted_named_args(
                 ctx,
-                &tps,
+                tps.len(),
                 &mut resolved_args,
                 type_params,
                 implicit_tps,
@@ -4518,7 +4399,7 @@ fn resolve_named_type_def(
             );
             fill_omitted_named_args(
                 ctx,
-                &tps,
+                tps.len(),
                 &mut resolved_args,
                 type_params,
                 implicit_tps,
@@ -4533,7 +4414,7 @@ fn resolve_named_type_def(
         TypeDef::Synonym { params, rhs, .. } => {
             fill_omitted_named_args(
                 ctx,
-                &params,
+                params.len(),
                 &mut resolved_args,
                 type_params,
                 implicit_tps,
@@ -4553,7 +4434,7 @@ fn resolve_named_type_def(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn resolve_named_type_expr(
     ctx: &mut ResolverCtx,
     mod_idx: usize,
@@ -4578,19 +4459,35 @@ fn resolve_named_type_expr(
     }
     if segs.len() == 1 {
         let first = segs[0].as_str();
-        if let Some(&tp_id) = type_params.get(first) {
-            return Ty::TypeParam {
+        let built_in = if let Some(&tp_id) = type_params.get(first) {
+            Some(Ty::TypeParam {
                 id: tp_id,
                 name: first.to_owned(),
+            })
+        } else {
+            let count = match first {
+                "seq" | "set" | "iset" | "multiset" => 1,
+                "map" | "imap" => 2,
+                name => usize::from(parse_array_type(ctx, name, &[Ty::Error]).is_some()),
             };
-        }
-        if let Some(builtin) =
-            resolve_builtin_type_name(ctx, first, &resolved_args, implicit_tps.as_deref_mut())
-        {
-            return builtin;
+            fill_omitted_named_args(
+                ctx,
+                count,
+                &mut resolved_args,
+                type_params,
+                implicit_tps.as_deref_mut(),
+                ordered_tps,
+            );
+            resolve_builtin_type_name(ctx, first, &resolved_args)
+        };
+        if let Some(ty) = built_in {
+            record_built_in_type(ctx, span, args, &ty);
+            return ty;
         }
     }
-    let nullable = segs.last().is_some_and(|last| last.ends_with('?'));
+    // A program can also declare a type with a name that ends in `?`.
+    let nullable = segs.last().is_some_and(|last| last.ends_with('?'))
+        && ctx.lookup_type_def(mod_idx, &segs).is_none();
     let mut lookup_segs = segs;
     if nullable
         && let Some(slot) = lookup_segs.last_mut()
@@ -4598,25 +4495,49 @@ fn resolve_named_type_expr(
     {
         *slot = stripped.to_owned();
     }
-    let Some(td) = ctx.lookup_type_def(mod_idx, &lookup_segs) else {
+    // Only a reference type `T` has a type `T?`.
+    let td = (ctx.lookup_type_def(mod_idx, &lookup_segs))
+        .filter(|td| !nullable || matches!(td, TypeDef::Class { .. } | TypeDef::Trait { .. }));
+    let Some(td) = td else {
         let is_synth_tp = lookup_segs.len() == 1 && lookup_segs[0].starts_with("_T");
         if !is_synth_tp
-            && ctx.report_unresolved_types
-            && span != Span::dummy()
-            && !ctx.included_files.contains(&span.file.source())
+            && reports_type_name(ctx, span)
+            && let Some((position, message)) = unknown_type_name(ctx, mod_idx, path)
         {
-            ctx.error(
-                span,
-                format!(
-                    "Type or type parameter is not declared in this scope: {}",
-                    lookup_segs.join(".")
-                ),
-            );
+            ctx.error(position, message);
         }
         return Ty::Error;
     };
+    let td = revealed_type(ctx, mod_idx, td);
+    if let TypeDef::Trait { id, name } = &td
+        && nullable
+        && reports_type_name(ctx, span)
+        && let Some((position, mut message)) = unknown_type_name(ctx, mod_idx, path)
+    {
+        if path.len() == 1 {
+            let _ = write!(
+                message,
+                " (if you intended to refer to a possibly null '{name}', then you must declare that trait with 'extends object' to make it a reference type)"
+            );
+        }
+        ctx.nullable_traits.push((*id, position, message));
+    }
     ctx.check_type_ambiguity(mod_idx, &lookup_segs, span);
-    resolve_named_type_def(
+    let (def, params) = type_def_params(ctx, &td);
+    fill_omitted_named_args(
+        ctx,
+        params.len(),
+        &mut resolved_args,
+        type_params,
+        implicit_tps.as_deref_mut(),
+        ordered_tps,
+    );
+    let spans = args.iter().map(TypeExpr::span);
+    let written_args = spans
+        .chain(std::iter::repeat(Span::dummy()))
+        .zip(resolved_args.iter().cloned())
+        .collect();
+    let ty = resolve_named_type_def(
         ctx,
         td,
         &lookup_segs,
@@ -4625,7 +4546,53 @@ fn resolve_named_type_expr(
         type_params,
         implicit_tps,
         ordered_tps,
-    )
+    );
+    ctx.written_types.push(WrittenType {
+        span,
+        name_span: path.last().map_or(span, |name| name.span),
+        name: (path.iter().map(|i| i.name.as_str()))
+            .collect::<Vec<_>>()
+            .join("."),
+        def: Some(def),
+        args: written_args,
+        ty: ty.clone(),
+    });
+    ty
+}
+
+/// The type parameters that a use of this type has arguments for.
+fn type_def_params(ctx: &ResolverCtx, td: &TypeDef) -> (DefId, Vec<TypeParamHir>) {
+    let (id, params) = match td {
+        TypeDef::Datatype(id) => (*id, ctx.datatype(*id).map(|d| &d.type_params)),
+        TypeDef::Subset(id) => (*id, ctx.subset(*id).map(|s| &s.type_params)),
+        TypeDef::Opaque(id) => {
+            let declared = ctx.opaque(*id).map(|o| &o.type_params);
+            (*id, declared.or_else(|| ctx.synonym_tps.get(id)))
+        }
+        TypeDef::Synonym { id, params, .. } => (*id, Some(params)),
+        TypeDef::Newtype { id, .. } => (*id, ctx.newtype(*id).map(|n| &n.type_params)),
+        TypeDef::Class { id, .. } => (*id, ctx.class_decl(*id).map(|c| &c.type_params)),
+        TypeDef::Trait { id, .. } => (*id, ctx.trait_decl(*id).map(|t| &t.type_params)),
+    };
+    (id, params.cloned().unwrap_or_default())
+}
+
+/// Records a type without a declaration. `parts` are its written arguments, in the order of
+/// `Ty::for_each_child`.
+fn record_built_in_type(ctx: &mut ResolverCtx, span: Span, parts: &[TypeExpr], ty: &Ty) {
+    let mut args = Vec::with_capacity(parts.len());
+    let mut spans = parts.iter().map(TypeExpr::span);
+    ty.for_each_child(&mut |child| {
+        args.push((spans.next().unwrap_or_else(Span::dummy), child.clone()));
+    });
+    ctx.written_types.push(WrittenType {
+        span,
+        name_span: span,
+        name: String::new(),
+        def: None,
+        args,
+        ty: ty.clone(),
+    });
 }
 
 fn resolve_type_expr_impl(
@@ -4637,9 +4604,15 @@ fn resolve_type_expr_impl(
     te: &TypeExpr,
 ) -> Ty {
     match te {
-        TypeExpr::Primitive(name, span) => resolve_primitive_type(ctx, name, *span),
+        TypeExpr::Primitive(name, span) => {
+            let ty = resolve_primitive_type(ctx, name, *span);
+            record_built_in_type(ctx, *span, &[], &ty);
+            ty
+        }
         TypeExpr::Tuple {
-            elems, ghost_elems, ..
+            elems,
+            ghost_elems,
+            span,
         } => {
             if elems.len() == 1 && !ghost_elems.first().copied().unwrap_or(false) {
                 return resolve_type_expr_impl(
@@ -4667,10 +4640,15 @@ fn resolve_type_expr_impl(
                     resolved.push(r);
                 }
             }
-            Ty::Tuple(resolved)
+            let ty = Ty::Tuple(resolved);
+            record_built_in_type(ctx, *span, elems, &ty);
+            ty
         }
         TypeExpr::Arrow {
-            kind, params, ret, ..
+            kind,
+            params,
+            ret,
+            span,
         } => {
             let mut r_params = Vec::with_capacity(params.len());
             for p in params {
@@ -4685,11 +4663,14 @@ fn resolve_type_expr_impl(
             }
             let r_ret =
                 resolve_type_expr_impl(ctx, mod_idx, type_params, implicit_tps, ordered_tps, ret);
-            Ty::Arrow {
+            let ty = Ty::Arrow {
                 kind: *kind,
                 params: r_params,
                 ret: Box::new(r_ret),
-            }
+            };
+            let parts: Vec<TypeExpr> = params.iter().chain([ret.as_ref()]).cloned().collect();
+            record_built_in_type(ctx, *span, &parts, &ty);
+            ty
         }
         TypeExpr::Infer(_) => ctx.unifier.fresh_proxy(),
         TypeExpr::Named { path, args, span } => resolve_named_type_expr(
@@ -4711,12 +4692,7 @@ fn parse_bv_type(name: &str) -> Option<Ty> {
     Some(Ty::BitVec(bits))
 }
 
-fn parse_array_type(
-    ctx: &mut ResolverCtx,
-    name: &str,
-    args: &[Ty],
-    implicit_tps: Option<&mut Vec<TypeParamHir>>,
-) -> Option<Ty> {
+fn parse_array_type(ctx: &mut ResolverCtx, name: &str, args: &[Ty]) -> Option<Ty> {
     let rest = name.strip_prefix("array")?;
     let (dims_str, nullable) = rest.strip_suffix('?').map_or((rest, false), |s| (s, true));
     let dims: usize = if dims_str.is_empty() {
@@ -4729,20 +4705,6 @@ fn parse_array_type(
     }
     let elem = if let Some(first) = args.first() {
         first.clone()
-    } else if let Some(imp) = implicit_tps {
-        let tp_id = ctx.alloc_type_param();
-        let tp_name = format!("_T_arr_{tp_id}");
-        imp.push(TypeParamHir {
-            id: tp_id,
-            name: tp_name.clone(),
-            is_no_ref: false,
-            is_auto_init: false,
-            is_nonempty: false,
-        });
-        Ty::TypeParam {
-            id: tp_id,
-            name: tp_name,
-        }
     } else {
         ctx.unifier.fresh_proxy()
     };

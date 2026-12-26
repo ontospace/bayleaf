@@ -99,6 +99,15 @@ pub enum Ty {
     Error,
 }
 
+/// The position of an arrow kind in `->`, `-->`, `~>`: each kind includes the ones before it.
+pub(crate) const fn arrow_generality(kind: ArrowKind) -> u8 {
+    match kind {
+        ArrowKind::Pure => 0,
+        ArrowKind::Partial => 1,
+        ArrowKind::Total => 2,
+    }
+}
+
 impl Ty {
     #[must_use]
     pub fn string() -> Self {
@@ -142,6 +151,15 @@ impl Ty {
             self.unwrap_newtype_and_subset_base(),
             Self::Int | Self::Nat | Self::BitVec(_) | Self::Ordinal
         )
+    }
+
+    /// Replaces the types that inference did not find by `int`, except those in `keep`.
+    pub(crate) fn default_proxies(&self, keep: &HashSet<u32>) -> Self {
+        match self {
+            Self::Proxy(id) if !keep.contains(id) => Self::Int,
+            Self::Proxy(_) => self.clone(),
+            _ => self.map_children(&mut |child| child.default_proxies(keep)),
+        }
     }
 
     /// Adds the ids of all types in `self` that are not known yet.

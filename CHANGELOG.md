@@ -18,6 +18,11 @@
 - Added `compileToVcsSessionParts` and `compileProjectToVcsSessionParts` to `@ontoapp/bayleaf`: they give a session of any total size in parts.
 - A WebAssembly trap in `@ontoapp/bayleaf` or the playground is now an error with a clear text, and the next call uses a new instance where the runtime permits it.
 - `@ontoapp/bayleaf` loads in Bun without a plugin.
+- The resolver finds the types of local variables and the omitted type arguments as Dafny does. For example, a local variable keeps the type `nat` of an element of a `seq<nat>`, but has the type `int` after `n + 1`.
+- Added the errors of Dafny about types that nothing in the program determines, type arguments without the necessary characteristics such as `(==)` and `(0)`, wrong bounds of type arguments, duplicate names, and members that a type must or cannot declare again from its traits.
+- Modules that import or contain a module with errors are not checked, as in Dafny.
+- The verifier knows that a function value of type `->` has no precondition if its parameters have scalar types, or collections and tuples of them.
+- Added `KNOWN_BUGS.md`, a list of the bugs of Dafny that bayleaf found and how bayleaf treats them.
 
 ## [0.5.0] - 2026-12-23
 

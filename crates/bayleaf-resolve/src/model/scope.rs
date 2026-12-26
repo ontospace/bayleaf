@@ -1,7 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, FileId, Span};
-use bayleaf_syntax::ExportDecl;
+use bayleaf_syntax::{BinOp, ExportDecl};
 
 use crate::model::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, OpaqueTypeHir,
@@ -55,6 +56,26 @@ pub enum ValueDef {
     Module(usize),
 }
 
+impl ValueDef {
+    fn meanings(&self) -> &[Self] {
+        match self {
+            Self::Overloaded(all) => all,
+            one => std::slice::from_ref(one),
+        }
+    }
+}
+
+fn distinct_constructors<'a>(values: impl Iterator<Item = &'a ValueDef>) -> Vec<ValueDef> {
+    let mut seen = HashSet::new();
+    values
+        .filter(|value| {
+            matches!(value, ValueDef::DatatypeCtor { datatype, ctor_idx, .. }
+                if seen.insert((*datatype, *ctor_idx)))
+        })
+        .cloned()
+        .collect()
+}
+
 impl ModuleScope {
     pub fn insert_value(&mut self, name: String, def: ValueDef) {
         let def = match self.values.remove(&name) {
@@ -77,13 +98,17 @@ pub struct ModuleScope {
     pub is_replaceable: bool,
     pub is_export_view: bool,
     pub export_source_mod: Option<usize>,
+    pub refined_module: Option<usize>,
     pub default_export_view: Option<usize>,
     pub compile_name: Option<String>,
     pub types: HashMap<String, TypeDef>,
     pub values: HashMap<String, ValueDef>,
+    /// Also newtypes.
     pub declared_datatypes: HashSet<DefId>,
     pub revealed_datatypes: HashSet<DefId>,
     pub submodules: HashMap<String, usize>,
+    /// The names in `submodules` that come from the refined module. An import cannot start with them.
+    pub inherited_submodules: HashSet<String>,
     pub opened_imports: Vec<usize>,
     pub alias_imports: HashMap<String, usize>,
     pub exports: Vec<ExportDecl>,
@@ -142,6 +167,41 @@ pub struct PatternPlace {
     pub is_alternative: bool,
 }
 
+/// A type as it is written. The resolved type does not have the synonyms and their arguments.
+#[derive(Debug, Clone)]
+pub struct WrittenType {
+    pub span: Span,
+    pub name_span: Span,
+    pub name: String,
+    /// The declaration of the type, if it is not a built-in type.
+    pub def: Option<DefId>,
+    /// The arguments with their positions. An omitted argument has a dummy position.
+    pub args: Vec<(Span, Ty)>,
+    pub ty: Ty,
+}
+
+/// A value without the expected type, which was reported in general terms.
+#[derive(Debug, Clone)]
+pub struct Mismatch {
+    /// The index in the list of diagnostics.
+    pub diagnostic: usize,
+    pub span: Span,
+    pub got: Ty,
+    pub want: Ty,
+    pub is_literal: bool,
+}
+
+/// The operands of a shift or of a bitwise operator.
+#[derive(Debug)]
+pub struct OperandCheck {
+    pub op: BinOp,
+    pub left: Ty,
+    pub right: Ty,
+    /// A type of an operand is not final.
+    pub is_open: bool,
+    pub span: Span,
+}
+
 /// Shared resolution state across all compilation units.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ResolverCtx {
@@ -159,7 +219,25 @@ pub struct ResolverCtx {
     pub provisional_types: Vec<(Span, Ty, Ty)>,
     /// The local variables without a declared type.
     pub inferred_locals: HashSet<LocalId>,
+    /// The bound variables of statements, such as `y` in `y :| y in s`, that have no declared type
+    /// and no use that needs a subset type, with their names. A value of such a variable has the
+    /// base type.
+    pub open_vars: HashMap<LocalId, Span>,
+    /// The open variables whose base type went into the type of another variable.
+    pub used_open_vars: RefCell<HashSet<LocalId>>,
+    /// The variables of `var` expressions whose value has an inferred type. See `inferred_type`.
+    pub kept_vars: HashSet<LocalId>,
+    /// The element type of an array in a local variable, if the initial values give another type
+    /// than that of the array.
+    pub array_elements: HashMap<LocalId, Ty>,
+    /// The calls and arrays with written type arguments, such as `F<nat>(1)`.
+    pub explicit_type_args: HashSet<Span>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
+    /// Operands that must be bitvectors or integers when all types are known.
+    pub deferred_operands: Vec<OperandCheck>,
+    pub mismatches: Vec<Mismatch>,
+    /// The position of `:=`, by the position of the statement.
+    pub assign_ops: HashMap<Span, Span>,
     pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,
     pub export_method_sigs: HashMap<(usize, DefId), (Vec<Ty>, Vec<Ty>)>,
     pub export_const_tys: HashMap<(usize, DefId), Ty>,
@@ -188,12 +266,20 @@ pub struct ResolverCtx {
     /// With `--warn-missing-constructor-parentheses`, the patterns that need parentheses, as text.
     pub bare_patterns: Option<HashMap<Span, String>>,
     pub included_files: HashSet<FileId>,
+    /// All written types. A type that is resolved again is here again.
+    pub written_types: Vec<WrittenType>,
+    /// The byte offset of the start of each line.
+    pub line_starts: HashMap<FileId, Vec<u32>>,
     pub report_unresolved_types: bool,
     /// The operand and the type of each `as` and `is`.
     pub casts: Vec<CastTypes>,
     /// Tests of variables that got the type `real` from their first value. In the old resolver of
     /// Dafny the test can give such a variable another type, so the test is not an error.
     pub inferred_real_tests: HashSet<Span>,
+    /// The method and the position of each call: the parenthesis, or the name after `new`.
+    pub call_positions: Vec<(DefId, Span)>,
+    /// The names `T?` of traits, each with the error for a trait that is not a reference type.
+    pub nullable_traits: Vec<(DefId, Span, String)>,
     /// Errors that do not stop the later stages of Dafny.
     pub late_error_spans: HashSet<Span>,
     /// The locals with a type in the text.
@@ -247,7 +333,15 @@ impl ResolverCtx {
             late_consts: Vec::new(),
             provisional_types: Vec::new(),
             inferred_locals: HashSet::new(),
+            open_vars: HashMap::new(),
+            used_open_vars: RefCell::new(HashSet::new()),
+            kept_vars: HashSet::new(),
+            array_elements: HashMap::new(),
+            explicit_type_args: HashSet::new(),
             deferred_in_bounds: Vec::new(),
+            deferred_operands: Vec::new(),
+            mismatches: Vec::new(),
+            assign_ops: HashMap::new(),
             export_fn_sigs: HashMap::new(),
             export_method_sigs: HashMap::new(),
             export_const_tys: HashMap::new(),
@@ -269,9 +363,13 @@ impl ResolverCtx {
             enforce_determinism: false,
             bare_patterns: None,
             included_files: HashSet::new(),
+            written_types: Vec::new(),
+            line_starts: HashMap::new(),
             report_unresolved_types: false,
             casts: Vec::new(),
             inferred_real_tests: HashSet::new(),
+            call_positions: Vec::new(),
+            nullable_traits: Vec::new(),
             late_error_spans: HashSet::new(),
             typed_locals: HashSet::new(),
             declaration_error_count: 0,
@@ -301,6 +399,10 @@ impl ResolverCtx {
     #[must_use]
     pub const fn next_def_id(&self) -> u32 {
         self.next_def_id
+    }
+
+    pub(crate) const fn set_next_local_id(&mut self, id: u32) {
+        self.next_local_id = id;
     }
 
     #[must_use]
@@ -381,6 +483,13 @@ impl ResolverCtx {
         id
     }
 
+    /// The number of the line at the start of `span`.
+    #[must_use]
+    pub fn line(&self, span: Span) -> Option<usize> {
+        let starts = self.line_starts.get(&span.file.source())?;
+        Some(starts.partition_point(|start| *start <= span.start).max(1))
+    }
+
     pub fn error(&mut self, span: Span, msg: impl Into<String>) {
         self.diagnostics.push(Diagnostic::error(span, msg));
     }
@@ -396,7 +505,7 @@ impl ResolverCtx {
     /// drops the other errors after the first `start` errors. The type system refresh has one pass.
     pub fn keep_pattern_errors(&mut self, start: usize, found: Vec<Diagnostic>) {
         if !self.type_system_refresh && !found.is_empty() {
-            self.diagnostics.truncate(start);
+            self.drop_errors(start);
             self.diagnostics.extend(found);
         }
     }
@@ -405,8 +514,13 @@ impl ResolverCtx {
     /// errors after the first `start` errors. The type system refresh resolves the body.
     pub fn drop_case_errors(&mut self, start: usize) {
         if !self.type_system_refresh {
-            self.diagnostics.truncate(start);
+            self.drop_errors(start);
         }
+    }
+
+    fn drop_errors(&mut self, start: usize) {
+        self.diagnostics.truncate(start);
+        self.mismatches.retain(|m| m.diagnostic < start);
     }
 
     /// Reports an error that does not stop the later stages of Dafny.
@@ -441,7 +555,27 @@ impl ResolverCtx {
         cur
     }
 
-    /// Look up a module path starting from `start_mod`, checking local scope and direct
+    /// The module that `path` names in a declaration of `module`. A declaration sees only the
+    /// nested and imported modules of its own module, but an import also sees the outer ones.
+    #[must_use]
+    pub fn visible_module_path(&self, module: usize, path: &[String]) -> Option<usize> {
+        if path.is_empty() {
+            return Some(module);
+        }
+        // `A._default` is the class with the functions and methods of the module `A`.
+        let path = match path.split_last() {
+            Some((last, outer)) if last == "_default" => outer,
+            _ => path,
+        };
+        if path.is_empty() {
+            return Some(module);
+        }
+        self.lookup_module_direct(module, path)
+            .or_else(|| self.lookup_module_via_opened_submodules(module, path))
+            .or_else(|| self.lookup_module_via_opened(module, path))
+    }
+
+    /// Look up the module path of an import starting from `start_mod`, checking local scope and direct
     /// sibling submodules first, then `opened_imports` and enclosing ancestor scopes.
     #[must_use]
     pub fn lookup_module_path(&self, start_mod: usize, path: &[String]) -> Option<usize> {
@@ -453,14 +587,20 @@ impl ResolverCtx {
         if !chain.contains(&0) {
             chain.push(0);
         }
-        if let Some(found) = self.lookup_module_direct(start_mod, path) {
+        let first = path.first()?;
+        chain.retain(|scope| {
+            let scope = self.modules.get(*scope);
+            !scope.is_some_and(|scope| scope.inherited_submodules.contains(first))
+        });
+        if chain.first() == Some(&start_mod)
+            && let Some(found) = self.lookup_module_direct(start_mod, path)
+        {
             return Some(found);
         }
         if let Some(found) = self.lookup_module_via_opened_submodules(start_mod, path) {
             return Some(found);
         }
         if let Some(&parent) = chain.get(1)
-            && let Some(first) = path.first()
             && self
                 .modules
                 .get(parent)
@@ -571,13 +711,13 @@ impl ResolverCtx {
     #[must_use]
     pub fn lookup_type_def(&self, mod_idx: usize, path: &[String]) -> Option<TypeDef> {
         let last = path.last()?;
-        let target_mod = if path.len() == 1 {
-            mod_idx
-        } else {
-            let m = self.lookup_module_path(mod_idx, path.get(..path.len() - 1).unwrap_or(&[]))?;
-            self.effective_mod_view(mod_idx, m)
-        };
-        self.lookup_type_direct(target_mod, last)
+        if path.len() == 1 {
+            return self.lookup_type_direct(mod_idx, last);
+        }
+        // The names of opened imports are not visible from other modules.
+        let module = self.visible_module_path(mod_idx, path.get(..path.len() - 1)?)?;
+        let target_mod = self.effective_mod_view(mod_idx, module);
+        self.modules.get(target_mod)?.types.get(last).cloned()
     }
 
     fn lookup_type_direct(&self, target_mod: usize, name: &str) -> Option<TypeDef> {
@@ -610,7 +750,7 @@ impl ResolverCtx {
         if scope.types.contains_key(name) {
             return;
         }
-        let check_opened_in = |m_idx: usize| -> Vec<(u8, u32)> {
+        let check_opened_in = |m_idx: usize| -> Vec<DefId> {
             let mut ids = Vec::new();
             let Some(sc) = self.modules.get(m_idx) else {
                 return ids;
@@ -618,13 +758,13 @@ impl ResolverCtx {
             for &opened in &sc.opened_imports {
                 if let Some(td) = self.modules.get(opened).and_then(|m| m.types.get(name)) {
                     let key = match td {
-                        TypeDef::Datatype(id) => (0, id.0),
-                        TypeDef::Subset(id) => (1, id.0),
-                        TypeDef::Opaque(id) => (2, id.0),
-                        TypeDef::Newtype { id, .. } => (3, id.0),
-                        TypeDef::Class { id, .. } => (4, id.0),
-                        TypeDef::Trait { id, .. } => (5, id.0),
-                        TypeDef::Synonym { id, .. } => (6, id.0),
+                        TypeDef::Datatype(id)
+                        | TypeDef::Subset(id)
+                        | TypeDef::Opaque(id)
+                        | TypeDef::Newtype { id, .. }
+                        | TypeDef::Class { id, .. }
+                        | TypeDef::Trait { id, .. }
+                        | TypeDef::Synonym { id, .. } => *id,
                     };
                     if !ids.contains(&key) {
                         ids.push(key);
@@ -692,90 +832,139 @@ impl ResolverCtx {
 
     #[must_use]
     pub fn lookup_value_in_mod(&self, mod_idx: usize, name: &str) -> Option<ValueDef> {
-        let find_from = |idx: usize| {
-            let scope = &self.modules[idx];
-            scope.values.get(name).or_else(|| {
-                scope
-                    .opened_imports
-                    .iter()
-                    .find_map(|&opened| self.modules[opened].values.get(name))
-            })
-        };
-        find_from(mod_idx)
-            .or_else(|| if mod_idx == 0 { None } else { find_from(0) })
+        let scope = &self.modules[mod_idx];
+        let mut opened = scope.opened_imports.iter();
+        (scope.values.get(name))
+            .or_else(|| opened.find_map(|opened| self.modules[*opened].values.get(name)))
             .cloned()
+    }
+
+    /// The meaning of `name` without a qualification in the module `mod_idx`: a member of the
+    /// module, else a constructor, which must be unique, else a name of an opened import.
+    pub fn lookup_bare_value(
+        &mut self,
+        mod_idx: usize,
+        name: &str,
+        span: Span,
+    ) -> Option<ValueDef> {
+        let scope = &self.modules[mod_idx];
+        let own = scope.values.get(name).map_or(&[][..], ValueDef::meanings);
+        let mut members: Vec<ValueDef> = (own.iter())
+            .filter(|value| !matches!(value, ValueDef::DatatypeCtor { .. } | ValueDef::Module(_)))
+            .cloned()
+            .collect();
+        if members.len() > 1 {
+            return Some(ValueDef::Overloaded(members));
+        }
+        if let Some(member) = members.pop() {
+            return Some(member);
+        }
+        let opened = (scope.opened_imports.iter())
+            .filter_map(|opened| self.modules[*opened].values.get(name))
+            .flat_map(ValueDef::meanings);
+        let constructors = distinct_constructors(own.iter().chain(opened));
+        if constructors.is_empty() {
+            self.check_value_ambiguity(mod_idx, name, span);
+            return self.lookup_value_in_mod(mod_idx, name);
+        }
+        Some(self.unique_constructor(constructors, name, "", span))
+    }
+
+    /// The meaning of `name` after the qualification with the module `mod_idx`: a constructor, which
+    /// must be unique, else another member.
+    pub fn lookup_qualified_value(
+        &mut self,
+        mod_idx: usize,
+        name: &str,
+        span: Span,
+    ) -> Option<ValueDef> {
+        let scope = &self.modules[mod_idx];
+        let own = scope.values.get(name).map_or(&[][..], ValueDef::meanings);
+        let constructors = distinct_constructors(own.iter());
+        if constructors.is_empty() {
+            // The names of opened imports are not visible from other modules.
+            return scope.values.get(name).cloned();
+        }
+        let module = scope.path.last().map_or("", String::as_str);
+        let place = format!(" in module {module}");
+        Some(self.unique_constructor(constructors, name, &place, span))
+    }
+
+    /// Reports the error if `name` denotes more than one of `constructors`.
+    fn unique_constructor(
+        &mut self,
+        mut constructors: Vec<ValueDef>,
+        name: &str,
+        place: &str,
+        span: Span,
+    ) -> ValueDef {
+        if constructors.len() == 1 {
+            return constructors.remove(0);
+        }
+        if let Some(ValueDef::DatatypeCtor { datatype, .. }) = constructors.first()
+            && self.report_unresolved_types
+            && !self.included_files.contains(&span.file.source())
+        {
+            let datatype = self.datatype(*datatype).map_or("", |d| &d.name).to_owned();
+            self.error(
+                span,
+                format!(
+                    "the name '{name}' denotes a datatype constructor{place}, but does not do so uniquely; add an explicit qualification (for example, '{datatype}.{name}')"
+                ),
+            );
+        }
+        ValueDef::Overloaded(constructors)
     }
 
     #[must_use]
     pub fn datatype(&self, id: DefId) -> Option<&DatatypeHir> {
-        self.datatype_idx
-            .get(&id)
-            .and_then(|&i| self.program.datatypes.get(i))
-            .or_else(|| self.program.datatypes.iter().find(|d| d.id == id))
+        find_by_id(&self.datatype_idx, &self.program.datatypes, id, |item| {
+            item.id
+        })
     }
 
     #[must_use]
     pub fn class_decl(&self, id: DefId) -> Option<&ClassHir> {
-        self.class_idx
-            .get(&id)
-            .and_then(|&i| self.program.classes.get(i))
-            .or_else(|| self.program.classes.iter().find(|c| c.id == id))
+        find_by_id(&self.class_idx, &self.program.classes, id, |item| item.id)
     }
 
     #[must_use]
     pub fn trait_decl(&self, id: DefId) -> Option<&TraitHir> {
-        self.trait_idx
-            .get(&id)
-            .and_then(|&i| self.program.traits.get(i))
-            .or_else(|| self.program.traits.iter().find(|t| t.id == id))
+        find_by_id(&self.trait_idx, &self.program.traits, id, |item| item.id)
     }
 
     #[must_use]
     pub fn newtype(&self, id: DefId) -> Option<&NewtypeHir> {
-        self.newtype_idx
-            .get(&id)
-            .and_then(|&i| self.program.newtypes.get(i))
-            .or_else(|| self.program.newtypes.iter().find(|n| n.id == id))
+        find_by_id(&self.newtype_idx, &self.program.newtypes, id, |item| {
+            item.id
+        })
     }
 
     #[must_use]
     pub fn subset(&self, id: DefId) -> Option<&SubsetTypeHir> {
-        self.subset_idx
-            .get(&id)
-            .and_then(|&i| self.program.subsets.get(i))
-            .or_else(|| self.program.subsets.iter().find(|s| s.id == id))
+        find_by_id(&self.subset_idx, &self.program.subsets, id, |item| item.id)
     }
 
     #[must_use]
     pub fn opaque(&self, id: DefId) -> Option<&OpaqueTypeHir> {
-        self.opaque_idx
-            .get(&id)
-            .and_then(|&i| self.program.opaques.get(i))
-            .or_else(|| self.program.opaques.iter().find(|o| o.id == id))
+        find_by_id(&self.opaque_idx, &self.program.opaques, id, |item| item.id)
     }
 
     #[must_use]
     pub fn const_decl(&self, id: DefId) -> Option<&ConstHir> {
-        self.const_idx
-            .get(&id)
-            .and_then(|&i| self.program.consts.get(i))
-            .or_else(|| self.program.consts.iter().find(|c| c.id == id))
+        find_by_id(&self.const_idx, &self.program.consts, id, |item| item.id)
     }
 
     #[must_use]
     pub fn function(&self, id: DefId) -> Option<&FunctionHir> {
-        self.function_idx
-            .get(&id)
-            .and_then(|&i| self.program.functions.get(i))
-            .or_else(|| self.program.functions.iter().find(|f| f.id == id))
+        find_by_id(&self.function_idx, &self.program.functions, id, |item| {
+            item.id
+        })
     }
 
     #[must_use]
     pub fn method(&self, id: DefId) -> Option<&MethodHir> {
-        self.method_idx
-            .get(&id)
-            .and_then(|&i| self.program.methods.get(i))
-            .or_else(|| self.program.methods.iter().find(|m| m.id == id))
+        find_by_id(&self.method_idx, &self.program.methods, id, |item| item.id)
     }
 
     pub fn function_mut(&mut self, id: DefId) -> Option<&mut FunctionHir> {
@@ -803,6 +992,28 @@ impl ResolverCtx {
     }
 }
 
+/// The type of a local variable that is known from an earlier resolution of the same body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalLocal {
+    pub ty: Ty,
+    /// Another value cannot make the type wider.
+    pub is_fixed: bool,
+}
+
+/// The type of the first value of a local variable.
+#[derive(Debug, Clone)]
+pub struct FirstType {
+    /// The position of the name in the declaration.
+    pub name: Span,
+    pub ty: Ty,
+    /// The type had no type variables at the declaration.
+    pub is_known: bool,
+    /// The first value was a number without a type of its own.
+    pub is_number: bool,
+    /// The first value was `null`.
+    pub is_null: bool,
+}
+
 /// Lexical scope stack for expressions, patterns, and statements inside a module.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -824,6 +1035,13 @@ pub struct LocalScope {
     pub return_vars: Vec<LocalBinding>,
     pub unannotated_locals: HashSet<LocalId>,
     pub widened_locals: HashMap<LocalId, Ty>,
+    /// The first value of each local variable without a declared type.
+    pub first_types: HashMap<LocalId, FirstType>,
+    /// Keyed by the position of the name in the declaration.
+    pub final_locals: HashMap<Span, FinalLocal>,
+    /// The names of bound variables that a use gives a subset type, from the last round.
+    pub subset_vars: HashSet<Span>,
+    pub locals_used_as_class: HashSet<LocalId>,
     pub assert_labels: HashSet<String>,
     pub enclosing_datatype: Option<DefId>,
     pub this_binding: Option<(Ty, Span)>,
@@ -848,6 +1066,10 @@ impl LocalScope {
             return_vars: Vec::new(),
             unannotated_locals: HashSet::new(),
             widened_locals: HashMap::new(),
+            first_types: HashMap::new(),
+            final_locals: HashMap::new(),
+            subset_vars: HashSet::new(),
+            locals_used_as_class: HashSet::new(),
             assert_labels: HashSet::new(),
             enclosing_datatype: None,
             this_binding: None,
@@ -878,5 +1100,19 @@ impl LocalScope {
     #[must_use]
     pub fn lookup(&self, name: &str) -> Option<&LocalBinding> {
         self.frames.iter().rev().find_map(|frame| frame.get(name))
+    }
+}
+
+/// The item with this ID. An index with all items also knows which IDs are not there.
+fn find_by_id<'a, T>(
+    index: &HashMap<DefId, usize>,
+    items: &'a [T],
+    id: DefId,
+    id_of: impl Fn(&T) -> DefId,
+) -> Option<&'a T> {
+    match index.get(&id) {
+        Some(position) => items.get(*position),
+        None if index.len() == items.len() => None,
+        None => items.iter().find(|item| id_of(item) == id),
     }
 }

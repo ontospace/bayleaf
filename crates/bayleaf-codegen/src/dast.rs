@@ -2076,6 +2076,7 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
             target: target.clone(),
         },
         TypedExprKind::FunctionCall {
+            at_label,
             func,
             owner_args,
             type_args,
@@ -2083,6 +2084,7 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
             prefix_k,
             args,
         } => TypedExprKind::FunctionCall {
+            at_label: at_label.clone(),
             func: *func,
             owner_args: owner_args.clone(),
             type_args: type_args.clone(),

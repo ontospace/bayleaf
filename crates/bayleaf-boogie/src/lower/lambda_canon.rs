@@ -712,6 +712,7 @@ impl CanonEncoder<'_> {
                 self.encode_expr(right);
             }
             TypedExprKind::FunctionCall {
+                at_label,
                 func,
                 owner_args,
                 type_args,
@@ -720,6 +721,9 @@ impl CanonEncoder<'_> {
                 prefix_k,
             } => {
                 let _ = write!(self.buf, "call:{}", func.0);
+                if let Some(label) = at_label {
+                    let _ = write!(self.buf, "@{label}");
+                }
                 self.push_type_args(owner_args);
                 self.push_type_args(type_args);
                 if let Some(k) = prefix_k {
