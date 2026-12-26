@@ -20,6 +20,8 @@ use crate::z3::Z3Status;
 pub const WHOLE_RLIMIT: u64 = 30_000_000;
 /// Resource cap for the attempt on the whole VC in incremental mode.
 const INCREMENTAL_RLIMIT: u64 = 10_000_000;
+/// The number of errors after which Boogie stops the search for more errors in one VC.
+const ERROR_LIMIT: usize = 5;
 /// Highest resource cap for one query over several assertions during the split.
 const RANGE_RLIMIT: u64 = 500_000;
 /// Lowest value of that cap. When the search for the whole VC ended, a query over a part of it
@@ -43,6 +45,10 @@ const CEILING_RLIMIT: u64 = 200_000_000;
 pub enum Query {
     /// All assertions, on a fresh solver that can use the tactics for a single check.
     Whole,
+    /// The last query again, on the same solver, after `Backend::exclude`.
+    Again,
+    /// All parts of all assertions, on a fresh solver in incremental mode.
+    AllParts,
     /// All assertions, on a fresh solver in incremental mode.
     WholeIncremental,
     /// All assertions, after a fresh solver in incremental mode processed the rest of the VC. As in
@@ -89,8 +95,10 @@ pub struct QueryLimits {
 pub trait Backend {
     /// Run `query` and return its answer and the resources that it used.
     fn check(&mut self, query: Query, limits: QueryLimits) -> (Answer, u64);
-    /// The assertions that fail in the model of the last query over all assertions.
-    fn model_flags(&mut self) -> Vec<usize>;
+    /// The assertions or parts in `asked` that fail in the model of the last query over all of them.
+    fn model_flags(&mut self, asked: Range<usize>) -> Vec<usize>;
+    /// Assume in the solver of the last query that the assertions or parts in `failed` hold.
+    fn exclude(&mut self, failed: &[usize]);
     /// The numbers of the parts of assertion `idx`, after those of the assertions. Dafny makes one
     /// check for each part. All checks together are the assertion, so they are asked for only when
     /// the assertion has no proof.
@@ -391,41 +399,114 @@ impl<B: Backend> Run<'_, B> {
     }
 
     /// All assertions that fail after a model for the whole VC. One model is one execution, so it
-    /// shows only the errors of one path. As Boogie, ask again for the other assertions.
+    /// shows only the errors of one path. As Boogie, assume then that the failed assertion holds and
+    /// ask the same solver again, until there is no other model.
     fn all_errors(&mut self, flag_count: usize) -> Outcome {
-        let in_model = self.backend.model_flags();
-        let mut failing = Vec::new();
-        let mut has_parts = false;
+        let mut asked = 0..flag_count;
+        // The assertions that a model refutes, and the assertions and parts to report.
+        let mut refuted: Vec<usize> = Vec::new();
+        let mut failing: Vec<usize> = Vec::new();
+        let last = loop {
+            let mut found = self.backend.model_flags(asked.clone());
+            found.retain(|idx| !failing.contains(idx));
+            if found.is_empty() {
+                break Answer::Incomplete;
+            }
+            let is_whole = asked.start == 0;
+            if is_whole {
+                refuted.extend(&found);
+            }
+            let answer = if is_whole && found.iter().any(|&idx| self.has_parts(idx)) {
+                asked = self.all_parts(flag_count);
+                let answer = self.check(Query::AllParts, WHOLE_RLIMIT);
+                failing.clear();
+                answer
+            } else {
+                failing.extend(&found);
+                if failing.len() == asked.len() {
+                    return Outcome {
+                        whole_model: is_whole && failing.len() == found.len(),
+                        ..Outcome::whole_refuted(self.as_assertions(failing, flag_count))
+                    };
+                }
+                if failing.len() >= ERROR_LIMIT {
+                    break Answer::Unsat;
+                }
+                self.backend.exclude(&found);
+                self.check(Query::Again, WHOLE_RLIMIT)
+            };
+            if answer != Answer::Sat {
+                break answer;
+            }
+        };
+        let failing = self.as_assertions(failing, flag_count);
+        match last {
+            Answer::Unsat if failing.is_empty() => Outcome::new(Z3Status::Unsat),
+            Answer::Unsat => Outcome {
+                whole_model: false,
+                ..Outcome::whole_refuted(failing)
+            },
+            _ => self.other_errors(flag_count, &refuted, failing),
+        }
+    }
+
+    fn has_parts(&self, idx: usize) -> bool {
+        self.backend.parts(idx).len() > 1
+    }
+
+    /// The numbers of all parts.
+    fn all_parts(&self, flag_count: usize) -> Range<usize> {
+        let end = (0..flag_count).map(|idx| self.backend.parts(idx).end).max();
+        flag_count..end.unwrap_or(flag_count)
+    }
+
+    /// `failing` in order, with the number of the assertion for an assertion with one part.
+    fn as_assertions(&self, mut failing: Vec<usize>, flag_count: usize) -> Vec<usize> {
+        for idx in 0..flag_count {
+            let parts = self.backend.parts(idx);
+            if parts.len() == 1 {
+                for part in failing.iter_mut().filter(|part| **part == parts.start) {
+                    *part = idx;
+                }
+            }
+        }
+        failing.sort_unstable();
+        failing.dedup();
+        failing
+    }
+
+    /// The search for more errors when the solver gave no answer for all other assertions together.
+    /// There is a model for each assertion in `refuted`, and `failing` is known to fail.
+    fn other_errors(
+        &mut self,
+        flag_count: usize,
+        refuted: &[usize],
+        mut failing: Vec<usize>,
+    ) -> Outcome {
+        let is_known = |run: &Self, idx: usize| {
+            let parts = run.backend.parts(idx);
+            refuted.contains(&idx) || failing.iter().any(|f| *f == idx || parts.contains(f))
+        };
+        let known: Vec<usize> = (0..flag_count).filter(|&idx| is_known(self, idx)).collect();
         let mut split = Split::default();
         let mut start = 0;
-        for end in in_model.into_iter().chain([flag_count]) {
+        for end in known.into_iter().chain([flag_count]) {
             for (lo, hi) in split_chunks(end.saturating_sub(start)) {
                 self.split_range(start + lo, start + hi, &mut split);
             }
             start = end + 1;
-            if end == flag_count {
-                break;
-            }
-            let parts = self.backend.parts(end);
-            if parts.is_empty() {
+            if end < flag_count && self.has_parts(end) {
+                for part in self.backend.parts(end) {
+                    if !failing.contains(&part) {
+                        self.split_parts(part..part + 1, &mut split);
+                    }
+                }
+            } else if end < flag_count && !failing.contains(&end) {
                 failing.push(end);
-            } else {
-                has_parts = true;
-                self.split_parts(parts, &mut split);
             }
         }
-        if has_parts && failing.is_empty() {
-            return if split.all_proved() {
-                Outcome::new(Z3Status::Unsat)
-            } else {
-                split.into_errors()
-            };
-        }
-        if split.refuted.is_empty() && split.incomplete.is_empty() {
-            return Outcome {
-                whole_model: flag_count == failing.len(),
-                ..Outcome::whole_refuted(failing)
-            };
+        if failing.is_empty() && split.all_proved() {
+            return Outcome::new(Z3Status::Unsat);
         }
         split.refuted.append(&mut failing);
         split.into_errors()
@@ -468,11 +549,10 @@ impl<B: Backend> Run<'_, B> {
             return;
         }
         let answer = self.check_single(lo);
-        let parts = self.backend.parts(lo);
-        if answer == Answer::Unsat || parts.is_empty() {
+        if answer == Answer::Unsat || !self.has_parts(lo) {
             split.add(lo, &answer);
         } else {
-            self.split_parts(parts, split);
+            self.split_parts(self.backend.parts(lo), split);
         }
     }
 
@@ -557,11 +637,14 @@ mod tests {
         cancel_at: Option<usize>,
         /// The parts of assertion 1.
         parts: Range<usize>,
+        /// The assertions and parts that a model refutes, one for each model.
+        failing: Vec<usize>,
+        excluded: Vec<usize>,
         log: Vec<(Query, QueryLimits)>,
     }
 
     impl Fake {
-        const fn new(script: Script, ms_per_million: u64) -> Self {
+        fn new(script: Script, ms_per_million: u64) -> Self {
             Self {
                 script,
                 ms_per_million,
@@ -569,6 +652,8 @@ mod tests {
                 real: false,
                 cancel_at: None,
                 parts: 0..0,
+                failing: vec![1],
+                excluded: Vec::new(),
                 log: Vec::new(),
             }
         }
@@ -581,6 +666,14 @@ mod tests {
                 return (Answer::Cut, 0);
             }
             let (mut answer, mut used) = (self.script)(query);
+            if query == Query::AllParts {
+                // From now on, the solver is asked for the parts of this assertion.
+                self.excluded.push(1);
+            }
+            let is_open = |idx: &usize| !self.excluded.contains(idx);
+            if query == Query::Again && answer == Answer::Sat && !self.failing.iter().any(is_open) {
+                answer = Answer::Unsat;
+            }
             if used > u64::from(limits.rlimit) {
                 (answer, used) = (Answer::Cut, u64::from(limits.rlimit));
             }
@@ -595,8 +688,13 @@ mod tests {
             (answer, used)
         }
 
-        fn model_flags(&mut self) -> Vec<usize> {
-            vec![1]
+        fn model_flags(&mut self, asked: Range<usize>) -> Vec<usize> {
+            let failing = |idx: &usize| !self.excluded.contains(idx) && self.failing.contains(idx);
+            asked.filter(failing).take(1).collect()
+        }
+
+        fn exclude(&mut self, failed: &[usize]) {
+            self.excluded.extend(failed);
         }
 
         fn parts(&self, idx: usize) -> Range<usize> {
@@ -661,23 +759,51 @@ mod tests {
         assert_eq!(run(script, 1, NO_LIMIT, SLOW).0.status, Z3Status::Unsat);
     }
 
+    fn run_with_errors(
+        script: Script,
+        flags: usize,
+        parts: Range<usize>,
+        failing: &[usize],
+    ) -> (Outcome, Fake) {
+        let mut fake = Fake::new(script, SLOW);
+        fake.parts = parts;
+        fake.failing = failing.to_vec();
+        let outcome = solve_all(&mut fake, flags, NO_LIMIT);
+        (outcome, fake)
+    }
+
+    fn queries(fake: &Fake) -> Vec<Query> {
+        fake.log.iter().map(|(query, _)| *query).collect()
+    }
+
     #[test]
     fn model_of_one_path_does_not_hide_the_other_errors() {
+        let (outcome, fake) = run_with_errors(|_| (Answer::Sat, 500), 3, 0..0, &[1, 2]);
+        assert_eq!(outcome.status, Z3Status::Sat);
+        assert_eq!(outcome.failing, vec![1, 2]);
+        assert_eq!(queries(&fake), [Query::Whole, Query::Again, Query::Again]);
+    }
+
+    #[test]
+    fn search_for_errors_stops_at_the_limit() {
+        let (outcome, fake) = run_with_errors(|_| (Answer::Sat, 500), 9, 0..0, &[1, 2, 3, 5, 6, 8]);
+        assert_eq!(outcome.failing, vec![1, 2, 3, 5, 6]);
+        assert_eq!(fake.log.len(), ERROR_LIMIT);
+    }
+
+    #[test]
+    fn other_errors_are_searched_one_by_one_without_an_answer_for_all() {
         let script: Script = |query| match query {
+            Query::Again => (Answer::Incomplete, 500),
             Query::Range(0, 1) => (Answer::Unsat, 500),
             _ => (Answer::Sat, 500),
         };
-        let (outcome, fake) = run(script, 3, NO_LIMIT, SLOW);
-        assert_eq!(outcome.status, Z3Status::Sat);
+        let (outcome, _) = run_with_errors(script, 3, 0..0, &[1, 2]);
         assert_eq!(outcome.failing, vec![1, 2]);
-        assert_eq!(fake.log.len(), 3);
     }
 
     fn run_with_parts(script: Script, flags: usize, parts: Range<usize>) -> (Outcome, Fake) {
-        let mut fake = Fake::new(script, SLOW);
-        fake.parts = parts;
-        let outcome = solve_all(&mut fake, flags, NO_LIMIT);
-        (outcome, fake)
+        run_with_errors(script, flags, parts, &[1])
     }
 
     #[test]
@@ -689,13 +815,12 @@ mod tests {
 
     #[test]
     fn a_failed_assertion_is_reported_by_its_parts() {
-        let script: Script = |query| match query {
-            Query::Range(0, 1) | Query::Range(3, 4) => (Answer::Unsat, 500),
-            _ => (Answer::Sat, 500),
-        };
-        let (outcome, _) = run_with_parts(script, 2, 2..5);
+        let script: Script = |_| (Answer::Sat, 500);
+        let (outcome, fake) = run_with_errors(script, 2, 2..5, &[1, 2, 4]);
         assert_eq!(outcome.status, Z3Status::Sat);
         assert_eq!(outcome.failing, vec![2, 4]);
+        let asked = [Query::Whole, Query::AllParts, Query::Again, Query::Again];
+        assert_eq!(queries(&fake), asked);
     }
 
     #[test]
@@ -713,7 +838,7 @@ mod tests {
     fn a_part_without_an_answer_is_not_proved() {
         let script: Script = |query| match query {
             Query::Range(0, 1) | Query::Range(2, 3) => (Answer::Unsat, 500),
-            Query::Range(3, 4) | Query::Single(3) => (Answer::Cut, 500),
+            Query::Range(3, 4) | Query::Single(3) | Query::AllParts => (Answer::Cut, 500),
             _ => (Answer::Sat, 500),
         };
         let (outcome, _) = run_with_parts(script, 2, 2..4);

@@ -56,9 +56,9 @@ fn contains_quant(e: &BoogieExpr, exists_only: bool) -> bool {
 /// The checks that Dafny makes for the assertions of a [`VcPlan`].
 #[derive(Debug, Clone)]
 pub struct PartsPlan {
-    /// The checks of all assertions with more than one check, in order, with their flags.
+    /// The checks of all assertions, in order, with their flags.
     pub checks: Vec<(AssertMeta, String)>,
-    /// For each assertion of the outer plan, its checks in `checks`; empty for one check.
+    /// For each assertion of the outer plan, its checks in `checks`.
     pub ranges: Vec<Range<usize>>,
     dsa: Arc<DsaResult>,
     plan: OnceLock<VcPlan>,
@@ -70,11 +70,8 @@ impl PartsPlan {
         let mut ranges = Vec::with_capacity(group.len());
         for goal in group {
             let start = checks.len();
-            if goal.checks.len() > 1 {
-                let with_flag =
-                    |meta: &AssertMeta| (meta.clone(), format!("bayleaf_fail_{}", meta.id));
-                checks.extend(goal.checks.iter().map(with_flag));
-            }
+            let with_flag = |meta: &AssertMeta| (meta.clone(), format!("bayleaf_fail_{}", meta.id));
+            checks.extend(goal.checks.iter().map(with_flag));
             ranges.push(start..checks.len());
         }
         Self {

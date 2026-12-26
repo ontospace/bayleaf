@@ -159,6 +159,7 @@ impl Z3Worker {
             worker: self,
             checks,
             parts: None,
+            excluded: String::new(),
             started: Instant::now(),
             loaded: None,
         };
@@ -291,6 +292,8 @@ struct PipeVc<'a> {
     checks: &'a Checks<'a>,
     /// The script with the parts of the assertions, after the first use.
     parts: Option<String>,
+    /// The assumptions for the next `Query::Again`.
+    excluded: String,
     started: Instant,
     /// The solver is incremental and holds exactly `base`, or `parts` if this is `true`.
     loaded: Option<bool>,
@@ -333,6 +336,13 @@ impl PipeVc<'_> {
                     "(push 1)\n"
                 }
                 .to_owned()
+            }
+            Query::Again => std::mem::take(&mut self.excluded),
+            Query::AllParts => {
+                let first = self.checks.flag_names().len();
+                self.load_for(first)?;
+                let end = first + self.checks.all_part_flags().len();
+                format!("(push 1)\n{}", self.goal(first, end))
             }
             Query::WholeAfterLoad => {
                 self.load_for(0)?;
@@ -405,8 +415,18 @@ impl Backend for PipeVc<'_> {
             .unwrap_or_else(|detail| (Answer::Failed(detail), 0))
     }
 
-    fn model_flags(&mut self) -> Vec<usize> {
-        let flag_names = self.checks.flag_names();
+    fn exclude(&mut self, failed: &[usize]) {
+        for idx in failed {
+            let flag = bayleaf_vc::smt2::smt_sym(&self.checks.flags(*idx, idx + 1)[0]);
+            let _ = std::fmt::Write::write_fmt(
+                &mut self.excluded,
+                format_args!("(assert (not {flag}))\n"),
+            );
+        }
+    }
+
+    fn model_flags(&mut self, asked: Range<usize>) -> Vec<usize> {
+        let flag_names = self.checks.flags(asked.start, asked.end);
         if flag_names.is_empty() {
             return Vec::new();
         }
@@ -418,7 +438,8 @@ impl Backend for PipeVc<'_> {
         self.worker
             .send_and_read(&query, "__BAYLEAF_VALS__")
             .map_or_else(Vec::new, |values| {
-                parse_failing_flags(&values.join(" "), flag_names)
+                let failing = parse_failing_flags(&values.join(" "), flag_names);
+                failing.into_iter().map(|idx| asked.start + idx).collect()
             })
     }
 

@@ -618,6 +618,13 @@ impl InProcVc<'_> {
         match query {
             Query::Whole => self.load(Text::Whole, false, limits)?,
             Query::WholeIncremental => self.load(Text::Whole, true, limits)?,
+            Query::Again => self.set_limits(limits)?,
+            Query::AllParts => {
+                self.load(Text::Parts, true, limits)?;
+                self.solver.push();
+                self.solver
+                    .assert(make_flag_or_expr(checks.all_part_flags()));
+            }
             Query::WholeAfterLoad => {
                 self.load(Text::Base, true, limits)?;
                 self.solver.push();
@@ -691,8 +698,17 @@ impl Backend for InProcVc<'_> {
             .unwrap_or_else(|detail| (Answer::Failed(detail), 0))
     }
 
-    fn model_flags(&mut self) -> Vec<usize> {
-        eval_model_failing_flags(&self.solver, self.checks.flag_names())
+    fn model_flags(&mut self, asked: Range<usize>) -> Vec<usize> {
+        let flags = self.checks.flags(asked.start, asked.end);
+        let failing = eval_model_failing_flags(&self.solver, flags).into_iter();
+        failing.map(|idx| asked.start + idx).collect()
+    }
+
+    fn exclude(&mut self, failed: &[usize]) {
+        for &idx in failed {
+            let flag = make_flag_or_expr(self.checks.flags(idx, idx + 1));
+            self.solver.assert(flag.not());
+        }
     }
 
     fn parts(&self, idx: usize) -> Range<usize> {

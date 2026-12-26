@@ -46,6 +46,12 @@ impl<'a> Checks<'a> {
         self.flag_names
     }
 
+    /// The flags of all parts.
+    #[must_use]
+    pub const fn all_part_flags(&self) -> &'a [String] {
+        self.part_flags
+    }
+
     #[must_use]
     pub fn is_part(&self, idx: usize) -> bool {
         idx >= self.flag_names.len()
@@ -89,7 +95,7 @@ impl<'a> Checks<'a> {
         let mut positions = Vec::with_capacity(failing.len());
         for idx in 0..self.ranges.len() {
             let parts = self.parts(idx);
-            if parts.is_empty() {
+            if parts.len() <= 1 {
                 positions.extend(failing.contains(&idx).then_some(first));
             } else {
                 let failed = parts.clone().filter(|part| failing.contains(part));

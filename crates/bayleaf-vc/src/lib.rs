@@ -60,7 +60,7 @@ fn checks_of_plan(plan: &VcPlan) -> (Vec<AssertMeta>, Vec<String>, VcParts) {
     };
     let mut assertions = Vec::new();
     for (first, range) in firsts.into_iter().zip(&parts.ranges) {
-        if range.is_empty() {
+        if range.len() <= 1 {
             assertions.push(first);
         } else {
             let checks = parts.checks[range.clone()].iter();
