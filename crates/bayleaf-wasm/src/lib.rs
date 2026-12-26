@@ -197,9 +197,10 @@ pub fn compile_to_vcs_session(source: &str, filename: &str, timeout_secs: u32) -
 ///
 /// Filters procedures by comma-separated `member_name` prefixes (empty string includes all).
 ///
-/// A result that is too large for one JavaScript string, or for the memory of the module, is
-/// `{"ok":false,...}` with an error diagnostic. [`compile_to_vcs_session_parts`] has no limit on
-/// the total size.
+/// A result that is too large for one JavaScript string is `{"ok":false,...}` with an error
+/// diagnostic, and also if the memory ends while the conditions are made. The steps before that
+/// (parse, resolve, lowering to Boogie) do not check the memory.
+/// [`compile_to_vcs_session_parts`] has no limit on the total size of the output.
 #[wasm_bindgen]
 #[must_use]
 pub fn compile_to_vcs_session_filtered(

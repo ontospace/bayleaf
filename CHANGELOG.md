@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- Fixed a WebAssembly trap (out of memory) in `compileToVcs`, `compileToVcsBatched` and `compileToVcsSession` on large programs. Each script is now made, written and dropped before the next one. A result that does not fit in one string or in memory is `ok: false` with an error diagnostic.
+- Fixed a WebAssembly trap (out of memory) in `compileToVcs`, `compileToVcsBatched` and `compileToVcsSession` on large programs. Each script is now made, written and dropped before the next one. A result that does not fit in one string, or memory that ends while the conditions are made, is `ok: false` with an error diagnostic.
 - Added `compileToVcsSessionParts` and `compileProjectToVcsSessionParts` to `@ontoapp/bayleaf`: they give a session of any total size in parts.
 
 ## [0.5.0] - 2026-12-23
