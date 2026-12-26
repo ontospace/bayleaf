@@ -1551,26 +1551,35 @@ impl<'a> LowerCtx<'a> {
         parts.into_iter().flatten().reduce(BoogieExpr::and)
     }
 
-    /// Each function of type `src` is a value of the arrow type `dst`, which has a kind that is not more
-    /// specific. Only `~>` also allows other types, in the direction of the variance.
-    fn is_wider_arrow(&self, src: &Ty, dst: &Ty) -> bool {
-        let (
+    /// The obligation that `value`, a function of type `src` in a field, has the arrow type `dst`.
+    fn function_field_constraint(
+        &self,
+        value: &BoogieExpr,
+        src: &Ty,
+        dst: &Ty,
+    ) -> Option<BoogieExpr> {
+        if self.is_wider_arrow(src, dst, 0) {
+            return None;
+        }
+        if let (
             Ty::Arrow { params, ret, .. },
             Ty::Arrow {
                 params: to_params,
                 ret: to_ret,
-                kind,
+                ..
             },
         ) = (src, dst)
-        else {
-            return false;
-        };
-        let is_same = params == to_params && ret == to_ret;
-        let is_allowed = matches!(kind, bayleaf_syntax::ArrowKind::Total)
-            && params.len() == to_params.len()
-            && (to_params.iter().zip(params)).all(|(to, from)| self.is_static_subtype(to, from))
-            && self.is_static_subtype(ret, to_ret);
-        (is_same || is_allowed) && !narrows_arrow(src, dst)
+            && params == to_params
+            && ret == to_ret
+        {
+            // The precondition and the `reads` clause of the function can be known.
+            return self.arrow_constraint(value, src, dst);
+        }
+        let tag = self.type_tag_expr(dst);
+        Some(BoogieExpr::app(
+            "$IsType",
+            vec![self.box_expr(value.clone(), dst), tag],
+        ))
     }
 
     /// The part of the obligation "`expr` of type `src` has the type `dst`" that comes from other type
@@ -1584,7 +1593,11 @@ impl<'a> LowerCtx<'a> {
         depth: usize,
     ) -> Option<BoogieExpr> {
         let (src, dst) = (unwrap_ghost_ty(src), unwrap_ghost_ty(dst));
-        if self.is_static_subtype(src, dst) {
+        // Dafny does not know the variance of an abstract type inside a value.
+        let is_abstract_part = depth > 0
+            && src != dst
+            && matches!((src, dst), (Ty::Opaque { id: a, .. }, Ty::Opaque { id: b, .. }) if a == b);
+        if !is_abstract_part && self.is_static_subtype(src, dst) {
             return None;
         }
         let unprovable = |value: &BoogieExpr, ty: &Ty| {
@@ -1625,7 +1638,7 @@ impl<'a> LowerCtx<'a> {
                     let value = self.coerce_to_expected_sort(value, &field.ty, &to);
                     let is_recursive = matches!(&to, Ty::Datatype { id, .. } if *id == dt.id);
                     let part = if matches!(to, Ty::Arrow { .. }) {
-                        (!self.is_wider_arrow(&from, &to)).then(|| unprovable(&value, &to))
+                        self.function_field_constraint(&value, &from, &to)
                     } else if is_recursive || depth > 3 {
                         // The predicate for `dst` has the condition for the fields of its fields.
                         (!self.ty_has_refinement_constraint(dst)).then(|| unprovable(&value, &to))
@@ -1848,7 +1861,10 @@ impl<'a> LowerCtx<'a> {
             self.is_static_subtype(&part.ty, ty) && self.has_checked_type(part)
         };
         // Each value of a basic type has that type.
-        if matches!(e.ty, Ty::Bool | Ty::Int | Ty::Real | Ty::Char) {
+        if matches!(
+            unwrap_ghost_ty(&e.ty),
+            Ty::Bool | Ty::Int | Ty::Real | Ty::Char
+        ) {
             return true;
         }
         // The context gives such a type to a literal or an operation, whose value can be outside of it.

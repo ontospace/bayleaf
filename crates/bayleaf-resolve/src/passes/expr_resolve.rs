@@ -18,9 +18,9 @@ use crate::model::scope::{
 use crate::model::types::{DefId, LocalId, Ty, arrow_generality};
 use crate::passes::decl_resolve::resolve_local_type_expr;
 use crate::passes::local_types::{
-    check_inferred_operand, declare_open_var, has_kept_type, inferred_type, is_display_with_type,
-    is_reference, join_references, join_values, keep_nulls, needs_downcast, resolve_call_args,
-    variance_of,
+    check_inferred_operand, declare_open_var, fixed_type_arg, has_kept_type, inferred_type,
+    is_display_with_type, is_reference, join_display_elements, join_references, join_values,
+    keep_nulls, needs_downcast, resolve_call_args, variance_of,
 };
 use crate::passes::mismatch::{Callee, Target, report, report_value, resolve_value, retarget};
 use crate::passes::stmt_resolve::ty_has_proxy;
@@ -1887,11 +1887,13 @@ fn resolve_seq_display_expr(
     let (out, final_elem) = resolve_display_elements(ctx, scope, elems, exp_elem.as_ref());
     let out_ty = newtype_over(resolved_exp.as_ref(), |b| matches!(b, Ty::Seq(_)))
         .unwrap_or_else(|| Ty::Seq(Box::new(final_elem)));
-    TypedExpr {
+    let mut display = TypedExpr {
         kind: TypedExprKind::SeqDisplay(out),
         ty: out_ty,
         span: sp,
-    }
+    };
+    join_display_elements(ctx, &mut display);
+    display
 }
 
 fn resolve_seq_comprehension_expr(
@@ -1962,14 +1964,16 @@ fn resolve_set_display_expr(
             Ty::Set(Box::new(final_elem))
         }
     });
-    TypedExpr {
+    let mut display = TypedExpr {
         kind: TypedExprKind::SetDisplay {
             is_iset,
             elems: out,
         },
         ty,
         span,
-    }
+    };
+    join_display_elements(ctx, &mut display);
+    display
 }
 
 fn resolve_multiset_display_expr(
@@ -1989,11 +1993,13 @@ fn resolve_multiset_display_expr(
     let (out, final_elem) = resolve_display_elements(ctx, scope, elems, exp_elem.as_ref());
     let ty = newtype_over(resolved_exp.as_ref(), |b| matches!(b, Ty::MultiSet(_)))
         .unwrap_or_else(|| Ty::MultiSet(Box::new(final_elem)));
-    TypedExpr {
+    let mut display = TypedExpr {
         kind: TypedExprKind::MultiSetDisplay(out),
         ty,
         span,
-    }
+    };
+    join_display_elements(ctx, &mut display);
+    display
 }
 
 fn resolve_map_display_expr(
@@ -2032,14 +2038,16 @@ fn resolve_map_display_expr(
             Ty::Map(Box::new(k_res), Box::new(v_res))
         }
     });
-    TypedExpr {
+    let mut display = TypedExpr {
         kind: TypedExprKind::MapDisplay {
             is_imap,
             entries: out,
         },
         ty,
         span,
-    }
+    };
+    join_display_elements(ctx, &mut display);
+    display
 }
 
 fn resolve_unary_expr(
@@ -6055,6 +6063,10 @@ pub(crate) fn widen_type_args(
         if !matches!(targ, Ty::Proxy(_)) {
             // The context gives the type, so each argument must have it.
             out.push(cur);
+            continue;
+        }
+        if let Some(fixed) = fixed_type_arg(ctx, *tp, params, &arg_tys) {
+            out.push(fixed);
             continue;
         }
         let direct = |p: &Ty| matches!(p, Ty::TypeParam { id, .. } if id == tp);

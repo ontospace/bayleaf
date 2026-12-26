@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, Span};
-use bayleaf_syntax::{BinOp, BlockStmt, Expr, MethodKind, TypeVariance, UnOp};
+use bayleaf_syntax::{ArrowKind, BinOp, BlockStmt, Expr, MethodKind, TypeVariance, UnOp};
 
 use crate::model::datatypes::without_constraints;
 use crate::model::hir::{
@@ -551,6 +551,134 @@ fn with_nulls_of(ty: &Ty, other: &Ty) -> Ty {
     })
 }
 
+/// The common type of two parts of one value. Unlike in two values of one variable, the first tuple
+/// does not decide the type.
+fn join_parts(ctx: &ResolverCtx, a: &Ty, b: &Ty) -> Option<Ty> {
+    match (a, b) {
+        (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => {
+            let parts = a.iter().zip(b).map(|(a, b)| join_parts(ctx, a, b));
+            parts.collect::<Option<_>>().map(Ty::Tuple)
+        }
+        _ => join_types(&ctx.program, ctx.type_system_refresh, a, b),
+    }
+}
+
+/// Gives a display the common type of its elements where that is wider than the type of the first
+/// element or the expected type. A number without variables has the type of the other elements.
+pub fn join_display_elements(ctx: &ResolverCtx, display: &mut TypedExpr) {
+    fn join<'e>(
+        ctx: &ResolverCtx,
+        ty: &Ty,
+        elems: impl Iterator<Item = &'e TypedExpr>,
+        allows_arrow: bool,
+    ) -> Option<Ty> {
+        // The type of a number can still be open.
+        let is_open = |ty: &Ty| matches!(ty, Ty::Error) || has_proxy(ty);
+        let ty = &resolve_failed_ty(&ctx.unifier, ty);
+        // The values themselves have the check for a function inside another value.
+        if is_reference(ty) || is_open(ty) || !allows_arrow && mentions_arrow(ty) {
+            return None;
+        }
+        let mut joined: Option<Ty> = None;
+        for elem in elems {
+            let own = ctx.unifier.resolve(&elem.ty);
+            if flexible_number(elem, &own).is_some() {
+                continue;
+            }
+            let own = match own {
+                // The context gives such a type to a new value.
+                Ty::Subset { .. } if is_new_collection(elem) => own.unwrap_subset_base().clone(),
+                _ => resolve_failed_ty(&ctx.unifier, &settle(&part_type(ctx, elem))),
+            };
+            if is_open(&own) {
+                return None;
+            }
+            joined = Some(match joined {
+                None => own,
+                Some(joined) => {
+                    let wider = join_parts(ctx, &joined, &own)?;
+                    with_nulls_of(&wider, &own)
+                }
+            });
+        }
+        let joined = joined?;
+        if let (
+            Ty::Arrow { params, ret, kind },
+            Ty::Arrow {
+                params: own_params,
+                ret: own_ret,
+                kind: own_kind,
+            },
+        ) = (ty, &joined)
+        {
+            let fits = params == own_params
+                && ret == own_ret
+                && matches!(
+                    (own_kind, kind),
+                    (ArrowKind::Pure, _)
+                        | (ArrowKind::Partial, ArrowKind::Partial)
+                        | (_, ArrowKind::Total)
+                );
+            return (!fits).then_some(joined);
+        }
+        let both = join_parts(ctx, ty, &joined)?;
+        (both != *ty).then_some(joined)
+    }
+
+    let ty = ctx.unifier.resolve(&display.ty);
+    let wider = match (&display.kind, &ty) {
+        (
+            TypedExprKind::SeqDisplay(elems)
+            | TypedExprKind::SetDisplay { elems, .. }
+            | TypedExprKind::MultiSetDisplay(elems),
+            Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem),
+        ) => join(
+            ctx,
+            elem,
+            elems.iter(),
+            !matches!(ty, Ty::MultiSet(_)) && matches!(**elem, Ty::Arrow { .. }),
+        )
+        .map(|elem| with_element(&ty, elem)),
+        (TypedExprKind::MapDisplay { entries, .. }, Ty::Map(key, value) | Ty::IMap(key, value)) => {
+            let wider_key = join(ctx, key, entries.iter().map(|(key, _)| key), false);
+            let wider_value = join(ctx, value, entries.iter().map(|(_, value)| value), false);
+            (wider_key.is_some() || wider_value.is_some()).then(|| {
+                let key = wider_key.unwrap_or_else(|| (**key).clone());
+                let value = wider_value.unwrap_or_else(|| (**value).clone());
+                with_entry(&ty, key, value)
+            })
+        }
+        _ => None,
+    };
+    if let Some(wider) = wider {
+        display.ty = wider;
+    }
+}
+
+/// A text or a display, whose own type has no constraint.
+const fn is_new_collection(value: &TypedExpr) -> bool {
+    matches!(
+        value.kind,
+        TypedExprKind::StringLit(..)
+            | TypedExprKind::SeqDisplay(_)
+            | TypedExprKind::SetDisplay { .. }
+            | TypedExprKind::MultiSetDisplay(_)
+            | TypedExprKind::MapDisplay { .. }
+    )
+}
+
+fn mentions_arrow(ty: &Ty) -> bool {
+    let mut found = matches!(ty, Ty::Arrow { .. });
+    ty.for_each_child(&mut |child| found = found || mentions_arrow(child));
+    found
+}
+
+fn has_proxy(ty: &Ty) -> bool {
+    let mut ids = HashSet::new();
+    ty.collect_proxy_ids(&mut ids);
+    !ids.is_empty()
+}
+
 /// Gives a composite expression, and the type arguments of a call, the types with `?` that follow
 /// from its parts. The first branch or argument alone must not decide that a value is not null.
 pub fn keep_nulls(ctx: &ResolverCtx, value: &mut TypedExpr) {
@@ -841,7 +969,7 @@ fn type_arguments<'t>(
         .zip(current.iter().map(|ty| ctx.unifier.resolve(ty)))
         .collect();
     let variables: Vec<(u32, Ty)> = open.iter().map(|id| (*id, Ty::Proxy(*id))).collect();
-    let mut bounds = Bounds::default();
+    let mut bounds = Bounds::new(ctx);
     let mut mentioned = HashSet::new();
     for (formal, arg) in formals.zip(args) {
         let expected = formal.substitute_params(&own);
@@ -907,7 +1035,7 @@ fn common_type(ctx: &ResolverCtx, ty: &Ty, values: impl IntoIterator<Item = Ty>)
     let first = values.next();
     let joined = first.and_then(|first| {
         values.try_fold(first, |a, b| {
-            let joined = join_types(&ctx.program, ctx.type_system_refresh, &a, &b)?;
+            let joined = join_parts(ctx, &a, &b)?;
             Some(with_nulls_of(&joined, &b))
         })
     });
@@ -1530,11 +1658,14 @@ pub fn resolve_call_args(
     args: &[Expr],
 ) -> Vec<TypedExpr> {
     let mut open = HashSet::new();
+    let mut formals: Vec<Option<Ty>> = (formals.iter())
+        .map(|formal| formal.as_ref().map(|formal| ctx.unifier.resolve(formal)))
+        .collect();
     for formal in formals.iter().flatten() {
-        ctx.unifier.resolve(formal).collect_proxy_ids(&mut open);
+        formal.collect_proxy_ids(&mut open);
     }
     let resolve_all =
-        |ctx: &mut ResolverCtx, scope: &mut LocalScope, is_strict: bool| -> Vec<TypedExpr> {
+        |ctx: &mut ResolverCtx, scope: &mut LocalScope, formals: &[Option<Ty>], is_strict: bool| {
             (args.iter().enumerate())
                 .map(|(index, arg)| {
                     let formal = formals.get(index).and_then(Option::as_ref);
@@ -1551,25 +1682,26 @@ pub fn resolve_call_args(
                     retarget(ctx, scope, start, &value, &target);
                     value
                 })
-                .collect()
+                .collect::<Vec<TypedExpr>>()
         };
     if open.is_empty() || args.len() < 2 {
-        return resolve_all(ctx, scope, true);
+        return resolve_all(ctx, scope, &formals, true);
     }
     let snapshot = Snapshot::take(ctx);
-    let values = resolve_all(ctx, scope, false);
+    let values = resolve_all(ctx, scope, &formals, false);
     let default = |ctx: &ResolverCtx, ty: &Ty| resolve_failed_ty(&ctx.unifier, ty);
     let has_wrong_value = |ctx: &ResolverCtx, values: &[TypedExpr]| {
-        (values.iter().zip(formals)).any(|(value, formal)| {
-            formal.as_ref().is_some_and(|formal| {
-                let (got, want) = (ctx.unifier.resolve(&value.ty), ctx.unifier.resolve(formal));
-                needs_downcast(&ctx.program, &got, &want) || {
-                    let (got, want) = (default(ctx, &got), default(ctx, &want));
-                    join_types(&ctx.program, ctx.type_system_refresh, &want, &got)
-                        .is_some_and(|joined| joined != want)
-                }
+        has_other_type(ctx, &open, &formals, values)
+            || (values.iter().zip(&formals)).any(|(value, formal)| {
+                formal.as_ref().is_some_and(|formal| {
+                    let (got, want) = (ctx.unifier.resolve(&value.ty), ctx.unifier.resolve(formal));
+                    needs_downcast(&ctx.program, &got, &want) || {
+                        let (got, want) = (default(ctx, &got), default(ctx, &want));
+                        join_types(&ctx.program, ctx.type_system_refresh, &want, &got)
+                            .is_some_and(|joined| joined != want)
+                    }
+                })
             })
-        })
     };
     if ctx.diagnostics.len() == snapshot.diagnostics && !has_wrong_value(ctx, &values) {
         snapshot.keep(ctx);
@@ -1580,9 +1712,9 @@ pub fn resolve_call_args(
     let first_errors: Vec<Diagnostic> = ctx.diagnostics[snapshot.diagnostics..].to_vec();
     snapshot.restore(ctx);
     let snapshot = Snapshot::take(ctx);
-    let mut bounds = Bounds::default();
+    let mut bounds = Bounds::new(ctx);
     let mut literals = Vec::new();
-    for (arg, formal) in args.iter().zip(formals) {
+    for (arg, formal) in args.iter().zip(&formals) {
         if let Some(formal) = formal
             && (!needs_expected_context(arg) || has_own_type(arg))
         {
@@ -1613,14 +1745,59 @@ pub fn resolve_call_args(
     for (id, ty) in &chosen {
         let _ = ctx.unifier.unify(&Ty::Proxy(*id), ty);
     }
-    let values = resolve_all(ctx, scope, true);
+    let first_formals = formals.clone();
+    let fixed = bounds.fixed_types();
+    for formal in formals.iter_mut().flatten() {
+        *formal = with_types(formal, &fixed);
+    }
+    let values = resolve_all(ctx, scope, &formals, true);
     let is_better = ctx.diagnostics.len() == snapshot.diagnostics;
     if is_better || chosen.is_empty() || first_errors.is_empty() {
         snapshot.keep(ctx);
         return values;
     }
     snapshot.restore(ctx);
-    resolve_all(ctx, scope, true)
+    resolve_all(ctx, scope, &first_formals, true)
+}
+
+/// Whether an invariant type argument of a value differs from the type that its variable has now.
+fn has_other_type(
+    ctx: &ResolverCtx,
+    open: &HashSet<u32>,
+    formals: &[Option<Ty>],
+    values: &[TypedExpr],
+) -> bool {
+    let mut bounds = Bounds::new(ctx);
+    for (value, formal) in values.iter().zip(formals) {
+        if let Some(formal) = formal {
+            let actual = resolve_failed_ty(&ctx.unifier, &value.ty);
+            bounds.collect(&ctx.program, open, formal, &actual, Position::Lower);
+        }
+    }
+    (bounds.fixed_types().iter())
+        .any(|(id, ty)| resolve_failed_ty(&ctx.unifier, &Ty::Proxy(*id)) != *ty)
+}
+
+/// Replaces the type variables that have a type in `types`.
+fn with_types(ty: &Ty, types: &[(u32, Ty)]) -> Ty {
+    match ty {
+        Ty::Proxy(id) => (types.iter().find(|(other, _)| other == id))
+            .map_or_else(|| ty.clone(), |(_, ty)| ty.clone()),
+        _ => ty.map_children(&mut |child| with_types(child, types)),
+    }
+}
+
+/// The type of the type parameter `tp` that an argument with an invariant type argument gives, such as
+/// `nat` for an `array<nat>` as `array<T>`. The new type system uses a common type of all arguments.
+pub fn fixed_type_arg(ctx: &ResolverCtx, tp: u32, params: &[Ty], args: &[Ty]) -> Option<Ty> {
+    let open = HashSet::from([tp]);
+    let mut bounds = Bounds::new(ctx);
+    for (param, arg) in params.iter().zip(args) {
+        let formal = param.substitute_params(&[(tp, Ty::Proxy(tp))]);
+        let actual = resolve_failed_ty(&ctx.unifier, arg);
+        bounds.collect(&ctx.program, &open, &formal, &actual, Position::Lower);
+    }
+    bounds.fixed_types().pop().map(|(_, ty)| ty)
 }
 
 /// Replaces the type variables of a discarded resolution, whose numbers are in use again.
@@ -1697,12 +1874,33 @@ enum Position {
 }
 
 /// The types that a type variable must contain, be contained in, or be equal to.
-#[derive(Default)]
 struct Bounds {
     entries: Vec<(u32, Position, Ty)>,
+    type_system_refresh: bool,
 }
 
 impl Bounds {
+    const fn new(ctx: &ResolverCtx) -> Self {
+        Self {
+            entries: Vec::new(),
+            type_system_refresh: ctx.type_system_refresh,
+        }
+    }
+
+    /// The types that the old type system takes from invariant type arguments. The first one decides.
+    fn fixed_types(&self) -> Vec<(u32, Ty)> {
+        let mut result: Vec<(u32, Ty)> = Vec::new();
+        for (id, position, ty) in &self.entries {
+            if *position == Position::Equal
+                && !self.type_system_refresh
+                && result.iter().all(|(known, _)| known != id)
+            {
+                result.push((*id, ty.clone()));
+            }
+        }
+        result
+    }
+
     fn collect(
         &mut self,
         program: &ResolvedProgram,
@@ -1717,6 +1915,13 @@ impl Bounds {
             }
             return;
         }
+        // The old type system finds the base types first. Only a type variable that is an invariant
+        // argument itself then gets the exact type.
+        let position = if position == Position::Equal && !self.type_system_refresh {
+            Position::Lower
+        } else {
+            position
+        };
         let flipped = match position {
             Position::Lower => Position::Upper,
             Position::Upper => Position::Lower,

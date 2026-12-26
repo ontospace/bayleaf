@@ -452,6 +452,7 @@ impl LowerCtx<'_> {
         self.static_subtype_at(src, dst, 0)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn static_subtype_at(&self, src: &Ty, dst: &Ty, depth: usize) -> bool {
         if depth > MAX_DEPTH || matches!(src, Ty::Proxy(_) | Ty::Error) {
             return false;
@@ -480,6 +481,10 @@ impl LowerCtx<'_> {
             ) if i1 == i2 && same(a1, a2) => true,
             (Ty::Subset { base, .. }, _) => sub(base, dst),
             (Ty::Nat, Ty::Int) => true,
+            // The kind in the type of a function itself can be wrong, but not the one in its use.
+            (Ty::Arrow { .. }, Ty::Arrow { .. }) => {
+                depth > 0 && self.is_wider_arrow(src, dst, depth)
+            }
             (Ty::Seq(a), Ty::Seq(b))
             | (Ty::Set(a), Ty::Set(b))
             | (Ty::ISet(a), Ty::ISet(b))
@@ -545,6 +550,14 @@ impl LowerCtx<'_> {
                             if pid == id && same(pargs, args))
                     })
             }
+            (
+                Ty::Opaque {
+                    id: i1, args: a1, ..
+                },
+                Ty::Opaque {
+                    id: i2, args: a2, ..
+                },
+            ) if i1 == i2 && self.variant_args_below(*i1, a1, a2, depth) => true,
             (Ty::Opaque { .. }, _) | (_, Ty::Opaque { .. }) => {
                 let (a, b) = (
                     self.resolve_opaque_underlying(src),
@@ -556,11 +569,39 @@ impl LowerCtx<'_> {
         }
     }
 
+    /// Each function of type `src` is a value of the arrow type `dst`, which has a kind that is not
+    /// more specific. Only `~>` also allows other types, in the direction of the variance.
+    pub(super) fn is_wider_arrow(&self, src: &Ty, dst: &Ty, depth: usize) -> bool {
+        let (
+            Ty::Arrow {
+                params: own,
+                ret,
+                kind: from,
+            },
+            Ty::Arrow {
+                params,
+                ret: to_ret,
+                kind,
+            },
+        ) = (src, dst)
+        else {
+            return false;
+        };
+        if super::arrow_freedom(*from) > super::arrow_freedom(*kind) {
+            return false;
+        }
+        let sub = |a: &Ty, b: &Ty| self.static_subtype_at(a, b, depth + 1);
+        own == params && ret == to_ret
+            || *kind == ArrowKind::Total
+                && own.len() == params.len()
+                && params.iter().zip(own).all(|(to, from)| sub(to, from))
+                && sub(ret, to_ret)
+    }
+
     fn variant_args_below(&self, id: DefId, a: &[Ty], b: &[Ty], depth: usize) -> bool {
-        let params = self
-            .datatypes_by_id
-            .get(&id)
-            .map_or(&[][..], |d| d.type_params.as_slice());
+        let opaque = || (self.prog.program.find_opaque(id)).map(|o| &o.type_params);
+        let datatype = (self.datatypes_by_id.get(&id)).map(|d| &d.type_params);
+        let params = (datatype.or_else(opaque)).map_or(&[][..], Vec::as_slice);
         a.len() == b.len()
             && a.iter().zip(b).enumerate().all(|(i, (x, y))| {
                 let up = || self.static_subtype_at(x, y, depth + 1);
@@ -569,7 +610,11 @@ impl LowerCtx<'_> {
                     .get(i)
                     .and_then(|p| self.prog.program.type_param_variances.get(&p.id));
                 match variance {
-                    Some(bayleaf_syntax::TypeVariance::Covariant) => up(),
+                    // The second one is the variance of `*`.
+                    Some(
+                        bayleaf_syntax::TypeVariance::Covariant
+                        | bayleaf_syntax::TypeVariance::Nonvariant,
+                    ) => up(),
                     Some(bayleaf_syntax::TypeVariance::Contravariant) => down(),
                     _ => x == y || (up() && down()),
                 }

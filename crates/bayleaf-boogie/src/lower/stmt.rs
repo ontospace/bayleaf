@@ -7488,6 +7488,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                                 .map_or_else(|| val_e.ty.clone(), |f| f.ty.clone());
                             let lv = lower_expr(pb.ctx, val_e, &pb.env, fuel.clone());
                             let coerced = pb.ctx.coerce_to_expected_sort(lv, &val_e.ty, &yty);
+                            check_returned_value(pb, val_e, &coerced, &yty, out);
                             let fname = format!("{}.{yname}", cls.boogie_name);
                             out.push(BoogieCmd::Assign(vec![(
                                 "$Heap".to_owned(),

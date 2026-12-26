@@ -8488,6 +8488,9 @@ fn wf_argument_type(
     type_args: &[(u32, Ty)],
     out: &mut Vec<WfItem>,
 ) {
+    if mentions_type_param(param_ty) {
+        merge_number_checks(ctx, a, out);
+    }
     if let Some(c) = ctx.argument_constraint(value, a, param_ty, type_args) {
         out.push(if c.is_known {
             WfItem::Assume(c.constraint)
@@ -8495,6 +8498,49 @@ fn wf_argument_type(
             let message = ctx.type_check_message(&ctx.own_type(a), &c.ty);
             WfItem::AssertType(a.span, message, c.constraint)
         });
+    }
+}
+
+fn mentions_type_param(ty: &Ty) -> bool {
+    let mut found = matches!(ty, Ty::TypeParam { .. });
+    ty.for_each_child(&mut |child| found = found || mentions_type_param(child));
+    found
+}
+
+/// A number without variables, such as `-1`.
+fn is_number(e: &TypedExpr) -> bool {
+    match &e.kind {
+        TypedExprKind::IntLit(_) => true,
+        TypedExprKind::Unary { expr, .. } => is_number(expr),
+        TypedExprKind::Binary { left, right, .. } => is_number(left) && is_number(right),
+        _ => false,
+    }
+}
+
+/// Makes one check of the checks in `out` for the elements of `display`, if all elements are numbers.
+/// For an argument whose type has a type parameter, Dafny infers `seq<int>` for `[-1]`, and reports
+/// the display and not the element.
+fn merge_number_checks(ctx: &LowerCtx<'_>, display: &TypedExpr, out: &mut Vec<WfItem>) {
+    let elems = display_elements(display);
+    if elems.is_empty()
+        || matches!(display.kind, TypedExprKind::MapDisplay { .. })
+        || !(elems.iter()).all(|(x, ty)| is_number(x) && **ty == Ty::Nat)
+    {
+        return;
+    }
+    let mut conditions = Vec::new();
+    for item in std::mem::take(out) {
+        match item {
+            WfItem::AssertType(span, _, condition) if elems.iter().any(|(x, _)| x.span == span) => {
+                conditions.push(condition);
+            }
+            other => out.push(other),
+        }
+    }
+    if let Some(condition) = conditions.into_iter().reduce(BoogieExpr::and) {
+        let own = (display.ty.unwrap_subset_base()).map_children(&mut |_| Ty::Int);
+        let message = ctx.type_check_message(&own, &display.ty);
+        out.push(WfItem::AssertType(display.span, message, condition));
     }
 }
 
@@ -8518,77 +8564,6 @@ fn display_elements(display: &TypedExpr) -> Vec<(&TypedExpr, &Ty)> {
             })
             .collect(),
         _ => Vec::new(),
-    }
-}
-
-/// Checks the values in a collection display. Dafny
-/// infers the type of the display from its elements without the constraints of subset types, so it is
-/// the display that has the wrong type, and not the element.
-fn wf_display_elements<S: BuildHasher + Clone>(
-    ctx: &mut LowerCtx<'_>,
-    display: &TypedExpr,
-    env: &HashMap<LocalId, BoogieExpr, S>,
-    out: &mut Vec<WfItem>,
-) {
-    let elems = display_elements(display);
-    let mut checks = Vec::new();
-    for (e, ty) in &elems {
-        wf_element_type(ctx, e, ty, env, &mut checks);
-    }
-    let dst = display.ty.unwrap_subset_base();
-    // The type of an element, for a type whose constraint the display does not have.
-    let source = |ty: &Ty| -> Option<Ty> {
-        match ty {
-            Ty::Nat => Some(Ty::Int),
-            Ty::Subset { .. } => {
-                let base = ty.unwrap_subset_base();
-                Some(if *base == Ty::Nat {
-                    Ty::Int
-                } else {
-                    base.clone()
-                })
-            }
-            Ty::Arrow { .. } => elems.iter().filter(|(_, to)| *to == ty).find_map(|(e, _)| {
-                let own = ctx.own_type(e);
-                let fits = super::is_value_subtype(&own, ty) && !super::narrows_arrow(&own, ty);
-                (!fits).then(|| own.into_owned())
-            }),
-            _ => None,
-        }
-    };
-    let source_entry = |k: &Ty, v: &Ty| match (source(k), source(v)) {
-        (None, None) => None,
-        (key, value) => {
-            let (key, value) = (
-                key.unwrap_or_else(|| k.clone()),
-                value.unwrap_or_else(|| v.clone()),
-            );
-            Some((Box::new(key), Box::new(value)))
-        }
-    };
-    let src = match dst {
-        Ty::Seq(t) => source(t).map(|t| Ty::Seq(Box::new(t))),
-        Ty::Set(t) => source(t).map(|t| Ty::Set(Box::new(t))),
-        Ty::ISet(t) => source(t).map(|t| Ty::ISet(Box::new(t))),
-        Ty::MultiSet(t) => source(t).map(|t| Ty::MultiSet(Box::new(t))),
-        Ty::Map(k, v) => source_entry(k, v).map(|(k, v)| Ty::Map(k, v)),
-        Ty::IMap(k, v) => source_entry(k, v).map(|(k, v)| Ty::IMap(k, v)),
-        _ => None,
-    };
-    let Some(src) = src else {
-        out.append(&mut checks);
-        return;
-    };
-    let mut conditions = Vec::new();
-    for check in checks {
-        match check {
-            WfItem::AssertType(_, _, condition) => conditions.push(condition),
-            other => out.push(other),
-        }
-    }
-    if let Some(condition) = conditions.into_iter().reduce(BoogieExpr::and) {
-        let message = ctx.type_check_message(&src, dst);
-        out.push(WfItem::AssertType(display.span, message, condition));
     }
 }
 
@@ -9436,14 +9411,18 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
             for x in xs {
                 wf_expr_inner(ctx, x, env, current_fn, fuel, out);
             }
-            wf_display_elements(ctx, expr, env, out);
+            for (x, ty) in display_elements(expr) {
+                wf_element_type(ctx, x, ty, env, out);
+            }
         }
         TypedExprKind::MapDisplay { entries, .. } => {
             for (k, v) in entries {
                 wf_expr_inner(ctx, k, env, current_fn, fuel, out);
                 wf_expr_inner(ctx, v, env, current_fn, fuel, out);
             }
-            wf_display_elements(ctx, expr, env, out);
+            for (x, ty) in display_elements(expr) {
+                wf_element_type(ctx, x, ty, env, out);
+            }
         }
         TypedExprKind::IndexUpdate { .. } => {
             wf_index_update_expr(ctx, expr, env, current_fn, fuel, out);
