@@ -1511,6 +1511,9 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     }
     if ctx.auto_reveal_opacity {
         let mut seeds = HashSet::new();
+        for (value, _) in default_values(&f.params) {
+            collect_direct_fn_callees_expr(value, &mut seeds);
+        }
         if let Some(b) = &f.body {
             collect_direct_fn_callees_expr(b, &mut seeds);
         }
@@ -2032,7 +2035,10 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         reads_star: f.reads_star,
         modifies: Vec::new(),
         decreases: f.decreases.clone(),
-        has_explicit_decreases: f.has_explicit_decreases,
+        // Dafny copies the clause of the function, also if it inferred it.
+        has_explicit_decreases: f.has_explicit_decreases
+            || !f.reads.is_empty()
+            || (f.params.iter()).any(|p| is_default_decreases_ty(ctx, &p.ty)),
         k_param: None,
         body: Some(stmts.clone()),
         file_id: f.file_id,
@@ -2952,6 +2958,16 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
             }
         }
     }
+    ctx.caller = CallerMeasure::new(
+        ctx,
+        (mm.id, mm.scc_id),
+        (&mm.decreases, mm.has_explicit_decreases),
+        None,
+        mm.this_param.as_ref(),
+        &[],
+        &env,
+    )
+    .map(std::rc::Rc::new);
     let mut pb = ProcBuilder {
         ctx,
         locals,
@@ -2990,6 +3006,7 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
             has_call: pb.ctx.has_call,
         });
     }
+    ctx.caller = None;
     ctx.heap_in_scope = prev_heap_in_scope;
     ctx.old_heap = prev_old_heap;
     ctx.cur_heap = prev_cur_heap;
@@ -2997,12 +3014,12 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
     ctx.cur_this_sort = prev_this_sort;
 }
 
-#[allow(clippy::too_many_lines)]
 pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     lower_method_procs(ctx, m);
     ctx.caller = None;
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     ctx.has_call = false;
     let uses_heap = method_uses_heap(ctx, m.id);
@@ -3197,6 +3214,9 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     declare_implicit_k_locals(ctx, m, &mut locals, &mut local_tys, &mut env, &mut pre_cmds);
     if ctx.auto_reveal_opacity {
         let mut seeds = HashSet::new();
+        for (value, _) in default_values(&m.params) {
+            collect_direct_fn_callees_expr(value, &mut seeds);
+        }
         for r in &m.requires {
             collect_direct_fn_callees_expr(&r.expr, &mut seeds);
         }
@@ -3229,7 +3249,13 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     // specification. The procedure of the body assumes only the `requires` clauses.
     let mut wf_cmds = m.body.is_some().then(|| pre_cmds.clone());
     let spec_cmds = wf_cmds.as_mut().unwrap_or(&mut pre_cmds);
-    check_default_values(ctx, default_values(&m.params), &env, fuel.as_ref(), spec_cmds);
+    check_default_values(
+        ctx,
+        default_values(&m.params),
+        &env,
+        fuel.as_ref(),
+        spec_cmds,
+    );
     check_trait_override_method_requires(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
     let mut seen_reveal_lbls = HashSet::new();
     for req in &m.requires {
@@ -4037,14 +4063,7 @@ fn lower_rhs_with_alloc(
                     );
                     out.push(BoogieCmd::Assert(meta, cond));
                 }
-                check_recursive_call_decreases(
-                    pb.ctx,
-                    &callee,
-                    &c_env,
-                    None,
-                    rhs_expr.span,
-                    out,
-                );
+                check_recursive_call_decreases(pb.ctx, &callee, &c_env, None, rhs_expr.span, out);
                 out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
                 out.push(BoogieCmd::Assume(BoogieExpr::and(
                     BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
@@ -6458,12 +6477,12 @@ impl CallerMeasure {
         })
     }
 
-    pub const fn id(&self) -> DefId {
+    pub(crate) const fn id(&self) -> DefId {
         self.id
     }
 
     /// The error for a call that does not terminate.
-    pub fn message(&self) -> &'static str {
+    pub(crate) fn message(&self) -> &'static str {
         if self.part == CallerPart::DefaultValue {
             "default-value expression is not allowed to involve recursive or mutually recursive calls"
         } else {
@@ -6472,17 +6491,21 @@ impl CallerMeasure {
     }
 
     /// Whether a call of a member in the component `scc_id` needs a check.
-    pub fn is_recursive_call(&self, scc_id: Option<usize>) -> bool {
+    pub(crate) fn is_recursive_call(&self, scc_id: Option<usize>) -> bool {
         scc_id == Some(self.scc_id)
     }
 
     /// Whether the check stays an obligation if the call is in a copy of a refined declaration.
-    pub const fn is_forced(&self) -> bool {
+    pub(crate) const fn is_forced(&self) -> bool {
         self.is_forced
     }
 
     /// The clause in the heap `heap`.
-    pub fn lower(&self, ctx: &mut LowerCtx<'_>, heap: BoogieExpr) -> (Vec<BoogieExpr>, Vec<Ty>) {
+    pub(crate) fn lower(
+        &self,
+        ctx: &mut LowerCtx<'_>,
+        heap: BoogieExpr,
+    ) -> (Vec<BoogieExpr>, Vec<Ty>) {
         let (this, this_sort) = self.this.clone().unzip();
         let prev_this = std::mem::replace(&mut ctx.cur_this, this);
         let prev_this_sort = std::mem::replace(&mut ctx.cur_this_sort, this_sort);
@@ -6511,9 +6534,9 @@ impl CallerMeasure {
 
     /// Whether the call of the function `callee` gives the result of the function whose
     /// postcondition is lowered.
-    pub fn own_result(
+    pub(crate) fn own_result(
         &self,
-        ctx: &mut LowerCtx<'_>,
+        ctx: &LowerCtx<'_>,
         callee: &FunctionHir,
         args: &HashMap<LocalId, BoogieExpr>,
     ) -> Option<BoogieExpr> {
@@ -6586,6 +6609,15 @@ pub fn emit_ctor_defaults_wf(
     ctx.caller = CallerMeasure::new(ctx, (dt.id, scc_id), (&[], true), None, None, &[], &env)
         .map(std::rc::Rc::new);
     let reads_frames = ctx.cur_reads_frames.replace(Vec::new());
+    if ctx.auto_reveal_opacity {
+        let mut seeds = HashSet::new();
+        for value in ctor.params.iter().filter_map(|p| p.default.as_deref()) {
+            collect_direct_fn_callees_expr(value, &mut seeds);
+        }
+        emit_auto_reveal_assumptions(ctx, &seeds, None, 1, &mut body);
+    } else {
+        emit_hide_entry_assumptions(ctx, &HashSet::new(), false, &mut body);
+    }
     let values = (ctor.params.iter()).filter_map(|p| Some((p.default.as_deref()?, &p.ty)));
     check_default_values(ctx, values, &env, None, &mut body);
     ctx.cur_reads_frames = reads_frames;
@@ -6665,15 +6697,15 @@ pub(crate) fn method_call_termination(
     args: &HashMap<LocalId, BoogieExpr>,
     prefix_k: Option<&BoogieExpr>,
 ) -> Option<(std::rc::Rc<CallerMeasure>, BoogieExpr)> {
-    let caller = (ctx.caller.clone()).filter(|c| c.is_recursive_call(callee.scc_id))?;
-    if caller.part == CallerPart::DefaultValue {
-        return Some((caller, BoogieExpr::BoolLit(false)));
+    let measure = (ctx.caller.clone()).filter(|c| c.is_recursive_call(callee.scc_id))?;
+    if measure.part == CallerPart::DefaultValue {
+        return Some((measure, BoogieExpr::BoolLit(false)));
     }
     let (new, new_tys) = callee_measure(ctx, callee, args, prefix_k);
     let entry_heap = ctx.old_heap.clone();
-    let (old, old_tys) = caller.lower(ctx, entry_heap);
+    let (old, old_tys) = measure.lower(ctx, entry_heap);
     let condition = call_terminates(ctx, &new, &new_tys, &old, &old_tys);
-    Some((caller, condition))
+    Some((measure, condition))
 }
 
 fn check_recursive_call_decreases(
@@ -6684,9 +6716,9 @@ fn check_recursive_call_decreases(
     sp: Span,
     out: &mut Vec<BoogieCmd>,
 ) {
-    if let Some((caller, condition)) = method_call_termination(ctx, callee, c_env, prefix_k) {
-        let mut meta = ctx.alloc_assert(sp, None, caller.message(), "termination violation");
-        meta.is_forced = caller.is_forced();
+    if let Some((measure, condition)) = method_call_termination(ctx, callee, c_env, prefix_k) {
+        let mut meta = ctx.alloc_assert(sp, None, measure.message(), "termination violation");
+        meta.is_forced = measure.is_forced();
         out.push(BoogieCmd::Assert(meta, condition));
     }
 }

@@ -1,6 +1,6 @@
 use crate::model::hir::{
-    FunctionHir, MethodHir, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
-    TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+    FunctionHir, MethodHir, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr,
+    TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 
 /// Exhaustive visitor over typed HIR expressions, statements, patterns, and L-values.

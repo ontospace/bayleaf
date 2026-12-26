@@ -6519,11 +6519,11 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
             WfItem::Assert(stmt_span, message, cond)
         });
     }
-    if let Some((caller, condition)) =
+    if let Some((measure, condition)) =
         crate::lower::stmt::method_call_termination(ctx, &callee, &c_env, None)
     {
-        let message = caller.message().to_owned();
-        out.push(if caller.is_forced() {
+        let message = measure.message().to_owned();
+        out.push(if measure.is_forced() {
             WfItem::Forced(stmt_span, message, condition)
         } else {
             WfItem::Assert(stmt_span, message, condition)
@@ -8238,7 +8238,7 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
     else {
         return;
     };
-    let Some(caller) = ctx.caller.clone() else {
+    let Some(measure) = ctx.caller.clone() else {
         return;
     };
     let is_by_method_call =
@@ -8248,33 +8248,37 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
     } else {
         callee.scc_id
     };
-    if !caller.is_recursive_call(scc_id)
+    if !measure.is_recursive_call(scc_id)
         || (prefix_k.is_none()
             && matches!(
                 callee.kind,
                 bayleaf_syntax::FunctionKind::GreatestPredicate
                     | bayleaf_syntax::FunctionKind::LeastPredicate
             ))
-        || is_corecursive_call(ctx, &caller, callee, was_co)
+        || is_corecursive_call(ctx, &measure, callee, was_co)
     {
         return;
     }
-    if caller.part == crate::lower::stmt::CallerPart::DefaultValue {
-        let message = caller.message().to_owned();
-        out.push(WfItem::Assert(expr.span, message, BoogieExpr::BoolLit(false)));
+    if measure.part == crate::lower::stmt::CallerPart::DefaultValue {
+        let message = measure.message().to_owned();
+        out.push(WfItem::Assert(
+            expr.span,
+            message,
+            BoogieExpr::BoolLit(false),
+        ));
         return;
     }
     let (new_decs, new_tys, params) =
         crate::lower::stmt::eval_callee_decreases(ctx, callee, receiver.as_deref(), args, env);
     let heap = ctx.cur_heap.clone();
-    let (old_decs, old_tys) = caller.lower(ctx, heap);
+    let (old_decs, old_tys) = measure.lower(ctx, heap);
     let mut cond =
         crate::lower::stmt::call_terminates(ctx, &new_decs, &new_tys, &old_decs, &old_tys);
-    if let Some(own_result) = caller.own_result(ctx, callee, &params) {
+    if let Some(own_result) = measure.own_result(ctx, callee, &params) {
         cond = BoogieExpr::or(own_result, cond);
     }
-    let message = caller.message().to_owned();
-    out.push(if caller.is_forced() {
+    let message = measure.message().to_owned();
+    out.push(if measure.is_forced() {
         WfItem::Forced(expr.span, message, cond)
     } else {
         WfItem::Assert(expr.span, message, cond)
@@ -8285,16 +8289,15 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
 /// if all members of the component are functions.
 fn is_corecursive_call(
     ctx: &LowerCtx<'_>,
-    caller: &crate::lower::stmt::CallerMeasure,
+    measure: &crate::lower::stmt::CallerMeasure,
     callee: &bayleaf_resolve::FunctionHir,
     was_co: bool,
 ) -> bool {
-    let is_mixed =
-        (callee.scc_id).is_some_and(|scc| ctx.prog.program.mixed_sccs.contains(&scc));
-    if caller.part != crate::lower::stmt::CallerPart::FunctionBody || is_mixed {
+    let is_mixed = (callee.scc_id).is_some_and(|scc| ctx.prog.program.mixed_sccs.contains(&scc));
+    if measure.part != crate::lower::stmt::CallerPart::FunctionBody || is_mixed {
         return false;
     }
-    let Some(function) = ctx.functions_by_id.get(&caller.id()) else {
+    let Some(function) = ctx.functions_by_id.get(&measure.id()) else {
         return false;
     };
     let returns_co = returns_codatatype_or_co_dt(ctx, &callee.return_ty)
@@ -8303,7 +8306,7 @@ fn is_corecursive_call(
         || (!callee.has_explicit_decreases
             && !function.has_explicit_decreases
             && returns_codatatype(ctx, &callee.return_ty)
-            && !crate::lower::coinduction::has_unguarded_co_cycle(ctx, caller.id(), callee.id))
+            && !crate::lower::coinduction::has_unguarded_co_cycle(ctx, measure.id(), callee.id))
 }
 
 /// Checks that each new value in a datatype update has the type of its field.

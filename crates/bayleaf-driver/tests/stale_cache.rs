@@ -21,6 +21,20 @@ type Change = (
 /// A name, a program, a text in it, the new text and the number of errors.
 const CHANGES: &[Change] = &[
     (
+        "cycle",
+        "ghost function F(n: int): int { L(n); 0 }\nlemma L(n: int) { }\n",
+        "L(n: int) { }",
+        "L(n: int) { var y := F(n); }",
+        2,
+    ),
+    (
+        "cycle_by_method",
+        "function G(n: nat): int { n } by method { var y := K(n); return n; }\nmethod K(n: nat) returns (r: int) { r := 0; }\n",
+        "r := 0;",
+        "r := G(n);",
+        2,
+    ),
+    (
         "subset",
         "function K(): int { 7 }\ntype S = x: int | x > K() witness *\nlemma T(s: S) { assert s > 6; }\n",
         "{ 7 }",

@@ -107,6 +107,20 @@ fn position(ctx: &ResolverCtx, expr: &TypedExpr) -> Span {
     }
 }
 
+/// The position of the parenthesis of the call at `call`, which Dafny gives in errors. `end` is
+/// the text from the parenthesis if the call has no argument.
+pub(super) fn call_parenthesis(call: Span, args: &[TypedExpr], end: &str) -> Span {
+    let end = u32::try_from(end.len()).unwrap_or_default();
+    let start = match args.first() {
+        Some(arg) if !arg.is_default_argument(call) => arg.span.start.saturating_sub(1),
+        _ => call.end.saturating_sub(end),
+    };
+    Span {
+        start: start.max(call.start),
+        ..call
+    }
+}
+
 /// The position of the field name at the end of a location.
 fn field_position(expr: &TypedExpr, field: Option<&str>) -> Span {
     let length = u32::try_from(field.unwrap_or_default().len()).unwrap_or_default();

@@ -386,7 +386,73 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
         ch.iterator_body = iter_body;
         ch.iterator_yields = iter_yields;
         ch.iterator_reads = reads;
-        ch.iterator_decreases = decreases;
+        ch.iterator_decreases.clone_from(&decreases);
+    }
+    set_move_next_decreases(
+        ctx,
+        it,
+        body_this.as_ref(),
+        decreases,
+        has_explicit_decreases,
+    );
+}
+
+/// Gives `MoveNext` the `decreases` clause of its iterator.
+///
+/// Dafny keeps the value of the clause in fields that the constructor sets. Here the clause itself
+/// is used. This gives the same value only if the heap cannot change it. In other cases
+/// `MoveNext` has no clause, and a recursive call of it then does not terminate.
+fn set_move_next_decreases(
+    ctx: &mut ResolverCtx,
+    it: &crate::passes::decl_resolve::PendingIterator,
+    this_param: Option<&VarDeclHir>,
+    mut decreases: Vec<TypedExpr>,
+    is_explicit: bool,
+) {
+    let params = ctx.method(it.ctor_id).map_or_default(|m| m.params.clone());
+    if !is_explicit && let Some(this) = this_param {
+        let receiver = TypedExpr {
+            kind: TypedExprKind::This,
+            ty: this.ty.clone(),
+            span: it.decl.span,
+        };
+        decreases = (params.iter())
+            .map(|p| TypedExpr {
+                kind: TypedExprKind::FieldRead {
+                    receiver: Box::new(receiver.clone()),
+                    owner: Some(it.class_id),
+                    field: p.name.clone(),
+                },
+                ty: p.ty.clone(),
+                span: p.span,
+            })
+            .collect();
+    }
+    let is_fixed = decreases.iter().all(|e| depends_only_on(e, &params));
+    if let Some(m) = ctx.method_mut(it.move_next_id) {
+        m.has_explicit_decreases = is_explicit;
+        if is_fixed {
+            m.decreases = decreases.into_iter().map(TypedDecreases::Expr).collect();
+        }
+    }
+}
+
+/// Whether the value of `expr` depends only on the parameters `params` of its iterator.
+fn depends_only_on(expr: &TypedExpr, params: &[VarDeclHir]) -> bool {
+    match &expr.kind {
+        TypedExprKind::IntLit(_) | TypedExprKind::BoolLit(_) => true,
+        TypedExprKind::FieldRead {
+            receiver, field, ..
+        } => {
+            matches!(receiver.kind, TypedExprKind::This) && params.iter().any(|p| p.name == *field)
+        }
+        TypedExprKind::Unary { expr, .. } | TypedExprKind::Cardinality(expr) => {
+            depends_only_on(expr, params)
+        }
+        TypedExprKind::Binary { left, right, .. } => {
+            depends_only_on(left, params) && depends_only_on(right, params)
+        }
+        _ => false,
     }
 }
 

@@ -10,6 +10,7 @@ use crate::passes::decl_resolve::PendingUnits;
 
 use super::call_graph::CallGraph;
 use super::casts::CastRules;
+use super::frames::call_parenthesis;
 use super::meta::{ValidationMeta, is_inc};
 use super::visitor::{HirVisitor, walk_expr, walk_function, walk_pattern};
 
@@ -87,8 +88,7 @@ pub(super) fn validate_expressions(
         }
     }
 
-    let cast_errors = validator.cast_errors;
-    cast_errors
+    validator.cast_errors
 }
 
 struct ExprValidator<'a> {
@@ -417,9 +417,22 @@ fn check_hir_pattern_inner(ctx: &ResolverCtx, pat: &TypedPattern, diags: &mut Ve
 }
 
 /// The functions that are used as values, without arguments.
-struct NakedFunctions(Vec<(DefId, Span)>);
+struct NakedFunctions<'a> {
+    ctx: &'a ResolverCtx,
+    found: Vec<(DefId, Span)>,
+}
 
-impl HirVisitor for NakedFunctions {
+impl NakedFunctions<'_> {
+    /// A call of a function without parameters can also give an arrow value.
+    fn is_naked(&self, func: DefId, ty: &Ty) -> bool {
+        let is_arrow = |ty: &Ty| matches!(ty.unwrap_subset_base(), Ty::Arrow { .. });
+        is_arrow(ty)
+            && !(self.ctx.function(func))
+                .is_some_and(|f| f.params.is_empty() && is_arrow(&f.return_ty))
+    }
+}
+
+impl HirVisitor for NakedFunctions<'_> {
     fn visit_expr(&mut self, expr: &TypedExpr) {
         if let TypedExprKind::Apply { callee, args } = &expr.kind
             && let TypedExprKind::FunctionCall {
@@ -436,9 +449,9 @@ impl HirVisitor for NakedFunctions {
         }
         if let TypedExprKind::FunctionCall { func, args, .. } = &expr.kind
             && args.is_empty()
-            && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. })
+            && self.is_naked(*func, &expr.ty)
         {
-            self.0.push((*func, expr.span));
+            self.found.push((*func, expr.span));
         }
         walk_expr(self, expr);
     }
@@ -449,8 +462,9 @@ struct FunctionCalls(Vec<(DefId, Span)>);
 
 impl HirVisitor for FunctionCalls {
     fn visit_expr(&mut self, expr: &TypedExpr) {
-        if let TypedExprKind::FunctionCall { func, .. } = &expr.kind {
-            self.0.push((*func, expr.span));
+        if let TypedExprKind::FunctionCall { func, args, .. } = &expr.kind {
+            self.0
+                .push((*func, call_parenthesis(expr.span, args, "()")));
         }
         walk_expr(self, expr);
     }
@@ -600,9 +614,12 @@ pub(super) fn check_recursion(
         if is_inc(pending, f.span) {
             continue;
         }
-        let mut naked = NakedFunctions(Vec::new());
+        let mut naked = NakedFunctions {
+            ctx,
+            found: Vec::new(),
+        };
         walk_function(&mut naked, f);
-        for (target, span) in naked.0 {
+        for (target, span) in naked.found {
             if graph.in_same_component(f.id, target) {
                 diags.push((
                     span,
@@ -622,12 +639,12 @@ pub(super) fn check_recursion(
                     "a decreases clause is not allowed to call the enclosing function".to_owned(),
                 ));
             } else if graph.in_same_component(f.id, target) {
-                let callee = ctx.function(target).map_or("callee", |t| t.name.as_str());
+                let target_name = ctx.function(target).map_or("callee", |t| t.name.as_str());
                 let caller = graph.name(&ctx.program, f.id);
                 diags.push((
                     span,
                     format!(
-                        "the decreases clause of function '{caller}' is not allowed to call '{callee}', because they are mutually recursive"
+                        "the decreases clause of function '{caller}' is not allowed to call '{target_name}', because they are mutually recursive"
                     ),
                 ));
             }

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use bayleaf_core::Span;
 use bayleaf_syntax::{FunctionKind, MethodKind};
 
+use super::frames::call_parenthesis;
 use super::meta::is_inc;
 use super::visitor::{HirVisitor, walk_expr, walk_method, walk_stmt};
 use crate::model::hir::{
@@ -84,32 +85,6 @@ impl CallGraph {
             cycle_of: HashMap::new(),
         };
         graph.find_cycles(program);
-        // TEMPDUMP
-        if std::env::var_os("SCCDUMP").is_some() {
-            let names = names_of(program);
-            let mut paths: HashMap<DefId, &Vec<String>> = HashMap::new();
-            paths.extend(program.datatypes.iter().map(|d| (d.id, &d.module_path)));
-            paths.extend(program.classes.iter().map(|d| (d.id, &d.module_path)));
-            paths.extend(program.newtypes.iter().map(|d| (d.id, &d.module_path)));
-            paths.extend(program.subsets.iter().map(|d| (d.id, &d.module_path)));
-            paths.extend(program.consts.iter().map(|d| (d.id, &d.module_path)));
-            paths.extend(program.functions.iter().map(|d| (d.id, &d.module_path)));
-            paths.extend(program.methods.iter().map(|d| (d.id, &d.module_path)));
-            for cycle in &graph.cycles {
-                let module = cycle.iter().filter_map(|n| paths.get(&n.0)).next();
-                let list: Vec<String> = (cycle.iter())
-                    .map(|(id, part)| {
-                        let suffix = match part {
-                            Part::Prefix => "#",
-                            Part::ByMethod => " (by method)",
-                            Part::Declaration => "",
-                        };
-                        format!("{}{suffix}", names.get(id).map_or("?", String::as_str))
-                    })
-                    .collect();
-                eprintln!("SCCDUMP {module:?}\t{}", list.join("\t"));
-            }
-        }
         graph
     }
 
@@ -204,9 +179,7 @@ impl CallGraph {
         program.mutual_scc_count = self.cycles.len();
         program.mixed_sccs = (self.cycles.iter().enumerate())
             .filter(|(_, cycle)| {
-                (cycle.iter()).any(|(id, part)| {
-                    *part == Part::ByMethod || !functions.contains(id)
-                })
+                (cycle.iter()).any(|(id, part)| *part == Part::ByMethod || !functions.contains(id))
             })
             .map(|(number, _)| number)
             .collect();
@@ -220,8 +193,8 @@ impl CallGraph {
         reported: &mut HashSet<usize>,
     ) -> Vec<(Span, String)> {
         let program = &ctx.program;
-        let subsets = (program.subsets.iter()).map(|s| (s.id, s.span, "subset type"));
-        let newtypes = (program.newtypes.iter()).map(|n| (n.id, n.span, "newtype"));
+        let subsets = (pending.subsets.iter()).map(|s| (s.id, s.decl.name.span, "subset type"));
+        let newtypes = (pending.newtypes.iter()).map(|n| (n.id, n.decl.name.span, "newtype"));
         let starts = (subsets.chain(newtypes)).map(|(id, span, kind)| {
             let message = format!("recursive constraint dependency involving a {kind}");
             (id, span, message)
@@ -260,7 +233,15 @@ impl CallGraph {
                 )
             })
             .collect();
-        errors.extend(self.cycle_errors(program, pending, starts, reported));
+        // Dafny finds the longer cycles later, only if the module has no error.
+        let failed: HashSet<usize> = (errors.iter())
+            .map(|(span, _)| pending.module_spans.module_at(*span))
+            .collect();
+        let cycles = self.cycle_errors(program, pending, starts, reported);
+        errors.extend(
+            (cycles.into_iter())
+                .filter(|(span, _)| !failed.contains(&pending.module_spans.module_at(*span))),
+        );
         errors
     }
 
@@ -426,13 +407,13 @@ impl<'a> Builder<'a> {
         if !is_local && !self.trait_functions.contains(&callee.0) {
             return;
         }
-        let caller = self.caller;
-        self.add_edge(caller, callee);
-        if caller == callee
+        let from = self.caller;
+        self.add_edge(from, callee);
+        if from == callee
             && !is_own_result
             && let Some(graph) = self.graphs.get_mut(self.module)
         {
-            graph.recursive.insert(caller);
+            graph.recursive.insert(from);
         }
     }
 
@@ -738,18 +719,19 @@ struct ExtremeLemmaCalls<'a> {
 
 impl HirVisitor for ExtremeLemmaCalls<'_> {
     fn visit_expr(&mut self, expr: &TypedExpr) {
-        if let TypedExprKind::FunctionCall { func, .. } = &expr.kind
+        if let TypedExprKind::FunctionCall { func, args, .. } = &expr.kind
             && self.graph.in_same_component(self.lemma.id, *func)
         {
             // Dafny has this text for a least lemma too.
             let message = "a recursive call from a greatest lemma can go only to other greatest lemmas and prefix lemmas";
-            self.errors.push((expr.span, message.to_owned()));
+            self.errors
+                .push((call_parenthesis(expr.span, args, "()"), message.to_owned()));
         }
         walk_expr(self, expr);
     }
 
     fn visit_stmt(&mut self, stmt: &TypedStmt) {
-        if let TypedStmtKind::MethodCall { method, .. } = &stmt.kind
+        if let TypedStmtKind::MethodCall { method, args, .. } = &stmt.kind
             && !self.lemmas.contains(method)
             && self.graph.in_same_component(self.lemma.id, *method)
         {
@@ -761,7 +743,8 @@ impl HirVisitor for ExtremeLemmaCalls<'_> {
             let message = format!(
                 "a recursive call from a {kind} lemma can go only to other {kind} lemmas and prefix lemmas"
             );
-            self.errors.push((stmt.span, message));
+            self.errors
+                .push((call_parenthesis(stmt.span, args, "();"), message));
         }
         walk_stmt(self, stmt);
     }
