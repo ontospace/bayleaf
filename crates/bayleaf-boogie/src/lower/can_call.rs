@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieSort};
+use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort};
 use crate::lower::expr::boogie_expr_mentions_var;
 
 /// How to write `#canCall` for a function symbol.
@@ -40,8 +40,16 @@ pub struct CanCallSymbols {
     /// Facts of the current procedure that give no assumption for their calls. Dafny has none for
     /// the predicate of a such-that statement.
     pub plain_facts: Vec<BoogieExpr>,
-    /// The next procedure already has its assumptions.
-    pub is_done: bool,
+    /// The function whose procedure comes next, and the commands about its postcondition.
+    pub own_contract: Option<(SelfCall, Vec<Range<usize>>)>,
+    /// What [`CanCallSymbols::complete_procs`] must know about each procedure.
+    pending: Vec<PendingProc>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PendingProc {
+    plain_facts: Vec<BoogieExpr>,
+    own_contract: Option<(SelfCall, Vec<Range<usize>>)>,
 }
 
 impl CanCallSymbols {
@@ -253,6 +261,27 @@ impl CanCallSymbols {
         }
     }
 
+    /// Keeps the data of the next procedure until all symbols are known.
+    pub fn finish_proc(&mut self) {
+        self.pending.push(PendingProc {
+            plain_facts: std::mem::take(&mut self.plain_facts),
+            own_contract: self.own_contract.take(),
+        });
+    }
+
+    /// Adds the assumptions to all procedures.
+    pub fn complete_procs(&mut self, procs: &mut [BoogieProc]) {
+        for (proc, pending) in procs.iter_mut().zip(std::mem::take(&mut self.pending)) {
+            self.plain_facts = pending.plain_facts;
+            let body = std::mem::take(&mut proc.body);
+            proc.body = match &pending.own_contract {
+                Some((own_call, commands)) => self.assume_in_function(body, own_call, commands),
+                None => self.assume_in(body),
+            };
+        }
+        self.plain_facts.clear();
+    }
+
     /// The assumption for the calls in the body of a lifted symbol. An axiom cannot name the
     /// parameters of the function that is checked, so its own calls give no fact.
     pub fn lifted_assumption(&mut self, body: &BoogieExpr) -> Option<BoogieExpr> {
@@ -367,20 +396,19 @@ impl CanCallSymbols {
 
     /// Like `assume_in` for the procedure that checks a function. Only the commands in
     /// `own_contract` give no fact for a call of the function itself.
-    pub fn assume_in_function(
+    fn assume_in_function(
         &mut self,
         cmds: Vec<BoogieCmd>,
-        own_call: Option<SelfCall>,
+        own_call: &SelfCall,
         own_contract: &[Range<usize>],
     ) -> Vec<BoogieCmd> {
         let mut out = Vec::with_capacity(cmds.len());
         for (index, cmd) in cmds.into_iter().enumerate() {
             let is_own = own_contract.iter().any(|range| range.contains(&index));
-            self.self_call = own_call.clone().filter(|_| is_own);
+            self.self_call = is_own.then(|| own_call.clone());
             out.extend(self.assume_in(vec![cmd]));
         }
         self.self_call = None;
-        self.is_done = true;
         out
     }
 

@@ -74,6 +74,8 @@ pub struct LowerCtx<'a> {
     partial_arrow_arities: std::cell::Cell<u32>,
     pub reads_arities: BTreeSet<usize>,
     pub cur_reads_frames: Option<Vec<(BoogieExpr, Ty)>>,
+    /// In the postcondition of a function with a body, where Dafny does not check `reads`.
+    pub skips_reads_checks: bool,
     pub can_call: can_call::CanCallSymbols,
     pub lambda_handles: HashMap<LambdaCaptureKey, String>,
     pub fn_handles: HashMap<(DefId, String, bool), String>,
@@ -593,6 +595,7 @@ impl<'a> LowerCtx<'a> {
             partial_arrow_arities: std::cell::Cell::new(0),
             reads_arities: BTreeSet::new(),
             cur_reads_frames: None,
+            skips_reads_checks: false,
             can_call: can_call_symbols(&prog.program.functions),
             lambda_handles: HashMap::new(),
             fn_handles: HashMap::new(),
@@ -701,10 +704,7 @@ impl<'a> LowerCtx<'a> {
         proc.body
             .iter_mut()
             .for_each(crate::ir::ast::BoogieCmd::assume_inherited);
-        if !std::mem::take(&mut self.can_call.is_done) {
-            proc.body = self.can_call.assume_in(proc.body);
-        }
-        self.can_call.plain_facts.clear();
+        self.can_call.finish_proc();
         self.procs.push(proc);
     }
 
@@ -1935,10 +1935,11 @@ impl<'a> LowerCtx<'a> {
                 let unboxed_ret = self.unbox_expr(app.clone(), ret);
                 self.type_constraint_at(&unboxed_ret, ret, depth + 1, false)
                     .map(|rc| {
+                        // `#canCall` of an application is `Requires`.
+                        let arities = &self.partial_arrow_arities;
+                        arities.set(arities.get() | 1 << params.len());
                         if *kind != bayleaf_syntax::ArrowKind::Pure {
                             // A partial function has a result only where `requires` holds.
-                            let arities = &self.partial_arrow_arities;
-                            arities.set(arities.get() | 1 << params.len());
                             param_guards.push(BoogieExpr::app(
                                 format!("Requires#{}", params.len()),
                                 call_args,
@@ -2532,6 +2533,7 @@ fn finish_translation(mut ctx: LowerCtx<'_>, opts: &DafnyOptions) -> BoogieProgr
     decls::lower_all_declarations(&mut ctx);
     expr::ensure_partial_arrow_decls(&mut ctx);
     ctx.can_call.complete_type_axioms(&mut ctx.decls);
+    ctx.can_call.complete_procs(&mut ctx.procs);
     for proc in &mut ctx.procs {
         intervals::assume_loop_bounds(proc, opts.disable_nonlinear_arithmetic);
     }

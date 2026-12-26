@@ -1590,6 +1590,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     if let Some(fbody) = &f.body {
         // Like Dafny, check `reads` here only for a function without a body.
         let reads_frames = ctx.cur_reads_frames.take();
+        ctx.skips_reads_checks = true;
         let mut ensures_wf = Vec::new();
         ctx.set_caller_part(CallerPart::Postcondition);
         ctx.can_call.self_call.clone_from(&own_call);
@@ -1606,6 +1607,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         body.extend(separate_check(ensures_wf));
         own_contract.push(start..body.len());
         ctx.cur_reads_frames = reads_frames;
+        ctx.skips_reads_checks = false;
 
         ctx.in_ghost_wf = f.is_ghost;
         let fuel = f.is_recursive.then(|| BoogieExpr::var("$LZ"));
@@ -1732,9 +1734,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
 
     if ctx.has_call || body.iter().any(cmd_has_assert) {
         ensure_reveal_lbl_locals(&body, &mut locals);
-        let body = ctx
-            .can_call
-            .assume_in_function(body, own_call, &own_contract);
+        ctx.can_call.own_contract = own_call.map(|call| (call, own_contract));
         ctx.push_proc(BoogieProc {
             name: format!("CheckWellformed$${}", f.boogie_name),
             verbose_name: format!("{} (well-formedness)", f.full_name),

@@ -8599,7 +8599,11 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
                     })
             })
         });
-        if matches!(kind, ArrowKind::Total) && current_fn.is_some() && !caller_covers_callee_reads {
+        if matches!(kind, ArrowKind::Total)
+            && current_fn.is_some()
+            && !ctx.skips_reads_checks
+            && !caller_covers_callee_reads
+        {
             let reads_fn = ensure_reads_decl(ctx, args.len());
             let reads_set = BoogieExpr::app(reads_fn, req_args);
             let o = BoogieExpr::var("$o");
