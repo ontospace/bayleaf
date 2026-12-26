@@ -768,7 +768,7 @@ impl Parser<'_> {
             }
             TokenKind::KwAssigned => {
                 self.advance();
-                self.expect(&TokenKind::LParen);
+                let open = self.expect(&TokenKind::LParen);
                 let arg = self.parse_name_segment();
                 let end = self.expect(&TokenKind::RParen);
                 Expr::Apply {
@@ -777,6 +777,7 @@ impl Parser<'_> {
                         span: start,
                     })),
                     args: vec![arg],
+                    open,
                     span: start.merge(end),
                 }
             }
@@ -890,13 +891,14 @@ impl Parser<'_> {
             self.expect(&TokenKind::LBracket);
             let k = self.parse_expr_with(true, true);
             self.expect(&TokenKind::RBracket);
-            let args = self.parse_call_args();
+            let (open, args) = self.parse_call_args();
             let span = start.merge(self.prev_span());
             return Expr::PrefixCall {
                 callee: Box::new(build(Vec::new(), span)),
                 type_args,
                 k: Box::new(k),
                 args,
+                open,
                 span,
             };
         }
@@ -911,8 +913,8 @@ impl Parser<'_> {
         // attribute of the next declaration.
         if self.at(&TokenKind::At) && self.prev_span().end == self.la_span().start {
             let _label = self.parse_optional_at_label();
-            let args = self.parse_call_args();
-            return apply(expr, args, self.prev_span());
+            let (open, args) = self.parse_call_args();
+            return apply(expr, open, args, self.prev_span());
         }
         if !has_type_args && !may_follow_name(self.peek_kind(0)) {
             self.invalid(production);
@@ -921,11 +923,11 @@ impl Parser<'_> {
     }
 
     /// `"(" [ bindings ] ")"`
-    fn parse_call_args(&mut self) -> Vec<Expr> {
-        self.expect(&TokenKind::LParen);
+    fn parse_call_args(&mut self) -> (Span, Vec<Expr>) {
+        let open = self.expect(&TokenKind::LParen);
         let args = self.parse_optional_args();
         self.expect(&TokenKind::RParen);
-        args
+        (open, args)
     }
 
     fn parse_suffix(&mut self, receiver: Expr) -> Expr {
@@ -939,8 +941,8 @@ impl Parser<'_> {
                 self.parse_bracket_suffix(receiver)
             }
             TokenKind::LParen => {
-                let args = self.parse_call_args();
-                apply(receiver, args, self.prev_span())
+                let (open, args) = self.parse_call_args();
+                apply(receiver, open, args, self.prev_span())
             }
             _ => {
                 let start = expr_span(&receiver);
@@ -1230,7 +1232,8 @@ impl Parser<'_> {
         let end = self.expect(&TokenKind::Semi);
         let stmt = Stmt::Assign {
             lhs: Vec::new(),
-            rhs: vec![AssignRhs::BindOrReturn(rhs)],
+            op: start,
+            rhs: vec![AssignRhs::BindOrReturn(rhs, start)],
             span: start.merge(end),
         };
         Box::new(move |_, expr| stmt_expr(stmt, expr, start))
@@ -1378,7 +1381,7 @@ impl Parser<'_> {
             if self.at(&TokenKind::LBracket) {
                 self.parse_new_array(&mut parts, start);
             } else if self.at(&TokenKind::LParen) {
-                let mut args = self.parse_call_args();
+                let (_, mut args) = self.parse_call_args();
                 parts.init = match args.as_slice() {
                     [] => None,
                     [Expr::SeqDisplay(..)] => Some(Expr::Paren(Box::new(args.remove(0)), start)),
@@ -1430,7 +1433,8 @@ impl Parser<'_> {
         let start = self.la_span();
         let is_iset = self.eat(&TokenKind::KwIset);
         let is_multiset = !is_iset && self.eat(&TokenKind::KwMultiset);
-        if is_multiset && self.eat(&TokenKind::LParen) {
+        if is_multiset && self.at(&TokenKind::LParen) {
+            let open = self.expect(&TokenKind::LParen);
             let inner = self.parse_expr_with(true, true);
             let end = self.expect(&TokenKind::RParen);
             return Expr::Call {
@@ -1440,6 +1444,7 @@ impl Parser<'_> {
                 })),
                 type_args: Vec::new(),
                 args: vec![inner],
+                open,
                 span: start.merge(end),
             };
         }
@@ -1838,7 +1843,7 @@ fn is_call(expr: &Expr) -> bool {
 }
 
 /// `callee(args)`, where type arguments that were written after the callee belong to the call.
-fn apply(callee: Expr, args: Vec<Expr>, end: Span) -> Expr {
+fn apply(callee: Expr, open: Span, args: Vec<Expr>, end: Span) -> Expr {
     let span = expr_span(&callee).merge(end);
     match callee {
         Expr::Member {
@@ -1855,6 +1860,7 @@ fn apply(callee: Expr, args: Vec<Expr>, end: Span) -> Expr {
             }),
             type_args,
             args,
+            open,
             span,
         },
         Expr::TypeAppliedIdent {
@@ -1863,11 +1869,13 @@ fn apply(callee: Expr, args: Vec<Expr>, end: Span) -> Expr {
             callee: Box::new(Expr::Ident(ident)),
             type_args,
             args,
+            open,
             span,
         },
         other => Expr::Apply {
             callee: Box::new(other),
             args,
+            open,
             span,
         },
     }
@@ -1891,6 +1899,33 @@ pub(crate) struct NewParts {
     pub(crate) dims: Vec<Expr>,
     pub(crate) init: Option<Expr>,
     pub(crate) span: Span,
+}
+
+impl Expr {
+    /// The source text of the expression.
+    #[must_use]
+    pub fn span(&self) -> Span {
+        expr_span(self)
+    }
+}
+
+/// The token at which Dafny reports an error of `expr`. A binary expression does not keep its
+/// operator, so that it has the start of its left operand.
+#[must_use]
+pub fn error_token(expr: &Expr) -> Span {
+    match expr {
+        Expr::Member { member, .. }
+        | Expr::MemLoc {
+            field: Some(member),
+            ..
+        } => member.span,
+        Expr::Call { open, .. } | Expr::Apply { open, .. } | Expr::PrefixCall { open, .. } => *open,
+        Expr::Index { receiver, .. } => {
+            let end = expr_span(receiver).end;
+            Span::new(expr_span(receiver).file, end, end + 1)
+        }
+        _ => expr_span(expr),
+    }
 }
 
 /// The location of an item of a `reads` or `modifies` clause.

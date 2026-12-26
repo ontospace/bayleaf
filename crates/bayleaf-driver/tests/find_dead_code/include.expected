@@ -1,0 +1,24 @@
+exit 0
+Code at included/lib.dfy(9,13) is reachable.
+Code at included/lib.dfy(6,13) is reachable.
+Code at included/lib.dfy(11,2) is reachable.
+Code at included/lib.dfy(5,2):initialstate is reachable.
+Code at included/lib.dfy(2,78) is reachable.
+Code at included/lib.dfy(2,2):initialstate is reachable.
+Code at included/lib.dfy(2,69)#thenBranch is reachable.
+Code at included/lib.dfy(2,2) is reachable.
+Code at included/lib.dfy(2,76) is reachable.
+Code at included/lib.dfy(2,76)#elseBranch is reachable.
+Code at include.dfy(5,51):initialstate is reachable.
+Code at include.dfy(7,4) is reachable.
+Code at include.dfy(6,12) is reachable.
+Code at include.dfy(15,42) is reachable.
+Code at include.dfy(16,2) is reachable.
+Code at include.dfy(12,2):initialstate is reachable.
+Code at include.dfy(13,29)#thenBranch is reachable.
+Code at include.dfy(13,38) is reachable.
+Code at include.dfy(15,22) is potentially unreachable.
+Code at include.dfy(15,31) is potentially unreachable.
+Code at include.dfy(14,21) is potentially unreachable.
+Code at include.dfy(13,36)#elseBranch is reachable.
+Out of 22 basic blocks, 19 are reachable.

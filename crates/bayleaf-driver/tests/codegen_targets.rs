@@ -5,8 +5,13 @@ mod audit_support;
 use audit_support::cli;
 use bayleaf_core::ExitValue;
 
-const NEEDS_OPTION: &str = "(0,-1): Error: Unsupported Invalid Operation: The Rust compiler requires `--enforce-determinism`\n";
+const NEEDS_OPTION: &str = "\nDafny program verifier did not attempt verification\n(0,-1): Error: Unsupported Invalid Operation: The Rust compiler requires `--enforce-determinism`\n";
 const HELLO: &str = "method Main() { print 1, \"\\n\"; }\n";
+
+/// The output of `run --no-verify` for a program that prints `output`.
+fn not_verified(output: &str) -> String {
+    format!("\nDafny program verifier did not attempt verification\n{output}")
+}
 
 /// Writes `files` to a new folder and runs `args` on the last one.
 fn run_in_folder(args: &[&str], files: &[(&str, &str)]) -> (ExitValue, String) {
@@ -88,7 +93,10 @@ fn a_project_file_gives_the_target_and_the_option() {
         &["run", "--no-verify"],
         &[("ok.dfy", HELLO), ("dfyconfig.toml", &with)],
     );
-    assert_eq!((exit, out.as_str()), (ExitValue::Success, "1\n"));
+    assert_eq!(
+        (exit, out.as_str()),
+        (ExitValue::Success, not_verified("1\n").as_str())
+    );
 }
 
 #[test]
@@ -112,7 +120,7 @@ fn the_default_target_is_cs() {
     let program = r#"method Main() { print {1.0, 2.0 / 2.0}, [255 as bv8], "\n"; }"#;
     let (exit, out) = run_in_folder(&["run", "--no-verify"], &[("ok.dfy", program)]);
     match exit {
-        ExitValue::Success => assert_eq!(out, "{1.0, 1.0}[255]\n"),
+        ExitValue::Success => assert_eq!(out, not_verified("{1.0, 1.0}[255]\n")),
         _ => assert!(out.contains("C#") || out.contains("dotnet"), "{out}"),
     }
 }
@@ -135,11 +143,11 @@ fn an_option_on_the_command_line_wins() {
     let args = [&args[..], &["--enforce-determinism:false"]].concat();
     assert_eq!(
         run_in_folder(&args, &files),
-        (ExitValue::Success, "0[a]\n".to_owned())
+        (ExitValue::Success, not_verified("0[a]\n"))
     );
     let args = [&args[..], &["--unicode-char:true"]].concat();
     assert_eq!(
         run_in_folder(&args, &files),
-        (ExitValue::Success, "0[['a']]\n".to_owned())
+        (ExitValue::Success, not_verified("0[['a']]\n"))
     );
 }

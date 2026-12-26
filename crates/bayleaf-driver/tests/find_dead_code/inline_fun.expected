@@ -1,0 +1,13 @@
+exit 0
+Code at inline_fun.dfy(13,11) is reachable.
+Code at inline_fun.dfy(10,11) is reachable.
+Code at inline_fun.dfy(9,14) is reachable.
+Code at inline_fun.dfy(14,2) is reachable.
+Code at inline_fun.dfy(8,2):initialstate is reachable.
+Code at inline_fun.dfy(4,4):initialstate is reachable.
+Code at inline_fun.dfy(4,25)#elseBranch is reachable.
+Code at inline_fun.dfy(4,29) is reachable.
+Code at inline_fun.dfy(11,12) is potentially unreachable.
+Code at inline_fun.dfy(4,18)#thenBranch is potentially unreachable.
+Code at inline_fun.dfy(4,18)#thenBranch is potentially unreachable.
+Out of 10 basic blocks, 8 are reachable.

@@ -12,17 +12,33 @@ use model::scope::{LateConst, ResolverCtx};
 pub use model::types::{DefId, LocalId, Ty};
 pub use model::{datatypes, hir, scope, types, unify};
 use passes::decl_resolve::{
-    PendingUnits, check_extends_and_overrides, compute_recursion_sccs, populate_export_member_sigs,
-    populate_signatures, refresh_cached_export_views, register_declarations,
-    resolve_all_imports_and_exports, resolve_type_synonyms_and_subsets,
+    PendingUnits, check_extends_and_overrides, populate_export_member_sigs, populate_signatures,
+    refresh_cached_export_views, register_declarations, resolve_all_imports_and_exports,
+    resolve_type_synonyms_and_subsets,
 };
 use passes::stmt_resolve::resolve_all_bodies;
 pub use passes::{decl_resolve, expr_resolve, pretype, stmt_resolve};
 
+fn new_context(opts: &DafnyOptions) -> ResolverCtx {
+    let mut ctx = ResolverCtx::new();
+    ctx.type_system_refresh = opts.type_system_refresh;
+    ctx.general_newtypes = opts.general_newtypes;
+    ctx.referrers = opts.referrers;
+    ctx.allow_axioms = opts.allow_axioms;
+    ctx.allow_external_contracts = opts.allow_external_contracts;
+    ctx.warn_shadowing = opts.warn_shadowing;
+    ctx.enforce_determinism = opts.enforce_determinism;
+    ctx.bare_patterns = opts
+        .warn_missing_constructor_parentheses
+        .then(std::collections::HashMap::new);
+    ctx
+}
+
 /// Resolve parsed Dafny compilation units into a typed HIR [`ResolvedProgram`].
 ///
 /// # Errors
-/// Returns resolution or type-checking [`Diagnostic`]s when semantic checking fails.
+/// Returns resolution or type-checking [`Diagnostic`]s when semantic checking fails. The warnings of
+/// the program come before the errors.
 pub fn resolve_units(
     units: &[LoadedUnit],
     opts: &DafnyOptions,
@@ -34,11 +50,7 @@ pub fn resolve_units(
             "the program has too many files",
         )]);
     }
-    let mut ctx = ResolverCtx::new();
-    ctx.type_system_refresh = opts.type_system_refresh;
-    ctx.general_newtypes = opts.general_newtypes;
-    ctx.referrers = opts.referrers;
-    ctx.allow_axioms = opts.allow_axioms;
+    let mut ctx = new_context(opts);
     let mut pending = PendingUnits::new();
 
     for unit in units {
@@ -58,10 +70,7 @@ pub fn resolve_units(
         );
     }
 
-    let errors = passes::module_dependencies::check_module_dependencies(&ctx, units);
-    if !errors.is_empty() {
-        return Err(errors);
-    }
+    ctx.program.module_order = passes::module_dependencies::order_modules(&ctx, units)?;
     passes::refine_modules::resolve_refinements(&mut ctx, &mut pending, units, opts);
     resolve_all_imports_and_exports(&mut ctx, &mut pending);
     resolve_type_synonyms_and_subsets(&mut ctx, &pending);
@@ -70,33 +79,67 @@ pub fn resolve_units(
     refresh_cached_export_views(&mut ctx);
     populate_export_member_sigs(&mut ctx, &pending);
     check_extends_and_overrides(&mut ctx, &pending, opts);
+    let signature_errors = ctx.diagnostics.len();
     resolve_all_bodies(&mut ctx, &pending, opts);
+    let body_errors = signature_errors..ctx.diagnostics.len();
     passes::pretype::solve_deferred_members(&mut ctx);
-    compute_recursion_sccs(&mut ctx);
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
     passes::expr_resolve::infer_remaining_cast_types(&mut ctx);
+    let resolver_errors = ctx.diagnostics.len();
     crate::validate::validate_pre_finalize(&mut ctx, &pending, opts);
     finalize_program_types(&mut ctx);
     passes::refine_modules::record_replaced_defs(&mut ctx, &pending);
     crate::validate::validate_program(&mut ctx, &pending, opts);
-    if ctx.diagnostics.is_empty() {
+    let is_resolved = ctx.diagnostics.is_empty();
+    if is_resolved {
         passes::refine_modules::check_replacements(&mut ctx, &pending);
     }
     ctx.program.next_def_id = ctx.next_def_id();
     ctx.program.next_local_id = ctx.next_local_id();
+    let found = passes::warnings::find_body_warnings(&ctx, units);
+    let constructors = if ctx.diagnostics.is_empty() {
+        passes::bare_patterns::find_bare_patterns(&ctx, units)
+    } else {
+        Vec::new()
+    };
+    let matches = passes::redundant_branches::find_redundant_branches(&ctx);
+    let late = passes::shadow::LateWarnings {
+        matches,
+        precedence: passes::precedence::find_precedence_warnings(&ctx, units),
+        resolver_errors,
+        body_errors,
+        inference: found.inference,
+        limit: match opts.resource_limit {
+            None | Some(0) => "timeLimit",
+            Some(_) => "rlimit",
+        },
+        empty_datatypes: passes::warnings::find_empty_datatypes(&ctx),
+        loops: found.loops,
+        induction: std::mem::take(&mut ctx.induction_warnings),
+        constructors,
+        linter: found.linter,
+    };
+    // Dafny looks at the replacements after all modules, so these errors come after the warnings.
+    let replacement_errors = if is_resolved {
+        std::mem::take(&mut ctx.diagnostics)
+    } else {
+        Vec::new()
+    };
+    passes::shadow::finish_warnings(&mut ctx, units, late);
     let modules = &ctx.program.refining_modules;
     let locate = |diagnostics: Vec<Diagnostic>| -> Vec<Diagnostic> {
         (diagnostics.into_iter())
             .map(|d| d.with_refining_module(modules))
             .collect()
     };
-    let (warnings, errors) = (locate(ctx.warnings), locate(ctx.diagnostics));
-    ctx.program.warnings = warnings;
-
-    if !errors.is_empty() {
-        return Err(errors);
+    let has_errors = !is_resolved || !replacement_errors.is_empty();
+    ctx.warnings.extend(replacement_errors);
+    let warnings = locate(ctx.warnings);
+    if has_errors {
+        return Err(warnings);
     }
+    ctx.program.warnings = warnings;
 
     Ok(ctx.program)
 }
@@ -621,6 +664,7 @@ impl<'u> Finalizer<'u> {
                 prefix_k,
                 args,
                 outs,
+                by_block,
                 ..
             } => {
                 self.tys(owner_args.iter_mut().chain(type_args));
@@ -628,6 +672,7 @@ impl<'u> Finalizer<'u> {
                 self.exprs(prefix_k.as_deref_mut());
                 self.exprs(args);
                 self.assign_lhs(outs);
+                self.stmts(by_block.iter_mut().flatten());
             }
             TypedStmtKind::ExprStmt(e)
             | TypedStmtKind::Assume { expr: e, .. }

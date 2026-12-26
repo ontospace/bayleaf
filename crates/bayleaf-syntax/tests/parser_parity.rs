@@ -116,7 +116,7 @@ function NewDefault(x: int): int { x } by method { return x; }
             )
                 && matches!(
                     m.body.as_ref().and_then(|b| b.stmts.get(2)),
-                    Some(bayleaf_syntax::Stmt::AssignSuchThat { has_assume: true, .. })
+                    Some(bayleaf_syntax::Stmt::AssignSuchThat { assume: Some(_), .. })
                 )
                 && matches!(
                     m.body.as_ref().and_then(|b| b.stmts.get(3)),

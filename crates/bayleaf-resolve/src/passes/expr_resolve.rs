@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use bayleaf_core::Span;
 use bayleaf_syntax::{
-    ArrowKind, BinOp, CompKind, Expr, FrameExpr, Ident, Pattern, QuantKind, TypeExpr, UnOp,
+    ArrowKind, BinOp, CompKind, Expr, FrameExpr, Ident, Pattern, QuantKind, Stmt, TypeExpr, UnOp,
 };
 
 use crate::model::hir::{
@@ -10,7 +10,8 @@ use crate::model::hir::{
     TypedPattern, VarDeclHir,
 };
 use crate::model::scope::{
-    CastTypes, DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
+    CastTypes, DeferredMemberCheck, LocalBinding, LocalScope, PatternPlace, ResolverCtx, TypeDef,
+    ValueDef,
 };
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::resolve_local_type_expr;
@@ -48,6 +49,18 @@ pub fn resolve_expr(
     expr: &Expr,
     expected: Option<&Ty>,
 ) -> TypedExpr {
+    resolve_assigned_expr(ctx, scope, expr, expected, None)
+}
+
+/// Resolves an expression. With `assign_span`, the value goes to a variable, and a type error is one
+/// of the assignment at that location.
+pub(crate) fn resolve_assigned_expr(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    expr: &Expr,
+    expected: Option<&Ty>,
+    assign_span: Option<Span>,
+) -> TypedExpr {
     let mut resolved = resolve_expr_inner(ctx, scope, expr, expected);
     let has_opaque = !ctx.modules[scope.mod_idx].opaque_subst.is_empty()
         || !ctx.modules[scope.mod_idx].param_opaque_subst.is_empty();
@@ -69,10 +82,16 @@ pub fn resolve_expr(
                 && !matches!(want, Ty::Error | Ty::Proxy(_))
                 && !is_assignable_subtype_opts(ctx.type_system_refresh, &ctx.program, &got, &want)
             {
-                ctx.error(
-                    resolved.span,
-                    format!("type mismatch: expected '{want}', got '{got}'"),
-                );
+                match assign_span {
+                    Some(span) => ctx.error(
+                        span,
+                        format!("RHS (of type {got}) not assignable to LHS (of type {want})"),
+                    ),
+                    None => ctx.error(
+                        resolved.span,
+                        format!("type mismatch: expected '{want}', got '{got}'"),
+                    ),
+                }
                 if ctx.unifier.resolve(exp_subst) != want {
                     // The caller compares the types again.
                     resolved.ty = Ty::Error;
@@ -777,10 +796,11 @@ fn resolve_expr_inner(
             type_args,
             args,
             span,
+            ..
         } => resolve_call_expr(ctx, scope, callee, type_args, args, *span, expected),
-        Expr::Apply { callee, args, span } => {
-            resolve_apply_expr(ctx, scope, callee, args, *span, expected)
-        }
+        Expr::Apply {
+            callee, args, span, ..
+        } => resolve_apply_expr(ctx, scope, callee, args, *span, expected),
         Expr::If { .. }
         | Expr::Let { .. }
         | Expr::Match { .. }
@@ -1332,7 +1352,16 @@ fn resolve_spec_expr(
             }
         }
         Expr::StmtExpr { stmt, expr, span } => {
+            if matches!(stmt.as_ref(), Stmt::Assign { .. }) {
+                ctx.let_or_fail_spans.insert(stmt.span());
+            }
+            // `:- E; F` in an expression gives its failure to the expression, not to the method.
+            let method = scope.current_method_id;
+            if matches!(**stmt, bayleaf_syntax::Stmt::Assign { .. }) {
+                scope.current_method_id = None;
+            }
             let r_stmt = crate::passes::stmt_resolve::resolve_stmt(ctx, scope, stmt);
+            scope.current_method_id = method;
             let r_expr = resolve_expr(ctx, scope, expr, expected);
             let ty = r_expr.ty.clone();
             TypedExpr {
@@ -1357,6 +1386,7 @@ fn resolve_spec_expr(
             k,
             args,
             span,
+            ..
         } => {
             let rk = resolve_prefix_bound(ctx, scope, k);
             let mut res = resolve_call_expr(ctx, scope, callee, type_args, args, *span, expected);
@@ -2399,7 +2429,8 @@ fn resolve_if_expr(
     let (r_binders, r_cond, r_then) = if has_guards {
         let in_start = ctx.deferred_in_bounds.len();
         scope.push_frame();
-        let (mut bs, dom_preds) = resolve_bound_vars_with_domains(ctx, scope, spec.guard_vars);
+        let (mut bs, dom_preds) =
+            resolve_bound_vars_with_domains(ctx, scope, "bound-variable", spec.guard_vars);
         if !scope.in_ghost_or_spec {
             for b in &mut bs {
                 b.is_ghost = false;
@@ -2554,6 +2585,9 @@ fn declare_let_vars(
     for (idx, bv) in spec.vars.iter().enumerate() {
         let id = ctx.alloc_local();
         let ty = resolve_let_var_ty(ctx, scope, spec, bv, idx, r_rhs);
+        if bv.ty.is_some() {
+            ctx.typed_locals.insert(id);
+        }
         let eff_ghost = spec.is_ghost || is_let_var_field_ghost(ctx, spec, bv, idx, r_rhs);
         let zero_ctor = if !spec.is_such_that && bv.destruct_path.is_some() && bv.ty.is_none() {
             let rty = ctx.unifier.resolve(&ty);
@@ -2562,6 +2596,7 @@ fn declare_let_vars(
             None
         };
         if zero_ctor.is_none() {
+            ctx.check_new_name(scope, "let-variable", &bv.name.name, bv.name.span);
             scope.insert(
                 bv.name.name.clone(),
                 LocalBinding {
@@ -2667,6 +2702,7 @@ fn resolve_bind_let_expr(
         "IsFailure",
         Some(&Ty::Bool),
         spec.span,
+        None,
     ) {
         crate::passes::stmt_resolve::TmpMemberResolved::Expr(e) => e,
         crate::passes::stmt_resolve::TmpMemberResolved::Method(..) => err_expr(Ty::Bool),
@@ -2679,6 +2715,7 @@ fn resolve_bind_let_expr(
         "PropagateFailure",
         expected,
         spec.span,
+        None,
     ) {
         crate::passes::stmt_resolve::TmpMemberResolved::Expr(e) => e,
         crate::passes::stmt_resolve::TmpMemberResolved::Method(..) => {
@@ -2687,7 +2724,7 @@ fn resolve_bind_let_expr(
     };
     let else_expr = if crate::passes::stmt_resolve::has_failure_member(ctx, &tmp_ty, "Extract") {
         let ext_expr = match crate::passes::stmt_resolve::resolve_tmp_member(
-            ctx, scope, &tmp_name, &tmp_ty, "Extract", None, spec.span,
+            ctx, scope, &tmp_name, &tmp_ty, "Extract", None, spec.span, None,
         ) {
             crate::passes::stmt_resolve::TmpMemberResolved::Expr(e) => e,
             crate::passes::stmt_resolve::TmpMemberResolved::Method(..) => err_expr(Ty::Error),
@@ -2920,10 +2957,17 @@ fn resolve_match_expr(
     }
     let mut r_cases = Vec::with_capacity(cases.len());
     let mut result_ty = expected.cloned();
+    let (errors, mut pattern_errors) = (ctx.diagnostics.len(), Vec::new());
     for case in cases {
         scope.push_frame();
+        let before = ctx.diagnostics.len();
         let pat = resolve_pattern(ctx, scope, &case.pattern, &scrut_ty);
+        let after = ctx.diagnostics.len();
+        pattern_errors.append(&mut ctx.pattern_errors);
         let body = resolve_expr(ctx, scope, &case.body, result_ty.as_ref());
+        if after > before {
+            ctx.drop_case_errors(after);
+        }
         if let Some(rt) = &result_ty {
             let _ = ctx.unifier.unify(rt, &body.ty);
         } else {
@@ -2936,6 +2980,7 @@ fn resolve_match_expr(
             span: case.span,
         });
     }
+    ctx.keep_pattern_errors(errors, pattern_errors);
     let ty = if let Some(t) = result_ty {
         ctx.unifier.resolve(&t)
     } else {
@@ -2968,6 +3013,7 @@ fn resolve_lambda_expr(
         } else {
             ctx.unifier.fresh_proxy()
         };
+        ctx.check_new_name(scope, "bound-variable", &p.name.name, p.name.span);
         scope.insert(
             p.name.name.clone(),
             LocalBinding {
@@ -3245,8 +3291,8 @@ fn resolve_new_object_ty(
     scope: &LocalScope,
     ty: Option<&TypeExpr>,
     expected: Option<&Ty>,
-) -> (Ty, Option<String>) {
-    let mut stripped_ctor_name: Option<String> = None;
+) -> (Ty, Option<Ident>) {
+    let mut stripped_ctor_name: Option<Ident> = None;
     let mut out = match ty {
         Some(t) => {
             let mut resolved = if let TypeExpr::Named {
@@ -3261,7 +3307,7 @@ fn resolve_new_object_ty(
                 let attempt = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
                 ctx.report_unresolved_types = prev;
                 if matches!(attempt, Ty::Error) {
-                    stripped_ctor_name = path.last().map(|id| id.name.clone());
+                    stripped_ctor_name = path.last().cloned();
                     let stripped = TypeExpr::Named {
                         path: path[..path.len() - 1].to_vec(),
                         args: args.clone(),
@@ -3384,11 +3430,10 @@ fn resolve_new_object_expr(
     span: Span,
 ) -> TypedExpr {
     let (out, stripped_ctor_name) = resolve_new_object_ty(ctx, scope, ty, expected);
-    let wanted_ctor = ctor
-        .map(|c| c.name.as_str())
-        .or(stripped_ctor_name.as_deref());
+    let wanted_ctor = ctor.or(stripped_ctor_name.as_ref());
+    let wanted_name = wanted_ctor.map(|c| c.name.as_str());
     let (resolved_ctor_id, param_exps) =
-        find_new_object_ctor(ctx, &out, wanted_ctor, init.is_some());
+        find_new_object_ctor(ctx, &out, wanted_name, init.is_some());
     let mut resolved_args: Vec<TypedExpr> = Vec::new();
     if let Some(init_expr) = init {
         match init_expr {
@@ -3400,6 +3445,8 @@ fn resolve_new_object_expr(
             }
         }
     }
+    ctx.call_tokens
+        .insert(span, wanted_ctor.map_or(span, |name| name.span));
     let out_ty = ctx.unifier.resolve(&out);
     let (class_id, ctor_id, type_args) = match &out_ty {
         Ty::Class { id, args, .. } => (Some(*id), resolved_ctor_id, args.clone()),
@@ -7212,7 +7259,8 @@ fn resolve_comprehension(
 ) -> TypedExpr {
     let in_start = ctx.deferred_in_bounds.len();
     scope.push_frame();
-    let (r_binders, dom_preds) = resolve_bound_vars_with_domains(ctx, scope, spec.binders);
+    let (r_binders, dom_preds) =
+        resolve_bound_vars_with_domains(ctx, scope, "bound-variable", spec.binders);
     let r_range = conjoin_binder_ranges(ctx, scope, spec.binders, dom_preds, spec.range, spec.span)
         .map(Box::new);
     let r_term = spec
@@ -7305,12 +7353,28 @@ fn resolve_quantifier(
 ) -> TypedExpr {
     let in_start = ctx.deferred_in_bounds.len();
     scope.push_frame();
-    let (r_binders, dom_preds) = resolve_bound_vars_with_domains(ctx, scope, spec.binders);
+    let (r_binders, dom_preds) =
+        resolve_bound_vars_with_domains(ctx, scope, "bound-variable", spec.binders);
     let r_range = conjoin_binder_ranges(ctx, scope, spec.binders, dom_preds, spec.range, spec.span)
         .map(Box::new);
     let r_body = resolve_expr(ctx, scope, spec.body, Some(&Ty::Bool));
     let r_triggers = resolve_attr_triggers(ctx, scope, spec.attrs);
     scope.pop_frame();
+    let names: Vec<&str> = (spec.binders.iter().map(|b| b.name.name.as_str())).collect();
+    super::warnings::warn_induction(ctx, spec.attrs, &names, None);
+    if spec.kind == QuantKind::Exists
+        && spec.range.is_none()
+        && (spec.binders.iter()).all(|b| b.domain.is_none() && b.range.is_none())
+        && matches!(
+            spec.body,
+            Expr::Binary {
+                op: BinOp::Implies,
+                ..
+            }
+        )
+    {
+        ctx.exists_implications.insert(spec.span);
+    }
 
     flush_deferred_in_bounds(ctx, in_start);
 
@@ -7459,6 +7523,7 @@ pub fn conjoin_binder_ranges(
 pub fn resolve_bound_vars_with_domains(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
+    kind: &str,
     binders: &[bayleaf_syntax::BoundVar],
 ) -> (Vec<VarDeclHir>, Vec<TypedExpr>) {
     let mut out = Vec::with_capacity(binders.len());
@@ -7476,6 +7541,7 @@ pub fn resolve_bound_vars_with_domains(
             Some(te) => resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te),
             None => dom_ty.unwrap_or_else(|| ctx.unifier.fresh_proxy()),
         };
+        ctx.check_new_name(scope, kind, &bv.name.name, bv.name.span);
         scope.insert(
             bv.name.name.clone(),
             LocalBinding {
@@ -7510,7 +7576,7 @@ pub fn resolve_bound_vars(
     scope: &mut LocalScope,
     binders: &[bayleaf_syntax::BoundVar],
 ) -> Vec<VarDeclHir> {
-    resolve_bound_vars_with_domains(ctx, scope, binders).0
+    resolve_bound_vars_with_domains(ctx, scope, "bound-variable", binders).0
 }
 
 fn resolve_attr_triggers(
@@ -7560,6 +7626,10 @@ pub fn resolve_pattern(
     let raw_exp = ctx.unifier.resolve(expected_ty);
     let pat_is_ghost = matches!(raw_exp, Ty::Ghost(_));
     let exp = raw_exp.unwrap_ghost().clone();
+    let outer = ctx.pattern_place;
+    if !matches!(pat, Pattern::Typed { .. }) {
+        ctx.pattern_place.is_part = true;
+    }
     let resolved = match pat {
         Pattern::Wildcard(sp) => TypedPattern::Wildcard(exp, *sp),
         Pattern::Lit(e) => {
@@ -7568,14 +7638,33 @@ pub fn resolve_pattern(
             TypedPattern::Lit(re)
         }
         Pattern::Tuple { elems, span } => {
+            ctx.record_bare_pattern(pat, *span);
             resolve_tuple_pattern(ctx, scope, elems, &exp, pat_is_ghost, *span)
         }
         Pattern::Typed { inner, ty, span } => {
             resolve_typed_pattern(ctx, scope, inner, ty, &exp, pat_is_ghost, *span)
         }
         Pattern::Or { left, right, span } => {
+            if outer.is_part {
+                let message = "Disjunctive patterns are not allowed inside other patterns";
+                ctx.error(*span, message.to_owned());
+            }
+            ctx.pattern_place = PatternPlace {
+                // `a | b | c` is one disjunctive pattern.
+                is_part: !matches!(**left, Pattern::Or { .. }),
+                is_alternative: true,
+            };
             let rl = resolve_pattern(ctx, scope, left, expected_ty);
+            ctx.pattern_place.is_part = true;
+            // A name in both patterns is no duplicate; it is an error in each of them.
+            // The type system refresh reports it.
+            let of_left = (!ctx.type_system_refresh)
+                .then(|| scope.frames.last_mut().map(std::mem::take))
+                .flatten();
             let rr = resolve_pattern(ctx, scope, right, expected_ty);
+            if let (Some(frame), Some(names)) = (scope.frames.last_mut(), of_left) {
+                frame.extend(names);
+            }
             TypedPattern::Or {
                 left: Box::new(rl),
                 right: Box::new(rr),
@@ -7583,11 +7672,18 @@ pub fn resolve_pattern(
                 span: *span,
             }
         }
-        Pattern::Ident(ident) => resolve_ident_pattern(ctx, scope, ident, &exp, pat_is_ghost),
+        Pattern::Ident(ident) => {
+            let resolved = resolve_ident_pattern(ctx, scope, ident, &exp, pat_is_ghost);
+            if matches!(resolved, TypedPattern::Ctor { .. }) {
+                ctx.record_bare_pattern(pat, ident.span);
+            }
+            resolved
+        }
         Pattern::Ctor {
             path, args, span, ..
         } => resolve_ctor_pattern(ctx, scope, path, args, &exp, pat_is_ghost, *span),
     };
+    ctx.pattern_place = outer;
     match &resolved {
         TypedPattern::Ctor { span, .. } => {
             ctx.program.ctor_patterns.insert(*span);
@@ -7634,14 +7730,14 @@ fn resolve_tuple_pattern(
         && !matches!(exp.unwrap_subset_base(), Ty::Proxy(_) | Ty::Error)
         && !ctx.included_files.contains(&span.file.source())
     {
-        ctx.error(span, "parentheses are not allowed around a pattern");
+        ctx.pattern_error(span, "parentheses are not allowed around a pattern");
     }
     if elems.len() > 1
         && let Ty::Tuple(ts) = exp.unwrap_subset_base()
         && ts.len() != elems.len()
         && !ctx.included_files.contains(&span.file.source())
     {
-        ctx.error(
+        ctx.pattern_error(
             span,
             format!(
                 "tuple pattern length mismatch (expected {}, got {})",
@@ -7757,7 +7853,7 @@ fn resolve_ident_pattern(
             },
         );
         if !valid_init && !ctx.included_files.contains(&ident.span.file.source()) {
-            ctx.error(
+            ctx.pattern_error(
                 ident.span,
                 format!("{} is not initialized as a constant literal", ident.name),
             );
@@ -7769,7 +7865,15 @@ fn resolve_ident_pattern(
             span: ident.span,
         });
     }
+    if ctx.pattern_place.is_alternative {
+        let message = "Disjunctive patterns may not bind variables";
+        ctx.error(ident.span, message.to_owned());
+    }
     let id = ctx.alloc_local();
+    let errors = ctx.diagnostics.len();
+    ctx.check_new_name(scope, "parameter", &ident.name, ident.span);
+    let duplicate = ctx.diagnostics.iter().skip(errors).cloned();
+    ctx.pattern_errors.extend(duplicate);
     scope.insert(
         ident.name.clone(),
         LocalBinding {
@@ -7826,7 +7930,7 @@ fn resolve_ctor_pattern(
             span,
         };
     }
-    ctx.error(
+    ctx.pattern_error(
         span,
         format!("unresolved constructor pattern '{ctor_name}'"),
     );

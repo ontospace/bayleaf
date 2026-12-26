@@ -118,7 +118,7 @@ fn bug_d_001_unknown_option_is_an_argument() {
 "#,
         )],
         &["--foo", "b"],
-        "Argument --foo is not a Dafny option so it was interpreted as an argument to the user program, even though it starts with '--'. Move this argument to after a `--` token to silence this message.\n[['-', '-', 'f', 'o', 'o'], ['b']]3\n",
+        "Argument --foo is not a Dafny option so it was interpreted as an argument to the user program, even though it starts with '--'. Move this argument to after a `--` token to silence this message.\n\nDafny program verifier did not attempt verification\n[['-', '-', 'f', 'o', 'o'], ['b']]3\n",
         ExitValue::Success,
     );
 }

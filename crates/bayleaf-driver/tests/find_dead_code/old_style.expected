@@ -1,0 +1,2 @@
+exit 2
+old_style.dfy(4,4): Error: case-based if statement forbidden by the --enforce-determinism option

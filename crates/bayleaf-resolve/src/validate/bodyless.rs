@@ -4,22 +4,20 @@ use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::Span;
 
-use super::visitor::{HirVisitor, walk_expr, walk_pattern, walk_stmt};
 use crate::model::hir::{
-    LoopFrame, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind,
-    TypedVarInit, VarDeclHir,
+    LoopFrame, TypedDecreases, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind, VarDeclHir,
 };
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{LocalId, Ty};
+use crate::model::visitor::{HirVisitor, PatternVars, guard_vars, walk_expr, walk_stmt};
 
-/// Finds the frame of each loop without a body, and warns about the missing bodies.
+/// Finds the frame of each loop without a body. `passes::warnings` warns about them.
 pub(super) fn find_missing_bodies(ctx: &mut ResolverCtx) {
     let mut finder = Finder {
         ctx,
         fixed: HashSet::new(),
         assignable: HashMap::new(),
         loops: HashMap::new(),
-        warnings: Vec::new(),
     };
     let program = &finder.ctx.program;
     for m in &program.methods {
@@ -40,13 +38,7 @@ pub(super) fn find_missing_bodies(ctx: &mut ResolverCtx) {
             .flatten()
             .for_each(|s| finder.visit_stmt(s));
     }
-    let Finder {
-        loops, warnings, ..
-    } = finder;
-    ctx.program.bodyless_loops = loops;
-    for (span, message) in warnings {
-        ctx.warning(span, message);
-    }
+    ctx.program.bodyless_loops = finder.loops;
 }
 
 fn names<'a>(
@@ -62,7 +54,6 @@ struct Finder<'a> {
     /// The locals and out-parameters.
     assignable: HashMap<LocalId, String>,
     loops: HashMap<Span, LoopFrame>,
-    warnings: Vec<(Span, String)>,
 }
 
 impl HirVisitor for Finder<'_> {
@@ -113,21 +104,6 @@ impl HirVisitor for Finder<'_> {
                 let exprs = range.chain(specs).chain(measures(decreases));
                 self.add_loop(stmt.span, Some(var), exprs, modifies);
             }
-            TypedStmtKind::Forall {
-                body: None,
-                binders,
-                ensures,
-                ..
-            } => {
-                if ensures.is_empty() && !binders.is_empty() {
-                    self.warnings.push((
-                        stmt.span,
-                        "the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause".to_owned(),
-                    ));
-                }
-                self.warnings
-                    .push((stmt.span, "this forall statement has no body".to_owned()));
-            }
             _ => {}
         }
         walk_stmt(self, stmt);
@@ -152,26 +128,6 @@ impl Finder<'_> {
         exprs.for_each(|e| reads.visit_expr(e));
         let LoopReads { locals, heap, .. } = reads;
 
-        let frame: Vec<&str> = locals
-            .iter()
-            .filter_map(|id| match index {
-                Some(v) if v.id == *id => Some(v.name.as_str()),
-                _ => self.assignable.get(id).map(String::as_str),
-            })
-            .chain(heap.then_some("$Heap"))
-            .collect();
-        let detail = if frame.is_empty() {
-            String::new()
-        } else {
-            format!(" (loop frame: {})", frame.join(", "))
-        };
-        let mut shown = span;
-        if index.is_none() {
-            // Dafny underlines only the keyword of a `while` loop.
-            shown.end = span.end.min(span.start + 5);
-        }
-        self.warnings
-            .push((shown, format!("this loop has no body{detail}")));
         // A refining module has a copy of the loop at the same position, with other variables.
         let entry = self.loops.entry(span).or_default();
         entry.locals.extend(locals);
@@ -184,34 +140,6 @@ fn measures(decreases: &[TypedDecreases]) -> impl Iterator<Item = &TypedExpr> {
         TypedDecreases::Expr(e) => Some(e),
         TypedDecreases::Star(_) => None,
     })
-}
-
-/// The variables of `if x :| P { body }`, which resolution declares at the start of `body`.
-fn guard_vars(body: &[TypedStmt], guard: Span) -> impl Iterator<Item = LocalId> {
-    let vars = match body.first() {
-        Some(TypedStmt {
-            kind:
-                TypedStmtKind::VarDecl {
-                    vars,
-                    init: Some(TypedVarInit::SuchThat { .. }),
-                },
-            span,
-        }) if *span == guard => vars.as_slice(),
-        _ => &[],
-    };
-    vars.iter().map(|v| v.id)
-}
-
-struct PatternVars(Vec<(LocalId, String)>);
-
-impl HirVisitor for PatternVars {
-    fn visit_pattern(&mut self, pat: &TypedPattern) {
-        walk_pattern(self, pat);
-    }
-
-    fn visit_var_decl(&mut self, var: &VarDeclHir) {
-        self.0.push((var.id, var.name.clone()));
-    }
 }
 
 /// What the expressions of a loop read, as `FreeVariablesUtil.ComputeFreeVariables` finds it.

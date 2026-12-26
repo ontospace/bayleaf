@@ -1,0 +1,10 @@
+exit 0
+Code at dead_then_postcondition.dfy(1,127) is reachable.
+Code at dead_then_postcondition.dfy(1,94) is reachable.
+Code at dead_then_postcondition.dfy(1,89) is reachable.
+Code at dead_then_postcondition.dfy(1,129) is reachable.
+Code at dead_then_postcondition.dfy(1,81):initialstate is reachable.
+Code at dead_then_postcondition.dfy(1,98)#elseBranch is reachable.
+Code at dead_then_postcondition.dfy(1,117) is reachable.
+Code at dead_then_postcondition.dfy(1,103)#thenBranch is reachable.
+Out of 8 basic blocks, 8 are reachable.

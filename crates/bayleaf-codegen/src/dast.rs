@@ -3,6 +3,7 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
+use bayleaf_core::regex::Regex;
 use bayleaf_core::{Diagnostic, FileId, GeneralTraits, SourceMap, Span};
 use bayleaf_resolve::datatypes::DatatypeRules;
 use bayleaf_resolve::hir::{
@@ -16,6 +17,7 @@ use bayleaf_syntax::{BinOp, QuantKind, UnOp};
 
 use crate::common::{collect_def_refs, collect_expr_refs};
 use crate::outline::Outline;
+use crate::test_main::qualified_name;
 use crate::visit::for_each_child;
 
 /// The source files, and how the program shows their names.
@@ -124,15 +126,18 @@ impl<'a> CompiledProgram<'a> {
             )
         });
 
+        let test_filters: Vec<Regex> = (test_filters.iter())
+            .filter_map(|pattern| Regex::new(pattern).ok())
+            .collect();
         let mut test_methods: Vec<&MethodHir> = program
             .methods
             .iter()
             .filter(|m| !m.is_ghost && m.body.is_some() && m.is_test)
             .filter(|m| {
-                test_filters.is_empty()
-                    || test_filters
-                        .iter()
-                        .any(|pat| m.full_name.contains(pat) || m.name.contains(pat))
+                test_filters.is_empty() || {
+                    let name = qualified_name(program, m);
+                    test_filters.iter().any(|pattern| pattern.is_match(&name))
+                }
             })
             .collect();
         // Dafny compiles the default module last, and the members of a module before its types.

@@ -1,0 +1,6 @@
+audit auditor/reports.dfy --report-format md-table
+reports.dfy(1,125): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+reports.dfy(4,18): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+Dafny auditor completed with 14 findings
+Dafny program verifier did not attempt verification
+[exit 0]

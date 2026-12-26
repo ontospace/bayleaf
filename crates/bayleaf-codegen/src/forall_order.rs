@@ -8,7 +8,7 @@ use bayleaf_resolve::hir::{
     TypedVarInit, VarDeclHir,
 };
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
-use bayleaf_resolve::validate::visitor::{HirVisitor, walk_expr, walk_stmt};
+use bayleaf_resolve::validate::{HirVisitor, walk_expr, walk_stmt};
 use bayleaf_syntax::ArrowKind;
 
 use crate::dast::CompiledProgram;

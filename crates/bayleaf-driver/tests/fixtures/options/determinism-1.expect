@@ -1,0 +1,28 @@
+resolve --enforce-determinism det.dfy
+det.dfy(31,11): Warning: the modify statement with a block statement is deprecated
+det.dfy(14,16): Error: nondeterministic assignment forbidden by the --enforce-determinism option
+det.dfy(15,8): Error: assign-such-that statement forbidden by the --enforce-determinism option
+det.dfy(17,7): Error: nondeterministic assignment forbidden by the --enforce-determinism option
+det.dfy(18,4): Error: assign-such-that statement forbidden by the --enforce-determinism option
+det.dfy(19,9): Error: nondeterministic assignment forbidden by the --enforce-determinism option
+det.dfy(20,2): Error: nondeterministic if statement forbidden by the --enforce-determinism option
+det.dfy(21,2): Error: case-based if statement forbidden by the --enforce-determinism option
+det.dfy(23,2): Error: binding if statement forbidden by the --enforce-determinism option
+det.dfy(26,2): Error: nondeterministic loop forbidden by the --enforce-determinism option
+det.dfy(28,2): Error: case-based loop forbidden by the --enforce-determinism option
+det.dfy(29,2): Error: case-based loop forbidden by the --enforce-determinism option
+det.dfy(30,2): Error: modify statement without a body forbidden by the --enforce-determinism option
+det.dfy(34,41): Error: nondeterministic assignment forbidden by the --enforce-determinism option
+det.dfy(37,18): Error: nondeterministic assignment forbidden by the --enforce-determinism option
+det.dfy(38,15): Error: assign-such-that statement forbidden by the --enforce-determinism option
+det.dfy(39,21): Error: nondeterministic assignment forbidden by the --enforce-determinism option
+det.dfy(39,24): Error: nondeterministic if statement forbidden by the --enforce-determinism option
+det.dfy(48,50): Error: nondeterministic assignment forbidden by the --enforce-determinism option
+det.dfy(49,25): Error: nondeterministic assignment forbidden by the --enforce-determinism option
+det.dfy(49,36): Error: assign-such-that statement forbidden by the --enforce-determinism option
+det.dfy(11,9): Error: since yield parameters are initialized arbitrarily, iterators are forbidden by the --enforce-determinism option
+det.dfy(1,6): Error: since fields are initialized arbitrarily, constructor-less classes are forbidden by the --enforce-determinism option
+det.dfy(4,6): Error: since fields are initialized arbitrarily, constructor-less classes are forbidden by the --enforce-determinism option
+det.dfy(10,6): Error: since fields are initialized arbitrarily, constructor-less classes are forbidden by the --enforce-determinism option
+24 resolution/type errors detected in det.dfy
+[exit 2]

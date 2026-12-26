@@ -1,0 +1,12 @@
+exit 0
+Code at two_dead_branches.dfy(13,11) is reachable.
+Code at two_dead_branches.dfy(5,10) is reachable.
+Code at two_dead_branches.dfy(14,2) is reachable.
+Code at two_dead_branches.dfy(4,2):initialstate is reachable.
+Code at two_dead_branches.dfy(10,7) is reachable.
+Code at two_dead_branches.dfy(10,17)#thenBranch is reachable.
+Code at two_dead_branches.dfy(11,12) is potentially unreachable.
+Code at two_dead_branches.dfy(10,12)#elseBranch is reachable.
+Code at two_dead_branches.dfy(7,12) is potentially unreachable.
+Code at two_dead_branches.dfy(8,13) is potentially unreachable.
+Out of 10 basic blocks, 7 are reachable.

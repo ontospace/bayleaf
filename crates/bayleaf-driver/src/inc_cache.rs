@@ -18,6 +18,7 @@ const MEMBER_CACHE_MAGIC: &[u8] = b"BLMEMB01";
 #[must_use]
 pub fn can_use_program_cache(opts: &DafnyOptions, stdin_override: Option<&str>) -> bool {
     opts.command == Command::Verify
+        && opts.log_format_error.is_none()
         && !opts.no_verify
         && !opts.no_cache
         && !opts.strict_fresh_solver
@@ -74,12 +75,17 @@ impl ProgramCache {
     #[must_use]
     pub fn program_key(opts: &DafnyOptions, z3_version: &str) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-prog-v15");
+        h.update_str("bayleaf-prog-v19");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
         h.update_bool(opts.allow_warnings);
         h.update_bool(opts.allow_deprecation);
+        h.update_bool(opts.warn_shadowing);
+        h.update_bool(opts.warn_missing_constructor_parentheses);
+        h.update_bool(opts.has_project_warning);
+        hash_str_slice(&mut h, &opts.cli_warnings);
+        hash_opt_path(&mut h, opts.project_file.as_deref());
         h.update_bool(opts.use_basename_for_filename);
         h.update_bool(opts.show_snippets);
         hash_str_slice(&mut h, &opts.filter_symbol);
@@ -160,7 +166,7 @@ impl MemberCache {
     #[must_use]
     pub fn with_dir(dir: PathBuf, z3_version: &str, opts: &DafnyOptions) -> Self {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-member-v1");
+        h.update_str("bayleaf-member-v2");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
@@ -516,6 +522,7 @@ fn read_member(r: &mut Reader<'_>) -> Option<LogMemberResult> {
         _ => return None,
     };
     Some(LogMemberResult {
+        random_seed: 0,
         name,
         kind,
         outcome,
@@ -606,6 +613,7 @@ mod tests {
             diag_stdout: b"warn\n".to_vec(),
             summary_stdout: b"summary\n".to_vec(),
             log_members: vec![LogMemberResult {
+                random_seed: 0,
                 name: "M".to_owned(),
                 kind: "correctness".to_owned(),
                 outcome: LogMemberOutcome::Correct,

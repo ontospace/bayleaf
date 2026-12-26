@@ -1,0 +1,7 @@
+exit 0
+Code at contra_req.dfy(9,11) is potentially unreachable.
+Code at contra_req.dfy(7,12) is potentially unreachable.
+Code at contra_req.dfy(4,2):initialstate is potentially unreachable.
+Code at contra_req.dfy(10,2) is potentially unreachable.
+Code at contra_req.dfy(5,10) is potentially unreachable.
+Out of 5 basic blocks, 0 are reachable.

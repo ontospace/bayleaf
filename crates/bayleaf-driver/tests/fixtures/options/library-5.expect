@@ -1,0 +1,4 @@
+resolve library/u.dfy --library library/zz.txt
+u.dfy(1,18): Error: module L does not exist
+1 resolution/type errors detected in u.dfy
+[exit 2]

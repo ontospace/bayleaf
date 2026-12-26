@@ -1,0 +1,4 @@
+exit 0
+Code at no_body.dfy(3,49):initialstate is reachable.
+Code at no_body.dfy(3,51) is reachable.
+Out of 2 basic blocks, 2 are reachable.

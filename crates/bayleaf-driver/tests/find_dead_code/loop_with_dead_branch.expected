@@ -1,0 +1,3 @@
+exit 2
+(0,-1): Warning: Test generation returned 1 warnings:
+loop_with_dead_branch.dfy(2,30): Warning: Cannot find witness for type nat. Please consider adding a witness to the declaration

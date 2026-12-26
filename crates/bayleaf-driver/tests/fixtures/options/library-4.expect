@@ -1,0 +1,3 @@
+resolve library/u.dfy --library library/zz.dfy
+CLI: Error: file zz.dfy not found
+[exit 1]

@@ -1,0 +1,4 @@
+resolve --allow-warnings b1d/sub/viabad.toml
+bad.toml(1,0): Error: Dafny project files do not have the property nope
+viabad.toml(1,0): Warning: only Dafny project files named dfyconfig.toml are recognised by the Dafny IDE.
+[exit 1]

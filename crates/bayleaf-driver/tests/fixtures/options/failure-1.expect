@@ -1,0 +1,15 @@
+resolve failure/m1.dfy --allow-warnings
+m1.dfy(17,8): Warning: Support for member 'PropagateFailure' in type 'Old2?' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+m1.dfy(17,8): Warning: Support for member 'Extract' in type 'Old2?' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+m1.dfy(18,4): Warning: Support for member 'PropagateFailure' in type 'Old2?' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+m1.dfy(18,4): Warning: Support for member 'Extract' in type 'Old2?' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+m1.dfy(19,11): Warning: Support for member 'PropagateFailure' in type 'Old2?' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+m1.dfy(19,11): Warning: Support for member 'Extract' in type 'Old2?' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+m1.dfy(20,8): Warning: Support for member 'Extract' in type 'Old2?' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+m1.dfy(21,14): Warning: Support for member 'Extract' in type 'Old2?' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+m1.dfy(22,8): Warning: Support for member 'Extract' in type 'Old4?' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+m1.dfy(35,8): Warning: Support for member 'Extract' in type 'Dt' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+m1.dfy(36,8): Warning: Support for member 'Extract' in type 'Old5?<int>' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+m1.dfy(37,8): Warning: Support for member 'Extract' in type 'Old5?<nat>' (used indirectly via a :- statement) being a method is deprecated; declare it to be a function instead
+Dafny program verifier did not attempt verification
+[exit 0]

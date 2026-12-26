@@ -3,8 +3,8 @@ use std::hash::BuildHasher;
 
 use bayleaf_core::Span;
 use bayleaf_resolve::{
-    DefId, LocalId, MapMemberKind, Ty, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind,
-    TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+    DefId, LocalId, MapMemberKind, NEXT_STMT_PROOF, Ty, TypedAssignLhs, TypedAssignRhs, TypedExpr,
+    TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, FunctionKind, QuantKind, UnOp};
 
@@ -6371,6 +6371,8 @@ pub(crate) fn ty_contains_type_param(ty: &Ty) -> bool {
     }
 }
 
+const CALL_PRECONDITION_ERROR: &str = "a precondition for this call could not be proved";
+
 #[derive(Debug, Clone)]
 pub enum WfItem {
     Assert(Span, String, BoogieExpr),
@@ -6452,12 +6454,14 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     if let Some(r) = receiver {
         wf_expr_inner(ctx, r, env, current_fn, fuel, out);
     }
-    for a in args {
-        wf_expr_inner(ctx, a, env, current_fn, fuel, out);
-    }
     let Some(callee) = ctx.methods_by_id.get(&method).copied().cloned() else {
         return;
     };
+    for (i, a) in args.iter().enumerate() {
+        if !(callee.params.get(i)).is_some_and(|p| p.is_default_argument(a)) {
+            wf_expr_inner(ctx, a, env, current_fn, fuel, out);
+        }
+    }
     let prev_this = ctx.cur_this.clone();
     let prev_this_sort = ctx.cur_this_sort.clone();
     let mut c_env = HashMap::new();
@@ -6482,7 +6486,9 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     );
     for (p, a) in callee.params.iter().zip(args.iter()) {
         let la = lower_expr(ctx, a, env, None);
-        wf_argument_type(ctx, a, &la, &p.ty, &mapping, ARGUMENT_TYPE, out);
+        if !p.is_default_argument(a) {
+            wf_argument_type(ctx, a, &la, &p.ty, &mapping, ARGUMENT_TYPE, out);
+        }
         c_env.insert(p.id, ctx.coerce_to_expected_sort(la, &a.ty, &p.ty));
     }
     let owner_tags = ctx.owner_tag_args(callee.enclosing_datatype, callee.is_static, owner_args);
@@ -6508,11 +6514,21 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     }
     for req in &callee.requires {
         let cond = lower_expr(ctx, &req.expr, &c_env, fuel.cloned());
-        let message = "a precondition for this call could not be proved".to_owned();
+        let message = CALL_PRECONDITION_ERROR.to_owned();
         out.push(if ctx.is_refining_callee(&callee, stmt_span) {
             WfItem::Forced(stmt_span, message, cond)
         } else {
             WfItem::Assert(stmt_span, message, cond)
+        });
+    }
+    if let Some((measure, condition)) =
+        crate::lower::stmt::method_call_termination(ctx, &callee, &c_env, None)
+    {
+        let message = measure.message().to_owned();
+        out.push(if measure.is_forced() {
+            WfItem::Forced(stmt_span, message, condition)
+        } else {
+            WfItem::Assert(stmt_span, message, condition)
         });
     }
     for ens in &callee.ensures {
@@ -6639,9 +6655,7 @@ fn wf_branch_stmts_in_expr<S: BuildHasher + Clone>(
 ) {
     let mut b_env = env.clone();
     let mut items = Vec::new();
-    for s in stmts {
-        wf_stmt_in_expr(ctx, s, &mut b_env, current_fn, fuel, &mut items);
-    }
+    wf_stmts_in_expr(ctx, stmts, &mut b_env, current_fn, fuel, &mut items);
     let mut asserts = Vec::new();
     fold_isolated_wf_items(items, &mut asserts);
     for item in asserts {
@@ -6759,6 +6773,56 @@ fn wf_expr_assumed<S: BuildHasher + Clone>(
     }
 }
 
+/// Like `wf_stmt_in_expr` for each statement, with the proof that a marker holds for the next one.
+fn wf_stmts_in_expr<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    stmts: &[TypedStmt],
+    env: &mut HashMap<LocalId, BoogieExpr, S>,
+    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) {
+    let mut next_proof = None;
+    for stmt in stmts {
+        if let TypedStmtKind::Assert {
+            label: Some(label),
+            by_block: Some(proof),
+            ..
+        } = &stmt.kind
+            && label == NEXT_STMT_PROOF
+        {
+            next_proof = Some(proof);
+            continue;
+        }
+        let own_proof = match &stmt.kind {
+            TypedStmtKind::MethodCall { by_block, .. } => by_block.as_ref(),
+            _ => None,
+        };
+        let Some(proof) = next_proof.take().or(own_proof) else {
+            wf_stmt_in_expr(ctx, stmt, env, current_fn, fuel, out);
+            continue;
+        };
+        let mut checked = Vec::new();
+        wf_stmts_in_expr(ctx, proof, &mut env.clone(), current_fn, fuel, &mut checked);
+        let mut items = Vec::new();
+        wf_stmt_in_expr(ctx, stmt, env, current_fn, fuel, &mut items);
+        checked.extend(items.iter().cloned());
+        fold_isolated_wf_items(checked, out);
+        // As for a statement outside an expression, the precondition of a call stays unknown.
+        out.extend(items.into_iter().filter_map(|item| match item {
+            WfItem::Assert(_, msg, _) | WfItem::Forced(_, msg, _)
+                if msg == CALL_PRECONDITION_ERROR =>
+            {
+                None
+            }
+            WfItem::Assert(_, _, cond)
+            | WfItem::Forced(_, _, cond)
+            | WfItem::AssertType(_, _, cond)
+            | WfItem::Assume(cond) => Some(WfItem::Assume(cond)),
+        }));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wf_stmt_in_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
@@ -6769,6 +6833,14 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
     out: &mut Vec<WfItem>,
 ) {
     match &stmt.kind {
+        TypedStmtKind::Assert {
+            expr: e,
+            by_block: Some(_),
+            ..
+        } => {
+            wf_expr_inner(ctx, e, env, current_fn, fuel, out);
+            out.push(WfItem::Assume(lower_expr(ctx, e, env, fuel.cloned())));
+        }
         TypedStmtKind::Assert { expr: e, .. } => {
             wf_expr_inner(ctx, e, env, current_fn, fuel, out);
             let assert_lc = lower_assert_expr(ctx, e, env, None);
@@ -6796,9 +6868,7 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
         }
         TypedStmtKind::Block(stmts) | TypedStmtKind::Opaque { body: stmts, .. } => {
             let mut block_env = env.clone();
-            for s in stmts {
-                wf_stmt_in_expr(ctx, s, &mut block_env, current_fn, fuel, out);
-            }
+            wf_stmts_in_expr(ctx, stmts, &mut block_env, current_fn, fuel, out);
         }
         TypedStmtKind::Label { stmt: inner_s, .. } => {
             wf_stmt_in_expr(ctx, inner_s, env, current_fn, fuel, out);
@@ -6862,9 +6932,7 @@ fn wf_calc_or_match_in_expr<S: BuildHasher + Clone>(
             for line in lines {
                 let mut hint_env = env.clone();
                 for hint_blk in &line.hints {
-                    for s in hint_blk {
-                        wf_stmt_in_expr(ctx, s, &mut hint_env, current_fn, fuel, out);
-                    }
+                    wf_stmts_in_expr(ctx, hint_blk, &mut hint_env, current_fn, fuel, out);
                 }
                 wf_expr_inner(ctx, &line.expr, env, current_fn, fuel, out);
             }
@@ -6874,9 +6942,7 @@ fn wf_calc_or_match_in_expr<S: BuildHasher + Clone>(
             for c in cases {
                 let mut c_env = env.clone();
                 wf_bind_pat_locals(ctx, &c.pattern, &mut c_env, out);
-                for s in &c.body {
-                    wf_stmt_in_expr(ctx, s, &mut c_env, current_fn, fuel, out);
-                }
+                wf_stmts_in_expr(ctx, &c.body, &mut c_env, current_fn, fuel, out);
             }
         }
         _ => {}
@@ -8014,6 +8080,17 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
 const ARGUMENT_TYPE: &str = "argument might not satisfy parameter type";
 const VALUE_TYPE: &str = "value might not satisfy type";
 
+/// Checks that the default value of a parameter has the type of the parameter.
+pub(super) fn wf_default_value_type(
+    ctx: &LowerCtx<'_>,
+    value: &TypedExpr,
+    lowered: &BoogieExpr,
+    param_ty: &Ty,
+    out: &mut Vec<WfItem>,
+) {
+    wf_argument_type(ctx, value, lowered, param_ty, &[], VALUE_TYPE, out);
+}
+
 /// Checks that argument `a`, with the value `value`, has the type of its parameter in this call.
 fn wf_argument_type(
     ctx: &LowerCtx<'_>,
@@ -8076,7 +8153,9 @@ fn wf_function_call_args<S: BuildHasher + Clone>(
             ));
         }
         let coerced = if let Some(p) = callee.params.get(i) {
-            wf_argument_type(ctx, a, &la, &p.ty, type_args, ARGUMENT_TYPE, out);
+            if !p.is_default_argument(a) {
+                wf_argument_type(ctx, a, &la, &p.ty, type_args, ARGUMENT_TYPE, out);
+            }
             ctx.coerce_to_expected_sort(la, &a.ty, &p.ty)
         } else {
             la
@@ -8131,8 +8210,11 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
         wf_expr_inner(ctx, r, env, current_fn, fuel, out);
     }
     ctx.in_codatatype_ctor = was_co && callee_abstemious;
-    for a in args {
-        wf_argument(ctx, expr.span, a, env, current_fn, fuel, out);
+    for (i, a) in args.iter().enumerate() {
+        let param = callee.and_then(|c| c.params.get(i));
+        if !param.is_some_and(|p| p.is_default_argument(a)) {
+            wf_argument(ctx, expr.span, a, env, current_fn, fuel, out);
+        }
     }
     ctx.in_codatatype_ctor = was_co;
 
@@ -8181,7 +8263,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
             req,
         ));
     }
-    wf_check_callee_decreases(ctx, expr, callee, was_co, current_fn, env, out);
+    wf_check_callee_decreases(ctx, expr, callee, was_co, env, out);
     if !mapping.is_empty() && ty_contains_type_param(&callee.return_ty) {
         let call_expr = lower_expr(ctx, expr, env, fuel.cloned());
         if let Some(tc) = ctx.type_constraint(&call_expr, &expr.ty) {
@@ -8196,12 +8278,10 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
     expr: &TypedExpr,
     callee: &bayleaf_resolve::FunctionHir,
     was_co: bool,
-    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
     env: &HashMap<LocalId, BoogieExpr, S>,
     out: &mut Vec<WfItem>,
 ) {
     let TypedExprKind::FunctionCall {
-        func,
         receiver,
         args,
         prefix_k,
@@ -8210,59 +8290,75 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
     else {
         return;
     };
-    let caller_returns_co = current_fn.is_some_and(|(cur_id, _, _)| {
-        ctx.functions_by_id
-            .get(&cur_id)
-            .is_some_and(|f| returns_codatatype_or_co_dt(ctx, &f.return_ty))
-    });
-    let caller_has_explicit_dec = current_fn.is_some_and(|(cur_id, _, _)| {
-        ctx.functions_by_id
-            .get(&cur_id)
-            .is_some_and(|f| f.has_explicit_decreases)
-    });
-    let is_co = (was_co
-        && (returns_codatatype_or_co_dt(ctx, &callee.return_ty) || caller_returns_co))
+    let Some(measure) = ctx.caller.clone() else {
+        return;
+    };
+    let is_by_method_call =
+        callee.by_method.is_some() && ctx.prog.program.by_method_calls.contains(&expr.span);
+    let scc_id = if is_by_method_call {
+        callee.by_method_scc_id
+    } else {
+        callee.scc_id
+    };
+    if !measure.is_recursive_call(scc_id)
         || (prefix_k.is_none()
-            && !callee.has_explicit_decreases
             && matches!(
                 callee.kind,
                 bayleaf_syntax::FunctionKind::GreatestPredicate
                     | bayleaf_syntax::FunctionKind::LeastPredicate
             ))
-        || (current_fn.is_some_and(|(cur_id, _, _)| {
-            !callee.has_explicit_decreases
-                && !caller_has_explicit_dec
-                && returns_codatatype(ctx, &callee.return_ty)
-                && !crate::lower::coinduction::has_unguarded_co_cycle(ctx, cur_id, *func)
-        }));
-    let caller_star = current_fn.is_some_and(|(cur_id, _, _)| {
-        ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
-            f.decreases
-                .iter()
-                .any(|d| matches!(d, bayleaf_resolve::TypedDecreases::Star(_)))
-        })
-    });
-    if let Some((cur_id, old_decs, dec_tys)) = current_fn
-        && !is_co
-        && !caller_star
-        && (cur_id == *func
-            || (callee.is_recursive
-                && callee.scc_id.is_some()
-                && callee.scc_id == ctx.functions_by_id.get(&cur_id).and_then(|f| f.scc_id)))
+        || is_corecursive_call(ctx, &measure, callee, was_co)
     {
-        let (new_decs, new_tys) =
-            crate::lower::stmt::eval_callee_decreases(ctx, callee, receiver.as_deref(), args, env);
-        let cond = crate::lower::stmt::call_terminates(ctx, &new_decs, &new_tys, old_decs, dec_tys);
-        let is_forced = ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
-            crate::lower::stmt::has_own_decreases(ctx, &f.decreases, &f.reads, &f.params)
-        });
-        let message = "decreases expression might not decrease".to_owned();
-        out.push(if is_forced {
-            WfItem::Forced(expr.span, message, cond)
-        } else {
-            WfItem::Assert(expr.span, message, cond)
-        });
+        return;
     }
+    if measure.part == crate::lower::stmt::CallerPart::DefaultValue {
+        let message = measure.message().to_owned();
+        out.push(WfItem::Assert(
+            expr.span,
+            message,
+            BoogieExpr::BoolLit(false),
+        ));
+        return;
+    }
+    let (new_decs, new_tys, params) =
+        crate::lower::stmt::eval_callee_decreases(ctx, callee, receiver.as_deref(), args, env);
+    let heap = ctx.cur_heap.clone();
+    let (old_decs, old_tys) = measure.lower(ctx, heap);
+    let mut cond =
+        crate::lower::stmt::call_terminates(ctx, &new_decs, &new_tys, &old_decs, &old_tys);
+    if let Some(own_result) = measure.own_result(ctx, callee, &params) {
+        cond = BoogieExpr::or(own_result, cond);
+    }
+    let message = measure.message().to_owned();
+    out.push(if measure.is_forced() {
+        WfItem::Forced(expr.span, message, cond)
+    } else {
+        WfItem::Assert(expr.span, message, cond)
+    });
+}
+
+/// Whether the call is co-recursive. Dafny permits this only in the body of a function, and only
+/// if all members of the component are functions.
+fn is_corecursive_call(
+    ctx: &LowerCtx<'_>,
+    measure: &crate::lower::stmt::CallerMeasure,
+    callee: &bayleaf_resolve::FunctionHir,
+    was_co: bool,
+) -> bool {
+    let is_mixed = (callee.scc_id).is_some_and(|scc| ctx.prog.program.mixed_sccs.contains(&scc));
+    if measure.part != crate::lower::stmt::CallerPart::FunctionBody || is_mixed {
+        return false;
+    }
+    let Some(function) = ctx.functions_by_id.get(&measure.id()) else {
+        return false;
+    };
+    let returns_co = returns_codatatype_or_co_dt(ctx, &callee.return_ty)
+        || returns_codatatype_or_co_dt(ctx, &function.return_ty);
+    (was_co && returns_co)
+        || (!callee.has_explicit_decreases
+            && !function.has_explicit_decreases
+            && returns_codatatype(ctx, &callee.return_ty)
+            && !crate::lower::coinduction::has_unguarded_co_cycle(ctx, measure.id(), callee.id))
 }
 
 /// Checks that each new value in a datatype update has the type of its field.
@@ -8713,7 +8809,8 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
             let was_co = ctx.in_codatatype_ctor;
             ctx.in_codatatype_ctor = false;
             let mut stmt_env = env.clone();
-            wf_stmt_in_expr(ctx, stmt, &mut stmt_env, current_fn, fuel, out);
+            let stmts = std::slice::from_ref(stmt.as_ref());
+            wf_stmts_in_expr(ctx, stmts, &mut stmt_env, current_fn, fuel, out);
             ctx.in_codatatype_ctor = was_co;
             wf_expr_inner(ctx, inner, &stmt_env, current_fn, fuel, out);
         }
@@ -8766,15 +8863,21 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
                 .is_some_and(|d| d.is_codatatype);
             let prev = ctx.in_codatatype_ctor;
             ctx.in_codatatype_ctor = prev || is_co_ctor;
-            for x in xs {
-                wf_argument(ctx, expr.span, x, env, current_fn, fuel, out);
+            let ctor = (ctx.datatypes_by_id.get(datatype))
+                .and_then(|&dt| Some((dt, dt.ctors.get(*ctor_idx)?)));
+            let fields = ctor.map_or(&[][..], |(_, ctor)| &ctor.params);
+            for (i, x) in xs.iter().enumerate() {
+                if !(fields.get(i)).is_some_and(|f| f.is_default_argument(x)) {
+                    wf_argument(ctx, expr.span, x, env, current_fn, fuel, out);
+                }
             }
             ctx.in_codatatype_ctor = prev;
-            if let Some(&dt) = ctx.datatypes_by_id.get(datatype)
-                && let Some(ctor) = dt.ctors.get(*ctor_idx)
-            {
+            if let Some((dt, _)) = ctor {
                 let mapping = type_param_mapping(&dt.type_params, type_args);
-                for (field, x) in ctor.params.iter().zip(xs) {
+                for (field, x) in fields.iter().zip(xs) {
+                    if field.is_default_argument(x) {
+                        continue;
+                    }
                     let lx = lower_expr(ctx, x, env, None);
                     wf_argument_type(ctx, x, &lx, &field.ty, &mapping, VALUE_TYPE, out);
                 }

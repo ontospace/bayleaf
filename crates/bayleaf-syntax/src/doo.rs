@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use bayleaf_core::{DafnyOptions, FunctionSyntax, QuantifierSyntax};
+use bayleaf_core::{DafnyOptions, FunctionSyntax, ProjectValue, QuantifierSyntax};
 
 /// Bundled upstream Dafny manifest version (`major.minor.patch.0`).
 pub const BUNDLED_DAFNY_VERSION: &str = "4.11.0.0";
@@ -19,6 +19,8 @@ pub const BUNDLED_STDLIB_NOTARGET_DOO: &[u8] =
 pub struct DooError {
     pub is_io_or_format: bool,
     pub message: String,
+    /// The offset in the text of a project file.
+    pub at: Option<usize>,
 }
 
 impl DooError {
@@ -26,6 +28,14 @@ impl DooError {
         Self {
             is_io_or_format: true,
             message: message.into(),
+            at: None,
+        }
+    }
+
+    fn at(offset: usize, message: impl Into<String>) -> Self {
+        Self {
+            at: Some(offset),
+            ..Self::new(message)
         }
     }
 }
@@ -53,35 +63,60 @@ pub struct DooFile {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectConfigFile {
+    /// Another project file. Its values apply where this file has none.
+    pub base: Option<String>,
+    /// Does the file have the key `includes`? Without it, all source files are part of the project.
+    pub has_includes: bool,
     pub includes: Vec<String>,
     pub excludes: Vec<String>,
-    pub options: BTreeMap<String, String>,
+    /// The options in the order of the file.
+    pub options: Vec<(String, ProjectValue)>,
+}
+
+/// A key and its value in a TOML file.
+struct TomlEntry<'a> {
+    in_options: bool,
+    key: &'a str,
+    value: &'a str,
+    /// The offset of the key.
+    key_at: usize,
+    /// The offset of the value.
+    value_at: usize,
 }
 
 fn parse_toml_kv_sections(
     text: &str,
-    mut on_kv: impl FnMut(bool, &str, &str) -> Result<(), DooError>,
-    on_unknown_section: impl Fn(&str) -> Result<(), DooError>,
+    mut on_entry: impl FnMut(&TomlEntry<'_>) -> Result<(), DooError>,
+    on_unknown_section: impl Fn(&str, usize) -> Result<(), DooError>,
 ) -> Result<(), DooError> {
     let mut in_options = false;
-    // Unterminated multi-line array: (key, value so far, open bracket depth).
-    let mut pending: Option<(String, String, usize)> = None;
+    // Unterminated multi-line array: (key, value so far, open bracket depth, offsets).
+    let mut pending: Option<(String, String, usize, (usize, usize))> = None;
+    let mut next_line_at = 0_usize;
 
-    for raw_line in text.lines() {
+    for raw_line in text.split_inclusive('\n') {
+        let line_at = next_line_at;
+        next_line_at += raw_line.len();
         let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
-        if let Some((key, mut val, depth)) = pending.take() {
+        if let Some((key, mut val, depth, offsets)) = pending.take() {
             val.push(' ');
             val.push_str(line);
             let depth = depth
                 .saturating_add(count_brackets_outside_quotes(line, '['))
                 .saturating_sub(count_brackets_outside_quotes(line, ']'));
             if depth == 0 {
-                on_kv(in_options, &key, &val)?;
+                on_entry(&TomlEntry {
+                    in_options,
+                    key: &key,
+                    value: &val,
+                    key_at: offsets.0,
+                    value_at: offsets.1,
+                })?;
             } else {
-                pending = Some((key, val, depth));
+                pending = Some((key, val, depth, offsets));
             }
             continue;
         }
@@ -89,7 +124,8 @@ fn parse_toml_kv_sections(
             let section = section.trim();
             in_options = section == "options";
             if !in_options {
-                on_unknown_section(section)?;
+                let bracket_at = raw_line.find('[').unwrap_or(0);
+                on_unknown_section(section, line_at + bracket_at + 1)?;
             }
             continue;
         }
@@ -98,15 +134,25 @@ fn parse_toml_kv_sections(
         };
         let key = k_raw.trim();
         let val = v_raw.trim();
+        let blanks = |s: &str| s.len() - s.trim_start().len();
+        let key_at = line_at + blanks(raw_line);
+        let value_at = key_at + k_raw.len() + 1 + blanks(v_raw);
         if val.starts_with('[') {
             let opens = count_brackets_outside_quotes(val, '[');
             let closes = count_brackets_outside_quotes(val, ']');
             if opens > closes {
-                pending = Some((key.to_owned(), val.to_owned(), opens - closes));
+                let offsets = (key_at, value_at);
+                pending = Some((key.to_owned(), val.to_owned(), opens - closes, offsets));
                 continue;
             }
         }
-        on_kv(in_options, key, val)?;
+        on_entry(&TomlEntry {
+            in_options,
+            key,
+            value: val,
+            key_at,
+            value_at,
+        })?;
     }
     if let Some((key, ..)) = pending {
         return Err(DooError::new(format!(
@@ -149,12 +195,12 @@ impl DooManifest {
         let mut out = Self::default();
         parse_toml_kv_sections(
             text,
-            |in_options, key, val_raw| {
-                let val = unquote_toml_scalar(val_raw);
-                if in_options {
-                    out.options.insert(key.to_owned(), val);
+            |entry| {
+                let val = unquote_toml_scalar(entry.value);
+                if entry.in_options {
+                    out.options.insert(entry.key.to_owned(), val);
                 } else {
-                    match key {
+                    match entry.key {
                         "doo_file_version" => out.doo_file_version = val,
                         "dafny_version" => out.dafny_version = val,
                         "solver_identifier" => out.solver_identifier = Some(val),
@@ -164,7 +210,7 @@ impl DooManifest {
                 }
                 Ok(())
             },
-            |_| Ok(()),
+            |_, _| Ok(()),
         )?;
 
         if out.doo_file_version.is_empty() || out.dafny_version.is_empty() {
@@ -277,67 +323,261 @@ pub fn check_doo_compatibility(
 /// Parse a `dfyconfig.toml` project configuration file.
 ///
 /// # Errors
-/// Returns [`DooError`] if the file cannot be read, or contains an unknown top-level key or section,
-/// an unterminated array, or a non-array `includes`/`excludes` value. Unknown `[options]` keys are
-/// not rejected.
-pub fn load_project_config(path: &Path) -> Result<ProjectConfigFile, DooError> {
-    let text = fs::read_to_string(path).map_err(|err| {
-        DooError::new(format!(
-            "Project file '{}' not found: {err}",
+/// Returns [`ProjectError`] if the file or its base cannot be read, or contains an unknown top-level key or section,
+/// an unterminated array, a non-array `includes`/`excludes` value, or a word that is no value.
+/// Unknown `[options]` keys are not rejected; the driver warns about them.
+pub fn load_project_config(path: &Path) -> Result<ProjectConfigFile, ProjectError> {
+    load_project(path, &mut Vec::new())
+}
+
+/// An error in a project file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectError {
+    pub path: PathBuf,
+    pub error: DooError,
+}
+
+/// `opened` has the files whose base this file is.
+fn load_project(path: &Path, opened: &mut Vec<PathBuf>) -> Result<ProjectConfigFile, ProjectError> {
+    let fail = |error| ProjectError {
+        path: path.to_path_buf(),
+        error,
+    };
+    let text = fs::read_to_string(path).map_err(|_| {
+        fail(DooError::new(format!(
+            "Could not find file '{}'.",
             path.display()
-        ))
+        )))
     })?;
-    let mut cfg = ProjectConfigFile::default();
-    parse_toml_kv_sections(
-        &text,
-        |in_options, key, val| {
-            if in_options {
-                cfg.options.insert(key.to_owned(), unquote_toml_scalar(val));
-            } else {
-                match key {
-                    "includes" => cfg.includes = parse_toml_string_array(val)?,
-                    "excludes" => cfg.excludes = parse_toml_string_array(val)?,
-                    other => {
-                        return Err(DooError::new(format!(
-                            "Unknown property '{other}' in project file '{}'",
-                            path.display()
-                        )));
-                    }
-                }
+    let mut project = parse_project_config(&text).map_err(fail)?;
+    let folder = path.parent().unwrap_or_else(|| Path::new(""));
+    for pattern in project.includes.iter_mut().chain(&mut project.excludes) {
+        *pattern = join_path(folder, pattern);
+    }
+    let Some(base) = project.base.clone() else {
+        return Ok(project);
+    };
+    let base = PathBuf::from(join_path(folder, &base));
+    opened.push(path.to_path_buf());
+    if opened.contains(&base) {
+        return Err(fail(DooError::new(format!(
+            "The project file '{}' is its own base.",
+            base.display()
+        ))));
+    }
+    if !base.is_file() {
+        return Err(fail(DooError::new(format!(
+            "Could not find file '{}'.",
+            base.display()
+        ))));
+    }
+    let base = load_project(&base, opened)?;
+    for include in base.includes {
+        if !project.excludes.contains(&include) {
+            project.includes.push(include);
+        }
+    }
+    for exclude in base.excludes {
+        if !project.includes.contains(&exclude) {
+            project.excludes.push(exclude);
+        }
+    }
+    for (name, value) in base.options {
+        if !project.options.iter().any(|(own, _)| *own == name) {
+            project.options.push((name, value));
+        }
+    }
+    Ok(project)
+}
+
+/// The full path of `path`, which starts at `folder`.
+fn join_path(folder: &Path, path: &str) -> String {
+    let current = std::env::current_dir().unwrap_or_default();
+    let mut full = PathBuf::new();
+    for part in current
+        .join(folder)
+        .join(path.replace('\\', "/"))
+        .components()
+    {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                full.pop();
             }
+            other => full.push(other),
+        }
+    }
+    if path.ends_with(['/', '\\']) {
+        // A folder stands for all its files.
+        full.push("**");
+    }
+    full.to_string_lossy().into_owned()
+}
+
+/// Parse the text of a `dfyconfig.toml` project configuration file.
+///
+/// # Errors
+/// Returns the message of Dafny and its offset if the text is not a project file.
+pub fn parse_project_config(text: &str) -> Result<ProjectConfigFile, DooError> {
+    let mut cfg = ProjectConfigFile::default();
+    let mut known: BTreeMap<String, usize> = BTreeMap::new();
+    parse_toml_kv_sections(
+        text,
+        |entry| {
+            let key = entry.key;
+            let section = if entry.in_options { "options." } else { "" };
+            let full_key = format!("{section}{}", unquote_toml_scalar(key));
+            if let Some(&first) = known.get(&full_key) {
+                let message = redefinition_message(text, &full_key, first);
+                return Err(DooError::at(entry.key_at, message));
+            }
+            known.insert(full_key, entry.key_at);
+            if entry.in_options {
+                let value = project_value(entry.value).ok_or_else(|| {
+                    let token = entry.value;
+                    DooError::at(
+                        entry.value_at,
+                        format!("Unexpected token `{token}` for a value"),
+                    )
+                })?;
+                cfg.options.push((unquote_toml_scalar(key), value));
+                return Ok(());
+            }
+            if key == "base" {
+                cfg.base = Some(unquote_toml_scalar(entry.value));
+                return Ok(());
+            }
+            let list = match key {
+                "includes" => {
+                    cfg.has_includes = true;
+                    &mut cfg.includes
+                }
+                "excludes" => &mut cfg.excludes,
+                _ => {
+                    return Err(DooError::at(
+                        entry.key_at,
+                        format!("Dafny project files do not have the property {key}"),
+                    ));
+                }
+            };
+            *list = parse_toml_string_array(entry.value).ok_or_else(|| {
+                DooError::at(
+                    entry.key_at,
+                    format!("Unexpected error while trying to set property {key} was not found on object type Microsoft.Dafny.DafnyProjectFile. Reason: Cannot dynamically create an instance of type 'System.String[]'. Reason: Type is not supported."),
+                )
+            })?;
             Ok(())
         },
-        |sec| {
-            Err(DooError::new(format!(
-                "Unknown section '[{sec}]' in project file '{}'",
-                path.display()
-            )))
+        |section, at| {
+            Err(DooError::at(
+                at,
+                format!(
+                    "Unable to set the property {section} on object type Microsoft.Dafny.DafnyProjectFile."
+                ),
+            ))
         },
     )?;
     Ok(cfg)
 }
 
-/// Expand `includes`/`excludes` relative to a `dfyconfig.toml` directory into sorted `.dfy` files.
-#[must_use]
-pub fn expand_project_includes(project_dir: &Path, cfg: &ProjectConfigFile) -> Vec<PathBuf> {
-    let mut all_dfy = Vec::new();
-    collect_dfy_recursive(project_dir, &mut all_dfy);
-    all_dfy.sort();
+/// The message for a key that the file gives again. `first` is the offset of the first one.
+fn redefinition_message(text: &str, key: &str, first: usize) -> String {
+    let before = text.get(..first).unwrap_or_default();
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |line| line.chars().count())
+        + 1;
+    let entry = text.get(first..).and_then(|rest| rest.lines().next());
+    let entry = strip_toml_comment(entry.unwrap_or_default()).trim();
+    format!(
+        "The key `{key}` is already defined at ({line},{column}) with `{entry}` and cannot be redefined"
+    )
+}
 
-    all_dfy
-        .into_iter()
-        .filter(|p| {
-            let rel = p
-                .strip_prefix(project_dir)
-                .unwrap_or(p)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let included = cfg.includes.is_empty()
-                || cfg.includes.iter().any(|pat| simple_glob_match(pat, &rel));
-            let excluded = cfg.excludes.iter().any(|pat| simple_glob_match(pat, &rel));
-            included && !excluded
-        })
-        .collect()
+/// The value of an option. Returns `None` if the text is not a TOML value.
+fn project_value(raw: &str) -> Option<ProjectValue> {
+    if raw.starts_with('[') {
+        let elements = toml_array_elements(raw)?;
+        let texts: Option<Vec<String>> = elements.into_iter().map(net_scalar_text).collect();
+        return texts.map(ProjectValue::Array);
+    }
+    if raw.starts_with('{') && raw.ends_with('}') {
+        // No option accepts a table. Dafny prints only its .NET type.
+        return Some(ProjectValue::Scalar("Tomlyn.Model.TomlTable".to_owned()));
+    }
+    net_scalar_text(raw).map(ProjectValue::Scalar)
+}
+
+/// The text of a TOML scalar as .NET prints its value.
+fn net_scalar_text(raw: &str) -> Option<String> {
+    match raw {
+        "true" => return Some("True".to_owned()),
+        "false" => return Some("False".to_owned()),
+        _ => {}
+    }
+    if raw.starts_with(['"', '\'']) {
+        return Some(unquote_toml_scalar(raw));
+    }
+    if !raw.starts_with(|ch: char| ch.is_ascii_digit() || ch == '+' || ch == '-') {
+        return None;
+    }
+    let digits = raw.replace('_', "");
+    if let Ok(number) = digits.parse::<i64>() {
+        return Some(number.to_string());
+    }
+    // A date is also a value, and .NET prints it in its own way. No option accepts one.
+    Some(
+        digits
+            .parse::<f64>()
+            .map_or(digits, |number| number.to_string()),
+    )
+}
+
+/// The `.dfy` files of a project that [`load_project_config`] gave, sorted.
+#[must_use]
+pub fn expand_project_includes(project_dir: &Path, project: &ProjectConfigFile) -> Vec<PathBuf> {
+    let everything = [join_path(project_dir, "**/*.dfy")];
+    let includes = if project.has_includes || !project.includes.is_empty() {
+        &project.includes[..]
+    } else {
+        &everything[..]
+    };
+    let mut files = Vec::new();
+    for include in includes {
+        // The search starts at the last folder without a wildcard.
+        let folder: PathBuf = Path::new(include)
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+            .take_while(|part| !part.as_os_str().to_string_lossy().contains('*'))
+            .collect();
+        collect_dfy_recursive(&folder, &mut files);
+    }
+    files.sort();
+    files.dedup();
+    let matches = |patterns: &[String], file: &Path| {
+        let file = file.to_string_lossy();
+        (patterns.iter()).any(|pattern| simple_glob_match(pattern, &file))
+    };
+    files.retain(|file| {
+        // An excluded folder excludes all its files.
+        let is_excluded = file
+            .ancestors()
+            .any(|part| matches(&project.excludes, part));
+        matches(includes, file) && !is_excluded
+    });
+    files
+}
+
+/// The source files in `folder` and in the folders below it, sorted.
+#[must_use]
+pub fn source_files_in(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_dfy_recursive(folder, &mut files);
+    files.sort();
+    files
 }
 
 fn collect_dfy_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -348,7 +588,7 @@ fn collect_dfy_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = entry.path();
         if p.is_dir() {
             collect_dfy_recursive(&p, out);
-        } else if p.extension().and_then(|e| e.to_str()) == Some("dfy") {
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dfy")) {
             out.push(p);
         }
     }
@@ -375,13 +615,15 @@ fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
     }
 }
 
+/// Is `text` a name that `pat` gives? Only `*` is special, and the case is not important.
 fn glob_match_segment_chars(pat: &str, text: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    let pat = if pat == "*.*" { "*" } else { pat };
+    let p: Vec<char> = pat.chars().flat_map(char::to_lowercase).collect();
+    let t: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
     let (mut pi, mut ti) = (0_usize, 0_usize);
     let (mut pat_backtrack, mut txt_backtrack) = (None, 0_usize);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && p[pi] == t[ti] {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {
@@ -402,19 +644,23 @@ fn glob_match_segment_chars(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, DooError> {
-    let inner = raw
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| {
-            DooError::new(format!("Expected array value in project file, got '{raw}'"))
-        })?;
-    Ok(inner
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(unquote_toml_scalar)
-        .collect())
+fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
+    let elements = toml_array_elements(raw)?;
+    Some(elements.into_iter().map(unquote_toml_scalar).collect())
+}
+
+/// The elements of an array. A comma in a string does not separate elements.
+fn toml_array_elements(raw: &str) -> Option<Vec<&str>> {
+    let inner = raw.strip_prefix('[')?.strip_suffix(']')?;
+    let mut elements = Vec::new();
+    let mut start = 0;
+    for (at, _) in unquoted_chars(inner).filter(|&(_, ch)| ch == ',') {
+        elements.push(inner.get(start..at)?.trim());
+        start = at + 1;
+    }
+    elements.push(inner.get(start..)?.trim());
+    elements.retain(|element| !element.is_empty());
+    Some(elements)
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -952,10 +1198,15 @@ mod tests {
         )
         .expect("write dfyconfig.toml");
         let cfg = load_project_config(&toml_path).expect("load multiline toml");
-        assert_eq!(cfg.includes, vec!["src/**/*.dfy", "lib/*.dfy"]);
+        // As in Dafny, the patterns are relative to the folder of the project file.
+        let in_dir = |pattern: &str| dir.join(pattern).to_string_lossy().into_owned();
+        assert_eq!(cfg.includes, [in_dir("src/**/*.dfy"), in_dir("lib/*.dfy")]);
         assert_eq!(
-            cfg.options.get("show-snippets").map(String::as_str),
-            Some("false")
+            cfg.options,
+            vec![(
+                "show-snippets".to_owned(),
+                ProjectValue::Scalar("False".to_owned())
+            )]
         );
         let _ = fs::remove_dir_all(&dir);
     }

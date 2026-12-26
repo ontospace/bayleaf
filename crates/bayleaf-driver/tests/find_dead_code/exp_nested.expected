@@ -1,0 +1,8 @@
+exit 0
+Code at exp_nested.dfy(4,50):initialstate is reachable.
+Code at exp_nested.dfy(4,60) is reachable.
+Code at exp_nested.dfy(4,58) is reachable.
+Code at exp_nested.dfy(2,50):initialstate is reachable.
+Code at exp_nested.dfy(2,60) is reachable.
+Code at exp_nested.dfy(2,58) is reachable.
+Out of 6 basic blocks, 6 are reachable.

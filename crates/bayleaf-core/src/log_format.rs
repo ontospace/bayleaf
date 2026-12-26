@@ -1,6 +1,4 @@
 use std::fmt::Write as _;
-use std::fs;
-use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogMemberOutcome {
@@ -76,6 +74,15 @@ pub struct LogMemberResult {
     pub span: Option<LogSpan>,
     pub assertion_details: Vec<LogAssertionDetail>,
     pub counterexample: Option<LogCounterexample>,
+    pub random_seed: u64,
+}
+
+impl LogMemberResult {
+    /// The results of a scope with one seed are its assertion batches.
+    #[must_use]
+    pub fn is_same_scope(&self, other: &Self) -> bool {
+        (&self.name, &self.kind, self.random_seed) == (&other.name, &other.kind, other.random_seed)
+    }
 }
 
 /// Parse `name = value` entries from a formatted Bayleaf counterexample block.
@@ -103,118 +110,99 @@ impl LogCounterexample {
     }
 }
 
-fn format_duration(micros: u64) -> String {
+pub(crate) fn format_duration(micros: u64) -> String {
     let secs = micros / 1_000_000;
     let rem_hundred_ns = (micros % 1_000_000) * 10;
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;
     let rem_secs = secs % 60;
-    format!("{hours:02}:{mins:02}:{rem_secs:02}.{rem_hundred_ns:07}")
+    let fraction = match rem_hundred_ns {
+        0 => String::new(),
+        ticks => format!(".{ticks:07}"),
+    };
+    format!("{hours:02}:{mins:02}:{rem_secs:02}{fraction}")
 }
 
-fn write_log(path: &Path, contents: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, contents)
+/// The results of each scope: the assertion batches of a scope follow each other.
+fn scopes(members: &[LogMemberResult]) -> impl Iterator<Item = &[LogMemberResult]> {
+    members.chunk_by(LogMemberResult::is_same_scope)
 }
 
-const fn vstest_outcome(outcome: LogMemberOutcome) -> &'static str {
-    match outcome {
-        LogMemberOutcome::Correct => "Passed",
-        _ => "Failed",
-    }
+/// The name of each result in the `csv` and `trx` logs.
+pub(crate) fn display_names(members: &[LogMemberResult]) -> Vec<String> {
+    let names = scopes(members).flat_map(|scope| {
+        (1..).zip(scope).map(|(number, m)| {
+            let batch = if scope.len() > 1 {
+                format!(" (assertion batch {number})")
+            } else {
+                String::new()
+            };
+            format!("{} ({}){batch}", m.name, m.kind)
+        })
+    });
+    names.collect()
 }
 
-/// Write Dafny 4.11.0's `--log-format text` schema.
-///
-/// # Errors
-/// Returns an `std::io::Error` if writing the log file fails.
-pub fn write_text_log(path: &Path, members: &[LogMemberResult]) -> std::io::Result<()> {
+/// Format verification results as `--log-format text`.
+#[must_use]
+pub fn format_text_log(members: &[LogMemberResult]) -> String {
     let mut out = String::new();
-    for m in members {
-        let dur = format_duration(m.duration_micros);
-        let _ = writeln!(out, "\nResults for {} ({})", m.name, m.kind);
-        let _ = writeln!(out, "  Overall outcome: {}", m.outcome.as_str());
-        let _ = writeln!(out, "  Overall time: {dur}");
-        let _ = writeln!(out, "  Overall resource count: {}", m.resource_count);
-        let _ = writeln!(out, "  Maximum assertion batch time: {dur}");
-        let _ = writeln!(
-            out,
-            "  Maximum assertion batch resource count: {}",
-            m.resource_count
-        );
-        let _ = writeln!(out, "\n  Assertion batch 1:");
-        let _ = writeln!(out, "    Outcome: {}", m.outcome.as_batch_outcome());
-        let _ = writeln!(out, "    Duration: {dur}");
-        let _ = writeln!(out, "    Resource count: {}", m.resource_count);
-        if !m.assertions.is_empty() {
+    for scope in scopes(members) {
+        let Some(first) = scope.first() else { continue };
+        let outcome = (scope.iter())
+            .map(|m| m.outcome)
+            .find(|outcome| *outcome != LogMemberOutcome::Correct)
+            .unwrap_or(LogMemberOutcome::Correct);
+        let time = |micros: Option<u64>| format_duration(micros.unwrap_or(0));
+        let total = time(Some(scope.iter().map(|m| m.duration_micros).sum()));
+        let longest = time(scope.iter().map(|m| m.duration_micros).max());
+        let resources: u64 = scope.iter().map(|m| m.resource_count).sum();
+        let most = scope.iter().map(|m| m.resource_count).max().unwrap_or(0);
+        let _ = writeln!(out, "\nResults for {} ({})", first.name, first.kind);
+        let _ = writeln!(out, "  Overall outcome: {}", outcome.as_str());
+        let _ = writeln!(out, "  Overall time: {total}");
+        let _ = writeln!(out, "  Overall resource count: {resources}");
+        let _ = writeln!(out, "  Maximum assertion batch time: {longest}");
+        let _ = writeln!(out, "  Maximum assertion batch resource count: {most}");
+        for (number, m) in (1..).zip(scope) {
+            let _ = writeln!(out, "\n  Assertion batch {number}:");
+            let _ = writeln!(out, "    Outcome: {}", m.outcome.as_batch_outcome());
+            if m.random_seed != 0 {
+                let _ = writeln!(out, "    Random seed: {}", m.random_seed);
+            }
+            let _ = writeln!(out, "    Duration: {}", format_duration(m.duration_micros));
+            let _ = writeln!(out, "    Resource count: {}", m.resource_count);
             let _ = writeln!(out, "\n    Assertions:");
             for a in &m.assertions {
                 let _ = writeln!(out, "      {a}");
             }
         }
     }
-    write_log(path, &out)
+    out
 }
 
-/// Write verification results in CSV format matching `--log-format csv`.
-///
-/// # Errors
-/// Returns an `std::io::Error` if writing the log file fails.
-pub fn write_csv_log(path: &Path, members: &[LogMemberResult]) -> std::io::Result<()> {
-    let mut out = String::from("TestResult,DisplayName,Outcome,Duration,ResourceCount\n");
-    for m in members {
-        let name_escaped = m.name.replace('"', "\"\"");
-        let dur = format_duration(m.duration_micros);
-        let outcome = vstest_outcome(m.outcome);
+/// Format verification results as `--log-format csv`: the longest result comes first.
+#[must_use]
+pub fn format_csv_log(members: &[LogMemberResult]) -> String {
+    let mut out = String::from(
+        "TestResult.DisplayName,TestResult.Outcome,TestResult.Duration,TestResult.ResourceCount,RandomSeed\n",
+    );
+    let mut rows: Vec<_> = members.iter().zip(display_names(members)).collect();
+    rows.sort_by_key(|(m, _)| std::cmp::Reverse(m.duration_micros));
+    for (m, name) in rows {
+        let outcome = if m.outcome == LogMemberOutcome::Correct {
+            "Passed"
+        } else {
+            "Failed"
+        };
+        let duration = format_duration(m.duration_micros);
         let _ = writeln!(
             out,
-            "{outcome},\"{name_escaped} ({})\",{},{dur},{}",
-            m.kind,
-            m.outcome.as_str(),
-            m.resource_count
+            "{name},{outcome},{duration},{},{}",
+            m.resource_count, m.random_seed
         );
     }
-    write_log(path, &out)
-}
-
-/// Write verification results in VSTest TRX XML format matching `--log-format trx`.
-///
-/// # Errors
-/// Returns an `std::io::Error` if writing the log file fails.
-pub fn write_trx_log(path: &Path, members: &[LogMemberResult]) -> std::io::Result<()> {
-    let total = members.len();
-    let passed = members
-        .iter()
-        .filter(|m| m.outcome == LogMemberOutcome::Correct)
-        .count();
-    let failed = total.saturating_sub(passed);
-    let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
-    let _ = writeln!(
-        out,
-        "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\">"
-    );
-    let _ = writeln!(out, "  <Results>");
-    for (idx, m) in members.iter().enumerate() {
-        let outcome = vstest_outcome(m.outcome);
-        let escaped_name = xml_escape(&format!("{} ({})", m.name, m.kind));
-        let dur = format_duration(m.duration_micros);
-        let _ = writeln!(
-            out,
-            "    <UnitTestResult testId=\"{idx}\" testName=\"{escaped_name}\" outcome=\"{outcome}\" duration=\"{dur}\" />"
-        );
-    }
-    let _ = writeln!(out, "  </Results>");
-    let overall = if failed == 0 { "Completed" } else { "Failed" };
-    let _ = writeln!(
-        out,
-        "  <ResultSummary outcome=\"{overall}\"><Counters total=\"{total}\" executed=\"{total}\" passed=\"{passed}\" failed=\"{failed}\" /></ResultSummary>"
-    );
-    let _ = writeln!(out, "</TestRun>");
-    write_log(path, &out)
+    out
 }
 
 /// Escape a string as a JSON string literal (including surrounding quotes).
@@ -334,15 +322,7 @@ pub fn format_json_log(members: &[LogMemberResult]) -> String {
     out
 }
 
-/// Write verification results in structured JSON format matching `--log-format json`.
-///
-/// # Errors
-/// Returns an `std::io::Error` if writing the log file fails.
-pub fn write_json_log(path: &Path, members: &[LogMemberResult]) -> std::io::Result<()> {
-    write_log(path, &format_json_log(members))
-}
-
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

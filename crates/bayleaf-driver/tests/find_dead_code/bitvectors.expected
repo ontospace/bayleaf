@@ -1,0 +1,15 @@
+exit 0
+Code at bitvectors.dfy(8,11) is reachable.
+Code at bitvectors.dfy(4,19) is reachable.
+Code at bitvectors.dfy(9,2) is reachable.
+Code at bitvectors.dfy(3,2):initialstate is reachable.
+Code at bitvectors.dfy(6,27) is reachable.
+Code at bitvectors.dfy(7,7) is reachable.
+Code at bitvectors.dfy(7,18)#thenBranch is reachable.
+Code at bitvectors.dfy(7,35) is potentially unreachable.
+Code at bitvectors.dfy(7,11)#elseBranch is reachable.
+Code at bitvectors.dfy(6,60) is potentially unreachable.
+Code at bitvectors.dfy(6,69) is potentially unreachable.
+Code at bitvectors.dfy(5,30) is potentially unreachable.
+Code at bitvectors.dfy(5,39) is potentially unreachable.
+Out of 13 basic blocks, 8 are reachable.
