@@ -1054,3 +1054,57 @@ twostate function T(k: K): int reads k { old(k.x) + k.x }
 ";
     check(&[], src, &[(9, "assertion might not hold")]);
 }
+
+/// A value of a class gives the omitted type arguments of a parent trait.
+#[test]
+fn omitted_type_arguments_come_from_the_parent_of_the_value() {
+    let src = r"
+trait Tr<X> { }
+class Cl<Y> extends Tr<Y> {
+  method Explicit() { var u: Tr<Y> := this; }
+  method Omitted() { var u: Tr := this; }
+}
+class Fixed<Y> extends Tr<string> {
+  method Omitted() { var u: Tr := this; }
+}
+class Pair<A, B> extends Tr<seq<A>> { }
+method Fresh() { var p: Tr := new Pair<nat, bool>; }
+method Bar<E>(t: Tr<seq<E>>) returns (r: E)
+method Call(f: Fixed<int>) { var c: char := Bar(f); }
+method Later(c: Cl<real>) { var u: Tr; u := c; }
+method Get() returns (c: Cl<real>)
+method Results() { var u: Tr := Get(); var v: Tr; v := Get(); }
+method Wrong(o: object) { var u: Tr<int> := o as Tr<int>; }
+";
+    check(
+        &[],
+        src,
+        &[(
+            17,
+            "value of expression (of type 'object') is not known to be an instance of type 'Tr<int>'",
+        )],
+    );
+}
+
+/// The numbers of a display have the base type when they are compared with values of a subset type.
+/// The operand of `<=` has the type of the other operand.
+#[test]
+fn numbers_of_a_display_do_not_get_the_constraint_of_the_other_operand() {
+    let src = r"
+type Even = x: int | x % 2 == 0
+method Sets(i: int) { assert forall k: nat | k in {-3, 4} && k <= i :: k == 4; }
+method Tuples(i: nat) { assert (i, 1) !in {(-3, 1)}; }
+method Seqs(i: nat) { assert i !in [-1, -2]; assert i !in multiset{-5}; }
+method Maps(i: nat) { assert i !in map[-1 := true]; }
+method Evens(e: Even) requires e != 4 { assert e !in {3, 5}; }
+method EqualSets(s: set<nat>) { assert s != {-3} || |s| == 1; }
+method Values(i: nat) { var s := {-3, 4}; assert i in s ==> i == 4; }
+method Comp() { var c := set k: nat | k in [-1, 2, 3]; assert 2 in c; }
+method Subset(s: set<nat>) { assert !({-3} <= s); }
+";
+    check(
+        &["--allow-warnings"],
+        src,
+        &[(11, "value does not satisfy the subset constraints of 'nat'")],
+    );
+}

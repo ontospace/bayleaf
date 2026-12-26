@@ -83,7 +83,10 @@ pub(crate) fn resolve_assigned_expr(
         } else {
             exp
         };
-        if !ctx.unifier.unify(&resolved.ty, exp_subst) {
+        let is_unified = ctx.unifier.unify(&resolved.ty, exp_subst);
+        // A value of a class gives the type arguments of a parent trait.
+        infer_omitted_type_args(ctx, &resolved.ty, exp_subst, false);
+        if !is_unified {
             let got = resolve_failed_ty(&ctx.unifier, &resolved.ty);
             let want = resolve_failed_ty(&ctx.unifier, exp_subst);
             if !matches!(got, Ty::Error | Ty::Proxy(_))
@@ -1271,7 +1274,12 @@ fn infer_types_of_cast(ctx: &mut ResolverCtx, cast: &CastTypes) {
 
 /// Takes the parts of the type `to` that are not known from the type `from`, where one of the two
 /// is a parent of the other. `to` can be a child of `from` only with `from_parent`.
-fn infer_omitted_type_args(ctx: &mut ResolverCtx, from: &Ty, to: &Ty, from_parent: bool) {
+pub(super) fn infer_omitted_type_args(
+    ctx: &mut ResolverCtx,
+    from: &Ty,
+    to: &Ty,
+    from_parent: bool,
+) {
     let (from, to) = (ctx.unifier.resolve(from), ctx.unifier.resolve(to));
     let to = to.unwrap_subset_base();
     let mut proxies = HashSet::new();
@@ -7187,6 +7195,18 @@ fn resolve_binary_operands(
             {
                 hint.cloned()
             }
+            // The constraint of the left element type does not hold for the right elements.
+            BinOp::Eq | BinOp::Neq
+                if matches!(
+                    right,
+                    Expr::SetDisplay { .. }
+                        | Expr::MultisetDisplay { .. }
+                        | Expr::SeqDisplay(..)
+                        | Expr::MapDisplay { .. }
+                ) =>
+            {
+                Some(without_number_constraints(&rl_resolved))
+            }
             _ => Some(rl.ty.clone()),
         }
     };
@@ -7292,8 +7312,47 @@ fn check_ordering_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty,
     }
 }
 
+/// The type with `int` or `real` for each subset type of numbers.
+fn without_number_constraints(ty: &Ty) -> Ty {
+    match ty.unwrap_subset_base() {
+        Ty::Int | Ty::Nat => Ty::Int,
+        Ty::Real => Ty::Real,
+        _ => ty.map_children(&mut without_number_constraints),
+    }
+}
+
+/// Gives each number of an unknown type in `open` the base type of its counterpart in `other`: the
+/// constraint of a subset type does not go from one operand of a comparison to the other.
+fn bind_numbers_to_base(ctx: &mut ResolverCtx, open: &Ty, other: &Ty) {
+    let open = ctx.unifier.resolve(open);
+    let other = ctx.unifier.resolve(other);
+    if let Ty::Proxy(id) = open {
+        let base = match other.unwrap_subset_base() {
+            Ty::Nat => &Ty::Int,
+            base => base,
+        };
+        if ctx.unifier.is_numeric_proxy(id) && *base != other {
+            ctx.unifier.unify(&open, base);
+        }
+        return;
+    }
+    let other = other.unwrap_subset_base();
+    if std::mem::discriminant(&open) != std::mem::discriminant(other) {
+        return;
+    }
+    let mut parts = Vec::new();
+    open.for_each_child(&mut |child| parts.push(child.clone()));
+    let mut others = Vec::new();
+    other.for_each_child(&mut |child| others.push(child.clone()));
+    for (open, other) in parts.iter().zip(&others) {
+        bind_numbers_to_base(ctx, open, other);
+    }
+}
+
 /// Checks that `lhs` can be tested for membership in a collection of `elem`.
 fn check_membership_elem(ctx: &mut ResolverCtx, lhs: &Ty, elem: &Ty, span: Span) {
+    bind_numbers_to_base(ctx, elem, lhs);
+    bind_numbers_to_base(ctx, lhs, elem);
     if !ctx.unifier.unify(lhs, elem) {
         let lt = ctx.unifier.resolve(lhs);
         let rt = ctx.unifier.resolve(elem);
@@ -7308,6 +7367,10 @@ fn check_membership_elem(ctx: &mut ResolverCtx, lhs: &Ty, elem: &Ty, span: Span)
 }
 
 fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty, span: Span) {
+    if matches!(op, BinOp::Eq | BinOp::Neq) {
+        bind_numbers_to_base(ctx, lhs, rhs);
+        bind_numbers_to_base(ctx, rhs, lhs);
+    }
     match op {
         BinOp::In | BinOp::NotIn => {
             let elem = collection_elem_ty(ctx, rhs);
