@@ -104,6 +104,13 @@ struct ExprValidator<'a> {
 impl HirVisitor for ExprValidator<'_> {
     #[allow(clippy::too_many_lines)]
     fn visit_expr(&mut self, expr: &TypedExpr) {
+        // An expression without a meaning must have an error, or the program would be accepted.
+        if self.ctx.diagnostics.is_empty()
+            && matches!((&expr.kind, &expr.ty), (TypedExprKind::Error, Ty::Error))
+        {
+            self.diags
+                .push((expr.span, "unresolved expression".to_owned()));
+        }
         match &expr.kind {
             TypedExprKind::IntLit(s) => {
                 if let Ty::BitVec(width) = expr.ty.unwrap_newtype_and_subset_base()

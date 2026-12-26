@@ -733,6 +733,7 @@ procedure {:verboseName "LambdaLast (well-formedness)"} CheckWellformed$$_module
 procedure {:verboseName "FunctionValue (well-formedness)"} CheckWellformed$$_module.__default.FunctionValue(v_60: HandleType, v_61: Seq, v_62: int)
 {
   var res_27: bool;
+  assume (forall $arg_0: Box :: { Requires#1(v_60, $arg_0) } Requires#1(v_60, $arg_0));
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_61)));
   assert {:msg "index out of range"} (((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_61))));
   assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_34) ==> Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))));

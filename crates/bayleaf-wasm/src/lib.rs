@@ -120,6 +120,7 @@ fn parse_and_resolve(
         is_root: true,
         is_library: false,
         program,
+        line_starts: bayleaf_syntax::line_starts(&sources, file_id),
     };
     match resolve_units(&[unit], opts) {
         Ok(mut resolved) => {

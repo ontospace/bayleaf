@@ -768,6 +768,7 @@ fn lower_function_call<S: BuildHasher + Clone>(
     fuel: Option<&BoogieExpr>,
 ) -> BoogieExpr {
     let TypedExprKind::FunctionCall {
+        at_label: _,
         func,
         owner_args,
         type_args,
@@ -1889,6 +1890,7 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
             ..
         } => lower_assert_let(ctx, vars, rhs, body, env, assert_fuel, inlined),
         TypedExprKind::FunctionCall {
+            at_label: _,
             func,
             prefix_k: None,
             ..
@@ -8469,6 +8471,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
 ) {
     let sp = expr.span;
     let TypedExprKind::FunctionCall {
+        at_label: _,
         func,
         owner_args,
         type_args,

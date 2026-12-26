@@ -287,10 +287,8 @@ impl DatatypeRules {
     fn never_supports_equality(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Arrow { .. } | Ty::Ghost(_) => true,
-            Ty::Seq(t) | Ty::Set(t) | Ty::MultiSet(t) => self.never_supports_equality(t),
-            Ty::Map(k, v) | Ty::IMap(k, v) => {
-                self.never_supports_equality(k) || self.never_supports_equality(v)
-            }
+            // Another check makes sure that set elements and map keys support equality.
+            Ty::Seq(t) | Ty::Map(_, t) | Ty::IMap(_, t) => self.never_supports_equality(t),
             Ty::Tuple(es) => es.iter().any(|e| self.never_supports_equality(e)),
             Ty::Subset { base, .. } | Ty::Newtype { base, .. } => {
                 self.never_supports_equality(base)
@@ -314,12 +312,7 @@ impl DatatypeRules {
             Ty::TypeParam { id, .. } => {
                 needed.insert(*id);
             }
-            // Dafny infers `(==)` for a parameter used as set element or map key.
-            Ty::Seq(t) | Ty::Set(t) | Ty::MultiSet(t) => self.add_equality_params(t, needed),
-            Ty::Map(k, v) | Ty::IMap(k, v) => {
-                self.add_equality_params(k, needed);
-                self.add_equality_params(v, needed);
-            }
+            Ty::Seq(t) | Ty::Map(_, t) | Ty::IMap(_, t) => self.add_equality_params(t, needed),
             Ty::Tuple(es) => es.iter().for_each(|e| self.add_equality_params(e, needed)),
             Ty::Subset { base, .. } | Ty::Newtype { base, .. } => {
                 self.add_equality_params(base, needed);
@@ -505,8 +498,10 @@ impl<D: DefaultValues> DefaultWalk<'_, D> {
     }
 }
 
-/// Dafny ignores constraints when it compares the instances of a codatatype.
-fn without_constraints(ty: &Ty) -> Ty {
+/// The type without its constraints, which Dafny ignores when it compares the instances of a
+/// datatype.
+#[must_use]
+pub fn without_constraints(ty: &Ty) -> Ty {
     match ty.unwrap_subset_base() {
         Ty::Nat => Ty::Int,
         base => {
