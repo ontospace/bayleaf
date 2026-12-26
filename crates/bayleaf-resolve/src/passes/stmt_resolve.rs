@@ -4244,10 +4244,17 @@ fn resolve_match_stmt(
         );
     }
     let mut r_cases = Vec::with_capacity(cases.len());
+    let (errors, mut pattern_errors) = (ctx.diagnostics.len(), Vec::new());
     for c in cases {
         scope.push_frame();
+        let before = ctx.diagnostics.len();
         let pat = resolve_pattern(ctx, scope, &c.pattern, &scrut_ty);
+        let after = ctx.diagnostics.len();
+        pattern_errors.append(&mut ctx.pattern_errors);
         let body = resolve_stmts(ctx, scope, &c.body);
+        if after > before {
+            ctx.drop_case_errors(after);
+        }
         scope.pop_frame();
         r_cases.push(TypedMatchCaseStmt {
             pattern: pat,
@@ -4255,6 +4262,7 @@ fn resolve_match_stmt(
             span: c.span,
         });
     }
+    ctx.keep_pattern_errors(errors, pattern_errors);
     TypedStmt {
         kind: TypedStmtKind::Match {
             scrutinee: r_scrut,
@@ -4430,11 +4438,8 @@ fn resolve_forall_stmt(
     let errors = ctx.diagnostics.len();
     let r_body = body.map(|b| resolve_block(ctx, scope, b));
     scope.pop_frame();
-    if let Some(body) = body
-        && ensures.is_empty()
-        && errors == ctx.diagnostics.len()
-        && !super::warnings::has_known_conclusion(body)
-    {
+    let is_known = body.map_or(r_binders.is_empty(), super::warnings::has_known_conclusion);
+    if ensures.is_empty() && errors == ctx.diagnostics.len() && !is_known {
         ctx.warning(span, "the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause");
     }
     TypedStmt {

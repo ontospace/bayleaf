@@ -1,0 +1,8 @@
+resolve mine/pattern_errors.dfy
+pattern_errors.dfy(2,36): Error: Duplicate parameter name: n
+pattern_errors.dfy(3,33): Error: Disjunctive patterns may not bind variables
+pattern_errors.dfy(3,40): Error: Disjunctive patterns may not bind variables
+pattern_errors.dfy(4,62): Error: Duplicate parameter name: n
+pattern_errors.dfy(4,112): Error: unresolved identifier: ww
+5 resolution/type errors detected in pattern_errors.dfy
+[exit 2]

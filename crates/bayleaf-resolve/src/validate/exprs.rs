@@ -206,8 +206,7 @@ impl HirVisitor for ExprValidator<'_> {
     }
 
     fn visit_pattern(&mut self, pat: &TypedPattern) {
-        check_pat_dup_vars(pat, &mut HashSet::new(), self.diags);
-        check_hir_pattern_inner(self.ctx, pat, self.diags);
+        check_ctor_pattern(self.ctx, pat, self.diags);
         walk_pattern(self, pat);
     }
 }
@@ -328,91 +327,28 @@ fn check_collection_elems_compat(elems: &[TypedExpr], diags: &mut Vec<(Span, Str
     }
 }
 
-fn check_pat_dup_vars<'a>(
-    pat: &'a TypedPattern,
-    seen: &mut HashSet<&'a str>,
-    diags: &mut Vec<(Span, String)>,
-) {
-    match pat {
-        TypedPattern::Var(v) => {
-            if !v.name.is_empty() && !v.name.starts_with('_') && !seen.insert(v.name.as_str()) {
-                diags.push((
-                    v.span,
-                    format!("Duplicate parameter name in pattern: {}", v.name),
-                ));
-            }
-        }
-        TypedPattern::Ctor { args, .. } => {
-            for a in args {
-                check_pat_dup_vars(a, seen, diags);
-            }
-        }
-        TypedPattern::Tuple { elems, .. } => {
-            for e in elems {
-                check_pat_dup_vars(e, seen, diags);
-            }
-        }
-        TypedPattern::Or { .. } | TypedPattern::Wildcard(..) | TypedPattern::Lit(_) => {}
-    }
-}
-
-fn pattern_binds_vars(pat: &TypedPattern) -> bool {
-    match pat {
-        TypedPattern::Var(_) => true,
-        TypedPattern::Ctor { args, .. } => args.iter().any(pattern_binds_vars),
-        TypedPattern::Tuple { elems, .. } => elems.iter().any(pattern_binds_vars),
-        TypedPattern::Or { left, right, .. } => {
-            pattern_binds_vars(left) || pattern_binds_vars(right)
-        }
-        TypedPattern::Wildcard(..) | TypedPattern::Lit(_) => false,
-    }
-}
-
-fn check_hir_pattern_inner(ctx: &ResolverCtx, pat: &TypedPattern, diags: &mut Vec<(Span, String)>) {
-    match pat {
-        TypedPattern::Or {
-            left, right, span, ..
-        } => {
-            if pattern_binds_vars(left) || pattern_binds_vars(right) {
-                diags.push((
-                    *span,
-                    "Disjunctive patterns may not bind variables".to_owned(),
-                ));
-            }
-            check_hir_pattern_inner(ctx, left, diags);
-            check_hir_pattern_inner(ctx, right, diags);
-        }
-        TypedPattern::Ctor {
-            datatype,
-            ctor_idx,
-            args,
-            span,
-            ..
-        } => {
-            if args.is_empty()
-                && let Some(dt) = ctx.datatype(*datatype)
-                && let Some(ctor) = dt.ctors.get(*ctor_idx)
-                && !ctor.params.is_empty()
-            {
-                diags.push((
-                    *span,
-                    format!(
-                        "constructor '{}' expects {} arguments, found 0",
-                        ctor.name,
-                        ctor.params.len()
-                    ),
-                ));
-            }
-            for a in args {
-                check_hir_pattern_inner(ctx, a, diags);
-            }
-        }
-        TypedPattern::Tuple { elems, .. } => {
-            for e in elems {
-                check_hir_pattern_inner(ctx, e, diags);
-            }
-        }
-        _ => {}
+/// A constructor with parameters needs its arguments. The caller visits the parts of `pat`.
+fn check_ctor_pattern(ctx: &ResolverCtx, pat: &TypedPattern, diags: &mut Vec<(Span, String)>) {
+    if let TypedPattern::Ctor {
+        datatype,
+        ctor_idx,
+        args,
+        span,
+        ..
+    } = pat
+        && args.is_empty()
+        && let Some(dt) = ctx.datatype(*datatype)
+        && let Some(ctor) = dt.ctors.get(*ctor_idx)
+        && !ctor.params.is_empty()
+    {
+        diags.push((
+            *span,
+            format!(
+                "constructor '{}' expects {} arguments, found 0",
+                ctor.name,
+                ctor.params.len()
+            ),
+        ));
     }
 }
 

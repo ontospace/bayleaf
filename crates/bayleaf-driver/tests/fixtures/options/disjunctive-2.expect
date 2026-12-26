@@ -1,0 +1,8 @@
+resolve mine/disjunctive_function.dfy
+disjunctive_function.dfy(2,43): Error: Duplicate parameter name: n
+disjunctive_function.dfy(3,40): Error: Disjunctive patterns are not allowed inside other patterns
+disjunctive_function.dfy(4,40): Error: Disjunctive patterns may not bind variables
+disjunctive_function.dfy(4,47): Error: Disjunctive patterns may not bind variables
+disjunctive_function.dfy(4,54): Error: Disjunctive patterns may not bind variables
+5 resolution/type errors detected in disjunctive_function.dfy
+[exit 2]

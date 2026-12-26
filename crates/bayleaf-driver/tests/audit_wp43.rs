@@ -199,3 +199,8 @@ fn a_library_can_be_a_source_file() {
 fn a_ghost_method_can_return_a_new_object() {
     check("ghost");
 }
+
+#[test]
+fn a_disjunctive_pattern_has_no_variables() {
+    check("disjunctive");
+}
