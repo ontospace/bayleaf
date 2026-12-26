@@ -12,9 +12,11 @@ The column "Dafny main" is for [dafny-lang/dafny](https://github.com/dafny-lang/
 | [Precondition of a two-state call at a label](#precondition-of-a-two-state-call-at-a-label) | unsound | different: rejects at `assert false` | still there (source, not run) |
 | [Body of a refining iterator](#body-of-a-refining-iterator) | unsound | `verify` same; `run` different: runs the program | not run, no fix found |
 | [Call of a method with `requires false` and an empty result type](#call-of-a-method-with-requires-false-and-an-empty-result-type) | unsound | different: rejects | not run, no fix found |
+| [`null` for a function value with a non-null parameter type](#null-for-a-function-value-with-a-non-null-parameter-type) | unsound | same: accepts | not run, no fix found |
 | [`assigned(x)` for an assigned local or in-parameter](#assignedx-for-an-assigned-local-or-in-parameter) | crash | different: verifies | fixed (commit 77265816, issue 6063) |
 | [Loop without `decreases` whose guard mixes types](#loop-without-decreases-whose-guard-mixes-types) | crash | different: verifies | not run, no fix found; an internal error probably no longer crashes (d88f65c4) |
 | [Quantifier over `field`](#quantifier-over-field) | crash | different: reports a solver error | not run, no fix found; an internal error probably no longer crashes (d88f65c4) |
+| [`match` statement in an iterator](#match-statement-in-an-iterator) | crash | different: accepts | still there (source, not run) |
 | [Refining iterator that adds `yield ensures`](#refining-iterator-that-adds-yield-ensures) | crash | different: accepts | not run, no fix found; an internal error probably no longer crashes (d88f65c4) |
 | [`break` to the label of an `if`](#break-to-the-label-of-an-if) | rejects a correct program | different: compiles and runs | not run, no fix found |
 | [Index of an array target after a call](#index-of-an-array-target-after-a-call) | wrong output | same | not run, no fix found |
@@ -175,6 +177,26 @@ method Test() {
 - Dafny 4.11.0: No errors, so `assert false` is proved without a proof of the precondition of `Get`.
 - Correct: An error: the precondition of `Get` does not hold.
 
+## `null` for a function value with a non-null parameter type
+
+```dafny
+class C { const x: int := 5 }
+
+function F(c: C): int { c.x }
+
+function Ap<A, B>(f: A -> B, a: A): B { f(a) }
+
+method Main() {
+  var r := Ap(F, null);
+  print r, "\n";
+}
+```
+
+`dafny run -t:py a.dfy`
+
+- Dafny 4.11.0: No errors, then the program crashes (`AttributeError` in Python, `NullReferenceException` in C#). The argument `null` is not checked against the parameter type `C` of `F`. The direct call `F(null)` is an error. No proof of `false` is known.
+- Correct: An error: `null` is not a `C`.
+
 ## `assigned(x)` for an assigned local or in-parameter
 
 ```dafny
@@ -217,6 +239,21 @@ lemma L()
 `dafny verify --referrers --type-system-refresh a.dfy`
 
 - Dafny 4.11.0: Internal error in the Boogie type check, then a crash.
+- Correct: No errors.
+
+## `match` statement in an iterator
+
+```dafny
+iterator It(n: int) yields (x: int)
+{
+  match n
+  case _ =>
+}
+```
+
+`dafny verify a.dfy`
+
+- Dafny 4.11.0: Internal error (`NullReferenceException`), then a crash. The pass that compiles `match` statements does not visit the body of an iterator.
 - Correct: No errors.
 
 ## Refining iterator that adds `yield ensures`
