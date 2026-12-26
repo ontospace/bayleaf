@@ -1,0 +1,3 @@
+translate js --library lw/l.dfy lw/a.dfy
+CLI: Warning: The file 'l.dfy' was passed to --library. Verification for that file might have used options incompatible with the current ones, or might have been skipped entirely. Use a .doo file to enable Dafny to check that compatible options were used
+[exit 1]

@@ -5,6 +5,7 @@ use std::io;
 use bayleaf_core::{DafnyOptions, ExitValue, LogMemberResult, LogSpan, SourceMap};
 use bayleaf_rewrite::rewrite_program;
 
+use crate::inputs::write_option_message;
 use crate::pipeline::{load_and_parse, resolve_loaded, write_log_formats};
 use crate::task_names::name_offset;
 use crate::{WARNINGS_FAILED_MSG, verify_collecting_logs};
@@ -21,7 +22,7 @@ pub fn run_measure_complexity(
     };
     let resolved = resolve_loaded(&program, opts, stdout);
     if let Some(message) = &opts.log_format_error {
-        let _ = writeln!(stdout, "CLI: Error: {message}");
+        write_option_message(message, true, opts, stdout);
     }
     let resolved = match resolved {
         Ok(r) => r,

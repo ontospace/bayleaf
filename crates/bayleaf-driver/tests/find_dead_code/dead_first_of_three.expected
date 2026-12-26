@@ -1,0 +1,7 @@
+exit 0
+Code at dead_first_of_three.dfy(10,12) is reachable.
+Code at dead_first_of_three.dfy(12,2) is reachable.
+Code at dead_first_of_three.dfy(4,2):initialstate is reachable.
+Code at dead_first_of_three.dfy(8,12) is reachable.
+Code at dead_first_of_three.dfy(6,12) is reachable.
+Out of 5 basic blocks, 5 are reachable.

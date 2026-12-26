@@ -1,6 +1,0 @@
-exit 0
-Code at lemma.dfy(9,17) is reachable.
-Code at lemma.dfy(10,2) is reachable.
-Code at lemma.dfy(5,2):initialstate is reachable.
-Code at lemma.dfy(7,19) is potentially unreachable.
-Out of 4 basic blocks, 3 are reachable.

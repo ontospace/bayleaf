@@ -8,7 +8,9 @@
 - `audit`, `format`, `measure-complexity`, and `--log-format text|csv|trx` write the reports of Dafny. `--no-verify` shows that nothing was verified.
 - Included files are read in the order of Dafny, and programs with deep nesting no longer stop the program.
 - `find-dead-code` finds the same blocks as Dafny, writes its output and its coverage report, and accepts its options.
-- `--library` accepts a `.dfy` file.
+- `--library` accepts a `.dfy` file, a folder, and a list with commas. `run`, `build`, `translate`, and `test` stop after the warning about such a file, unless `--allow-warnings` is given.
+- `dfyconfig.toml` accepts file names in another letter case, numbers for the values of an option, and an empty array.
+- A comparison of a local variable with `null` gives a warning only if the variable cannot be null.
 
 ## [0.5.0] - 2026-12-23
 

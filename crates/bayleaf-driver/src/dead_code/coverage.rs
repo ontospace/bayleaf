@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bayleaf_core::{SourceFile, SourceMap};
@@ -117,7 +118,9 @@ impl CoverageReport {
     /// Write the report to a new directory in `directory`, which has the time as its name.
     pub(super) fn write(&self, directory: &Path, stdout: &mut impl io::Write) -> io::Result<()> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let session = directory.join(session_name(now.map_or(0, |d| d.as_secs())));
+        let seconds = now.map_or(0, |d| d.as_secs());
+        let local = seconds.saturating_add_signed(local_offset().unwrap_or(0));
+        let session = directory.join(session_name(local));
         fs::create_dir_all(&session)?;
         if self.files.is_empty() {
             return writeln!(
@@ -327,8 +330,15 @@ fn position(state: &str) -> Option<(&str, u32)> {
     Some((path, line.parse().ok()?))
 }
 
-/// The time as `year-day-month--hour-minute-second`, in UTC. Dafny uses the local time, which the
-/// standard library cannot give.
+/// The number of seconds from the time in UTC to the local time. The standard library cannot give it.
+fn local_offset() -> Option<i64> {
+    let output = Command::new("date").arg("+%z").output().ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let offset: i64 = text.trim().parse().ok()?;
+    Some((offset / 100 * 60 + offset % 100) * 60)
+}
+
+/// The time as `year-day-month--hour-minute-second`.
 fn session_name(seconds: u64) -> String {
     let (days, time) = (seconds / 86_400, seconds % 86_400);
     let is_leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));

@@ -1,0 +1,9 @@
+resolve --warn-shadowing sh5.dfy
+sh5.dfy(5,91): Warning: Shadowed local-variable name: w
+sh5.dfy(5,47): Warning: Shadowed local-variable name: w
+sh5.dfy(2,45): Warning: Shadowed local-variable name: z
+sh5.dfy(3,49): Warning: Shadowed local-variable name: z
+sh5.dfy(3,66): Error: Duplicate local-variable name: z
+sh5.dfy(4,55): Warning: Shadowed let-variable name: a
+1 resolution/type errors detected in sh5.dfy
+[exit 2]

@@ -146,10 +146,15 @@ impl Rewriter<'_> {
                 span,
             };
         }
+        // The state after the statement of an entry is at the name of its result, if it has one.
+        let returned_at = match &f.return_name {
+            Some(name) if is_entry => name.span,
+            _ => span,
+        };
         let mut by_method = BlockStmt {
             stmts: vec![Stmt::Return {
                 values: vec![value],
-                span,
+                span: returned_at,
             }],
             span,
         };

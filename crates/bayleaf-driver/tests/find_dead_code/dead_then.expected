@@ -1,0 +1,6 @@
+exit 0
+Code at dead_then.dfy(8,12) is reachable.
+Code at dead_then.dfy(10,2) is reachable.
+Code at dead_then.dfy(4,2):initialstate is reachable.
+Code at dead_then.dfy(6,12) is reachable.
+Out of 4 basic blocks, 4 are reachable.

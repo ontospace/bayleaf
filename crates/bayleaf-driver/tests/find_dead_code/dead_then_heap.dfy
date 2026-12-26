@@ -1,0 +1,1 @@
+module M { class C { var f: int constructor () { f := 0; } } method h(x: int) returns (r: int) { r := x; } datatype D = A | B | E method {:testEntry} m(x: int, y: int, c: C, d: D) returns (r: int, s: int) modifies c { if x > 3 && x < 2 { s := 9; } if y > 10 { c.f := 1; } else { c.f := 2; } } }

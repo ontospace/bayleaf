@@ -1,0 +1,4 @@
+verify pnum/dfyconfig.toml
+Warning: option 'unknown' that was specified in the project file, is not a valid Dafny option.
+Dafny program verifier finished with 1 verified, 0 errors
+[exit 0]

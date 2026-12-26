@@ -407,6 +407,10 @@ fn join_path(folder: &Path, path: &str) -> String {
             other => full.push(other),
         }
     }
+    if path.ends_with(['/', '\\']) {
+        // A folder stands for all its files.
+        full.push("**");
+    }
     full.to_string_lossy().into_owned()
 }
 
@@ -416,10 +420,18 @@ fn join_path(folder: &Path, path: &str) -> String {
 /// Returns the message of Dafny and its offset if the text is not a project file.
 pub fn parse_project_config(text: &str) -> Result<ProjectConfigFile, DooError> {
     let mut cfg = ProjectConfigFile::default();
+    let mut known: BTreeMap<String, usize> = BTreeMap::new();
     parse_toml_kv_sections(
         text,
         |entry| {
             let key = entry.key;
+            let section = if entry.in_options { "options." } else { "" };
+            let full_key = format!("{section}{}", unquote_toml_scalar(key));
+            if let Some(&first) = known.get(&full_key) {
+                let message = redefinition_message(text, &full_key, first);
+                return Err(DooError::at(entry.key_at, message));
+            }
+            known.insert(full_key, entry.key_at);
             if entry.in_options {
                 let value = project_value(entry.value).ok_or_else(|| {
                     let token = entry.value;
@@ -468,12 +480,32 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfigFile, DooError> {
     Ok(cfg)
 }
 
+/// The message for a key that the file gives again. `first` is the offset of the first one.
+fn redefinition_message(text: &str, key: &str, first: usize) -> String {
+    let before = text.get(..first).unwrap_or_default();
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |line| line.chars().count())
+        + 1;
+    let entry = text.get(first..).and_then(|rest| rest.lines().next());
+    let entry = strip_toml_comment(entry.unwrap_or_default()).trim();
+    format!(
+        "The key `{key}` is already defined at ({line},{column}) with `{entry}` and cannot be redefined"
+    )
+}
+
 /// The value of an option. Returns `None` if the text is not a TOML value.
 fn project_value(raw: &str) -> Option<ProjectValue> {
     if raw.starts_with('[') {
         let elements = toml_array_elements(raw)?;
         let texts: Option<Vec<String>> = elements.into_iter().map(net_scalar_text).collect();
         return texts.map(ProjectValue::Array);
+    }
+    if raw.starts_with('{') && raw.ends_with('}') {
+        // No option accepts a table. Dafny prints only its .NET type.
+        return Some(ProjectValue::Scalar("Tomlyn.Model.TomlTable".to_owned()));
     }
     net_scalar_text(raw).map(ProjectValue::Scalar)
 }
@@ -519,19 +551,32 @@ pub fn expand_project_includes(project_dir: &Path, project: &ProjectConfigFile) 
             .parent()
             .into_iter()
             .flat_map(Path::components)
-            .take_while(|part| !part.as_os_str().to_string_lossy().contains(['*', '?']))
+            .take_while(|part| !part.as_os_str().to_string_lossy().contains('*'))
             .collect();
         collect_dfy_recursive(&folder, &mut files);
     }
     files.sort();
     files.dedup();
-    let matches = |patterns: &[String], file: &str| {
-        (patterns.iter()).any(|pattern| simple_glob_match(pattern, file))
+    let matches = |patterns: &[String], file: &Path| {
+        let file = file.to_string_lossy();
+        (patterns.iter()).any(|pattern| simple_glob_match(pattern, &file))
     };
     files.retain(|file| {
-        let file = file.to_string_lossy();
-        matches(includes, &file) && !matches(&project.excludes, &file)
+        // An excluded folder excludes all its files.
+        let is_excluded = file
+            .ancestors()
+            .any(|part| matches(&project.excludes, part));
+        matches(includes, file) && !is_excluded
     });
+    files
+}
+
+/// The source files in `folder` and in the folders below it, sorted.
+#[must_use]
+pub fn source_files_in(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_dfy_recursive(folder, &mut files);
+    files.sort();
     files
 }
 
@@ -543,7 +588,7 @@ fn collect_dfy_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = entry.path();
         if p.is_dir() {
             collect_dfy_recursive(&p, out);
-        } else if p.extension().and_then(|e| e.to_str()) == Some("dfy") {
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dfy")) {
             out.push(p);
         }
     }
@@ -570,13 +615,15 @@ fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
     }
 }
 
+/// Is `text` a name that `pat` gives? Only `*` is special, and the case is not important.
 fn glob_match_segment_chars(pat: &str, text: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    let pat = if pat == "*.*" { "*" } else { pat };
+    let p: Vec<char> = pat.chars().flat_map(char::to_lowercase).collect();
+    let t: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
     let (mut pi, mut ti) = (0_usize, 0_usize);
     let (mut pat_backtrack, mut txt_backtrack) = (None, 0_usize);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && p[pi] == t[ti] {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {

@@ -1,0 +1,11 @@
+exit 0
+Code at dead_then_two_returns.dfy(1,151) is reachable.
+Code at dead_then_two_returns.dfy(1,94) is reachable.
+Code at dead_then_two_returns.dfy(1,89) is reachable.
+Code at dead_then_two_returns.dfy(1,153) is reachable.
+Code at dead_then_two_returns.dfy(1,81):initialstate is reachable.
+Code at dead_then_two_returns.dfy(1,98)#elseBranch is reachable.
+Code at dead_then_two_returns.dfy(1,141) is reachable.
+Code at dead_then_two_returns.dfy(1,117) is potentially unreachable.
+Code at dead_then_two_returns.dfy(1,103)#thenBranch is reachable.
+Out of 9 basic blocks, 8 are reachable.

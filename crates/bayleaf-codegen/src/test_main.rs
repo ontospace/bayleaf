@@ -1,7 +1,8 @@
 //! The entry point of `dafny test`: it runs each `{:test}` method and prints the result.
 
 use bayleaf_resolve::hir::{
-    MethodHir, TypedAssignLhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind, VarDeclHir,
+    MethodHir, ResolvedProgram, TypedAssignLhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind,
+    VarDeclHir,
 };
 use bayleaf_resolve::types::{LocalId, Ty};
 
@@ -44,7 +45,10 @@ pub fn emit_tests<'a, G: TestTarget<'a>>(g: &mut G) -> Result<(), String> {
     for (idx, method) in cp.test_methods.iter().enumerate() {
         g.emit_stmts(&[print_stmt(
             method,
-            vec![text(method, &format!("{}: ", qualified_name(cp, method)))],
+            vec![text(
+                method,
+                &format!("{}: ", qualified_name(cp.program, method)),
+            )],
         )])?;
         line(g, G::SYNTAX.try_open);
         g.ctx().indent();
@@ -99,12 +103,17 @@ fn print_stmt(method: &MethodHir, args: Vec<TypedExpr>) -> TypedStmt {
 }
 
 /// The name of a method with its modules and its type.
-fn qualified_name(cp: &CompiledProgram<'_>, method: &MethodHir) -> String {
+pub fn qualified_name(program: &ResolvedProgram, method: &MethodHir) -> String {
     let owner = method.enclosing_datatype.and_then(|id| {
-        (cp.classes.get(&id).map(|c| &c.name))
-            .or_else(|| cp.datatypes.get(&id).map(|d| &d.name))
-            .or_else(|| cp.traits.get(&id).map(|t| &t.name))
-            .or_else(|| cp.newtypes.get(&id).map(|n| &n.name))
+        let class = (program.classes.iter()).find(|c| c.id == id);
+        (class.map(|c| &c.name))
+            .or_else(|| {
+                let datatype = program.datatypes.iter().find(|d| d.id == id);
+                datatype.map(|d| &d.name)
+            })
+            .or_else(|| program.traits.iter().find(|t| t.id == id).map(|t| &t.name))
+            .or_else(|| (program.newtypes.iter().find(|n| n.id == id)).map(|n| &n.name))
+            .or_else(|| program.opaques.iter().find(|o| o.id == id).map(|o| &o.name))
     });
     let Some(owner) = owner else {
         return method.full_name.clone();

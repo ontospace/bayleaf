@@ -3,7 +3,7 @@
 //! A probe is a nondeterministic branch that ends in `assert false`. The solver refutes it if and
 //! only if no execution reaches the end of the block.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bayleaf_boogie::ast::{AssertMeta, CALL_PRECONDITION, InlineSite};
 use bayleaf_boogie::{BoogieCmd, BoogieExpr, BoogieProc};
@@ -19,6 +19,10 @@ pub(super) struct Block {
     pub(super) probe: Option<usize>,
     /// The nearest block that each execution passes before this one.
     pub(super) dominator: Option<usize>,
+    /// Boogie adds a command after the probe, so that Dafny removes that one and not the probe.
+    pub(super) keeps_probe: bool,
+    /// Is this the end of a loop body, where Boogie adds `assume false` in the first query?
+    pub(super) is_loop_end: bool,
 }
 
 pub(super) struct ProbedProc {
@@ -37,11 +41,21 @@ pub(super) fn add_probes(proc: &BoogieProc, bodies: &InlineBodies<'_>) -> Probed
         active: Vec::new(),
         scopes: Vec::new(),
         next_inline: 0,
+        next_version: 0,
+        exits: Vec::new(),
+        has_postcondition: false,
     };
     let entry = prober.new_block(None);
     let mut body = Vec::new();
     let end = prober.seq(&proc.body, Some(entry), &mut body);
     prober.finish(end, &mut body);
+    prober.exits.extend(end);
+    // Boogie adds the postconditions to the last block, or to a new block if there is more than one.
+    if prober.has_postcondition
+        && let [exit] = prober.exits[..]
+    {
+        prober.blocks[exit].keeps_probe = true;
+    }
     let blocks = prober.into_blocks();
     let mut proc = proc.clone();
     proc.body = body;
@@ -59,6 +73,12 @@ struct Draft {
     dominator: Option<usize>,
     /// Whether the block has passed `assume false`.
     is_cut: bool,
+    keeps_probe: bool,
+    is_loop_end: bool,
+    /// The blocks that this one joins, while it has no command.
+    joined: Vec<usize>,
+    /// The number of the last assignment to each variable that tells if a result has a value.
+    versions: BTreeMap<String, usize>,
 }
 
 struct Scope {
@@ -78,6 +98,10 @@ struct Prober<'a> {
     active: Vec<String>,
     scopes: Vec<Scope>,
     next_inline: usize,
+    next_version: usize,
+    /// The blocks where the procedure returns.
+    exits: Vec<usize>,
+    has_postcondition: bool,
 }
 
 impl Prober<'_> {
@@ -88,6 +112,10 @@ impl Prober<'_> {
             probe: None,
             dominator,
             is_cut: dominator.is_some_and(|d| self.blocks[d].is_cut),
+            keeps_probe: false,
+            is_loop_end: false,
+            joined: Vec::new(),
+            versions: dominator.map_or_else(BTreeMap::new, |d| self.blocks[d].versions.clone()),
         });
         self.blocks.len() - 1
     }
@@ -137,7 +165,46 @@ impl Prober<'_> {
         let dominator = rest
             .iter()
             .try_fold(first, |acc, &b| self.common_dominator(acc, b));
-        Some(self.new_block(dominator))
+        let join = self.new_block(dominator);
+        self.merge_versions(join, from);
+        Some(join)
+    }
+
+    /// If the blocks before a join assigned a variable differently, Boogie gives it one name after
+    /// the join, with a new command at the end of each block. This happens only for a variable that
+    /// the program still uses. At the end of a member, these are the variables for its results.
+    fn merge_versions(&mut self, join: usize, from: &[usize]) {
+        let mut joined = Vec::new();
+        for &block in from {
+            // Boogie first removes the empty blocks.
+            match self.blocks[block].joined.as_slice() {
+                [] => joined.push(block),
+                before => joined.extend_from_slice(before),
+            }
+        }
+        let names: BTreeSet<String> = (joined.iter())
+            .flat_map(|&b| self.blocks[b].versions.keys().cloned())
+            .collect();
+        for name in names {
+            let mut versions = joined.iter().map(|&b| self.blocks[b].versions.get(&name));
+            let first = versions.next().flatten();
+            if versions.all(|version| version == first) {
+                continue;
+            }
+            for &block in &joined {
+                self.blocks[block].keeps_probe = true;
+            }
+            self.set_version(join, &name);
+        }
+        self.blocks[join].joined = joined;
+    }
+
+    fn set_version(&mut self, block: usize, name: &str) {
+        if name.starts_with(RESULT_TRACKER) {
+            self.next_version += 1;
+            let version = self.next_version;
+            (self.blocks[block].versions).insert(name.to_owned(), version);
+        }
     }
 
     fn seq(
@@ -179,6 +246,17 @@ impl Prober<'_> {
 
     #[allow(clippy::too_many_lines)]
     fn cmd(&mut self, cmd: &BoogieCmd, cur: usize, out: &mut Vec<BoogieCmd>) -> Option<usize> {
+        let adds_command = matches!(
+            cmd,
+            BoogieCmd::Capture(_)
+                | BoogieCmd::Assert(..)
+                | BoogieCmd::Assume(_)
+                | BoogieCmd::Assign(_)
+                | BoogieCmd::Havoc(_)
+        );
+        if adds_command {
+            self.blocks[cur].joined.clear();
+        }
         match cmd {
             BoogieCmd::Capture(state) => {
                 let block = if state.starts_block {
@@ -205,8 +283,10 @@ impl Prober<'_> {
                         meta.id += CALL_CHECK_IDS;
                         out.push(BoogieCmd::Assert(meta, cond.clone()));
                     }
-                    "invariant violation" | "termination violation" | "postcondition violation" => {
+                    "postcondition violation" => {
+                        self.has_postcondition |= self.active.is_empty();
                     }
+                    "invariant violation" | "termination violation" => {}
                     _ => {
                         self.blocks[cur].is_cut |= matches!(cond, BoogieExpr::BoolLit(false));
                         out.push(BoogieCmd::Assume(cond.clone()));
@@ -219,7 +299,17 @@ impl Prober<'_> {
                 out.push(cmd.clone());
                 Some(cur)
             }
-            BoogieCmd::Assign(_) | BoogieCmd::Havoc(_) => {
+            BoogieCmd::Assign(pairs) => {
+                for (name, _) in pairs {
+                    self.set_version(cur, name);
+                }
+                out.push(cmd.clone());
+                Some(cur)
+            }
+            BoogieCmd::Havoc(names) => {
+                for name in names {
+                    self.set_version(cur, name);
+                }
                 out.push(cmd.clone());
                 Some(cur)
             }
@@ -310,6 +400,7 @@ impl Prober<'_> {
             }
             BoogieCmd::Return => {
                 self.finish(Some(cur), out);
+                self.exits.push(cur);
                 out.push(BoogieCmd::Return);
                 None
             }
@@ -335,6 +426,14 @@ impl Prober<'_> {
         let then_start = self.new_block(Some(cur));
         let (mut then_out, then_end) = self.nested(body, then_start);
         self.finish(then_end, &mut then_out);
+        // After the body, the program uses no variable of an execution that comes to its end.
+        for block in &mut self.blocks[then_start..] {
+            block.keeps_probe = block.is_loop_end;
+        }
+        if let Some(end) = then_end {
+            self.blocks[end].is_loop_end = true;
+            self.blocks[end].keeps_probe = true;
+        }
         then_out.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
         let else_start = self.new_block(Some(cur));
         let (else_out, else_end) = self.nested(else_cmds, else_start);
@@ -439,6 +538,8 @@ impl Prober<'_> {
                     states: self.blocks[i].states.clone(),
                     order: self.blocks[i].order,
                     probe: self.blocks[i].probe,
+                    keeps_probe: self.blocks[i].keeps_probe,
+                    is_loop_end: self.blocks[i].is_loop_end,
                     dominator: above.find_map(|d| index.get(&d).copied()),
                 }
             })
@@ -448,6 +549,8 @@ impl Prober<'_> {
 }
 
 pub(super) const HEAP: &str = "$Heap";
+/// The start of the names of the variables that tell if a result has a value.
+const RESULT_TRACKER: &str = "$defass_ret_";
 /// Added to the ids of the checks that remain in a probed implementation.
 pub(super) const CALL_CHECK_IDS: usize = 1 << 40;
 

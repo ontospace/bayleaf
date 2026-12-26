@@ -1,0 +1,11 @@
+exit 0
+Code at match_expr.dfy(9,37) is reachable.
+Code at match_expr.dfy(3,2) is reachable.
+Code at match_expr.dfy(10,2) is reachable.
+Code at match_expr.dfy(3,2):initialstate is reachable.
+Code at match_expr.dfy(8,17) is reachable.
+Code at match_expr.dfy(9,20) is reachable.
+Code at match_expr.dfy(9,37)#elseBranch is reachable.
+Code at match_expr.dfy(9,30)#thenBranch is reachable.
+Code at match_expr.dfy(7,14) is reachable.
+Out of 9 basic blocks, 9 are reachable.

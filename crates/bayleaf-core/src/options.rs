@@ -60,12 +60,34 @@ impl ValueKind {
                 .is_some_and(|limit| u32::try_from(limit).is_ok()),
             Self::Text | Self::File | Self::TextList | Self::FileList => true,
             Self::OneOf(_, values) => values.contains(&text),
-            Self::Enum(_, values) => values.iter().any(|v| v.eq_ignore_ascii_case(text)),
+            Self::Enum(..) => self.enum_name(text).is_some(),
         }
+    }
+
+    /// The name of the enum value that `text` gives. Like .NET, this accepts names in any case,
+    /// numbers, and more than one value with commas between them, which it joins bit by bit.
+    #[must_use]
+    pub fn enum_name(self, text: &str) -> Option<&'static str> {
+        let Self::Enum(_, names) = self else {
+            return None;
+        };
+        let mut number = 0;
+        for part in text.split(',').map(str::trim) {
+            let position = names
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(part));
+            number |= match position {
+                Some(position) => i64::try_from(position).ok()?,
+                None => i64::from(part.parse::<i32>().ok()?),
+            };
+        }
+        let name = usize::try_from(number).ok().and_then(|at| names.get(at));
+        name.or_else(|| names.first()).copied()
     }
 }
 
 fn is_bool(text: &str) -> bool {
+    let text = text.trim();
     text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false")
 }
 

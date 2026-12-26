@@ -8,7 +8,7 @@ pub mod parser;
 pub use doo::{
     BUNDLED_STDLIB_DOO, DooError, DooFile, DooManifest, ProjectConfigFile, ProjectError,
     check_doo_compatibility, expand_project_includes, load_doo_bytes, load_doo_path,
-    load_project_config, parse_project_config,
+    load_project_config, parse_project_config, source_files_in,
 };
 pub use format::format_dafny_source;
 pub use lexer::lex;

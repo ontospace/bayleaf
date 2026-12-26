@@ -1,0 +1,9 @@
+resolve nt.dfy
+nt.dfy(9,53): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'd' to have the value 'null', declare its type to be 'Node?')
+nt.dfy(9,70): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'e' to have the value 'null', declare its type to be 'Node?')
+nt.dfy(11,35): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'd' to have the value 'null', declare its type to be 'Node?')
+nt.dfy(11,55): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false'
+nt.dfy(12,35): Warning: the type of the other operand is a non-null type, so this comparison with 'null' will always return 'false' (to make it possible for variable 'd' to have the value 'null', declare its type to be 'Node?')
+nt.dfy(14,150): Warning: the type of the other operand is a seq of non-null elements, so the inclusion test of 'null' will always return 'false'
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

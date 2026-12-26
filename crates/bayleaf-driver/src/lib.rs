@@ -44,6 +44,7 @@ use inc_cache::{
     MemberCache, ProgramCache, ProgramCacheEntry, can_use_member_cache, can_use_program_cache,
 };
 
+use inputs::write_option_message;
 use pipeline::{
     load_and_parse, resolve_loaded, write_diagnostic, write_file_creating_parents,
     write_log_formats,
@@ -242,7 +243,7 @@ fn run_resolve_or_verify(
             }
             let resolved = match &opts.log_format_error {
                 Some(message) => {
-                    let _ = writeln!(sink, "CLI: Error: {message}");
+                    write_option_message(message, true, opts, &mut sink);
                     resolved.map_err(|_| ExitValue::VerificationError)?
                 }
                 None => resolved?,

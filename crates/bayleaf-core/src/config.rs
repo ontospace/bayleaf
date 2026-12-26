@@ -390,7 +390,10 @@ impl DafnyOptions {
             "enforce-determinism" => opts.enforce_determinism = flag.boolean()?,
             "track-print-effects" => opts.track_print_effects = flag.boolean()?,
             "relax-definite-assignment" => opts.relax_definite_assignment = flag.boolean()?,
-            "default-function-opacity" => opts.default_function_opacity = Some(flag.value()?),
+            "default-function-opacity" => {
+                let name = enum_value("default-function-opacity", &flag.value()?)?;
+                opts.default_function_opacity = Some(name.to_owned());
+            }
             "allow-axioms" => opts.allow_axioms = flag.boolean()?,
             "allow-external-contracts" => opts.allow_external_contracts = flag.boolean()?,
             "referrers" => opts.referrers = flag.boolean()?,
@@ -530,8 +533,8 @@ impl DafnyOptions {
             return Ok(());
         };
         let tokens = value.tokens();
-        if !tokens.iter().all(|token| kind.accepts(token)) || (tokens.is_empty() && !kind.is_list())
-        {
+        // Without a value, Dafny uses the default of the option.
+        if !tokens.iter().all(|token| kind.accepts(token)) {
             return Err(project_value_error(name, value, kind));
         }
         if self.given.contains(name) && !kind.is_list() {
@@ -548,6 +551,8 @@ impl DafnyOptions {
             let is_path = matches!(kind, ValueKind::File | ValueKind::FileList);
             let text = if is_path {
                 project_dir.join(token).to_string_lossy().into_owned()
+            } else if kind == ValueKind::Bool {
+                token.trim().to_owned()
             } else {
                 token.clone()
             };
@@ -884,12 +889,16 @@ impl<'a> Flag<'a> {
 
     fn int<T: std::str::FromStr>(&mut self) -> Result<T, CliError> {
         let v = self.value()?;
-        v.parse().map_err(|_| self.invalid(&v, "System.Int32"))
+        v.trim()
+            .parse()
+            .map_err(|_| self.invalid(&v, "System.Int32"))
     }
 
     fn uint<T: std::str::FromStr>(&mut self) -> Result<T, CliError> {
         let v = self.value()?;
-        v.parse().map_err(|_| self.invalid(&v, "System.UInt32"))
+        v.trim()
+            .parse()
+            .map_err(|_| self.invalid(&v, "System.UInt32"))
     }
 
     fn invalid(&self, v: &str, type_name: &str) -> CliError {
@@ -1010,14 +1019,28 @@ pub(crate) fn parse_resource_limit(raw: &str) -> Option<u64> {
 }
 
 fn parse_general_traits(val: &str) -> Result<GeneralTraits, CliError> {
-    match val.to_ascii_lowercase().as_str() {
-        "legacy" => Ok(GeneralTraits::Legacy),
-        "datatype" => Ok(GeneralTraits::Datatype),
-        "full" => Ok(GeneralTraits::Full),
-        _ => Err(usage_error(format!(
-            "Cannot parse argument '{val}' for option '--general-traits' as expected type 'Microsoft.Dafny.CommonOptionBag+GeneralTraitsOptions'. Did you mean one of the following?\nDatatype\nFull\nLegacy\n"
-        ))),
+    Ok(match enum_value("general-traits", val)? {
+        "Datatype" => GeneralTraits::Datatype,
+        "Full" => GeneralTraits::Full,
+        _ => GeneralTraits::Legacy,
+    })
+}
+
+/// The name of the value of an enum option of `dafny verify`.
+fn enum_value(option: &str, val: &str) -> Result<&'static str, CliError> {
+    let kind = option_kind(Command::Verify, option);
+    if let Some(name) = kind.and_then(|kind| kind.enum_name(val)) {
+        return Ok(name);
     }
+    let (type_name, mut names) = match kind {
+        Some(ValueKind::Enum(type_name, names)) => (type_name, names.to_vec()),
+        _ => ("", Vec::new()),
+    };
+    names.sort_unstable();
+    Err(usage_error(format!(
+        "Cannot parse argument '{val}' for option '--{option}' as expected type 'Microsoft.Dafny.CommonOptionBag+{type_name}'. Did you mean one of the following?\n{}\n",
+        names.join("\n")
+    )))
 }
 
 /// `--cores` has a number or a percentage.

@@ -1,0 +1,4 @@
+exit 2
+(0,-1): Warning: Test generation returned 1 warnings:
+dead_then_heap.dfy(1,171): Warning: Test Generation does not fully support class types as inputs.
+ Consider modelling values of type C with a datatype and passing them as input to {:testEntry} annotated method/function m

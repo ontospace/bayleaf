@@ -1,0 +1,1 @@
+module M { function p(x: int): int { x } method {:testEntry} m(x: int, y: int) returns (r: int) { if x > 3 && x < 2 { r := 9; } var i := 0; while i < 5 { i := i + 1; var j := 0; while j < 3 { j := j + 1; } } } }

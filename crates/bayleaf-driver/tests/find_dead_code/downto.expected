@@ -1,0 +1,15 @@
+exit 0
+Code at downto.dfy(14,11) is reachable.
+Code at downto.dfy(5,10) is reachable.
+Code at downto.dfy(15,2) is reachable.
+Code at downto.dfy(4,2):initialstate is reachable.
+Code at downto.dfy(6,4):aftersomeloopiterations is reachable.
+Code at downto.dfy(12,7) is reachable.
+Code at downto.dfy(12,16)#thenBranch is reachable.
+Code at downto.dfy(13,4):aftersomeloopiterations is reachable.
+Code at downto.dfy(13,56) is potentially unreachable.
+Code at downto.dfy(13,46) is potentially unreachable.
+Code at downto.dfy(12,32) is potentially unreachable.
+Code at downto.dfy(12,11)#elseBranch is reachable.
+Code at downto.dfy(10,16) is potentially unreachable.
+Out of 13 basic blocks, 9 are reachable.
