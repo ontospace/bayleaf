@@ -5841,3 +5841,78 @@ module B refines A {
         ],
     );
 }
+
+/// A declaration with a `hide` statement gets no inlined predicates.
+#[test]
+fn predicates_are_not_inlined_below_hide() {
+    same_as_dafny(
+        "",
+        &[
+            (
+                4,
+                1,
+                "predicate V(x: int) { x > 0 } method A(x: int) requires V(x) { hide V; assert x > 0; }",
+            ),
+            (
+                4,
+                1,
+                "predicate V(x: int) { x > 0 } method A(x: int) requires x > 0 { hide V; assert V(x); }",
+            ),
+            (
+                4,
+                1,
+                "predicate V(x: int) { x > 0 } method A(x: int) requires x > 0 { hide *; assert V(x); }",
+            ),
+            (
+                0,
+                0,
+                "predicate V(x: int) { x > 0 } method A(x: int) requires x > 0 { hide V; reveal V; assert V(x); }",
+            ),
+            (
+                4,
+                1,
+                "predicate V(x: int) { x > 0 } method A(x: int) requires x > 0 { assert V(x) by { hide V; } }",
+            ),
+            (
+                4,
+                1,
+                "predicate V(x: int) { x > 0 } method A(x: int) requires x > 0 ensures V(x) { hide V; }",
+            ),
+            (
+                0,
+                0,
+                "predicate V(x: int) { x > 0 } method B(x: int) requires V(x) { } method A(x: int) requires x > 0 { hide V; B(x); }",
+            ),
+            (
+                0,
+                0,
+                "predicate V(x: int) { x > 0 } method B(x: int) requires V(x) { } method A(x: int) requires x > 0 { B(x) by { hide V; } }",
+            ),
+            (
+                0,
+                0,
+                "predicate V(x: int) { x > 0 } function G(x: int): int requires V(x) { assert x > 0; 3 }",
+            ),
+            (
+                4,
+                1,
+                "predicate V(x: int) { x > 0 } predicate W(x: int) { V(x) && x < 9 } method A(x: int) requires W(x) { hide V; assert x < 9; assert x > 0; }",
+            ),
+            (
+                4,
+                1,
+                "class C { var v: int predicate V() reads this { v > 0 } } method A(c: C) requires c.V() modifies c { hide C.V; c.v := c.v + 1; assert c.V(); }",
+            ),
+            (
+                0,
+                0,
+                "class C { var v: int predicate V() reads this { v > 0 } } method A(c: C) requires c.V() modifies c ensures c.V() { c.v := c.v + 1; }",
+            ),
+            (
+                4,
+                1,
+                "class C { var v: int predicate V() reads this { v > 0 } } method A(c: C) requires c.V() modifies c ensures c.V() { c.v := c.v - 1; }",
+            ),
+        ],
+    );
+}
