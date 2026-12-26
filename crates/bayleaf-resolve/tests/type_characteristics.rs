@@ -319,7 +319,10 @@ fn earlier_errors_hide_the_missing_values_of_constants() {
             "method M(ghost g: int) { var x := g; }",
             "static non-ghost const field 'c'",
         ),
-        ("method M(d: D<K>) { }", "type parameter passed to 'D'"),
+        (
+            "method M(d: D<K>) { }",
+            "type parameter (X) passed to type D",
+        ),
         ("method M() modifies 3 { }", "a modifies-clause expression"),
         (
             "method M() { while true { break L; } }",

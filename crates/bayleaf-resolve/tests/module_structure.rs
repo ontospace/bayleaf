@@ -341,6 +341,11 @@ fn an_error_for_the_name_of_a_nested_module_hides_no_errors() {
         )
     };
     assert_eq!(errors, [error("E"), error("M")]);
+    let errors = messages_of(
+        "abstract module A { type T } abstract module D { import opened I : A } module B refines A { type T = int } module C refines D { import I = B }",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].starts_with("I in C must be imported with \"opened\""));
 }
 
 #[test]

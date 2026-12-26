@@ -42,6 +42,8 @@ pub fn resolve_units(
     let mut pending = PendingUnits::new();
 
     for unit in units {
+        ctx.line_starts
+            .insert(unit.file_id, unit.line_starts.clone());
         let is_included = unit.is_library || !unit.is_root;
         if is_included {
             pending.included_files.insert(unit.file_id);
@@ -76,6 +78,7 @@ pub fn resolve_units(
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
     passes::expr_resolve::infer_remaining_cast_types(&mut ctx);
+    crate::validate::solve_type_bounds(&mut ctx);
     crate::validate::validate_pre_finalize(&mut ctx, &pending, opts);
     finalize_program_types(&mut ctx);
     passes::refine_modules::record_replaced_defs(&mut ctx, &pending);
@@ -187,14 +190,6 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
     }
 }
 
-fn default_proxy_except(ty: &Ty, keep: &HashSet<u32>) -> Ty {
-    match ty {
-        Ty::Proxy(id) if !keep.contains(id) => Ty::Int,
-        Ty::Proxy(_) => ty.clone(),
-        _ => ty.map_children(&mut |c| default_proxy_except(c, keep)),
-    }
-}
-
 /// For the position of an expression: the type that it got early, and its last type.
 type WidenedTypes = HashMap<Span, Vec<(Ty, Ty)>>;
 
@@ -245,7 +240,7 @@ impl<'u> Finalizer<'u> {
     }
 
     fn ty(&self, ty: &mut Ty) {
-        *ty = default_proxy_except(&self.unifier.resolve(ty), &self.keep);
+        *ty = self.unifier.resolve(ty).default_proxies(&self.keep);
     }
 
     fn tys<'a>(&self, tys: impl IntoIterator<Item = &'a mut Ty>) {
@@ -794,7 +789,7 @@ method Ok(p: Plain<F>) {}
             resolve_src(&format!("{src}method Bad(p: Eq<F>) {{}}\n")).expect_err("must fail");
         assert_eq!(
             errs,
-            ["type parameter passed to 'Eq' must support equality (got 'F')"]
+            ["type parameter (T) passed to type Eq must support equality (got F)"]
         );
     }
 

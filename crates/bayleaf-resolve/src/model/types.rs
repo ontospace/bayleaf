@@ -144,6 +144,15 @@ impl Ty {
         )
     }
 
+    /// Replaces the types that inference did not find by `int`, except those in `keep`.
+    pub(crate) fn default_proxies(&self, keep: &HashSet<u32>) -> Self {
+        match self {
+            Self::Proxy(id) if !keep.contains(id) => Self::Int,
+            Self::Proxy(_) => self.clone(),
+            _ => self.map_children(&mut |child| child.default_proxies(keep)),
+        }
+    }
+
     /// Adds the ids of all types in `self` that are not known yet.
     pub(crate) fn collect_proxy_ids(&self, out: &mut HashSet<u32>) {
         if let Self::Proxy(id) = self {

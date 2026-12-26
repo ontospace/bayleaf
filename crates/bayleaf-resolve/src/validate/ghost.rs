@@ -15,11 +15,47 @@ use crate::passes::decl_resolve::PendingUnits;
 use super::bounds::{not_enumerable_in_expr, not_enumerable_in_range};
 use super::meta::{ValidationMeta, has_attr, is_inc};
 use super::types::{
-    check_def_type_args, check_no_ordinal_args, check_no_ordinal_in_call,
-    check_ty_args_constraints, is_static_subset_of, supports_equality, ty_satisfies_trait,
+    check_no_ordinal_args, check_no_ordinal_in_call, is_static_subset_of, supports_equality,
+    ty_satisfies_trait,
 };
 
-/// Returns the ghost variables, which include each variable of a ghost statement or method.
+/// What is ghost in the bodies of the program. The variables include each variable of a ghost
+/// statement or method.
+#[derive(Default)]
+pub(super) struct GhostFacts {
+    locals: HashSet<LocalId>,
+    /// The statements in compiled code. The nodes do not move after the check.
+    compiled_stmts: HashSet<*const TypedStmt>,
+}
+
+impl GhostFacts {
+    pub(super) fn is_compiled_stmt(&self, stmt: &TypedStmt) -> bool {
+        self.compiled_stmts.contains(&std::ptr::from_ref(stmt))
+    }
+
+    pub(super) fn into_locals(self) -> HashSet<LocalId> {
+        self.locals
+    }
+
+    pub(super) fn is_ghost_local(&self, id: LocalId) -> bool {
+        self.locals.contains(&id)
+    }
+}
+
+impl std::ops::Deref for GhostFacts {
+    type Target = HashSet<LocalId>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.locals
+    }
+}
+
+impl std::ops::DerefMut for GhostFacts {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.locals
+    }
+}
+
 /// Whether Dafny finds this error of `validate_ghost_and_frames` while it resolves names and types,
 /// which is before the ghost stage.
 pub(super) fn is_resolution_error(message: &str) -> bool {
@@ -35,10 +71,13 @@ pub(super) fn is_resolution_error(message: &str) -> bool {
 
 /// Whether Dafny finds this error before it checks which fields and constants need a value.
 pub(super) fn precedes_initial_values(message: &str) -> bool {
-    message.starts_with("type parameter passed to")
-        || message.contains("argument type must support equality")
-        || message.contains("domain type must support equality")
-        || message.contains("in non-ghost contexts must be compilable")
+    message.contains("in non-ghost contexts must be compilable")
+}
+
+/// Whether Dafny finds this error of `validate_ghost_and_frames` before it checks type arguments.
+pub(super) fn precedes_type_args(message: &str) -> bool {
+    !message.starts_with("== can only be applied to")
+        && !message.starts_with("Cannot compute the set of")
 }
 
 pub(super) fn validate_ghost_and_frames(
@@ -47,11 +86,46 @@ pub(super) fn validate_ghost_and_frames(
     meta: &ValidationMeta,
     opts: &DafnyOptions,
     diags: &mut Vec<(Span, String)>,
-) -> HashSet<LocalId> {
-    let ghost_locals = check_bodies_semantic(ctx, pending, meta, diags);
+) -> GhostFacts {
+    let mut facts = GhostFacts::default();
+    check_bodies_semantic(ctx, pending, meta, &mut facts, diags);
+    find_ghost_in_iterators(ctx, pending, meta, &mut facts);
     check_ast_by_blocks(ctx, pending, meta, diags);
     validate_print_effects(ctx, pending, opts, diags);
-    ghost_locals
+    facts
+}
+
+/// Finds what is ghost in the bodies of iterators, where `check_bodies_semantic` does not look for
+/// errors.
+fn find_ghost_in_iterators(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    meta: &ValidationMeta,
+    facts: &mut GhostFacts,
+) {
+    let mut ignored = Vec::new();
+    let sc = SemCtx {
+        is_static: false,
+        in_ghost: false,
+        allow_old: true,
+        allow_fresh: true,
+        in_ghost_block: false,
+        in_non_ghost_method: false,
+        may_diverge: false,
+    };
+    let no_returns = HashSet::new();
+    let returns = ReturnMeta {
+        ids: &no_returns,
+        ghost_slots: &[],
+    };
+    for class in &ctx.program.classes {
+        if is_inc(pending, class.span) {
+            continue;
+        }
+        for stmt in class.iterator_body.iter().flatten() {
+            check_stmt_sem(ctx, meta, sc, &returns, facts, stmt, &mut ignored);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -77,14 +151,13 @@ fn check_bodies_semantic(
     ctx: &ResolverCtx,
     pending: &PendingUnits,
     meta: &ValidationMeta,
+    ghosts: &mut GhostFacts,
     diags: &mut Vec<(Span, String)>,
-) -> HashSet<LocalId> {
-    let mut all_ghosts = HashSet::new();
+) {
     for st in &ctx.program.subsets {
         if is_inc(pending, st.span) {
             continue;
         }
-        let mut ghosts = HashSet::new();
         let sc = SemCtx {
             is_static: true,
             in_ghost: true,
@@ -94,14 +167,13 @@ fn check_bodies_semantic(
             in_non_ghost_method: false,
             may_diverge: false,
         };
-        check_expr_sem(ctx, meta, sc, &mut ghosts, &st.constraint, diags);
+        check_expr_sem(ctx, meta, sc, ghosts, &st.constraint, diags);
     }
     for nt in &ctx.program.newtypes {
         if is_inc(pending, nt.span) {
             continue;
         }
         if let Some(c) = &nt.constraint {
-            let mut ghosts = HashSet::new();
             let sc = SemCtx {
                 is_static: true,
                 in_ghost: true,
@@ -111,7 +183,7 @@ fn check_bodies_semantic(
                 in_non_ghost_method: false,
                 may_diverge: false,
             };
-            check_expr_sem(ctx, meta, sc, &mut ghosts, c, diags);
+            check_expr_sem(ctx, meta, sc, ghosts, c, diags);
         }
     }
     for c in &ctx.program.consts {
@@ -119,8 +191,6 @@ fn check_bodies_semantic(
             continue;
         }
         let is_ghost = meta.ghost_consts.contains(&c.id);
-        let mut ghosts = HashSet::new();
-        check_ty_args_constraints(ctx, meta, &c.ty, is_ghost, c.span, diags);
         if let Some(init) = &c.init {
             let sc = SemCtx {
                 is_static: c.is_static,
@@ -131,7 +201,7 @@ fn check_bodies_semantic(
                 in_non_ghost_method: false,
                 may_diverge: false,
             };
-            check_expr_sem(ctx, meta, sc, &mut ghosts, init, diags);
+            check_expr_sem(ctx, meta, sc, ghosts, init, diags);
         }
     }
     for it in &pending.iterators {
@@ -168,16 +238,7 @@ fn check_bodies_semantic(
             f.kind,
             FunctionKind::TwostateFunction | FunctionKind::TwostatePredicate
         );
-        let mut ghosts: HashSet<LocalId> = f
-            .params
-            .iter()
-            .filter(|p| p.is_ghost)
-            .map(|p| p.id)
-            .collect();
-        for p in &f.params {
-            check_ty_args_constraints(ctx, meta, &p.ty, f_ghost || p.is_ghost, p.span, diags);
-        }
-        check_ty_args_constraints(ctx, meta, &f.return_ty, f_ghost, f.span, diags);
+        ghosts.extend(f.params.iter().filter(|p| p.is_ghost).map(|p| p.id));
 
         let req_sc = SemCtx {
             is_static: f.is_static,
@@ -189,7 +250,7 @@ fn check_bodies_semantic(
             may_diverge: false,
         };
         for r in &f.requires {
-            check_expr_sem(ctx, meta, req_sc, &mut ghosts, &r.expr, diags);
+            check_expr_sem(ctx, meta, req_sc, ghosts, &r.expr, diags);
         }
         let ens_sc = SemCtx {
             is_static: f.is_static,
@@ -201,11 +262,11 @@ fn check_bodies_semantic(
             may_diverge: false,
         };
         for e in &f.ensures {
-            check_expr_sem(ctx, meta, ens_sc, &mut ghosts, &e.expr, diags);
+            check_expr_sem(ctx, meta, ens_sc, ghosts, &e.expr, diags);
         }
         for d in &f.decreases {
             if let TypedDecreases::Expr(e) = d {
-                check_expr_sem(ctx, meta, req_sc, &mut ghosts, e, diags);
+                check_expr_sem(ctx, meta, req_sc, ghosts, e, diags);
             }
         }
         if let Some(body) = &f.body {
@@ -218,7 +279,7 @@ fn check_bodies_semantic(
                 in_non_ghost_method: false,
                 may_diverge: false,
             };
-            check_expr_sem(ctx, meta, body_sc, &mut ghosts, body, diags);
+            check_expr_sem(ctx, meta, body_sc, ghosts, body, diags);
         }
         if let Some(stmts) = &f.by_method {
             let mut bm_returns: HashSet<LocalId> = HashSet::new();
@@ -241,10 +302,9 @@ fn check_bodies_semantic(
                 may_diverge: false,
             };
             for s in stmts {
-                check_stmt_sem(ctx, meta, bm_sc, &ret_meta, &mut ghosts, s, diags);
+                check_stmt_sem(ctx, meta, bm_sc, &ret_meta, ghosts, s, diags);
             }
         }
-        all_ghosts.extend(ghosts);
     }
     for m in &ctx.program.methods {
         if m.is_included || is_inc(pending, m.span) {
@@ -259,19 +319,8 @@ fn check_bodies_semantic(
             ids: &return_ids,
             ghost_slots: &return_ghost_slots,
         };
-        let mut ghosts: HashSet<LocalId> = m
-            .params
-            .iter()
-            .chain(&m.returns)
-            .filter(|v| m_ghost || v.is_ghost)
-            .map(|v| v.id)
-            .collect();
-        for p in &m.params {
-            check_ty_args_constraints(ctx, meta, &p.ty, m_ghost || p.is_ghost, p.span, diags);
-        }
-        for r in &m.returns {
-            check_ty_args_constraints(ctx, meta, &r.ty, m_ghost || r.is_ghost, r.span, diags);
-        }
+        let vars = m.params.iter().chain(&m.returns);
+        ghosts.extend(vars.filter(|v| m_ghost || v.is_ghost).map(|v| v.id));
         let req_sc = SemCtx {
             is_static: m.is_static,
             in_ghost: true,
@@ -282,7 +331,7 @@ fn check_bodies_semantic(
             may_diverge: false,
         };
         for r in &m.requires {
-            check_expr_sem(ctx, meta, req_sc, &mut ghosts, &r.expr, diags);
+            check_expr_sem(ctx, meta, req_sc, ghosts, &r.expr, diags);
         }
         let ens_sc = SemCtx {
             is_static: m.is_static,
@@ -294,11 +343,11 @@ fn check_bodies_semantic(
             may_diverge: false,
         };
         for e in &m.ensures {
-            check_expr_sem(ctx, meta, ens_sc, &mut ghosts, &e.expr, diags);
+            check_expr_sem(ctx, meta, ens_sc, ghosts, &e.expr, diags);
         }
         for d in &m.decreases {
             if let TypedDecreases::Expr(e) = d {
-                check_expr_sem(ctx, meta, req_sc, &mut ghosts, e, diags);
+                check_expr_sem(ctx, meta, req_sc, ghosts, e, diags);
             }
         }
         if let Some(stmts) = &m.body {
@@ -315,12 +364,10 @@ fn check_bodies_semantic(
                     .any(|d| matches!(d, TypedDecreases::Star(_))),
             };
             for s in stmts {
-                check_stmt_sem(ctx, meta, body_sc, &ret_meta, &mut ghosts, s, diags);
+                check_stmt_sem(ctx, meta, body_sc, &ret_meta, ghosts, s, diags);
             }
         }
-        all_ghosts.extend(ghosts);
     }
-    all_ghosts
 }
 
 /// Dafny reports a ghost loop with `decreases *` only in a method that can have such a loop.
@@ -346,7 +393,7 @@ fn check_expr_sem(
     ctx: &ResolverCtx,
     meta: &ValidationMeta,
     sc: SemCtx,
-    ghosts: &mut HashSet<LocalId>,
+    ghosts: &mut GhostFacts,
     expr: &TypedExpr,
     diags: &mut Vec<(Span, String)>,
 ) {
@@ -422,16 +469,6 @@ fn check_expr_sem(
             ..
         } => {
             if let Some(f) = ctx.function(*func) {
-                check_def_type_args(
-                    ctx,
-                    meta,
-                    *func,
-                    &f.name,
-                    type_args,
-                    sc.in_ghost,
-                    expr.span,
-                    diags,
-                );
                 let callee = format!("function call '{}'", f.name);
                 check_no_ordinal_in_call(&f.type_params, type_args, &callee, expr.span, diags);
                 let is_fn_value =
@@ -491,28 +528,16 @@ fn check_expr_sem(
         TypedExprKind::DatatypeCtor {
             datatype,
             ctor_idx,
-            type_args,
             args,
+            ..
         } => {
             let ctor_is_ghost = meta.ghost_ctors.contains(&(*datatype, *ctor_idx));
-            if let Some(dt) = ctx.datatype(*datatype) {
-                check_def_type_args(
-                    ctx,
-                    meta,
-                    *datatype,
-                    &dt.name,
-                    type_args,
-                    sc.in_ghost,
+            if !sc.in_ghost && ctor_is_ghost {
+                diags.push((
                     expr.span,
-                    diags,
-                );
-                if !sc.in_ghost && ctor_is_ghost {
-                    diags.push((
-                        expr.span,
-                        "a ghost datatype constructor is allowed only in specification contexts"
-                            .to_owned(),
-                    ));
-                }
+                    "a ghost datatype constructor is allowed only in specification contexts"
+                        .to_owned(),
+                ));
             }
             let p_ghosts = meta.ghost_ctor_params.get(&(*datatype, *ctor_idx));
             for (idx, a) in args.iter().enumerate() {
@@ -648,7 +673,6 @@ fn check_expr_sem(
                 }
             }
             for b in binders {
-                check_ty_args_constraints(ctx, meta, &b.ty, sc.in_ghost, b.span, diags);
                 if sc.in_ghost && b.is_ghost {
                     ghosts.insert(b.id);
                 }
@@ -681,7 +705,6 @@ fn check_expr_sem(
                 }
             }
             for b in binders {
-                check_ty_args_constraints(ctx, meta, &b.ty, sc.in_ghost, b.span, diags);
                 if sc.in_ghost && b.is_ghost {
                     ghosts.insert(b.id);
                 }
@@ -709,6 +732,9 @@ fn check_expr_sem(
                 } else {
                     vars.get(idx).is_some_and(|v| v.is_ghost)
                 };
+                // A variable with a ghost value is ghost.
+                let var_ghost =
+                    var_ghost || (!*is_such_that && expr_references_ghost(ctx, meta, ghosts, r));
                 let rhs_sc = if *is_ghost || var_ghost {
                     SemCtx {
                         in_ghost: true,
@@ -1025,7 +1051,7 @@ fn check_stmt_sem(
     meta: &ValidationMeta,
     sc: SemCtx,
     ret_meta: &ReturnMeta<'_>,
-    ghosts: &mut HashSet<LocalId>,
+    ghosts: &mut GhostFacts,
     stmt: &TypedStmt,
     diags: &mut Vec<(Span, String)>,
 ) {
@@ -1039,6 +1065,9 @@ fn check_stmt_sem(
     if is_ghost_frame {
         meta.ghost_frames.borrow_mut().insert(stmt.span);
     }
+    if !sc.in_ghost {
+        ghosts.compiled_stmts.insert(stmt);
+    }
     match &stmt.kind {
         TypedStmtKind::Block(stmts) => {
             for s in stmts {
@@ -1047,14 +1076,6 @@ fn check_stmt_sem(
         }
         TypedStmtKind::VarDecl { vars, init } => {
             for v in vars {
-                check_ty_args_constraints(
-                    ctx,
-                    meta,
-                    &v.ty,
-                    sc.in_ghost || v.is_ghost,
-                    v.span,
-                    diags,
-                );
                 check_no_ordinal_args(&v.ty, v.span, diags);
                 if v.is_ghost || sc.in_ghost {
                     ghosts.insert(v.id);
@@ -1198,16 +1219,6 @@ fn check_stmt_sem(
             by_block: _,
         } => {
             if let Some(m) = ctx.method(*method) {
-                check_def_type_args(
-                    ctx,
-                    meta,
-                    *method,
-                    &m.name,
-                    type_args,
-                    sc.in_ghost,
-                    stmt.span,
-                    diags,
-                );
                 let callee = match m.kind {
                     MethodKind::Lemma => format!("the lemma '{}'", m.name),
                     MethodKind::LeastLemma => format!("the least lemma '{}'", m.name),
@@ -1558,8 +1569,10 @@ fn check_stmt_sem(
                 || body
                     .as_ref()
                     .is_some_and(|b| stmts_are_ghost_only(ctx, meta, ghosts, b));
+            if is_proof_forall {
+                ghosts.compiled_stmts.remove(&std::ptr::from_ref(stmt));
+            }
             for b in binders {
-                check_ty_args_constraints(ctx, meta, &b.ty, sc.in_ghost, b.span, diags);
                 if (sc.in_ghost || is_proof_forall) && b.is_ghost {
                     ghosts.insert(b.id);
                 }
@@ -1768,7 +1781,7 @@ const fn guard_sc(sc: SemCtx, is_erased: bool) -> SemCtx {
 
 /// Whether the compiler erases `stmts`. Unlike [`stmts_are_ghost_only`], this is false for a jump
 /// and for the declaration of a variable that is not ghost.
-fn stmts_are_erased(
+pub(super) fn stmts_are_erased(
     ctx: &ResolverCtx,
     meta: &ValidationMeta,
     ghosts: &HashSet<LocalId>,
@@ -2078,7 +2091,7 @@ fn is_ghost_component(tuple: &Ty, index: usize) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-fn expr_references_ghost(
+pub(super) fn expr_references_ghost(
     ctx: &ResolverCtx,
     meta: &ValidationMeta,
     ghosts: &HashSet<LocalId>,
@@ -2494,7 +2507,7 @@ fn is_arrow_upcast(meta: &ValidationMeta, from: &Ty, to: &Ty) -> bool {
 }
 
 /// The type `target<..>` that a declaration with the parents `extends` has.
-fn parent_instance(
+pub(super) fn parent_instance(
     ctx: &ResolverCtx,
     extends: &[Ty],
     target: DefId,

@@ -238,6 +238,7 @@ pub fn run_front_end(
         is_root: true,
         is_library: false,
         program,
+        line_starts: bayleaf_syntax::line_starts(&sources, file_id),
     };
     includes.units.insert(0, root);
     let resolved = resolve_units(&includes.units, opts);

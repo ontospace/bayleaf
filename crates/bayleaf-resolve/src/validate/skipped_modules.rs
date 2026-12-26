@@ -39,9 +39,10 @@ pub fn skip_dependent_modules(ctx: &mut ResolverCtx, pending: &PendingUnits, uni
     let modules = &ctx.modules;
     let module_of = |diagnostic: &Diagnostic| {
         let module = pending.module_spans.module_at(diagnostic.span);
-        // An error for the name of a module is an error of the module around it.
-        let is_name = (declarations.names.get(&module)).is_some_and(|n| n.span == diagnostic.span);
-        let outer = modules[module].parent.filter(|_| is_name);
+        // The second declaration of a module is an error of the module around it.
+        let is_redeclared = diagnostic.message.starts_with("to redeclare and refine ")
+            && (declarations.names.get(&module)).is_some_and(|n| n.span == diagnostic.span);
+        let outer = modules[module].parent.filter(|_| is_redeclared);
         outer.unwrap_or(module)
     };
     let with_errors: HashSet<usize> = (ctx.diagnostics.iter())
