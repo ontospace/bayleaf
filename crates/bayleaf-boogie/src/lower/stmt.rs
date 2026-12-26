@@ -7810,7 +7810,14 @@ fn lower_stmt_assert(
     if refined.is_some() {
         meta.related_message = Some("refined proposition".to_owned());
     }
+    // Like Dafny, assume the expression itself when the check has it with inlined predicates. The
+    // solver could use only the inlined part, and then the calls are no trigger later.
+    let fact = lower_expr(pb.ctx, expr, &pb.env, fuel.cloned());
+    let has_inlined_parts = fact != le;
     out.push(BoogieCmd::Assert(meta, le));
+    if has_inlined_parts {
+        out.push(BoogieCmd::Assume(fact));
+    }
     emit_tautology_assert_seeds(pb, expr, fuel, out);
     if matches!(
         expr.kind,

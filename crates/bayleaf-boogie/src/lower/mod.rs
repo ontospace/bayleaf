@@ -72,6 +72,8 @@ pub struct LowerCtx<'a> {
     pub requires_arities: BTreeSet<usize>,
     /// The arities of the partial arrow types that have a constraint, one bit for each.
     partial_arrow_arities: std::cell::Cell<u32>,
+    /// The same for `Reads`.
+    reading_arrow_arities: std::cell::Cell<u32>,
     pub reads_arities: BTreeSet<usize>,
     pub cur_reads_frames: Option<Vec<(BoogieExpr, Ty)>>,
     /// In the postcondition of a function with a body, where Dafny does not check `reads`.
@@ -219,14 +221,26 @@ pub(super) struct ArgumentConstraint {
     pub(super) is_known: bool,
 }
 
+/// `src` is an arrow type that allows more preconditions or more `reads` than the arrow type `dst`.
+fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
+    let freedom = |ty: &Ty| match unwrap_ghost_ty(ty) {
+        Ty::Arrow { kind, .. } => Some(match kind {
+            bayleaf_syntax::ArrowKind::Pure => 0,
+            bayleaf_syntax::ArrowKind::Partial => 1,
+            bayleaf_syntax::ArrowKind::Total => 2,
+        }),
+        _ => None,
+    };
+    matches!((freedom(src), freedom(dst)), (Some(src), Some(dst)) if src > dst)
+}
+
 const fn is_partial_arrow(ty: &Ty) -> bool {
     matches!(ty, Ty::Arrow { kind, .. } if !matches!(kind, bayleaf_syntax::ArrowKind::Pure))
 }
 
 /// Each value of type `a` is a value of type `b`: the types are equal, or `b` is a base type of the
 /// subset type `a`, also for the elements of a sequence or a set. The kind of an arrow type (`->`,
-/// `-->`, `~>`) is not part of the comparison: the preconditions of calls depend on it, and not the
-/// type of the result.
+/// `-->`, `~>`) is not part of the comparison: see [`narrows_arrow`].
 fn is_value_subtype(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (
@@ -593,6 +607,7 @@ impl<'a> LowerCtx<'a> {
             apply_arities: (0..=6).collect(),
             requires_arities: BTreeSet::new(),
             partial_arrow_arities: std::cell::Cell::new(0),
+            reading_arrow_arities: std::cell::Cell::new(0),
             reads_arities: BTreeSet::new(),
             cur_reads_frames: None,
             skips_reads_checks: false,
@@ -1575,10 +1590,62 @@ impl<'a> LowerCtx<'a> {
     ) -> Option<BoogieExpr> {
         let src = unwrap_ghost_ty(src_ty);
         let dst = unwrap_ghost_ty(dst_ty);
+        let arrow = self.arrow_constraint(expr, src, dst);
         if !self.ty_has_refinement_constraint(dst) && same_plain_concrete_ty(src, dst) {
+            return arrow;
+        }
+        let parts = [self.is_constraint(expr, dst_ty), arrow];
+        parts.into_iter().flatten().reduce(BoogieExpr::and)
+    }
+
+    /// A function of type `->` has no precondition, and only a function of type `~>` can read the
+    /// heap. The obligation that the function `expr` of type `src` is a value of the arrow type
+    /// `dst`.
+    fn arrow_constraint(&self, expr: &BoogieExpr, src: &Ty, dst: &Ty) -> Option<BoogieExpr> {
+        let (Ty::Arrow { kind: from, .. }, Ty::Arrow { params, kind, .. }) = (src, dst) else {
+            return None;
+        };
+        if !narrows_arrow(src, dst) {
             return None;
         }
-        self.is_constraint(expr, dst_ty)
+        let mut vars = Vec::new();
+        let mut args = vec![expr.clone()];
+        let mut guards = Vec::new();
+        for (index, ty) in params.iter().enumerate() {
+            let name = format!("$arg_{index}");
+            let arg = BoogieExpr::var(&name);
+            guards.extend(self.is_constraint(&self.unbox_expr(arg.clone(), ty), ty));
+            vars.push((name, BoogieSort::Box));
+            args.push(arg);
+        }
+        let arity = params.len();
+        let mut parts = Vec::new();
+        if *kind == bayleaf_syntax::ArrowKind::Pure {
+            let used = &self.partial_arrow_arities;
+            used.set(used.get() | 1 << arity);
+            parts.push(BoogieExpr::app(format!("Requires#{arity}"), args.clone()));
+        }
+        if *from == bayleaf_syntax::ArrowKind::Total {
+            let used = &self.reading_arrow_arities;
+            used.set(used.get() | 1 << arity);
+            parts.push(BoogieExpr::app(
+                "Set#Equal",
+                vec![
+                    BoogieExpr::app(format!("Reads#{arity}"), args),
+                    BoogieExpr::app("Set#Empty", Vec::new()),
+                ],
+            ));
+        }
+        let body = parts.into_iter().reduce(BoogieExpr::and)?;
+        let body = match guards.into_iter().reduce(BoogieExpr::and) {
+            Some(guard) => BoogieExpr::implies(guard, body),
+            None => body,
+        };
+        Some(if vars.is_empty() {
+            body
+        } else {
+            BoogieExpr::forall(vars, Vec::new(), None, body)
+        })
     }
 
     /// The obligation that `value`, the lowered form of `e`, has type `dst_ty`. As in Dafny, a
@@ -1589,7 +1656,7 @@ impl<'a> LowerCtx<'a> {
         e: &TypedExpr,
         dst_ty: &Ty,
     ) -> Option<BoogieExpr> {
-        if is_value_subtype(&e.ty, dst_ty) && has_checked_type(e) {
+        if is_value_subtype(&e.ty, dst_ty) && has_checked_type(e) && !narrows_arrow(&e.ty, dst_ty) {
             return None;
         }
         self.assert_type_constraint(value, &e.ty, dst_ty)
@@ -1606,7 +1673,7 @@ impl<'a> LowerCtx<'a> {
         type_args: &[(u32, Ty)],
     ) -> Option<ArgumentConstraint> {
         let ty = param_ty.substitute_params(type_args);
-        if is_value_subtype(&arg.ty, &ty) && has_checked_type(arg) {
+        if is_value_subtype(&arg.ty, &ty) && has_checked_type(arg) && !narrows_arrow(&arg.ty, &ty) {
             if is_partial_arrow(&ty) {
                 return None;
             }

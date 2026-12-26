@@ -2750,6 +2750,10 @@ pub(super) fn ensure_partial_arrow_decls(ctx: &mut LowerCtx<'_>) {
     for arity in (0..u32::BITS).filter(|a| used & (1 << a) != 0) {
         ensure_requires_decl(ctx, arity as usize);
     }
+    let used = ctx.reading_arrow_arities.get();
+    for arity in (0..u32::BITS).filter(|a| used & (1 << a) != 0) {
+        ensure_reads_decl(ctx, arity as usize);
+    }
 }
 
 fn ensure_reads_decl(ctx: &mut LowerCtx<'_>, arity: usize) -> String {
@@ -3881,7 +3885,7 @@ fn emit_lambda_member_axioms<S: BuildHasher + Clone>(
             qvars.clone(),
             vec![vec![req_call.clone()]],
             None,
-            BoogieExpr::implies(req_expr, req_call),
+            BoogieExpr::eq(req_call, req_expr),
         ),
         uses: req_uses,
     });
