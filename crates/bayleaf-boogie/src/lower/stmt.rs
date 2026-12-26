@@ -7937,6 +7937,7 @@ fn build_multi_assert_forall_ih(
     ind_indices: &[usize],
     range: Option<&TypedExpr>,
     body: &TypedExpr,
+    triggers: &[Vec<TypedExpr>],
     sk_vars: &[BoogieExpr],
     sk_env: &HashMap<LocalId, BoogieExpr>,
 ) -> Vec<BoogieExpr> {
@@ -7989,8 +7990,8 @@ fn build_multi_assert_forall_ih(
         if let Some(r) = range {
             g_vec.push(lower_expr(pb.ctx, r, &q_env, Some(fuel.clone())));
         }
-        let goal = lower_expr(pb.ctx, body, &q_env, Some(fuel));
-        let triggers = collect_ih_triggers(&goal, &qvars);
+        let goal = lower_expr(pb.ctx, body, &q_env, Some(fuel.clone()));
+        let triggers = ih_triggers(pb.ctx, triggers, &q_env, &fuel, &goal, &qvars);
         let ih_body = g_vec
             .into_iter()
             .reduce(BoogieExpr::and)
@@ -8094,6 +8095,25 @@ fn is_bad_ih_trigger_fn(name: &str) -> bool {
         || name.starts_with("is#")
         || name.ends_with("#requires")
         || name.ends_with("#canCall")
+}
+
+/// The triggers of an induction hypothesis: those of its quantifier, as in Dafny.
+fn ih_triggers(
+    ctx: &mut LowerCtx<'_>,
+    triggers: &[Vec<TypedExpr>],
+    env: &HashMap<LocalId, BoogieExpr>,
+    fuel: &BoogieExpr,
+    goal: &BoogieExpr,
+    qvars: &[(String, BoogieSort)],
+) -> Vec<Vec<BoogieExpr>> {
+    let mut lowered = crate::lower::expr::lower_triggers(ctx, triggers, env, Some(fuel));
+    lowered.retain(|group| {
+        (qvars.iter()).all(|(name, _)| group.iter().any(|e| ih_expr_mentions_var(e, name)))
+    });
+    if lowered.is_empty() {
+        return collect_ih_triggers(goal, qvars);
+    }
+    lowered
 }
 
 fn collect_ih_triggers(expr: &BoogieExpr, qvars: &[(String, BoogieSort)]) -> Vec<Vec<BoogieExpr>> {
@@ -8203,6 +8223,10 @@ fn lower_assert_forall_induction(
         assume_after,
         fuel,
     } = target;
+    let triggers = match &full_expr.kind {
+        TypedExprKind::Quantifier { triggers, .. } => triggers.as_slice(),
+        _ => &[],
+    };
     if emit_wf {
         pb.emit_wf(full_expr, out);
     }
@@ -8247,7 +8271,16 @@ fn lower_assert_forall_induction(
     };
     let eff_ind_idx = ind_indices.first().copied().unwrap_or(ind_idx);
     let multi_ih = if (1..=4).contains(&ind_indices.len()) {
-        build_multi_assert_forall_ih(pb, binders, &ind_indices, range, body, &sk_vars, &sk_env)
+        build_multi_assert_forall_ih(
+            pb,
+            binders,
+            &ind_indices,
+            range,
+            body,
+            triggers,
+            &sk_vars,
+            &sk_env,
+        )
     } else {
         Vec::new()
     };
@@ -8273,13 +8306,13 @@ fn lower_assert_forall_induction(
         if let Some(lt) = build_quant_ind_lt(&qe, &sk_vars[eff_ind_idx], &ind_b.ty) {
             ih_guards.push(lt);
         }
-        let ih_fuel = Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
+        let ih_fuel = BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]);
         if let Some(r) = range {
-            ih_guards.push(lower_expr(pb.ctx, r, &q_env, ih_fuel.clone()));
+            ih_guards.push(lower_expr(pb.ctx, r, &q_env, Some(ih_fuel.clone())));
         }
-        let ih_goal = lower_expr(pb.ctx, body, &q_env, ih_fuel);
+        let ih_goal = lower_expr(pb.ctx, body, &q_env, Some(ih_fuel.clone()));
         let qvars = vec![(qname, qsort)];
-        let triggers = collect_ih_triggers(&ih_goal, &qvars);
+        let triggers = ih_triggers(pb.ctx, triggers, &q_env, &ih_fuel, &ih_goal, &qvars);
         let ih_body = if let Some(g) = ih_guards.into_iter().reduce(BoogieExpr::and) {
             BoogieExpr::implies(g, ih_goal)
         } else {

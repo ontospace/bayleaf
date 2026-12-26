@@ -959,7 +959,7 @@ fn lower_let_expr<S: BuildHasher + Clone>(
     }
 }
 
-fn lower_triggers<S: BuildHasher + Clone>(
+pub(crate) fn lower_triggers<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     triggers: &[Vec<TypedExpr>],
     env: &HashMap<LocalId, BoogieExpr, S>,
