@@ -11,9 +11,9 @@ use bayleaf_resolve::{DefId, FunctionHir, LocalId, MethodHir, Ty, TypedExpr, Typ
 use super::LowerCtx;
 use super::expr::{
     WfItem, ensure_apply_decl, ensure_reads_decl, ensure_requires_decl, is_allocated_ref,
-    lower_expr, obj_in_lowered_frames,
+    lower_expr, lower_frame_expr, obj_in_lowered_frames,
 };
-use super::stmt::{FrameItem, FrameTarget, frame_field, frame_lowered_ty, obj_in_items};
+use super::stmt::{FrameItem, FrameTarget, frame_field, obj_in_items};
 use crate::ir::ast::{BBinOp, BoogieExpr, BoogieSort};
 
 /// The values of the expressions of a `reads` clause.
@@ -158,9 +158,10 @@ impl ReadsFrame {
             if let Some(function) = FunctionFrame::new(ctx, r, env, fuel) {
                 frame.functions.push(function);
             } else {
+                let (value, ty) = lower_frame_expr(ctx, r, env, fuel.cloned());
                 frame.items.push(FrameItem {
-                    value: lower_expr(ctx, r, env, fuel.cloned()),
-                    ty: frame_lowered_ty(r),
+                    value,
+                    ty,
                     field: frame_field(ctx, owner, r),
                 });
             }

@@ -24,7 +24,7 @@ use crate::passes::decl_resolve::{
 };
 use crate::passes::expr_resolve::check_index_type;
 use crate::passes::expr_resolve::{
-    conjoin_binder_ranges, fill_default_arg_slots, is_assignable_subtype,
+    conjoin_binder_ranges, fill_default_arg_slots, infer_omitted_type_args, is_assignable_subtype,
     is_assignable_subtype_opts, join_types, resolve_bound_vars, resolve_bound_vars_with_domains,
     resolve_expr, resolve_failed_ty, resolve_frame, resolve_new_expr, resolve_pattern,
     try_extract_module_path,
@@ -3183,6 +3183,7 @@ fn resolve_new_value(
         && ctx.diagnostics.len() == start
         && !(is_element && is_element_checked_later(ctx, &value.ty, expected))
     {
+        infer_omitted_type_args(ctx, &value.ty, expected, false);
         check_value(ctx, scope, &value, expected);
         if ctx.diagnostics.len() == start {
             check_new_type(ctx, &value, expected);
@@ -3556,6 +3557,7 @@ fn build_var_decl_method_outs(
                 if ty_has_proxy(&rt_r) {
                     let _ = ctx.unifier.unify(&rt_r, &resolved_ty);
                 }
+                infer_omitted_type_args(ctx, &rt_r, &resolved_ty, false);
             }
             resolved_ty
         } else {
@@ -4145,6 +4147,8 @@ fn unify_method_assign_outs(
                 } else {
                     let _ = ctx.unifier.unify(lhs_ty, &rhs_resolved);
                 }
+            } else {
+                infer_omitted_type_args(ctx, &rhs_resolved, lhs_ty, false);
             }
         }
     }
