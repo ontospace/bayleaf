@@ -5375,10 +5375,6 @@ fn wf_lambda<S: BuildHasher + Clone>(
         q_env.insert(p.id, bv);
         qvars.push((pname, bsort));
     }
-    let mut inner_obs = Vec::new();
-    for rd in reads {
-        wf_expr_inner(ctx, rd, &q_env, current_fn, fuel, &mut inner_obs);
-    }
     let prev_frames = ctx.cur_reads_frames.clone();
     if reads_star {
         ctx.cur_reads_frames = None;
@@ -5386,6 +5382,14 @@ fn wf_lambda<S: BuildHasher + Clone>(
         let frame = ReadsFrame::new(ctx, reads, None, &q_env, fuel);
         ctx.cur_reads_frames = Some(Rc::new(frame));
     }
+    // The clause covers what it reads itself.
+    let mut inner_obs = Vec::new();
+    for rd in reads {
+        wf_expr_inner(ctx, rd, &q_env, current_fn, fuel, &mut inner_obs);
+    }
+    let mut reads_checks = Vec::new();
+    postpone_reads_checks(&mut inner_obs, &mut reads_checks);
+    inner_obs.extend(reads_checks);
     let mut req_guard: Option<BoogieExpr> = None;
     for req in requires {
         wf_expr_guarded(
@@ -6614,6 +6618,16 @@ impl WfItem {
             Self::Assume(g) => Self::Assume(f(g)),
         }
     }
+}
+
+/// Moves the checks of the `reads` clause from `items` to `postponed`. Dafny does these checks after
+/// all clauses of the same kind, so they can use the facts of the later clauses.
+pub(super) fn postpone_reads_checks(items: &mut Vec<WfItem>, postponed: &mut Vec<WfItem>) {
+    let (reads, others) = std::mem::take(items)
+        .into_iter()
+        .partition::<Vec<_>, _>(|item| matches!(item, WfItem::Reads(..)));
+    *items = others;
+    postponed.extend(reads);
 }
 
 pub fn emit_wf_cmds(

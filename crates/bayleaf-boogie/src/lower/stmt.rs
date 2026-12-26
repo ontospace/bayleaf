@@ -19,7 +19,7 @@ use crate::lower::LowerCtx;
 use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, contains_hide, emit_wf_cmds,
     expr_contains_hide, fold_isolated_wf_items, lower_assert_expr, lower_expr, lower_fact_expr,
-    obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
+    obj_in_lowered_frames, postpone_reads_checks, wf_expr, wf_expr_with_callee_decreases,
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
@@ -1531,9 +1531,11 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     }
     check_default_values(ctx, default_values(&f.params), &env, None, &mut body);
     check_trait_override_function_requires(ctx, f, &env, &mut body);
+    let mut reads_checks = Vec::new();
     for req in &f.requires {
         let mut req_obs = Vec::new();
         wf_expr(ctx, &req.expr, &env, None, &mut req_obs);
+        postpone_reads_checks(&mut req_obs, &mut reads_checks);
         emit_wf_cmds(ctx, req_obs, &mut body);
         let req_expr = lower_expr(ctx, &req.expr, &env, None);
         if let Some(lbl) = &req.label {
@@ -1549,13 +1551,17 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             body.push(BoogieCmd::Assume(req_expr));
         }
     }
+    emit_wf_cmds(ctx, reads_checks, &mut body);
     // The preconditions are known in the `reads` clause.
     if uses_heap && !f.reads_star {
+        let mut r_obs = Vec::new();
         for r in &f.reads {
-            let mut r_obs = Vec::new();
             wf_expr(ctx, r, &env, None, &mut r_obs);
-            emit_wf_cmds(ctx, r_obs, &mut body);
         }
+        let mut reads_checks = Vec::new();
+        postpone_reads_checks(&mut r_obs, &mut reads_checks);
+        r_obs.extend(reads_checks);
+        emit_wf_cmds(ctx, r_obs, &mut body);
     }
     check_trait_override_reads(ctx, f, &env, &mut body);
     check_concurrent_fn(ctx, f, &env, &mut body);
@@ -3158,6 +3164,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     );
     check_trait_override_method_requires(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
     let mut seen_reveal_lbls = HashSet::new();
+    let mut reads_checks = Vec::new();
     for req in &m.requires {
         let eff_req = if is_least_lemma && let Some((_, _, k_ref)) = &k_param_ref {
             crate::lower::coinduction::rewrite_least_focal(ctx, &req.expr, k_ref)
@@ -3166,6 +3173,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         };
         let mut req_obs = Vec::new();
         wf_expr(ctx, &eff_req, &env, fuel.as_ref(), &mut req_obs);
+        postpone_reads_checks(&mut req_obs, &mut reads_checks);
         emit_wf_cmds(ctx, req_obs, wf_cmds.as_mut().unwrap_or(&mut pre_cmds));
         let mut req_expr = lower_fact_expr(ctx, &eff_req, &env, fuel.clone());
         // A label hides the clause only from the body.
@@ -3184,9 +3192,16 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         TypedDecreases::Expr(e) => Some(e),
         TypedDecreases::Star(_) => None,
     });
-    let mut spec_obs = Vec::new();
-    for frame in m.reads.iter().chain(&m.modifies) {
-        wf_expr(ctx, frame, &env, fuel.as_ref(), &mut spec_obs);
+    let mut spec_obs = reads_checks;
+    for frames in [&m.reads, &m.modifies] {
+        let mut frame_obs = Vec::new();
+        for frame in frames {
+            wf_expr(ctx, frame, &env, fuel.as_ref(), &mut frame_obs);
+        }
+        let mut reads_checks = Vec::new();
+        postpone_reads_checks(&mut frame_obs, &mut reads_checks);
+        spec_obs.extend(frame_obs);
+        spec_obs.extend(reads_checks);
     }
     // Dafny does not check the `reads` clause for the `decreases` and `ensures` clauses.
     let reads_frame = ctx.cur_reads_frames.take();
@@ -8969,6 +8984,35 @@ fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
     }
 }
 
+fn mark_first_assert_split_here(cmds: &mut [BoogieCmd]) -> bool {
+    for cmd in cmds {
+        match cmd {
+            BoogieCmd::Assert(meta, _) => {
+                meta.is_split_here = true;
+                return true;
+            }
+            BoogieCmd::Block(inner) => {
+                if mark_first_assert_split_here(inner) {
+                    return true;
+                }
+            }
+            BoogieCmd::If {
+                then_cmds,
+                else_cmds,
+                ..
+            } => {
+                if mark_first_assert_split_here(then_cmds)
+                    || mark_first_assert_split_here(else_cmds)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn lower_if_stmt(
     pb: &mut ProcBuilder<'_, '_>,
     cond: Option<&TypedExpr>,
@@ -8988,6 +9032,10 @@ fn lower_if_stmt(
     let mut e_cmds = Vec::new();
     if let Some(el) = else_branch {
         lower_stmt(pb, el, &mut e_cmds);
+    }
+    if lcond.is_none() && !t_cmds.is_empty() && !e_cmds.is_empty() {
+        mark_first_assert_split_here(&mut t_cmds);
+        mark_first_assert_split_here(&mut e_cmds);
     }
     out.push(BoogieCmd::If {
         cond: lcond,
