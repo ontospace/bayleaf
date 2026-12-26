@@ -6779,6 +6779,9 @@ pub enum WfItem {
     Reads(Span, String, BoogieExpr),
     /// A check of the `reads` clause that is not a fact after the check.
     ReadsOnly(Span, String, BoogieExpr),
+    /// A fact about the type of a value. It is emitted as an assumption without folding into the
+    /// guard of later checks inside a binder.
+    TypeFact(BoogieExpr),
     Assume(BoogieExpr),
 }
 
@@ -6790,6 +6793,7 @@ impl WfItem {
             Self::Forced(sp, msg, g) => Self::Forced(sp, msg, f(g)),
             Self::Reads(sp, msg, g) => Self::Reads(sp, msg, f(g)),
             Self::ReadsOnly(sp, msg, g) => Self::ReadsOnly(sp, msg, f(g)),
+            Self::TypeFact(g) => Self::TypeFact(f(g)),
             Self::Assume(g) => Self::Assume(f(g)),
         }
     }
@@ -6848,7 +6852,9 @@ pub fn emit_wf_cmds(
                 let meta = ctx.alloc_assert(sp, None, msg, kind);
                 out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
             }
-            WfItem::Assume(g) => out.push(crate::ir::ast::BoogieCmd::Assume(g)),
+            WfItem::Assume(g) | WfItem::TypeFact(g) => {
+                out.push(crate::ir::ast::BoogieCmd::Assume(g));
+            }
         }
     }
 }
@@ -7017,6 +7023,7 @@ fn fold_isolated_wf_items(items: Vec<WfItem>, out: &mut Vec<WfItem>) {
                     None => a,
                 });
             }
+            WfItem::TypeFact(f) => out.push(WfItem::TypeFact(f)),
             check => out.push(match &guard {
                 Some(p) => check.map_expr(|g| BoogieExpr::implies(p.clone(), g)),
                 None => check,
@@ -7224,7 +7231,8 @@ fn wf_expr_assumed<S: BuildHasher + Clone>(
             WfItem::Assert(_, _, g)
             | WfItem::AssertType(_, _, g)
             | WfItem::Forced(_, _, g)
-            | WfItem::Assume(g) => {
+            | WfItem::Assume(g)
+            | WfItem::TypeFact(g) => {
                 out.push(WfItem::Assume(g));
             }
             WfItem::Reads(..) | WfItem::ReadsOnly(..) => {}
@@ -7293,7 +7301,8 @@ fn wf_stmts_in_expr<S: BuildHasher + Clone>(
             WfItem::Assert(_, _, cond)
             | WfItem::Forced(_, _, cond)
             | WfItem::AssertType(_, _, cond)
-            | WfItem::Assume(cond) => Some(WfItem::Assume(cond)),
+            | WfItem::Assume(cond)
+            | WfItem::TypeFact(cond) => Some(WfItem::Assume(cond)),
         }));
     }
 }
@@ -8187,7 +8196,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
             }
             let val = lower_expr(ctx, expr, env, fuel.cloned());
             if let Some(tc) = ctx.is_constraint(&val, elem) {
-                out.push(WfItem::Assume(BoogieExpr::implies(
+                out.push(WfItem::TypeFact(BoogieExpr::implies(
                     BoogieExpr::and(BoogieExpr::neq(lr, BoogieExpr::var("null")), all_bounds),
                     tc,
                 )));
@@ -8312,7 +8321,7 @@ fn wf_destructor_expr<S: BuildHasher + Clone>(
     if !dt.type_params.is_empty() {
         let val = lower_expr(ctx, expr, env, fuel.cloned());
         if let Some(tc) = ctx.is_constraint(&val, &expr.ty) {
-            out.push(WfItem::Assume(match guard {
+            out.push(WfItem::TypeFact(match guard {
                 Some(c) => BoogieExpr::implies(c, tc),
                 None => tc,
             }));
@@ -8675,7 +8684,7 @@ fn wf_argument_type(
     }
     if let Some(c) = ctx.argument_constraint(value, a, param_ty, type_args) {
         out.push(if c.is_known {
-            WfItem::Assume(c.constraint)
+            WfItem::TypeFact(c.constraint)
         } else {
             let message = ctx.type_check_message(&ctx.own_type(a), &c.ty);
             WfItem::AssertType(a.span, message, c.constraint)
@@ -8945,7 +8954,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
         let call_expr = lower_expr(ctx, expr, env, fuel.cloned());
         if let Some(tc) = ctx.type_constraint(&call_expr, &expr.ty) {
             let can_call = BoogieExpr::app(format!("{}#canCall", callee.boogie_name), call_args);
-            out.push(WfItem::Assume(BoogieExpr::implies(can_call, tc)));
+            out.push(WfItem::TypeFact(BoogieExpr::implies(can_call, tc)));
         }
     }
 }
@@ -9595,7 +9604,7 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
             }
             let val = lower_expr(ctx, expr, env, fuel.cloned());
             if let Some(tc) = ctx.is_constraint(&val, &expr.ty) {
-                out.push(WfItem::Assume(BoogieExpr::implies(
+                out.push(WfItem::TypeFact(BoogieExpr::implies(
                     BoogieExpr::neq(lr, BoogieExpr::var("null")),
                     tc,
                 )));
@@ -10006,7 +10015,7 @@ fn wf_const_ref<S: BuildHasher + Clone>(
     }
     let val = lower_expr(ctx, expr, env, fuel.cloned());
     if let Some(tc) = ctx.is_constraint(&val, &expr.ty) {
-        out.push(WfItem::Assume(match typed_receiver {
+        out.push(WfItem::TypeFact(match typed_receiver {
             Some(guard) => BoogieExpr::implies(guard, tc),
             None => tc,
         }));

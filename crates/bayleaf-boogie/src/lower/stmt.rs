@@ -3347,7 +3347,8 @@ fn assume_wf_item(item: &WfItem) -> Option<BoogieCmd> {
         WfItem::Assert(_, _, fact)
         | WfItem::AssertType(_, _, fact)
         | WfItem::Forced(_, _, fact)
-        | WfItem::Assume(fact) => Some(BoogieCmd::Assume(fact.clone())),
+        | WfItem::Assume(fact)
+        | WfItem::TypeFact(fact) => Some(BoogieCmd::Assume(fact.clone())),
         WfItem::Reads(..) | WfItem::ReadsOnly(..) => None,
     }
 }

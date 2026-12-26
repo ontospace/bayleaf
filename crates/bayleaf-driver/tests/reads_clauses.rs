@@ -952,3 +952,59 @@ fn reads_checks_of_a_precondition_know_the_clause() {
         expected
     );
 }
+
+/// Pure type constraints inside a binder must not fold into the guard of later `#canCall` checks.
+#[test]
+fn type_facts_do_not_block_can_call_in_lambda_requires() {
+    const SRC: &str = r"datatype List<A> = Nil | Cons(head: A, tail: List<A>)
+datatype Tree<A> = Branch(val: A, trees: List<Tree<A>>)
+ghost function ListData(xs: List): set
+  ensures forall x :: x in ListData(xs) ==> x < xs
+{
+  match xs
+  case Nil => {}
+  case Cons(x, xs) => {x} + ListData(xs)
+}
+ghost function TreeData(t0: Tree): set
+  ensures forall t :: t in TreeData(t0) ==> t < t0
+{
+  var Branch(x, ts) := t0;
+  {x} + set t, y | t in ListData(ts) && y in TreeData(t) :: y
+}
+ghost predicate PreY<A, B>(f: A --> B, s: set<A>) {
+  forall x :: x in s ==> f.requires(x)
+}
+function MapY<A, B>(xs: List<A>, f: A --> B): List<B>
+  requires PreY(f, ListData(xs))
+  decreases xs
+{
+  match xs
+  case Nil => Nil
+  case Cons(x, xs) => Cons(f(x), MapY(xs, f))
+}
+function TreeMapY<A, B>(t0: Tree<A>, f: A --> B): Tree<B>
+  requires PreY(f, TreeData(t0))
+  decreases t0
+{
+  var Branch(x, ts) := t0;
+  Branch(f(x), MapY(ts, t requires t in ListData(ts) && PreY(f, TreeData(t)) => TreeMapY(t, f)))
+}
+";
+    let opts = parse_cli_args([
+        "verify",
+        "--no-cache",
+        "--allow-warnings",
+        "--verification-time-limit",
+        "10",
+        "--stdin",
+    ])
+    .expect("parse opts");
+    let mut out = Vec::new();
+    let code = run_with_options(&opts, Some(SRC.to_owned()), &mut out);
+    let output = String::from_utf8(out).expect("text");
+    assert_eq!(code, bayleaf_core::ExitValue::Success, "{output}");
+    assert!(
+        output.contains("5 verified, 0 errors"),
+        "expected 5 verified, 0 errors:\n{output}"
+    );
+}
