@@ -2183,6 +2183,8 @@ fn cs_default_at(g: &mut CsGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
         Ty::Bool => Ok("(object?)false".to_owned()),
         Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("BigInteger.Zero".to_owned()),
         Ty::Real => Ok("new DafnyReal(BigInteger.Zero, BigInteger.One)".to_owned()),
+        Ty::Fp32 => Ok("0.0f".to_owned()),
+        Ty::Fp64 => Ok("0.0d".to_owned()),
         Ty::Char => Ok("new DafnyChar('D')".to_owned()),
         Ty::TypeParam { id, .. } => Ok(g
             .type_param_defaults
@@ -2271,12 +2273,85 @@ fn cs_default_datatype(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn cs_expr(g: &mut CsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::Assigned(_) => Ok("(object?)True".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(format!("(object?){b}")),
         TypedExprKind::IntLit(s) => Ok(clean_cs_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!("DafnyReal.FromStr(\"{}\")", decimal_digits(s))),
+        TypedExprKind::RealLit(s) => match g.ctx.cp.unwrap_ty(&expr.ty) {
+            Ty::Fp32 => Ok(format!(
+                "BitConverter.Int32BitsToSingle(unchecked((int)0x{:08x}u))",
+                crate::common::fp_lit_bits32(s, false)
+            )),
+            Ty::Fp64 => Ok(format!(
+                "BitConverter.Int64BitsToDouble(unchecked((long)0x{:016x}UL))",
+                crate::common::fp_lit_bits64(s, false)
+            )),
+            _ => Ok(format!("DafnyReal.FromStr(\"{}\")", decimal_digits(s))),
+        },
+        TypedExprKind::ApproxLit { text, is_neg } => match g.ctx.cp.unwrap_ty(&expr.ty) {
+            Ty::Fp32 => Ok(format!(
+                "BitConverter.Int32BitsToSingle(unchecked((int)0x{:08x}u))",
+                crate::common::fp_lit_bits32(text, *is_neg)
+            )),
+            _ => Ok(format!(
+                "BitConverter.Int64BitsToDouble(unchecked((long)0x{:016x}UL))",
+                crate::common::fp_lit_bits64(text, *is_neg)
+            )),
+        },
+        TypedExprKind::FpConst(kind, c) => Ok(match kind {
+            bayleaf_resolve::FpKind::Fp32 => format!(
+                "BitConverter.Int32BitsToSingle(unchecked((int)0x{:08x}u))",
+                crate::common::fp_const_bits32(*c)
+            ),
+            bayleaf_resolve::FpKind::Fp64 => format!(
+                "BitConverter.Int64BitsToDouble(unchecked((long)0x{:016x}UL))",
+                crate::common::fp_const_bits64(*c)
+            ),
+        }),
+        TypedExprKind::FpBuiltin(kind, op, args) => {
+            use bayleaf_resolve::{FpKind, FpOp};
+            let es: Vec<String> = args
+                .iter()
+                .map(|a| cs_expr(g, a))
+                .collect::<Result<_, _>>()?;
+            let a0 = es.first().map_or("0", String::as_str);
+            let a1 = es.get(1).map_or("0", String::as_str);
+            let (ty, math) = match kind {
+                FpKind::Fp32 => ("float", "MathF"),
+                FpKind::Fp64 => ("double", "Math"),
+            };
+            Ok(match op {
+                FpOp::IsNaN => format!("{ty}.IsNaN({a0})"),
+                FpOp::IsFinite => format!("{ty}.IsFinite({a0})"),
+                FpOp::IsInfinite => format!("{ty}.IsInfinity({a0})"),
+                FpOp::IsNormal => format!("{ty}.IsNormal({a0})"),
+                FpOp::IsSubnormal => format!("{ty}.IsSubnormal({a0})"),
+                FpOp::IsZero => format!("(({a0}) == 0)"),
+                FpOp::IsNegative => format!("(!{ty}.IsNaN({a0}) && {ty}.IsNegative({a0}))"),
+                FpOp::IsPositive => format!("(!{ty}.IsNaN({a0}) && !{ty}.IsNegative({a0}))"),
+                FpOp::Equal => format!("(({a0}) == ({a1}))"),
+                FpOp::Less => format!("(({a0}) < ({a1}))"),
+                FpOp::LessOrEqual => format!("(({a0}) <= ({a1}))"),
+                FpOp::Greater => format!("(({a0}) > ({a1}))"),
+                FpOp::GreaterOrEqual => format!("(({a0}) >= ({a1}))"),
+                FpOp::Add => format!("(({a0}) + ({a1}))"),
+                FpOp::Sub => format!("(({a0}) - ({a1}))"),
+                FpOp::Mul => format!("(({a0}) * ({a1}))"),
+                FpOp::Div => format!("(({a0}) / ({a1}))"),
+                FpOp::Min => format!("{math}.Min({a0}, {a1})"),
+                FpOp::Max => format!("{math}.Max({a0}, {a1})"),
+                FpOp::Neg => format!("(-({a0}))"),
+                FpOp::Abs => format!("{math}.Abs({a0})"),
+                FpOp::Sqrt => format!("{math}.Sqrt({a0})"),
+                FpOp::Floor => format!("{math}.Floor({a0})"),
+                FpOp::Ceiling => format!("{math}.Ceiling({a0})"),
+                FpOp::Round => format!("{math}.Round({a0})"),
+                FpOp::Truncate => format!("{math}.Truncate({a0})"),
+                FpOp::ToInt => format!("((BigInteger){math}.Truncate({a0}))"),
+            })
+        }
         TypedExprKind::CharLit(s, raw_unit) => {
             let code = raw_unit
                 .map(u32::from)
@@ -2414,6 +2489,8 @@ fn cs_unary_expr(
             _ => Ok(format!("(object?)(!DafnyBool({s}))")),
         },
         UnOp::Neg => match g.ctx.cp.unwrap_ty(expr_ty) {
+            Ty::Fp32 => Ok(format!("(object?)(-(float)DafnyForce({s})!)")),
+            Ty::Fp64 => Ok(format!("(object?)(-(double)DafnyForce({s})!)")),
             Ty::Real => Ok(format!("((DafnyReal)DafnyForce({s})!).Neg()")),
             Ty::BitVec(w) => Ok(format!("DafnyBvMask(-DafnyInt({s}), {w})")),
             _ => Ok(format!("(-DafnyInt({s}))")),
@@ -2557,6 +2634,7 @@ fn cs_cast_expr(g: &mut CsGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String,
         }
         (Ty::Real, Ty::Real) => Ok(s),
         (Ty::Char, Ty::Real) => Ok(format!("new DafnyReal(DafnyCharCode({s}), BigInteger.One)")),
+        (Ty::Fp32 | Ty::Fp64, Ty::Real) => Ok(format!("DafnyReal.FromF64((double)({s}))")),
         (_, Ty::Real) => Ok(format!("DafnyAsReal({s})")),
         (Ty::Real, Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal) => {
             Ok(format!("((DafnyReal)DafnyForce({s})!).Floor()"))
@@ -2564,6 +2642,15 @@ fn cs_cast_expr(g: &mut CsGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String,
         (Ty::Real, Ty::Char) => Ok(format!(
             "new DafnyChar((int)((DafnyReal)DafnyForce({s})!).Floor())"
         )),
+        (Ty::Fp32 | Ty::Fp64, Ty::Fp32) => Ok(format!("((float)({s}))")),
+        (Ty::Fp32 | Ty::Fp64, Ty::Fp64) => Ok(format!("((double)({s}))")),
+        (Ty::Fp32 | Ty::Fp64, Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal) => {
+            Ok(format!("((BigInteger)Math.Truncate((double)({s})))"))
+        }
+        (Ty::Real, Ty::Fp32) => Ok(format!("((DafnyReal)DafnyForce({s})!).ToF32()")),
+        (Ty::Real, Ty::Fp64) => Ok(format!("((DafnyReal)DafnyForce({s})!).ToF64()")),
+        (_, Ty::Fp32) => Ok(format!("((float)DafnyInt({s}))")),
+        (_, Ty::Fp64) => Ok(format!("((double)DafnyInt({s}))")),
         (_, Ty::BitVec(w)) => Ok(format!("DafnyBvMask(DafnyInt({s}), {w})")),
         _ => Ok(s),
     }
@@ -3405,6 +3492,27 @@ fn cs_binary_parts(
         _ => expr_s,
     };
     let is_prim_int = |ty: &Ty| matches!(ty, Ty::Int | Ty::Nat);
+    if matches!(lty, Ty::Fp32 | Ty::Fp64) {
+        let ty = if *lty == Ty::Fp32 { "float" } else { "double" };
+        let fp_op = match op {
+            BinOp::Add => Some("+"),
+            BinOp::Sub => Some("-"),
+            BinOp::Mul => Some("*"),
+            BinOp::Div => Some("/"),
+            BinOp::Eq | BinOp::Equiv => Some("=="),
+            BinOp::Neq => Some("!="),
+            BinOp::Lt => Some("<"),
+            BinOp::Le => Some("<="),
+            BinOp::Gt => Some(">"),
+            BinOp::Ge => Some(">="),
+            _ => None,
+        };
+        if let Some(sym) = fp_op {
+            return Ok(format!(
+                "(object?)(({ty})DafnyForce({ls})! {sym} ({ty})DafnyForce({rs})!)"
+            ));
+        }
+    }
     match op {
         BinOp::Equiv | BinOp::Eq if matches!(lty, Ty::Bool) && matches!(rty, Ty::Bool) => Ok(
             format!("(object?)((bool)DafnyForce({ls})! == (bool)DafnyForce({rs})!)"),

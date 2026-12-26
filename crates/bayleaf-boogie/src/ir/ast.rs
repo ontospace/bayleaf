@@ -1,12 +1,14 @@
 use bayleaf_core::{FileId, Span};
 
-/// Strongly-sorted Boogie 3.5.5 sorts targeting direct SMT-LIB2 emission without fragile erasure.
+/// Strongly-sorted Boogie 3.5.8 sorts targeting direct SMT-LIB2 emission without fragile erasure.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BoogieSort {
     Bool,
     Int,
     Char,
     Real,
+    Fp32,
+    Fp64,
     BitVec(u32),
     Box,
     LayerType,
@@ -69,6 +71,8 @@ pub enum BoogieExpr {
     BoolLit(bool),
     IntLit(String),
     RealLit(String),
+    Fp32Lit(u32),
+    Fp64Lit(u64),
     BvLit(String, u32),
     BvZeroExtend(u32, Box<Self>),
     BvExtract(u32, u32, Box<Self>),

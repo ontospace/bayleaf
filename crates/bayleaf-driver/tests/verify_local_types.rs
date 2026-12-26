@@ -902,7 +902,15 @@ const ELEMENTS: &[Case] = &[
 ];
 
 fn error_positions(src: &str) -> Vec<(usize, usize)> {
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
+    let opts = parse_cli_args([
+        "verify",
+        "--no-cache",
+        "--type-system-refresh=false",
+        "--general-newtypes=false",
+        "--general-traits=legacy",
+        "--stdin",
+    ])
+    .expect("parse verify args");
     let mut out = Vec::new();
     run_with_options(&opts, Some(src.to_owned()), &mut out);
     let out = String::from_utf8_lossy(&out);

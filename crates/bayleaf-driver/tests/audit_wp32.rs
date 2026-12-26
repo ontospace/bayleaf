@@ -414,8 +414,13 @@ method Main() decreases * {
 /// BUG-C-018: arrays that a function fills with `null`.
 #[test]
 fn bug_c_018_arrays_of_null() {
-    check(
+    check_with(
         &["js", "py", "go", "cs"],
+        &[
+            "--type-system-refresh=false",
+            "--general-newtypes=false",
+            "--general-traits=legacy",
+        ],
         r#"class D { var id: int constructor (k: int) { id := k; } }
 trait T { function F(): int }
 class K extends T { constructor () {} function F(): int { 3 } }
@@ -438,8 +443,13 @@ method Main() {
 /// the expected text is that of its other targets.
 #[test]
 fn bug_c_018_arrays_of_null_in_rust() {
-    check(
+    check_with(
         &["rs"],
+        &[
+            "--type-system-refresh=false",
+            "--general-newtypes=false",
+            "--general-traits=legacy",
+        ],
         r#"class D { var id: int constructor (k: int) { id := k; } }
 trait T { function F(): int }
 class K extends T { constructor () {} function F(): int { 3 } }

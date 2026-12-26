@@ -25,6 +25,8 @@ type SomeT = c: T? | true
 fn error(from: &str, op: &str, to: &str, refresh: bool) -> Option<String> {
     let opts = DafnyOptions {
         type_system_refresh: refresh,
+        general_newtypes: false,
+        general_traits: bayleaf_core::GeneralTraits::Legacy,
         ..DafnyOptions::default()
     };
     let mut sources = SourceMap::new();
@@ -264,6 +266,8 @@ fn only_general_traits_can_be_parents_of_types_that_are_not_classes() {
 fn program_errors(decls: &str, refresh: bool) -> Vec<String> {
     let opts = DafnyOptions {
         type_system_refresh: refresh,
+        general_newtypes: false,
+        general_traits: bayleaf_core::GeneralTraits::Legacy,
         ..DafnyOptions::default()
     };
     let mut sources = SourceMap::new();

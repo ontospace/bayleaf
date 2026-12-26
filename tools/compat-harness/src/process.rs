@@ -150,7 +150,7 @@ pub fn run_smoke_checks(bayleaf: &Path) -> bool {
         }
     }
     if dafny_available {
-        println!("Smoke checks (5/5) matched Dafny 4.11.0.");
+        println!("Smoke checks (5/5) matched upstream Dafny.");
     } else {
         println!("Smoke checks (5/5) passed.");
     }

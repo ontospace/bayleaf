@@ -294,6 +294,8 @@ fn kind(cp: &CompiledProgram<'_>, ty: &Ty) -> Kind {
     }
     match cp.unwrap_ty(ty) {
         Ty::Real => Kind::Real,
+        Ty::Fp32 => Kind::Native("f32"),
+        Ty::Fp64 => Kind::Native("f64"),
         Ty::Char => Kind::Char,
         Ty::Class { .. } | Ty::Array { .. } | Ty::Object { .. } => Kind::Reference,
         Ty::Trait { .. } if !is_general_trait(cp, ty) => Kind::Reference,
@@ -401,6 +403,8 @@ fn type_name(cp: &CompiledProgram<'_>, ty: &Ty) -> String {
             Ty::Bool => "bool".to_owned(),
             Ty::Int | Ty::Nat => runtime("DafnyInt", &[]),
             Ty::Real => runtime("BigRational", &[]),
+            Ty::Fp32 => "f32".to_owned(),
+            Ty::Fp64 => "f64".to_owned(),
             Ty::Char if cp.unicode_char => runtime("DafnyChar", &[]),
             Ty::Char => runtime("DafnyCharUTF16", &[]),
             ty @ Ty::BitVec(_) => native_type(cp, ty).unwrap_or("u8").to_owned(),

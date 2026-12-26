@@ -33,6 +33,8 @@ pub enum Ty {
     Int,
     Nat,
     Real,
+    Fp32,
+    Fp64,
     Char,
     Seq(Box<Self>),
     Set(Box<Self>),
@@ -277,6 +279,8 @@ impl Ty {
             | Self::Int
             | Self::Nat
             | Self::Real
+            | Self::Fp32
+            | Self::Fp64
             | Self::Char
             | Self::BitVec(_)
             | Self::Ordinal
@@ -342,6 +346,8 @@ impl fmt::Display for Ty {
             Self::Int => f.write_str("int"),
             Self::Nat => f.write_str("nat"),
             Self::Real => f.write_str("real"),
+            Self::Fp32 => f.write_str("fp32"),
+            Self::Fp64 => f.write_str("fp64"),
             Self::Char => f.write_str("char"),
             Self::Seq(t) if matches!(t.as_ref(), Self::Char) => f.write_str("string"),
             Self::Seq(t) => write!(f, "seq<{t}>"),

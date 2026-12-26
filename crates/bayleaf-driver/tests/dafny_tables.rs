@@ -33,7 +33,15 @@ fn same_as_dafny(prelude: &str, rows: &[(i32, usize, &str)]) {
 }
 
 fn verify(src: &str) -> (i32, String) {
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse opts");
+    let opts = parse_cli_args([
+        "verify",
+        "--no-cache",
+        "--type-system-refresh=false",
+        "--general-newtypes=false",
+        "--general-traits=legacy",
+        "--stdin",
+    ])
+    .expect("parse opts");
     let mut out = Vec::new();
     let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
     (exit as i32, String::from_utf8_lossy(&out).into_owned())

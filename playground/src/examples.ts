@@ -177,7 +177,7 @@ lemma ReverseInvolutive<T>(xs: List<T>)
     id: "standard-library",
     title: "Standard Library (Std.*)",
     badge: "Stdlib",
-    description: "Uses the bundled Dafny 4.11.0 standard library directly in WebAssembly.",
+    description: "Uses the bundled Dafny nightly standard library directly in WebAssembly.",
     activeFile: "main.dfy",
     defaultTab: "verify",
     options: {

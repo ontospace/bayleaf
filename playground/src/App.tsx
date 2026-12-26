@@ -70,7 +70,7 @@ const SHORTCUTS: { keys: string; label: string }[] = [
 const FAQ_ITEMS: { q: string; a: string }[] = [
   {
     q: "What is the bayleaf Dafny Playground?",
-    a: "A free, browser-based Dafny 4.11.0 IDE, web prover, verifier, and multi-target compiler built on the pure-Rust bayleaf engine compiled to WebAssembly.",
+    a: "A free, browser-based Dafny nightly IDE, web prover, verifier, and multi-target compiler built on the pure-Rust bayleaf engine compiled to WebAssembly.",
   },
   {
     q: "Does my Dafny code leave my browser?",
@@ -78,11 +78,11 @@ const FAQ_ITEMS: { q: string; a: string }[] = [
   },
   {
     q: "Which Dafny version, standard library, and target languages are supported?",
-    a: "The playground targets Dafny 4.11.0, bundles the Dafny standard library (Std.*), supports multi-file include projects, and translates Dafny to Rust, JavaScript, Python, Go, C#, and Java.",
+    a: "The playground tracks upstream Dafny nightly, bundles the Dafny standard library (Std.*), supports multi-file include projects, and translates Dafny to Rust, JavaScript, Python, Go, C#, and Java.",
   },
   {
     q: "Can I inspect counterexamples, Boogie IR, and SMT-LIB2 queries?",
-    a: "Yes. Failed verification conditions show localized assertion errors, related contract locations, and counterexample variable bindings. Dedicated tabs let you inspect Boogie 3.5.5 IR, SMT-LIB2 deltas, and JSON logs.",
+    a: "Yes. Failed verification conditions show localized assertion errors, related contract locations, and counterexample variable bindings. Dedicated tabs let you inspect Boogie 3.5.8 IR, SMT-LIB2 deltas, and JSON logs.",
   },
   {
     q: "How do I share a Dafny program from the playground?",
@@ -1031,7 +1031,7 @@ export default function App() {
             </div>
             <div className="space-y-4 overflow-y-auto px-4 py-3 text-xs leading-relaxed text-stone-600 dark:text-stone-300">
               <p>
-                Verify, inspect, format, translate, and run Dafny 4.11.0 directly in your browser
+                Verify, inspect, format, translate, and run Dafny nightly directly in your browser
                 using <strong>bayleaf</strong> WebAssembly and Z3 — 100% client-side with no server
                 uploads.
               </p>

@@ -106,6 +106,7 @@ pub struct ModuleScope {
     /// Also newtypes.
     pub declared_datatypes: HashSet<DefId>,
     pub revealed_datatypes: HashSet<DefId>,
+    pub revealed_traits: HashSet<DefId>,
     pub submodules: HashMap<String, usize>,
     /// The names in `submodules` that come from the refined module. An import cannot start with them.
     pub inherited_submodules: HashSet<String>,
@@ -350,8 +351,8 @@ impl ResolverCtx {
             synonym_tps: HashMap::new(),
             synonym_ast: HashMap::new(),
             datatype_owner_mod: HashMap::new(),
-            type_system_refresh: false,
-            general_newtypes: false,
+            type_system_refresh: true,
+            general_newtypes: true,
             referrers: false,
             allow_axioms: false,
             allow_external_contracts: false,
@@ -709,6 +710,33 @@ impl ResolverCtx {
                     .get(opened)
                     .is_some_and(|om| om.revealed_datatypes.contains(&dt_id))
             })
+    }
+
+    #[must_use]
+    pub fn is_trait_revealed(&self, mod_idx: usize, trait_id: DefId) -> bool {
+        let Some(m) = self.modules.get(mod_idx) else {
+            return false;
+        };
+        if m.revealed_traits.contains(&trait_id) {
+            return true;
+        }
+        if m.opened_imports
+            .iter()
+            .chain(m.alias_imports.values())
+            .any(|&imp| {
+                self.modules
+                    .get(imp)
+                    .is_some_and(|im| im.revealed_traits.contains(&trait_id))
+            })
+        {
+            return true;
+        }
+        let owner = self.trait_decl(trait_id).and_then(|t| {
+            self.modules
+                .iter()
+                .position(|mm| mm.path == t.module_path && !mm.is_export_view)
+        });
+        owner.is_some_and(|o| o == mod_idx || self.modules[o].exports.is_empty())
     }
 
     #[must_use]

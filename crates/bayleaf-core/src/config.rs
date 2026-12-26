@@ -176,9 +176,9 @@ impl Default for DafnyOptions {
             standard_libraries: false,
             function_syntax: FunctionSyntax::V4,
             quantifier_syntax: QuantifierSyntax::Version4,
-            type_system_refresh: false,
-            general_newtypes: false,
-            general_traits: GeneralTraits::Legacy,
+            type_system_refresh: true,
+            general_newtypes: true,
+            general_traits: GeneralTraits::Datatype,
             verification_time_limit: None,
             resource_limit: None,
             cores: None,
@@ -281,7 +281,7 @@ impl DafnyOptions {
         }
     }
 
-    /// Validate CLI option combinations and warning-as-error rules, matching Dafny 4.11.0.
+    /// Validate CLI option combinations and warning-as-error rules, matching upstream Dafny nightly.
     ///
     /// # Errors
     /// Returns [`CliError`] if warning-as-error fails or options are mutually incompatible.
@@ -577,7 +577,7 @@ pub fn project_value_error(name: &str, value: &ProjectValue, kind: ValueKind) ->
     format!("could not parse value '{value}' for option '{name}' that has type '{type_name}'")
 }
 
-/// Parse Dafny 4.11.0 CLI arguments (modern `--flag[:|=]val`, `--flag val`, and legacy `/flag:val`).
+/// Parse upstream Dafny nightly CLI arguments (modern `--flag[:|=]val`, `--flag val`, and legacy `/flag:val`).
 ///
 /// # Errors
 /// Returns [`CliError`] on unrecognized flags, missing option values, or invalid enum/integer values.
@@ -1262,5 +1262,13 @@ mod tests {
         // Dafny reports an unknown option as a file that it does not know.
         let opts = parse_cli_args(["build", "a.dfy", "--foo"]).expect("parse");
         assert_eq!(opts.inputs.last(), Some(&PathBuf::from("--foo")));
+    }
+
+    #[test]
+    fn default_options_match_nightly_defaults() {
+        let opts = DafnyOptions::default();
+        assert!(opts.type_system_refresh);
+        assert!(opts.general_newtypes);
+        assert_eq!(opts.general_traits, GeneralTraits::Datatype);
     }
 }

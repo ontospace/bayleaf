@@ -157,7 +157,16 @@ method Main() {
   t.M(); print t.F(), t.k;
 }
 "#;
-    check(ALL, src, "mnmn75m75");
+    audit_support::check_with(
+        ALL,
+        &[
+            "--type-system-refresh=false",
+            "--general-newtypes=false",
+            "--general-traits=legacy",
+        ],
+        src,
+        "mnmn75m75",
+    );
     let src = r#"abstract module A {
   trait T { method N() }
   class C extends T { constructor () { } method N() { print "n"; } }
@@ -178,7 +187,16 @@ method Main() {
 }
 "#;
     // Rust has no fields in traits, as in Dafny.
-    check(MANAGED, src, "m3nm");
+    audit_support::check_with(
+        MANAGED,
+        &[
+            "--type-system-refresh=false",
+            "--general-newtypes=false",
+            "--general-traits=legacy",
+        ],
+        src,
+        "m3nm",
+    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! The options of each command of Dafny 4.11.0, as `dafny <command> --help-internal` lists them.
+//! The options of each command of upstream Dafny nightly, as `dafny <command> --help-internal` lists them.
 
 use std::fmt;
 

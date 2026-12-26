@@ -77,6 +77,8 @@ fn refusals_are_those_of_dafny() {
         // These programs have newtypes that are not numeric.
         if ["tz7", "tz8"].contains(&case.name) {
             args.push("--general-newtypes=true");
+        } else {
+            args.push("--general-newtypes=false");
         }
         args.extend(required_flags(case.target));
         let (exit, output) = cli(&args, None);

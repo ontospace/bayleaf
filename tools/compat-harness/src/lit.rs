@@ -17,6 +17,7 @@ struct DirStats {
 
 #[allow(clippy::literal_string_with_formatting_args)]
 const ASSUME_NO_AXIOM_WARNING: &str = "assume statement has no {:axiom}";
+const ASSUME_PROGRAM_WARNING: &str = "program contains an assume statement";
 
 #[allow(clippy::too_many_lines)]
 pub fn run_upstream_parse(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCode {
@@ -69,10 +70,17 @@ pub fn run_upstream_parse(bayleaf: &Path, root: &Path, allow_failures: bool) -> 
             continue;
         }
 
-        let expects_err = expects_std_err
-            || (expect_text.contains(ASSUME_NO_AXIOM_WARNING)
-                && expect_text.contains("Compilation failed because warnings were found"))
-            || lit_meta.single_exit2_resolve_run;
+        let expects_err = match lit_meta.refresh_exit_code {
+            Some(2) => true,
+            Some(_) => false,
+            None => {
+                expects_std_err
+                    || (expect_text.contains(ASSUME_NO_AXIOM_WARNING)
+                        && expect_text.contains("Compilation failed because warnings were found"))
+                    || lit_meta.single_exit2_resolve_run
+                    || lit_meta.bang_foreach_resolver
+            }
+        };
         let mut extra_flags = extract_upstream_flags_for_lines(file, &lit_meta.flag_lines);
         extra_flags.retain(|flag| !is_verifier_flag(flag));
         if !expects_err && !has_flag(&extra_flags, "--allow-axioms") {
@@ -157,7 +165,7 @@ fn print_upstream_parse_summary(
     let pct = percent(total_passed, total_checked);
 
     println!(
-        "Upstream Dafny 4.11.0 LitTest parse parity: {total_passed}/{total_checked} ({pct:.1}%) passed ({total_neg_matched} negative parse/resolve tests matched, {total_skipped} non-standalone/CLI tests skipped) in {:.2}s",
+        "Upstream Dafny nightly LitTest parse parity: {total_passed}/{total_checked} ({pct:.1}%) passed ({total_neg_matched} negative parse/resolve tests matched, {total_skipped} non-standalone/CLI tests skipped) in {:.2}s",
         elapsed.as_secs_f64()
     );
     print_dir_breakdown(by_dir, 26);
@@ -259,8 +267,11 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
             });
             let run_analysis = analyze_lit_runs(&text, false);
             // Skip intentional-timeout stress tests (e.g. git-issues/git-issue-3855.dfy,
-            // which carries {:timeLimit 30} and {:resource_limit 30000000} and expects 1 time out).
+            // which carries {:timeLimit 30} and {:resource_limit 30000000} and expects 1 time out),
+            // and tests Dafny nightly rejects at resolution time (exit 2) under default flags.
             if run_analysis.skip
+                || run_analysis.refresh_exit_code == Some(2)
+                || run_analysis.bang_foreach_resolver
                 || expect_text.contains("parse error")
                 || expect_text.contains("resolution/type error")
                 || expect_text.contains("Unrecognized option")
@@ -280,11 +291,11 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
                         || l.contains("time out"))
             });
             let mut extra_flags = extract_upstream_flags_for_lines(&file, &run_analysis.flag_lines);
-            if !expect_text.contains(ASSUME_NO_AXIOM_WARNING)
-                && !has_flag(&extra_flags, "--allow-axioms")
-            {
+            let has_assume_warning = expect_text.contains(ASSUME_NO_AXIOM_WARNING)
+                || expect_text.contains(ASSUME_PROGRAM_WARNING);
+            if !has_assume_warning && !has_flag(&extra_flags, "--allow-axioms") {
                 extra_flags.push("--allow-axioms".to_owned());
-            } else if expect_text.contains(ASSUME_NO_AXIOM_WARNING)
+            } else if has_assume_warning
                 && !expect_text.contains("Compilation failed because warnings were found")
                 && !has_flag(&extra_flags, "--allow-warnings")
             {
@@ -470,7 +481,7 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
     let total_checked = total_passed + total_failed;
     let pct = percent(total_passed, total_checked);
     println!(
-        "Upstream Dafny 4.11.0 LitTest verify parity: {total_passed}/{total_checked} ({pct:.1}%) passed ({total_skipped} non-verify/error tests skipped, {workers} workers) in {:.2}s",
+        "Upstream Dafny nightly LitTest verify parity: {total_passed}/{total_checked} ({pct:.1}%) passed ({total_skipped} non-verify/error tests skipped, {workers} workers) in {:.2}s",
         elapsed.as_secs_f64()
     );
     print_dir_breakdown(&by_dir, 20);
@@ -493,7 +504,7 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
     }
 }
 
-/// The `comp` tests that Dafny 4.11.0 refuses for Rust with exit code 2, because Rust needs
+/// The `comp` tests that upstream Dafny refuses for Rust with exit code 2, because Rust needs
 /// `--enforce-determinism`. From `dafny translate rs --enforce-determinism` on each test.
 const RS_NOT_DETERMINISTIC: &[&str] = &[
     "Arrays.dfy",
@@ -586,6 +597,10 @@ const RS_NOT_SUPPORTED: &[(&str, &str)] = &[
         "(34,11): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i>",
     ),
     (
+        "GenericNewtypeSynonyms.dfy",
+        "(0,-1): Error: Unsupported Invalid Operation: <i>Coercion from crate::_module::SubCharShort to ::dafny_runtime::Sequence<::dafny_runtime::DafnyChar></i> not yet implemented",
+    ),
+    (
         "UnicodeStrings.dfy",
         "(0,-1): Error: Unsupported Invalid Operation: <i>EmitCharBoundedPool</i>",
     ),
@@ -650,8 +665,12 @@ fn comp_case_matches(
     if !out.status.success() {
         return false;
     }
-    let actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
-    actual == expected || alt_expected == Some(actual.as_str())
+    let raw_actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let stripped_actual = strip_verifier_banner(&raw_actual);
+    raw_actual == expected
+        || stripped_actual == expected
+        || alt_expected == Some(raw_actual.as_str())
+        || alt_expected == Some(stripped_actual)
 }
 
 pub fn run_comp_lit(
@@ -740,7 +759,7 @@ pub fn run_comp_lit(
         }
         let skipped = skipped + cases.len() - total;
         println!(
-            "Upstream Dafny 4.11.0 LitTest comp ({target}) parity: {passed}/{total} passed ({skipped} extern/multi-file/error tests skipped)"
+            "Upstream Dafny nightly LitTest comp ({target}) parity: {passed}/{total} passed ({skipped} extern/multi-file/error tests skipped)"
         );
         if !failed_names.is_empty() {
             any_failed = true;
@@ -821,6 +840,14 @@ fn normalize_rs_func_expect(raw: &str) -> String {
     out
 }
 
+fn strip_verifier_banner(raw: &str) -> &str {
+    let trimmed = raw.strip_prefix('\n').unwrap_or(raw);
+    if trimmed.starts_with("Dafny program verifier ") {
+        return trimmed.split_once('\n').map_or("", |(_, rest)| rest);
+    }
+    raw
+}
+
 fn normalize_comp_expect(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n");
     let mut lines: Vec<&str> = normalized.lines().collect();
@@ -839,6 +866,8 @@ fn normalize_comp_expect(raw: &str) -> String {
 pub struct LitRunAnalysis {
     pub skip: bool,
     pub single_exit2_resolve_run: bool,
+    pub refresh_exit_code: Option<i32>,
+    pub bang_foreach_resolver: bool,
     pub flag_lines: Vec<String>,
 }
 
@@ -862,6 +891,20 @@ fn is_format_only_line(line: &str) -> bool {
         .skip_while(|t| *t != "%dafny" && *t != "%baredafny")
         .nth(1)
         .is_some_and(|cmd| cmd == "format")
+}
+
+fn parse_refresh_exit_code(line: &str) -> Option<i32> {
+    let rest = line.split("--refresh-exit-code").nth(1)?;
+    let val = rest
+        .strip_prefix('=')
+        .or_else(|| rest.strip_prefix(':'))
+        .or_else(|| rest.strip_prefix(' '))?;
+    let digits: String = val
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<i32>().ok()
 }
 
 fn is_neg_run_line(line: &str) -> bool {
@@ -888,7 +931,7 @@ fn requires_external_artifact(line: &str) -> bool {
 }
 
 /// Whether upstream runs the test on no system, so that nothing checks its expected output.
-/// Dafny 4.11.0 rejects both programs with this mark.
+/// Upstream Dafny rejects both programs with this mark.
 fn is_disabled_everywhere(text: &str) -> bool {
     (text.lines().take(40))
         .filter_map(|line| line.trim().strip_prefix("// UNSUPPORTED:"))
@@ -908,6 +951,11 @@ pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
         .map(|&l| l.to_owned())
         .collect();
 
+    let refresh_exit_code = all_runs.iter().find_map(|l| parse_refresh_exit_code(l));
+    let bang_foreach_resolver = all_runs
+        .iter()
+        .any(|l| l.contains("! %testDafnyForEachResolver"));
+
     let no_dafny_run = !all_runs.is_empty() && dafny_runs.is_empty();
     let only_format_runs =
         !dafny_runs.is_empty() && dafny_runs.iter().all(|l| is_format_only_line(l));
@@ -919,6 +967,8 @@ pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
         return LitRunAnalysis {
             skip: true,
             single_exit2_resolve_run: false,
+            refresh_exit_code,
+            bang_foreach_resolver,
             flag_lines: Vec::new(),
         };
     }
@@ -928,7 +978,9 @@ pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
 
     let single_exit2_resolve_run = !neg_runs.is_empty()
         && pos_runs.is_empty()
-        && neg_runs.iter().all(|l| l.contains("resolve"));
+        && neg_runs.iter().all(|l| {
+            l.contains("resolve") || l.contains("generate-tests") || l.contains("find-dead-code")
+        });
 
     let flag_lines = if (expects_std_err || single_exit2_resolve_run) && !neg_runs.is_empty() {
         neg_runs
@@ -941,6 +993,8 @@ pub fn analyze_lit_runs(text: &str, expects_std_err: bool) -> LitRunAnalysis {
     LitRunAnalysis {
         skip: false,
         single_exit2_resolve_run,
+        refresh_exit_code,
+        bang_foreach_resolver,
         flag_lines,
     }
 }
@@ -1144,7 +1198,7 @@ fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::analyze_lit_runs;
+    use super::{analyze_lit_runs, parse_refresh_exit_code, strip_verifier_banner};
 
     #[test]
     fn skips_a_test_only_if_upstream_disabled_it_everywhere() {
@@ -1158,5 +1212,37 @@ mod tests {
             let analysis = analyze_lit_runs(&format!("{mark}{run}"), false);
             assert_eq!(analysis.skip, skip, "{mark}");
         }
+    }
+
+    #[test]
+    fn parses_refresh_exit_code_and_bang_foreach_resolver() {
+        assert_eq!(
+            parse_refresh_exit_code("// RUN: %verify --refresh-exit-code=2 %s"),
+            Some(2)
+        );
+        assert_eq!(
+            parse_refresh_exit_code("// RUN: %verify --refresh-exit-code:0 %s"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_refresh_exit_code("// RUN: %verify --refresh-exit-code 4 %s"),
+            Some(4)
+        );
+        assert_eq!(parse_refresh_exit_code("// RUN: %verify %s"), None);
+        let a = analyze_lit_runs(
+            "// RUN: ! %testDafnyForEachResolver \"%s\" --refresh-exit-code=2\n",
+            false,
+        );
+        assert_eq!(a.refresh_exit_code, Some(2));
+        assert!(a.bang_foreach_resolver);
+    }
+
+    #[test]
+    fn strips_verifier_banner() {
+        assert_eq!(
+            strip_verifier_banner("\nDafny program verifier finished with 1 verified, 0 errors\n"),
+            ""
+        );
+        assert_eq!(strip_verifier_banner("hello\n"), "hello\n");
     }
 }

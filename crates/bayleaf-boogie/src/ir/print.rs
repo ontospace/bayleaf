@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProgram, BoogieSort};
 
-/// Format a [`BoogieProgram`] as Boogie 3.5.5 source text for `--bprint`.
+/// Format a [`BoogieProgram`] as Boogie 3.5.8 source text for `--bprint`.
 #[must_use]
 pub fn format_boogie_program(prog: &BoogieProgram) -> String {
     let mut out = String::new();
@@ -107,6 +107,8 @@ fn fmt_sort(sort: &BoogieSort) -> String {
         BoogieSort::Int => "int".to_owned(),
         BoogieSort::Char => "char".to_owned(),
         BoogieSort::Real => "real".to_owned(),
+        BoogieSort::Fp32 => "float24e8".to_owned(),
+        BoogieSort::Fp64 => "float53e11".to_owned(),
         BoogieSort::BitVec(w) => format!("bv{w}"),
         BoogieSort::Box => "Box".to_owned(),
         BoogieSort::LayerType => "LayerType".to_owned(),
@@ -127,6 +129,8 @@ fn fmt_expr(expr: &BoogieExpr) -> String {
     match expr {
         BoogieExpr::BoolLit(b) => b.to_string(),
         BoogieExpr::IntLit(s) | BoogieExpr::RealLit(s) | BoogieExpr::Var(s) => s.clone(),
+        BoogieExpr::Fp32Lit(bits) => format!("fp32#bits(0x{bits:08x})"),
+        BoogieExpr::Fp64Lit(bits) => format!("fp64#bits(0x{bits:016x})"),
         BoogieExpr::BvLit(s, w) => format!("{s}bv{w}"),
         BoogieExpr::BvZeroExtend(k, inner) => format!("bv_zero_extend({k}, {})", fmt_expr(inner)),
         BoogieExpr::BvExtract(hi, lo, inner) => {

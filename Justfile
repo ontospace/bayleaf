@@ -14,6 +14,9 @@ setup-hooks:
     prek install
     echo "prek hooks installed."
 
+setup-dafny:
+    ./scripts/setup_dafny_oracle.sh
+
 setup-dafny-tests:
     ./scripts/setup_dafny_tests.sh
 

@@ -29,7 +29,8 @@ use crate::go_domain::{
     emit_go_forall, emit_go_such_that_stmt, go_comprehension, go_let_such_that, go_quantifier,
 };
 use crate::go_runtime::{
-    GO_PRELUDE, clean_go_int_lit, go_arrow_display_name, go_field_ident, go_ident, go_string_lit,
+    GO_FP_PRELUDE, GO_PRELUDE, clean_go_int_lit, go_arrow_display_name, go_field_ident, go_ident,
+    go_string_lit,
 };
 use crate::native_ints;
 use crate::test_main::{TestSyntax, TestTarget, emit_tests};
@@ -374,7 +375,30 @@ pub fn emit_go(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
     }
 
     emit_go_main(&mut g, opts)?;
-    Ok(g.ctx.writer.finish())
+    let mut out = g.ctx.writer.finish();
+    // Only emit GO_FP_PRELUDE and import "math" when generated user code uses FP helpers
+    // (Go rejects unused imports).
+    let needs_fp = out
+        .find(GO_PRELUDE)
+        .and_then(|pos| out.get(pos + GO_PRELUDE.len()..))
+        .is_some_and(|user| {
+            [
+                "math.",
+                "DafnyF32(",
+                "DafnyF64(",
+                "DafnyRealFromF64(",
+                "DafnyRealToF",
+                "DafnyIntToF",
+                "DafnyFpToInt(",
+            ]
+            .iter()
+            .any(|needle| user.contains(needle))
+        });
+    if needs_fp && let Some(pos) = out.find(GO_PRELUDE) {
+        out.insert_str(pos + GO_PRELUDE.len(), GO_FP_PRELUDE);
+        out = out.replacen("\"fmt\"\n", "\"fmt\"\n\t\"math\"\n", 1);
+    }
+    Ok(out)
 }
 
 fn emit_top_consts(g: &mut GoGen<'_>, opts: &CodegenOptions) -> Result<(), String> {
@@ -2507,6 +2531,8 @@ fn go_default_at(g: &mut GoGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
         Ty::Bool => Ok("false".to_owned()),
         Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("big.NewInt(0)".to_owned()),
         Ty::Real => Ok("NewDafnyReal(big.NewInt(0), big.NewInt(1))".to_owned()),
+        Ty::Fp32 => Ok("float32(0)".to_owned()),
+        Ty::Fp64 => Ok("float64(0)".to_owned()),
         Ty::Char => Ok("DafnyChar{Code: 'D'}".to_owned()),
         Ty::TypeParam { id, .. } => Ok(g
             .type_param_defaults
@@ -2600,12 +2626,105 @@ fn go_default_datatype(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn go_expr(g: &mut GoGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::Assigned(_) => Ok("true".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
         TypedExprKind::IntLit(s) => Ok(clean_go_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!("DafnyRealFromStr(\"{}\")", decimal_digits(s))),
+        TypedExprKind::RealLit(s) => match g.ctx.cp.unwrap_ty(&expr.ty) {
+            Ty::Fp32 => Ok(format!(
+                "math.Float32frombits(0x{:08x})",
+                crate::common::fp_lit_bits32(s, false)
+            )),
+            Ty::Fp64 => Ok(format!(
+                "math.Float64frombits(0x{:016x})",
+                crate::common::fp_lit_bits64(s, false)
+            )),
+            _ => Ok(format!("DafnyRealFromStr(\"{}\")", decimal_digits(s))),
+        },
+        TypedExprKind::ApproxLit { text, is_neg } => match g.ctx.cp.unwrap_ty(&expr.ty) {
+            Ty::Fp32 => Ok(format!(
+                "math.Float32frombits(0x{:08x})",
+                crate::common::fp_lit_bits32(text, *is_neg)
+            )),
+            _ => Ok(format!(
+                "math.Float64frombits(0x{:016x})",
+                crate::common::fp_lit_bits64(text, *is_neg)
+            )),
+        },
+        TypedExprKind::FpConst(kind, c) => Ok(match kind {
+            bayleaf_resolve::FpKind::Fp32 => format!(
+                "math.Float32frombits(0x{:08x})",
+                crate::common::fp_const_bits32(*c)
+            ),
+            bayleaf_resolve::FpKind::Fp64 => format!(
+                "math.Float64frombits(0x{:016x})",
+                crate::common::fp_const_bits64(*c)
+            ),
+        }),
+        TypedExprKind::FpBuiltin(kind, op, args) => {
+            use bayleaf_resolve::{FpKind, FpOp};
+            let es: Vec<String> = args
+                .iter()
+                .map(|a| go_expr(g, a))
+                .collect::<Result<_, _>>()?;
+            let a0 = es.first().map_or("0", String::as_str);
+            let a1 = es.get(1).map_or("0", String::as_str);
+            let (ty, cast) = match kind {
+                FpKind::Fp32 => ("float32", "DafnyF32"),
+                FpKind::Fp64 => ("float64", "DafnyF64"),
+            };
+            let min_n = match kind {
+                FpKind::Fp32 => f64::from(f32::MIN_POSITIVE),
+                FpKind::Fp64 => f64::MIN_POSITIVE,
+            };
+            let f64 = |a: &str| format!("float64({cast}({a}))");
+            let val = |a: &str| format!("{cast}({a})");
+            Ok(match op {
+                FpOp::IsNaN => format!("math.IsNaN({})", f64(a0)),
+                FpOp::IsFinite => {
+                    format!("(!math.IsNaN({}) && !math.IsInf({}, 0))", f64(a0), f64(a0))
+                }
+                FpOp::IsInfinite => format!("math.IsInf({}, 0)", f64(a0)),
+                FpOp::IsNormal => format!(
+                    "(!math.IsNaN({}) && !math.IsInf({}, 0) && {} != 0 && math.Abs({}) >= {min_n:?})",
+                    f64(a0),
+                    f64(a0),
+                    f64(a0),
+                    f64(a0)
+                ),
+                FpOp::IsSubnormal => {
+                    format!("({} != 0 && math.Abs({}) < {min_n:?})", f64(a0), f64(a0))
+                }
+                FpOp::IsZero => format!("({} == 0)", f64(a0)),
+                FpOp::IsNegative => {
+                    format!("(!math.IsNaN({}) && math.Signbit({}))", f64(a0), f64(a0))
+                }
+                FpOp::IsPositive => {
+                    format!("(!math.IsNaN({}) && !math.Signbit({}))", f64(a0), f64(a0))
+                }
+                FpOp::Equal => format!("({} == {})", val(a0), val(a1)),
+                FpOp::Less => format!("({} < {})", val(a0), val(a1)),
+                FpOp::LessOrEqual => format!("({} <= {})", val(a0), val(a1)),
+                FpOp::Greater => format!("({} > {})", val(a0), val(a1)),
+                FpOp::GreaterOrEqual => format!("({} >= {})", val(a0), val(a1)),
+                FpOp::Add => format!("({} + {})", val(a0), val(a1)),
+                FpOp::Sub => format!("({} - {})", val(a0), val(a1)),
+                FpOp::Mul => format!("({} * {})", val(a0), val(a1)),
+                FpOp::Div => format!("({} / {})", val(a0), val(a1)),
+                FpOp::Min => format!("{ty}(math.Min({}, {}))", f64(a0), f64(a1)),
+                FpOp::Max => format!("{ty}(math.Max({}, {}))", f64(a0), f64(a1)),
+                FpOp::Neg => format!("(-{})", val(a0)),
+                FpOp::Abs => format!("{ty}(math.Abs({}))", f64(a0)),
+                FpOp::Sqrt => format!("{ty}(math.Sqrt({}))", f64(a0)),
+                FpOp::Floor => format!("{ty}(math.Floor({}))", f64(a0)),
+                FpOp::Ceiling => format!("{ty}(math.Ceil({}))", f64(a0)),
+                FpOp::Round => format!("{ty}(math.RoundToEven({}))", f64(a0)),
+                FpOp::Truncate => format!("{ty}(math.Trunc({}))", f64(a0)),
+                FpOp::ToInt => format!("DafnyFpToInt({})", f64(a0)),
+            })
+        }
         TypedExprKind::CharLit(s, raw_unit) => {
             let code = raw_unit
                 .map(u32::from)
@@ -2740,6 +2859,8 @@ fn go_unary_expr(
             _ => Ok(format!("(!DafnyBool({s}))")),
         },
         UnOp::Neg => match g.ctx.cp.unwrap_ty(expr_ty) {
+            Ty::Fp32 => Ok(format!("(-DafnyF32({s}))")),
+            Ty::Fp64 => Ok(format!("(-DafnyF64({s}))")),
             Ty::Real => Ok(format!("DafnyForce({s}).(DafnyReal).Neg()")),
             Ty::BitVec(w) => Ok(format!("DafnyBvMask(new(big.Int).Neg(DafnyInt({s})), {w})")),
             _ => Ok(format!("new(big.Int).Neg(DafnyInt({s}))")),
@@ -2890,6 +3011,7 @@ fn go_cast_expr(g: &mut GoGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String,
         (Ty::Char, Ty::Real) => Ok(format!(
             "NewDafnyReal(big.NewInt(int64(DafnyCharCode({s}))), big.NewInt(1))"
         )),
+        (Ty::Fp32 | Ty::Fp64, Ty::Real) => Ok(format!("DafnyRealFromF64(DafnyF64({s}))")),
         (_, Ty::Real) => Ok(format!("DafnyAsReal({s})")),
         (Ty::Real, Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal) => {
             Ok(format!("DafnyForce({s}).(DafnyReal).Floor()"))
@@ -2897,6 +3019,15 @@ fn go_cast_expr(g: &mut GoGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String,
         (Ty::Real, Ty::Char) => Ok(format!(
             "DafnyChar{{Code: rune(DafnyForce({s}).(DafnyReal).Floor().Int64())}}"
         )),
+        (Ty::Fp32 | Ty::Fp64, Ty::Fp32) => Ok(format!("DafnyF32({s})")),
+        (Ty::Fp32 | Ty::Fp64, Ty::Fp64) => Ok(format!("DafnyF64({s})")),
+        (Ty::Fp32 | Ty::Fp64, Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal) => {
+            Ok(format!("DafnyFpToInt(DafnyF64({s}))"))
+        }
+        (Ty::Real, Ty::Fp32) => Ok(format!("DafnyRealToF32(DafnyForce({s}).(DafnyReal))")),
+        (Ty::Real, Ty::Fp64) => Ok(format!("DafnyRealToF64(DafnyForce({s}).(DafnyReal))")),
+        (_, Ty::Fp32) => Ok(format!("DafnyIntToF32(DafnyInt({s}))")),
+        (_, Ty::Fp64) => Ok(format!("DafnyIntToF64(DafnyInt({s}))")),
         (_, Ty::BitVec(w)) => Ok(format!("DafnyBvMask(DafnyInt({s}), {w})")),
         _ => Ok(s),
     }
@@ -3666,6 +3797,7 @@ pub(crate) fn go_is_type_expr(
     Ok(format!("DafnyBool({})", wrap_go_iife_by_scan(g, &body_s)))
 }
 
+#[allow(clippy::too_many_lines)]
 fn go_binary_parts(
     cp: &CompiledProgram<'_>,
     op: BinOp,
@@ -3683,6 +3815,30 @@ fn go_binary_parts(
         _ => expr_s,
     };
     let is_prim_int = |ty: &Ty| matches!(ty, Ty::Int | Ty::Nat);
+    if matches!(lty, Ty::Fp32 | Ty::Fp64) {
+        let (cast, is_f32) = if *lty == Ty::Fp32 {
+            ("DafnyF32", true)
+        } else {
+            ("DafnyF64", false)
+        };
+        let fp_op = match op {
+            BinOp::Add => Some("+"),
+            BinOp::Sub => Some("-"),
+            BinOp::Mul => Some("*"),
+            BinOp::Div => Some("/"),
+            BinOp::Eq | BinOp::Equiv => Some("=="),
+            BinOp::Neq => Some("!="),
+            BinOp::Lt => Some("<"),
+            BinOp::Le => Some("<="),
+            BinOp::Gt => Some(">"),
+            BinOp::Ge => Some(">="),
+            _ => None,
+        };
+        if let Some(sym) = fp_op {
+            let _ = is_f32;
+            return Ok(format!("({cast}({ls}) {sym} {cast}({rs}))"));
+        }
+    }
     match op {
         BinOp::Equiv | BinOp::Eq if matches!(lty, Ty::Bool) && matches!(rty, Ty::Bool) => {
             Ok(format!("(DafnyBool({ls}) == DafnyBool({rs}))"))

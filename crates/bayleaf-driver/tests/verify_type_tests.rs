@@ -8,6 +8,15 @@ use bayleaf_driver::run_with_options;
 fn errors(options: &[&str], src: &str) -> (ExitValue, Vec<(usize, String)>) {
     let mut args = vec!["verify", "--no-cache"];
     args.extend_from_slice(options);
+    if !args.iter().any(|a| a.contains("type-system-refresh")) {
+        args.push("--type-system-refresh=false");
+    }
+    if !args.iter().any(|a| a.contains("general-newtypes")) {
+        args.push("--general-newtypes=false");
+    }
+    if !args.iter().any(|a| a.contains("general-traits")) {
+        args.push("--general-traits=legacy");
+    }
     args.push("--stdin");
     let opts = parse_cli_args(args).expect("parse options");
     let mut out = Vec::new();

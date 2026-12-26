@@ -4,7 +4,15 @@ use bayleaf_core::{ExitValue, parse_cli_args};
 use bayleaf_driver::run_with_options;
 
 fn verify(src: &str) -> (ExitValue, String) {
-    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
+    let opts = parse_cli_args([
+        "verify",
+        "--no-cache",
+        "--type-system-refresh=false",
+        "--general-newtypes=false",
+        "--general-traits=legacy",
+        "--stdin",
+    ])
+    .expect("parse verify args");
     let mut out = Vec::new();
     let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
     (exit, String::from_utf8_lossy(&out).into_owned())

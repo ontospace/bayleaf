@@ -559,9 +559,12 @@ impl<'u> Finalizer<'u> {
                 self.exprs(receiver.as_deref_mut());
                 self.exprs(indices);
             }
+            TypedExprKind::FpBuiltin(_, _, args) => self.exprs(args),
             TypedExprKind::BoolLit(_)
             | TypedExprKind::IntLit(_)
             | TypedExprKind::RealLit(_)
+            | TypedExprKind::ApproxLit { .. }
+            | TypedExprKind::FpConst(..)
             | TypedExprKind::CharLit(..)
             | TypedExprKind::StringLit(..)
             | TypedExprKind::Local(_, _)
@@ -645,7 +648,12 @@ impl<'u> Finalizer<'u> {
     fn stmt(&self, stmt: &mut TypedStmt) {
         match &mut stmt.kind {
             TypedStmtKind::Block(xs) => self.stmts(xs),
-            TypedStmtKind::Opaque { ensures, body } => {
+            TypedStmtKind::Opaque {
+                modifies,
+                ensures,
+                body,
+            } => {
+                self.exprs(modifies.iter_mut());
                 self.exprs(ensures.iter_mut().map(|s| &mut s.expr));
                 self.stmts(body);
             }

@@ -367,7 +367,7 @@ fn register_module(
     let segs: Vec<String> = m.name.iter().map(|i| i.name.clone()).collect();
     let child_mod = ctx.get_or_create_module(parent_mod, &segs);
     pending.module_spans.declare(m.span, child_mod);
-    if !is_included && !pending.declared_modules.insert(child_mod) {
+    if !pending.declared_modules.insert(child_mod) && !is_included {
         let leaf = segs.last().map_or("module", String::as_str);
         pending.pre_validation_diags.push((
             m.name.last().map_or(m.span, |name| name.span),
@@ -777,6 +777,7 @@ fn register_trait(
             name: t.name.name.clone(),
         },
     );
+    ctx.modules[mod_idx].revealed_traits.insert(id);
     ctx.push_trait(TraitHir {
         id,
         module_path: mod_path,
@@ -886,6 +887,7 @@ fn build_iterator_valid_fn(
         ensures: Vec::new(),
         reads: Vec::new(),
         reads_star: true,
+        reads_star_star: false,
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
@@ -938,6 +940,7 @@ fn build_iterator_ctor_method(
         reads: Vec::new(),
         has_explicit_reads: false,
         reads_star: false,
+        reads_star_star: false,
         modifies: Vec::new(),
         decreases: Vec::new(),
         has_explicit_decreases: false,
@@ -1002,6 +1005,7 @@ fn build_iterator_move_next_method(
         reads: Vec::new(),
         has_explicit_reads: false,
         reads_star: false,
+        reads_star_star: false,
         modifies: Vec::new(),
         decreases: Vec::new(),
         has_explicit_decreases: false,
@@ -1393,11 +1397,15 @@ fn resolve_imports_fixed_point(
             if view_idx == target_idx {
                 let dec_dts = ctx.modules[target_idx].declared_datatypes.clone();
                 let rev_dts = ctx.modules[target_idx].revealed_datatypes.clone();
+                let rev_traits = ctx.modules[target_idx].revealed_traits.clone();
                 ctx.modules[*dest_mod].revealed_datatypes.extend(dec_dts);
                 ctx.modules[*dest_mod].revealed_datatypes.extend(rev_dts);
+                ctx.modules[*dest_mod].revealed_traits.extend(rev_traits);
             } else {
                 let rev_dts = ctx.modules[view_idx].revealed_datatypes.clone();
+                let rev_traits = ctx.modules[view_idx].revealed_traits.clone();
                 ctx.modules[*dest_mod].revealed_datatypes.extend(rev_dts);
+                ctx.modules[*dest_mod].revealed_traits.extend(rev_traits);
             }
             resolved_flags[idx] = true;
             progress = true;
@@ -1505,7 +1513,9 @@ fn apply_abstract_import_isolations(
             }
         }
         let rev_dts = ctx.modules[isolated].revealed_datatypes.clone();
+        let rev_traits = ctx.modules[isolated].revealed_traits.clone();
         ctx.modules[dest_mod].revealed_datatypes.extend(rev_dts);
+        ctx.modules[dest_mod].revealed_traits.extend(rev_traits);
     }
 }
 
@@ -1976,9 +1986,7 @@ fn apply_export_provides_item(
     };
     if let Some(td) = target_types.get(first) {
         let hidden = match td {
-            TypeDef::Synonym { id, .. } | TypeDef::Subset(id) | TypeDef::Trait { id, .. } => {
-                TypeDef::Opaque(*id)
-            }
+            TypeDef::Synonym { id, .. } | TypeDef::Subset(id) => TypeDef::Opaque(*id),
             other => other.clone(),
         };
         view_types.insert(first.clone(), hidden);
@@ -1995,6 +2003,7 @@ fn apply_export_provides_item(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_export_reveals_item(
     item: &bayleaf_syntax::ExportItem,
     target_types: &HashMap<String, TypeDef>,
@@ -2003,11 +2012,18 @@ fn apply_export_reveals_item(
     view_types: &mut HashMap<String, TypeDef>,
     view_values: &mut HashMap<String, ValueDef>,
     view_revealed_dts: &mut HashSet<DefId>,
+    view_revealed_traits: &mut HashSet<DefId>,
 ) {
     if item.all_members && item.path.is_empty() {
         for (k, v) in target_types {
-            if let TypeDef::Datatype(dt_id) | TypeDef::Newtype { id: dt_id, .. } = v {
-                view_revealed_dts.insert(*dt_id);
+            match v {
+                TypeDef::Datatype(dt_id) | TypeDef::Newtype { id: dt_id, .. } => {
+                    view_revealed_dts.insert(*dt_id);
+                }
+                TypeDef::Trait { id, .. } => {
+                    view_revealed_traits.insert(*id);
+                }
+                _ => {}
             }
             view_types.insert(k.clone(), v.clone());
         }
@@ -2020,11 +2036,17 @@ fn apply_export_reveals_item(
         return;
     };
     if let Some(td) = target_types.get(first) {
-        if let TypeDef::Datatype(dt_id) | TypeDef::Newtype { id: dt_id, .. } = td {
-            view_revealed_dts.insert(*dt_id);
-            if let Some(dt) = ctx.datatype(*dt_id) {
-                expose_ctors(dt, target_vals, view_values);
+        match td {
+            TypeDef::Datatype(dt_id) | TypeDef::Newtype { id: dt_id, .. } => {
+                view_revealed_dts.insert(*dt_id);
+                if let Some(dt) = ctx.datatype(*dt_id) {
+                    expose_ctors(dt, target_vals, view_values);
+                }
             }
+            TypeDef::Trait { id, .. } => {
+                view_revealed_traits.insert(*id);
+            }
+            _ => {}
         }
         view_types.insert(first.clone(), td.clone());
     }
@@ -2118,6 +2140,7 @@ fn populate_export_view(
     let mut view_types = HashMap::new();
     let mut view_values = HashMap::new();
     let mut view_revealed_dts = HashSet::new();
+    let mut view_revealed_traits = HashSet::new();
     let target_types = &ctx.modules[target_mod].types;
     let target_vals = &ctx.modules[target_mod].values;
     let target_subs = ctx.modules[target_mod].submodules.clone();
@@ -2144,6 +2167,7 @@ fn populate_export_view(
                 &mut view_types,
                 &mut view_values,
                 &mut view_revealed_dts,
+                &mut view_revealed_traits,
             );
         }
     }
@@ -2156,9 +2180,11 @@ fn populate_export_view(
         view_values,
         target_subs,
         view_revealed_dts,
+        view_revealed_traits,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_export_view_scope(
     ctx: &mut ResolverCtx,
     target_mod: usize,
@@ -2167,6 +2193,7 @@ fn finalize_export_view_scope(
     view_values: HashMap<String, ValueDef>,
     target_subs: HashMap<String, usize>,
     view_revealed_dts: HashSet<DefId>,
+    view_revealed_traits: HashSet<DefId>,
 ) {
     let mut view_aliases = HashMap::new();
     for (k, v) in &view_values {
@@ -2214,6 +2241,7 @@ fn finalize_export_view_scope(
         view.submodules = target_subs;
         view.alias_imports = view_aliases;
         view.revealed_datatypes = view_revealed_dts;
+        view.revealed_traits = view_revealed_traits;
         view.opaque_subst = target_opaque_subst;
         view.param_opaque_subst = target_param_opaque_subst;
     }
@@ -3006,6 +3034,7 @@ fn register_function(
         ensures: Vec::new(),
         reads: Vec::new(),
         reads_star: false,
+        reads_star_star: false,
         decreases: Vec::new(),
         has_explicit_decreases: false,
         body: None,
@@ -3154,6 +3183,7 @@ fn register_method(
         reads: Vec::new(),
         has_explicit_reads: false,
         reads_star: false,
+        reads_star_star: false,
         modifies: Vec::new(),
         decreases: Vec::new(),
         has_explicit_decreases: false,
@@ -4136,6 +4166,8 @@ fn keyword_type(ctx: &ResolverCtx, name: &str) -> Option<Ty> {
         "int" => Some(Ty::Int),
         "nat" => Some(Ty::Nat),
         "real" => Some(Ty::Real),
+        "fp32" => Some(Ty::Fp32),
+        "fp64" => Some(Ty::Fp64),
         "char" => Some(Ty::Char),
         "string" => Some(Ty::string()),
         "ORDINAL" => Some(Ty::Ordinal),

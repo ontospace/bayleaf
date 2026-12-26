@@ -278,6 +278,7 @@ pub(crate) fn starts_expr(kind: &TokenKind) -> bool {
             | TokenKind::Minus
             | TokenKind::Bang
             | TokenKind::BangBang
+            | TokenKind::Tilde
             | TokenKind::KwMap
             | TokenKind::KwImap
             | TokenKind::LBrace

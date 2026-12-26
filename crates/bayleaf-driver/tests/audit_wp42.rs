@@ -116,7 +116,11 @@ while [ $# -gt 0 ]; do
 done
 case "$url" in *$FAIL*) exit 22 ;; esac
 body='new prelude'
-case "$url" in *releases/latest) body='{"tag_name":"v4.12.0"}' ;; esac
+case "$url" in
+    *releases/tags/nightly) body='{"name":"Dafny nightly-2026-12-26-97b3bc0","assets":[{"name":"dafny-nightly-2026-12-26-97b3bc0-x64-ubuntu-22.04.zip","browser_download_url":"https://example.invalid/dafny.zip"}]}' ;;
+    *Source/Directory.Build.props) body='<Project><PropertyGroup><VersionPrefix>4.11.1</VersionPrefix></PropertyGroup></Project>' ;;
+    *releases/tags/v4.12.0) body='{}' ;;
+esac
 if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
 "#;
 
@@ -201,8 +205,26 @@ if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
         let repo = Repo::new("d020");
         let before = repo.state();
         for (args, fail_url, setup_exit) in [
-            (&["--apply", "4.12.0", "--skip-doo"][..], "nothing", "1"),
-            (&["--apply", "4.12.0", "--skip-doo"], "DafnyPrelude", "0"),
+            (
+                &["--apply", "nightly-2026-12-26-97b3bc0", "--skip-doo"][..],
+                "nothing",
+                "1",
+            ),
+            (
+                &["--apply", "nightly-2026-12-26-97b3bc0", "--skip-doo"],
+                "DafnyPrelude",
+                "0",
+            ),
+            (
+                &["--apply", "nightly-2026-12-26-97b3bc0", "--skip-doo"],
+                "Directory.Build.props",
+                "0",
+            ),
+            (
+                &["--apply", "nightly-2026-12-26-97b3bc0"],
+                "releases/tags",
+                "0",
+            ),
             (&["--apply", "4.12.0"], "releases/tags", "0"),
         ] {
             let out = repo.sync(args, fail_url, setup_exit);
@@ -210,14 +232,20 @@ if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
             assert_eq!(repo.state(), before, "{fail_url}");
         }
 
-        let out = repo.sync(&["--apply", "4.12.0", "--skip-doo"], "nothing", "0");
+        let out = repo.sync(
+            &["--apply", "nightly-2026-12-26-97b3bc0", "--skip-doo"],
+            "nothing",
+            "0",
+        );
         assert!(out.status.success(), "{out:?}");
-        assert!(String::from_utf8_lossy(&out.stdout).contains("tests at v4.12.0"));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("tests at nightly-2026-12-26-97b3bc0")
+        );
         let [version, prelude, driver, doo] = repo.state();
-        assert_eq!(version, "v4.12.0\n");
+        assert_eq!(version, "nightly-2026-12-26-97b3bc0\n");
         assert_eq!(prelude, "new prelude\n");
-        assert!(driver.contains("const DAFNY_COMPAT_VERSION: &str = \"4.12.0\";"));
-        assert!(doo.contains("const BUNDLED_DAFNY_VERSION: &str = \"4.12.0.0\";"));
+        assert!(driver.contains("const DAFNY_COMPAT_VERSION: &str = \"4.11.1+97b3bc0\";"));
+        assert!(doo.contains("const BUNDLED_DAFNY_VERSION: &str = \"4.11.1.0\";"));
     }
 
     #[test]
@@ -226,9 +254,8 @@ if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
         let out = repo.sync(&["--check"], "nothing", "0");
         assert!(out.status.success(), "{out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        // The stub's answer: the fallback to `git ls-remote` was not necessary.
         assert!(
-            stdout.contains("Latest upstream Dafny: v4.12.0\n"),
+            stdout.contains("Latest upstream Dafny: nightly-2026-12-26-97b3bc0\n"),
             "{stdout}"
         );
     }

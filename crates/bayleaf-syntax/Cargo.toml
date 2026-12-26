@@ -8,7 +8,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "Config-aware lexer, AST, and Dafny 4.11.0 parser for bayleaf."
+description = "Config-aware lexer, AST, and Dafny nightly parser for bayleaf."
 
 [dependencies]
 bayleaf-core.workspace = true

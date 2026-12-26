@@ -23,8 +23,13 @@ method Main() { var a := new G<bool>(true); Show(a); }
 /// Dafny's Rust backend compiles this program and gives this output.
 #[test]
 fn same_class_with_different_type_arguments() {
-    check(
+    check_with(
         &["rs"],
+        &[
+            "--type-system-refresh=false",
+            "--general-newtypes=false",
+            "--general-traits=legacy",
+        ],
         r#"trait Named { function Hits(): int reads this  method Bump(k: int) returns (o: int) modifies this }
 trait Conv<X> { function To(x: X): X }
 class W<T, U> extends Named { var t: T var u: U var h: int constructor (t: T, u: U) { this.t := t; this.u := u; h := 2; } method P() { print t, " ", u, "\n"; } function Hits(): int reads this { h * 10 } method Bump(k: int) returns (o: int) modifies this { o := h; h := h + k; } }
@@ -42,8 +47,13 @@ method Main() { var w := new W<seq<char>, int>(['q'], 3); w.P(); Q("ab"); Q(["ab
 /// constant `id` of the trait as 0; the text has the value that the constructor gives.
 #[test]
 fn state_and_identity_behind_traits() {
-    check(
+    check_with(
         &["rs"],
+        &[
+            "--type-system-refresh=false",
+            "--general-newtypes=false",
+            "--general-traits=legacy",
+        ],
         r#"trait Named { const id: int function Name(): string }
 trait Shape extends Named {
   function Hits(): int reads this
@@ -114,8 +124,13 @@ method Main() {
 /// `seq<char>` in generic code is that of Dafny's Rust backend.
 #[test]
 fn traits_that_extend_traits() {
-    check(
+    check_with(
         &["rs"],
+        &[
+            "--type-system-refresh=false",
+            "--general-newtypes=false",
+            "--general-traits=legacy",
+        ],
         r#"trait Sink { method Accept(n: int) returns (r: int) modifies this  function Id(): int  method Me() returns (s: Sink) { s := this; } }
 trait Named extends Sink { const lbl: string  function Full(): string { lbl + "!" }  method Say() { var i := Id(); print Full(), i, "\n"; } }
 trait Pairing<A, B> extends Named { function Left(): A reads this  function Right(): B reads this  method Swap(b: B) returns (o: B) modifies this }

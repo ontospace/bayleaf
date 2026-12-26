@@ -59,10 +59,9 @@ fn find_stdlib_doo() -> Option<PathBuf> {
         .into_iter()
         .chain(
             [
+                ".dafny-bin/dafny/DafnyStandardLibraries.doo",
                 "/opt/homebrew/opt/dafny/libexec/DafnyStandardLibraries.doo",
                 "/usr/local/opt/dafny/libexec/DafnyStandardLibraries.doo",
-                "/opt/homebrew/Cellar/dafny/4.11.0/libexec/DafnyStandardLibraries.doo",
-                "/usr/local/Cellar/dafny/4.11.0/libexec/DafnyStandardLibraries.doo",
             ]
             .map(str::to_owned),
         )

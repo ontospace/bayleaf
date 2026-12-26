@@ -240,7 +240,7 @@ fn neutral_value(ty: &Ty, accumulator: Accumulator) -> TypedExprKind {
         "0"
     };
     match numeric_base(ty) {
-        Ty::Real => TypedExprKind::RealLit(format!("{number}.0")),
+        Ty::Real | Ty::Fp32 | Ty::Fp64 => TypedExprKind::RealLit(format!("{number}.0")),
         Ty::Seq(_) => TypedExprKind::SeqDisplay(Vec::new()),
         Ty::Set(_) => TypedExprKind::SetDisplay {
             is_iset: false,

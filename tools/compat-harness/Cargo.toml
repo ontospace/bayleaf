@@ -9,7 +9,7 @@ keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
 publish = false
-description = "Differential oracle comparing bayleaf against Dafny 4.11.0."
+description = "Differential oracle comparing bayleaf against pinned upstream Dafny nightly."
 
 [dependencies]
 

@@ -13,6 +13,9 @@ fn run(src: &str) -> String {
         "--no-cache",
         "--allow-warnings",
         "--show-snippets:false",
+        "--type-system-refresh=false",
+        "--general-newtypes=false",
+        "--general-traits=legacy",
     ];
     cli(&args, Some(src)).1
 }

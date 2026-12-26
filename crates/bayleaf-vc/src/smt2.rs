@@ -92,6 +92,18 @@ fn insert_map_theories(out: &mut String, start: usize) {
     if uses_heap {
         out.insert_str(start, HEAP_THEORY);
     }
+    switch_arith_solver_for_fp(out, false);
+}
+
+/// Z3's `smt.arith.solver=2` hits a debug assertion on `fp.to_real` + `to_int`
+/// (`theory_arith_core.h:1280`). Switch to solver 6 whenever FloatingPoint sorts appear.
+fn switch_arith_solver_for_fp(out: &mut String, force: bool) {
+    if (force || out.contains("(_ FloatingPoint"))
+        && let Some(pos) = out.find("(set-option :smt.arith.solver 2)")
+    {
+        let end = pos + "(set-option :smt.arith.solver 2)".len();
+        out.replace_range(pos..end, "(set-option :smt.arith.solver 6)");
+    }
 }
 
 /// Boogie asserts this in each query. Without an uninterpreted function, Z3 selects a tactic that
@@ -202,6 +214,9 @@ fn render_single_decl(decl: &BoogieDecl) -> String {
                 out.push_str("(define-fun |Real#FromInt| ((x Int)) Real (to_real x))\n");
             } else if name == "Real#Floor" {
                 out.push_str("(define-fun |Real#Floor| ((r Real)) Int (to_int r))\n");
+            } else if let Some(def) = fp_smt_define_fun(name) {
+                out.push_str(&def);
+                out.push('\n');
             } else {
                 out.push_str("(declare-fun ");
                 write_smt_sym(&mut out, name);
@@ -585,6 +600,7 @@ pub fn emit_shared_preamble(
     shared_indices: &[usize],
     cache: &DeclSmtCache<'_>,
     opts: &DafnyOptions,
+    force_fp_solver: bool,
 ) -> String {
     let mut out = String::with_capacity(65_536);
     out.push_str(BASE_Z3_BATCH_OPTIONS);
@@ -597,6 +613,7 @@ pub fn emit_shared_preamble(
     out.push_str(ARRAY_MAPS);
 
     write_decls(&mut out, &cache.entries(shared_indices.iter().copied()));
+    switch_arith_solver_for_fp(&mut out, force_fp_solver);
     out
 }
 
@@ -899,6 +916,8 @@ fn write_smt_sort(out: &mut String, sort: &BoogieSort) {
         BoogieSort::Int => out.push_str("Int"),
         BoogieSort::Char => out.push_str("DafnyChar"),
         BoogieSort::Real => out.push_str("Real"),
+        BoogieSort::Fp32 => out.push_str("(_ FloatingPoint 8 24)"),
+        BoogieSort::Fp64 => out.push_str("(_ FloatingPoint 11 53)"),
         BoogieSort::BitVec(w) => {
             let _ = write!(out, "(_ BitVec {w})");
         }
@@ -980,6 +999,8 @@ fn has_forbidden_pattern_node(expr: &BoogieExpr) -> bool {
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _)
         | BoogieExpr::Var(_) => false,
     }
@@ -1017,6 +1038,8 @@ fn expr_uses_int_to_bv(expr: &BoogieExpr) -> bool {
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _)
         | BoogieExpr::Var(_) => false,
     }
@@ -1033,6 +1056,18 @@ fn write_smt_expr_prefixed<'a>(
     match expr {
         BoogieExpr::BoolLit(b) => out.push_str(if *b { "true" } else { "false" }),
         BoogieExpr::IntLit(s) | BoogieExpr::RealLit(s) => out.push_str(s),
+        BoogieExpr::Fp32Lit(bits) => {
+            let sign = (bits >> 31) & 1;
+            let exp = (bits >> 23) & 0xFF;
+            let sig = bits & 0x7F_FFFF;
+            let _ = write!(out, "(fp #b{sign} #b{exp:08b} #b{sig:023b})");
+        }
+        BoogieExpr::Fp64Lit(bits) => {
+            let sign = (bits >> 63) & 1;
+            let exp = (bits >> 52) & 0x7FF;
+            let sig = bits & 0x000F_FFFF_FFFF_FFFF;
+            let _ = write!(out, "(fp #b{sign} #b{exp:011b} #b{sig:052b})");
+        }
         BoogieExpr::BvLit(val, w) => {
             let _ = write!(out, "(_ bv{val} {w})");
         }
@@ -1260,6 +1295,73 @@ fn write_smt_expr_prefixed<'a>(
     }
 }
 
+fn fp_smt_define_fun(name: &str) -> Option<String> {
+    match name {
+        "real_to_fp32_RNE" => {
+            return Some(
+                "(define-fun |real_to_fp32_RNE| ((r Real)) (_ FloatingPoint 8 24) ((_ to_fp 8 24) RNE r))".to_owned(),
+            );
+        }
+        "real_to_fp64_RNE" => {
+            return Some(
+                "(define-fun |real_to_fp64_RNE| ((r Real)) (_ FloatingPoint 11 53) ((_ to_fp 11 53) RNE r))".to_owned(),
+            );
+        }
+        "fp32_to_fp64" => {
+            return Some(
+                "(define-fun |fp32_to_fp64| ((x (_ FloatingPoint 8 24))) (_ FloatingPoint 11 53) ((_ to_fp 11 53) RNE x))".to_owned(),
+            );
+        }
+        "fp64_to_fp32_RNE" => {
+            return Some(
+                "(define-fun |fp64_to_fp32_RNE| ((x (_ FloatingPoint 11 53))) (_ FloatingPoint 8 24) ((_ to_fp 8 24) RNE x))".to_owned(),
+            );
+        }
+        _ => {}
+    }
+    let (eb, sb, op) = name
+        .strip_prefix("fp32_")
+        .map(|rest| (8, 24, rest))
+        .or_else(|| name.strip_prefix("fp64_").map(|rest| (11, 53, rest)))?;
+    let sort = format!("(_ FloatingPoint {eb} {sb})");
+    let body = match op {
+        "is_nan" => format!("((x {sort})) Bool (fp.isNaN x)"),
+        "is_infinite" => format!("((x {sort})) Bool (fp.isInfinite x)"),
+        "is_zero" => format!("((x {sort})) Bool (fp.isZero x)"),
+        "is_normal" => format!("((x {sort})) Bool (fp.isNormal x)"),
+        "is_subnormal" => format!("((x {sort})) Bool (fp.isSubnormal x)"),
+        "is_positive" => format!("((x {sort})) Bool (fp.isPositive x)"),
+        "is_negative" => format!("((x {sort})) Bool (fp.isNegative x)"),
+        "is_finite" => {
+            format!("((x {sort})) Bool (and (not (fp.isNaN x)) (not (fp.isInfinite x)))")
+        }
+        "equal" => format!("((x {sort}) (y {sort})) Bool (fp.eq x y)"),
+        "lt" => format!("((x {sort}) (y {sort})) Bool (fp.lt x y)"),
+        "le" => format!("((x {sort}) (y {sort})) Bool (fp.leq x y)"),
+        "gt" => format!("((x {sort}) (y {sort})) Bool (fp.gt x y)"),
+        "ge" => format!("((x {sort}) (y {sort})) Bool (fp.geq x y)"),
+        "add" => format!("((x {sort}) (y {sort})) {sort} (fp.add RNE x y)"),
+        "sub" => format!("((x {sort}) (y {sort})) {sort} (fp.sub RNE x y)"),
+        "mul" => format!("((x {sort}) (y {sort})) {sort} (fp.mul RNE x y)"),
+        "div" => format!("((x {sort}) (y {sort})) {sort} (fp.div RNE x y)"),
+        "min" => format!("((x {sort}) (y {sort})) {sort} (fp.min x y)"),
+        "max" => format!("((x {sort}) (y {sort})) {sort} (fp.max x y)"),
+        "neg" => format!("((x {sort})) {sort} (fp.neg x)"),
+        "abs" => format!("((x {sort})) {sort} (fp.abs x)"),
+        "sqrt" => format!("((x {sort})) {sort} (fp.sqrt RNE x)"),
+        "floor" => format!("((x {sort})) {sort} (fp.roundToIntegral RTN x)"),
+        "ceiling" => format!("((x {sort})) {sort} (fp.roundToIntegral RTP x)"),
+        "round" => format!("((x {sort})) {sort} (fp.roundToIntegral RNE x)"),
+        "truncate" => format!("((x {sort})) {sort} (fp.roundToIntegral RTZ x)"),
+        "to_real" => format!("((x {sort})) Real (fp.to_real x)"),
+        "to_int" => {
+            format!("((x {sort})) Int (to_int (fp.to_real (fp.roundToIntegral RTZ x)))")
+        }
+        _ => return None,
+    };
+    Some(format!("(define-fun |{name}| {body})"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1370,5 +1472,77 @@ mod tests {
         assert!(out.contains("(assert true)\n"));
         assert!(out.contains("(assert (=> bayleaf_batch_1 false))\n"));
         assert!(!out.contains("(assert false)\n"));
+    }
+
+    #[test]
+    fn switch_arith_solver_for_fp_single_and_shared_preamble() {
+        let mut non_fp = "(set-option :smt.arith.solver 2)\n(declare-const x Int)\n".to_owned();
+        switch_arith_solver_for_fp(&mut non_fp, false);
+        assert!(non_fp.contains("(set-option :smt.arith.solver 2)"));
+
+        let mut fp =
+            "(set-option :smt.arith.solver 2)\n(declare-const x (_ FloatingPoint 11 53))\n"
+                .to_owned();
+        switch_arith_solver_for_fp(&mut fp, false);
+        assert!(fp.contains("(set-option :smt.arith.solver 6)"));
+
+        let decls = vec![BoogieDecl::Const {
+            name: "g".to_owned(),
+            sort: BoogieSort::Int,
+            unique: false,
+            uses: vec!["g".to_owned()],
+        }];
+        let cache = DeclSmtCache::new(&decls);
+        let opts = DafnyOptions::default();
+        let pre_no_fp = emit_shared_preamble(&[0], &cache, &opts, false);
+        assert!(pre_no_fp.contains("(set-option :smt.arith.solver 2)"));
+        let pre_delta_fp = emit_shared_preamble(&[0], &cache, &opts, true);
+        assert!(pre_delta_fp.contains("(set-option :smt.arith.solver 6)"));
+
+        for prefix in ["fp32", "fp64"] {
+            for op in [
+                "is_nan",
+                "is_infinite",
+                "is_zero",
+                "is_normal",
+                "is_subnormal",
+                "is_positive",
+                "is_negative",
+                "is_finite",
+                "equal",
+                "lt",
+                "le",
+                "gt",
+                "ge",
+                "add",
+                "sub",
+                "mul",
+                "div",
+                "min",
+                "max",
+                "neg",
+                "abs",
+                "sqrt",
+                "floor",
+                "ceiling",
+                "round",
+                "truncate",
+                "to_real",
+                "to_int",
+            ] {
+                let name = format!("{prefix}_{op}");
+                let def = fp_smt_define_fun(&name).expect("fp define-fun");
+                let mut depth = 0_i32;
+                for ch in def.chars() {
+                    if ch == '(' {
+                        depth += 1;
+                    } else if ch == ')' {
+                        depth -= 1;
+                        assert!(depth >= 0, "unbalanced ) in {def}");
+                    }
+                }
+                assert_eq!(depth, 0, "unbalanced parens in {def}");
+            }
+        }
     }
 }

@@ -1,7 +1,7 @@
 {
   "name": "bayleaf — Dafny Playground & Web Prover",
   "short_name": "bayleaf",
-  "description": "Free online Dafny 4.11.0 playground, web prover, verifier, and compiler powered by WebAssembly and Z3.",
+  "description": "Free online Dafny nightly playground, web prover, verifier, and compiler powered by WebAssembly and Z3.",
   "start_url": "/bayleaf/",
   "scope": "/bayleaf/",
   "display": "standalone",

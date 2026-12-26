@@ -220,6 +220,8 @@ impl<'a> HashCtx<'a> {
             Ty::Int => self.h.update_u8(2),
             Ty::Nat => self.h.update_u8(3),
             Ty::Real => self.h.update_u8(4),
+            Ty::Fp32 => self.h.update_u8(200),
+            Ty::Fp64 => self.h.update_u8(201),
             Ty::Char => self.h.update_u8(5),
             Ty::Seq(t) => {
                 self.h.update_u8(6);
@@ -460,6 +462,22 @@ impl<'a> HashCtx<'a> {
             TypedExprKind::RealLit(s) => {
                 self.h.update_u8(3);
                 self.h.update_str(s);
+            }
+            TypedExprKind::ApproxLit { text, is_neg } => {
+                self.h.update_u8(200);
+                self.h.update_u8(u8::from(*is_neg));
+                self.h.update_str(text);
+            }
+            TypedExprKind::FpConst(k, c) => {
+                self.h.update_u8(201);
+                self.h.update_u8(*k as u8);
+                self.h.update_u8(*c as u8);
+            }
+            TypedExprKind::FpBuiltin(k, op, args) => {
+                self.h.update_u8(202);
+                self.h.update_u8(*k as u8);
+                self.h.update_u8(*op as u8);
+                self.seq(args, Self::hash_expr);
             }
             TypedExprKind::CharLit(s, code) => {
                 self.h.update_u8(4);
@@ -1158,8 +1176,13 @@ impl<'a> HashCtx<'a> {
                 self.h.update_bool(*is_block_start);
                 self.hash_exprs(frames);
             }
-            TypedStmtKind::Opaque { ensures, body } => {
+            TypedStmtKind::Opaque {
+                modifies,
+                ensures,
+                body,
+            } => {
                 self.h.update_u8(26);
+                self.hash_exprs(modifies);
                 self.hash_specs(ensures);
                 self.hash_stmts(body);
             }
@@ -1472,6 +1495,7 @@ fn hash_function_interface(ctx: &mut HashCtx<'_>, f: &FunctionHir) {
     ctx.hash_specs(&f.ensures);
     ctx.hash_exprs(&f.reads);
     ctx.h.update_bool(f.reads_star);
+    ctx.h.update_bool(f.reads_star_star);
     ctx.hash_decreases_list(&f.decreases);
     ctx.h.update_bool(f.has_explicit_decreases);
 }
@@ -1512,6 +1536,7 @@ fn hash_method_interface(ctx: &mut HashCtx<'_>, m: &MethodHir) {
     ctx.hash_exprs(&m.reads);
     ctx.h.update_bool(m.has_explicit_reads);
     ctx.h.update_bool(m.reads_star);
+    ctx.h.update_bool(m.reads_star_star);
     ctx.hash_exprs(&m.modifies);
     ctx.hash_decreases_list(&m.decreases);
     ctx.h.update_bool(m.has_explicit_decreases);
@@ -1662,7 +1687,7 @@ impl DepGraph<'_> {
         by_method_scc: Option<usize>,
     ) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-member-dep-v3");
+        h.update_str("bayleaf-member-dep-v4");
         for scc in [self_scc, by_method_scc] {
             let component = scc.and_then(|scc| self.components.get(&scc));
             h.update_bool(component.is_some());

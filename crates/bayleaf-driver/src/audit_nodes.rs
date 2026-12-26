@@ -458,6 +458,7 @@ impl Builder<'_> {
             | Expr::SetDisplay { elems, .. }
             | Expr::MultisetDisplay { elems, .. } => self.exprs(elems),
             Expr::Ghost(expr, _)
+            | Expr::Approximate(expr, _)
             | Expr::Paren(expr, _)
             | Expr::Cardinality(expr, _)
             | Expr::Allocated(expr, _)

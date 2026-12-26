@@ -9,6 +9,8 @@ pub struct TypeUnifier {
     numeric_proxies: HashSet<u32>,
     /// The numeric proxies that come from real literals.
     real_proxies: HashSet<u32>,
+    /// The numeric proxies that come from approximate `~` floating-point literals.
+    fp_proxies: HashSet<u32>,
     /// Changes made while a checkpoint is open, oldest first.
     trail: Vec<UndoStep>,
     open_checkpoints: usize,
@@ -49,7 +51,7 @@ impl TypeUnifier {
     }
 
     /// Start recording changes so that they can be undone.
-    /// The type of a real literal, which can still become a newtype.
+    /// The type of a real literal, which can still become a newtype, `fp32`, or `fp64`.
     pub fn fresh_real_proxy(&mut self) -> Ty {
         let proxy = self.fresh_int_proxy();
         if let Ty::Proxy(id) = proxy {
@@ -58,18 +60,36 @@ impl TypeUnifier {
         proxy
     }
 
+    /// The type of an approximate `~` floating-point literal (`fp32` or `fp64`, defaulting to `fp64`).
+    pub fn fresh_fp_proxy(&mut self) -> Ty {
+        let proxy = self.fresh_int_proxy();
+        if let Ty::Proxy(id) = proxy {
+            self.fp_proxies.insert(id);
+        }
+        proxy
+    }
+
     /// The type of a number when nothing else is known about it.
     #[must_use]
     pub fn default_number(&self, id: u32) -> Option<Ty> {
-        if self.real_proxies.contains(&id) {
+        if self.fp_proxies.contains(&id) {
+            Some(Ty::Fp64)
+        } else if self.real_proxies.contains(&id) {
             Some(Ty::Real)
         } else {
             self.numeric_proxies.contains(&id).then_some(Ty::Int)
         }
     }
 
-    /// Gives the type `real` to all real literals that have no other type.
+    /// Gives `fp64` to open approximate literals and `real` to open real literals.
     pub fn bind_open_reals(&mut self) {
+        let mut open_fp: Vec<u32> = self.fp_proxies.iter().copied().collect();
+        open_fp.sort_unstable();
+        for id in open_fp {
+            if let (root, None) = self.follow_proxies(id) {
+                self.set_binding(root, Ty::Fp64);
+            }
+        }
         let mut open: Vec<u32> = self.real_proxies.iter().copied().collect();
         open.sort_unstable();
         for id in open {
@@ -188,23 +208,38 @@ impl TypeUnifier {
             return false;
         }
         if self.numeric_proxies.contains(&id) {
+            let is_fp = self.fp_proxies.contains(&id);
             let is_real = self.real_proxies.contains(&id);
             match resolved_target.unwrap_ghost() {
                 Ty::Proxy(tid) => {
-                    let is_other_number = self.numeric_proxies.contains(tid)
-                        && self.real_proxies.contains(tid) != is_real;
-                    if is_other_number {
+                    let other_is_fp = self.fp_proxies.contains(tid);
+                    let other_is_real = self.real_proxies.contains(tid);
+                    if self.numeric_proxies.contains(tid)
+                        && (is_fp || is_real) != (other_is_fp || other_is_real)
+                    {
                         return false;
                     }
                     self.mark_numeric(*tid);
-                    if is_real {
+                    if is_fp {
+                        // Approximate FP wins over plain real when both meet (`~0.1 + 1.0`).
+                        self.fp_proxies.insert(*tid);
+                        self.real_proxies.remove(tid);
+                    } else if is_real && !other_is_fp {
                         self.real_proxies.insert(*tid);
+                    }
+                }
+                t if is_fp => {
+                    if !matches!(
+                        t.unwrap_newtype_and_subset_base(),
+                        Ty::Fp32 | Ty::Fp64 | Ty::Proxy(_) | Ty::Error
+                    ) {
+                        return false;
                     }
                 }
                 t if is_real => {
                     if !matches!(
                         t.unwrap_newtype_and_subset_base(),
-                        Ty::Real | Ty::Proxy(_) | Ty::Error
+                        Ty::Real | Ty::Fp32 | Ty::Fp64 | Ty::Proxy(_) | Ty::Error
                     ) {
                         return false;
                     }
@@ -262,6 +297,8 @@ impl TypeUnifier {
             | (Ty::Int | Ty::Nat, Ty::Int | Ty::Nat)
             | (Ty::Ordinal, Ty::Ordinal)
             | (Ty::Real, Ty::Real)
+            | (Ty::Fp32, Ty::Fp32)
+            | (Ty::Fp64, Ty::Fp64)
             | (Ty::Char, Ty::Char)
             | (
                 Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. },
@@ -390,6 +427,8 @@ impl TypeUnifier {
             | (Ty::Int, Ty::Int)
             | (Ty::Nat, Ty::Nat)
             | (Ty::Real, Ty::Real)
+            | (Ty::Fp32, Ty::Fp32)
+            | (Ty::Fp64, Ty::Fp64)
             | (Ty::Char, Ty::Char)
             | (Ty::Ordinal, Ty::Ordinal)
             | (Ty::Field, Ty::Field) => true,
