@@ -40,6 +40,22 @@ export function compileToVcsSession(source, filename = "model.dfy", timeoutSecs 
   return JSON.parse(raw)
 }
 
+/**
+ * Compile the same session as `compileToVcsSession`, and give it to `onPart` in parts. Use this
+ * for large programs: a complete session that is longer than the longest JavaScript string is an
+ * error in `compileToVcsSession`.
+ *
+ * The first part has `shared_preamble`, `vc_count` and `batch_count`. Each later part has the next
+ * `vcs` and `batches`. The session is usable only if the result has `complete: true`.
+ */
+export function compileToVcsSessionParts(source, filename, timeoutSecs, memberPrefixes, onPart) {
+  return JSON.parse(
+    wasm.compile_to_vcs_session_parts(source, filename, timeoutSecs, memberPrefixes.join(","), (part) => {
+      onPart(JSON.parse(part))
+    })
+  )
+}
+
 /** Format an in-memory Dafny file after verifying it parses cleanly. */
 export function formatDafny(source) {
   return JSON.parse(wasm.format_dafny(source))
@@ -61,6 +77,15 @@ export function compileProjectToBoogie(files, entryFile = "main.dfy", opts = {})
  */
 export function compileProjectToVcsSession(files, entryFile = "main.dfy", opts = {}) {
   return JSON.parse(wasm.compile_project_to_vcs_session(JSON.stringify(files), entryFile, JSON.stringify(opts)))
+}
+
+/** Compile the same session as `compileProjectToVcsSession`, and give it to `onPart` in parts. */
+export function compileProjectToVcsSessionParts(files, entryFile, opts, onPart) {
+  return JSON.parse(
+    wasm.compile_project_to_vcs_session_parts(JSON.stringify(files), entryFile, JSON.stringify(opts), (part) => {
+      onPart(JSON.parse(part))
+    })
+  )
 }
 
 /** Format a raw Z3 `(get-model)` string into readable counterexample text and bindings. */

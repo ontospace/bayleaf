@@ -38,7 +38,7 @@ pub struct VerificationCondition {
 
 /// Lower one procedure to its VC plans; `smt2` is left empty for the caller to materialize.
 fn lower_proc_plans<'a>(
-    boogie: &'a BoogieProgram,
+    decls: &'a [BoogieDecl],
     trigger_index: &TriggerIndex<'a>,
     proc_decl: &BoogieProc,
     split_every_assert: bool,
@@ -51,7 +51,7 @@ fn lower_proc_plans<'a>(
         .map(|(idx, mut plan)| {
             plan.resource_limit = proc_decl.resource_limit;
             plan.time_limit = proc_decl.time_limit;
-            let pruned = prune_decls_with_index(&boogie.decls, trigger_index, &plan);
+            let pruned = prune_decls_with_index(decls, trigger_index, &plan);
             let vc_name = if idx == 0 {
                 proc_decl.name.clone()
             } else {
@@ -85,7 +85,7 @@ fn lower_proc_to_vcs<'a>(
     opts: &DafnyOptions,
     split_every_assert: bool,
 ) -> Vec<VerificationCondition> {
-    lower_proc_plans(boogie, trigger_index, proc_decl, split_every_assert)
+    lower_proc_plans(&boogie.decls, trigger_index, proc_decl, split_every_assert)
         .into_iter()
         .map(|(mut vc, plan, pruned)| {
             vc.smt2 = emit_smt2_cached(&plan, &pruned, decl_cache, opts);
@@ -182,7 +182,8 @@ pub struct PreparedVerification<'a> {
 
 impl<'a> PreparedVerification<'a> {
     fn unbatched(
-        boogie: &'a BoogieProgram,
+        boogie_decls: &'a [BoogieDecl],
+        core_decl_count: usize,
         vcs: Vec<VerificationCondition>,
         plans: Vec<(VcPlan, PrunedDecls<'a>)>,
         decl_cache: DeclSmtCache<'a>,
@@ -191,8 +192,8 @@ impl<'a> PreparedVerification<'a> {
             vcs,
             batches: Vec::new(),
             shared_preamble: String::new(),
-            boogie_decls: &boogie.decls,
-            core_decl_count: boogie.core_decl_count,
+            boogie_decls,
+            core_decl_count,
             shared_indices: Vec::new(),
             shared_set: HashSet::new(),
             eligible_shared: Vec::new(),
@@ -257,6 +258,56 @@ impl<'a> PreparedVerification<'a> {
             &self.decl_cache,
             self.core_decl_count(),
             opts,
+        ))
+    }
+
+    /// The SMT-LIB2 text of one VC for a solver session: the delta against `shared_preamble`
+    /// when the VC uses it, and the standalone script otherwise.
+    #[must_use]
+    pub fn session_vc_smt2(&self, vc_idx: usize, opts: &DafnyOptions) -> Option<String> {
+        if !self.vcs.get(vc_idx)?.uses_shared {
+            return self.vc_smt2(vc_idx, opts);
+        }
+        let (plan, pruned) = self.plan_and_pruned(vc_idx)?;
+        Some(emit_vc_delta_smt2(
+            plan,
+            pruned,
+            &self.shared_set,
+            &self.shared_indices,
+            &self.decl_cache,
+        ))
+    }
+
+    /// The SMT-LIB2 text of one batch, as a delta against `shared_preamble` if `delta`.
+    /// A batch of one VC has the text of that VC.
+    #[must_use]
+    pub fn session_batch_smt2(
+        &self,
+        batch: &VcBatch,
+        delta: bool,
+        opts: &DafnyOptions,
+    ) -> Option<String> {
+        if let [vc_idx] = batch.vc_indices[..] {
+            return if delta {
+                self.session_vc_smt2(vc_idx, opts)
+            } else {
+                self.vc_smt2(vc_idx, opts)
+            };
+        }
+        if !delta {
+            return self.batch_smt2(batch, opts);
+        }
+        let items: Vec<(&VcPlan, &PrunedDecls<'_>)> = batch
+            .vc_indices
+            .iter()
+            .map(|&idx| self.plan_and_pruned(idx))
+            .collect::<Option<_>>()?;
+        Some(emit_batched_smt2_delta(
+            &items,
+            &self.shared_set,
+            &self.shared_indices,
+            &self.decl_cache,
+            self.core_decl_count,
         ))
     }
 
@@ -442,7 +493,84 @@ pub fn prepare_vcs_batched_filtered<'a>(
     )
 }
 
-#[allow(clippy::too_many_lines)]
+/// Prepare the same conditions, batches and preamble as [`prepare_vcs_batched_filtered`], but
+/// without script text.
+///
+/// The caller writes the scripts one at a time with [`PreparedVerification::session_vc_smt2`] and
+/// [`PreparedVerification::session_batch_smt2`], so that they are never all in memory.
+///
+/// Takes the procedures out of `boogie` and drops each one after its plan is made. No script text
+/// is kept. Returns `None` as soon as `has_memory`, which is called before each procedure and
+/// before the batches are made, returns `false`.
+#[must_use]
+pub fn prepare_vcs_for_session<'a>(
+    boogie: &'a mut BoogieProgram,
+    opts: &DafnyOptions,
+    sources: &SourceMap,
+    member_prefixes: &[&str],
+    has_memory: &dyn Fn() -> bool,
+) -> Option<PreparedVerification<'a>> {
+    let split_every_assert = split_every_assert(opts);
+    let mut procs = std::mem::take(&mut boogie.procs);
+    procs.retain(|p| {
+        proc_matches_filters(p, opts, sources) && proc_has_member_prefix(p, member_prefixes)
+    });
+    let decls: &'a [BoogieDecl] = &boogie.decls;
+    let trigger_index = TriggerIndex::build(decls);
+    let mut vcs = Vec::new();
+    let mut plans = Vec::new();
+    for proc_decl in procs {
+        if !has_memory() {
+            return None;
+        }
+        for (vc, plan, pruned) in
+            lower_proc_plans(decls, &trigger_index, &proc_decl, split_every_assert)
+        {
+            vcs.push(vc);
+            plans.push((plan, pruned));
+        }
+    }
+    if !has_memory() {
+        return None;
+    }
+    let decl_cache = DeclSmtCache::new(decls);
+    let core_decl_count = boogie.core_decl_count;
+    if vcs.len() < 2 {
+        let prepared =
+            PreparedVerification::unbatched(decls, core_decl_count, vcs, plans, decl_cache);
+        return Some(prepared);
+    }
+    let mut prepared = batch_plans(
+        decls,
+        core_decl_count,
+        (vcs, plans),
+        decl_cache,
+        opts,
+        ScriptText::PreambleOnly,
+    );
+    if !prepared.shared_preamble.is_empty() {
+        for (vc, &eligible) in prepared.vcs.iter_mut().zip(&prepared.eligible_shared) {
+            vc.uses_shared = eligible;
+        }
+    }
+    Some(prepared)
+}
+
+fn proc_has_member_prefix(proc_decl: &BoogieProc, member_prefixes: &[&str]) -> bool {
+    member_prefixes.is_empty()
+        || member_prefixes
+            .iter()
+            .any(|pref| proc_decl.member_name.starts_with(pref))
+}
+
+/// The SMT-LIB2 text that [`batch_plans`] writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptText {
+    All,
+    PreambleOnly,
+    Nothing,
+}
+
 fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
     boogie: &'a BoogieProgram,
     opts: &DafnyOptions,
@@ -464,24 +592,33 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
         .filter(|p| {
             proc_matches_filters(p, opts, sources)
                 && skip_proc_names.is_none_or(|skip| !skip.contains(&p.name))
-                && (member_prefixes.is_empty()
-                    || member_prefixes
-                        .iter()
-                        .any(|pref| p.member_name.starts_with(pref)))
+                && proc_has_member_prefix(p, member_prefixes)
         })
         .collect();
     let decl_cache = DeclSmtCache::new(&boogie.decls);
     if procs.is_empty() {
-        return PreparedVerification::unbatched(boogie, Vec::new(), Vec::new(), decl_cache);
+        return PreparedVerification::unbatched(
+            &boogie.decls,
+            boogie.core_decl_count,
+            Vec::new(),
+            Vec::new(),
+            decl_cache,
+        );
     }
     if !allow_batching && !retain_ast_plans {
         let vcs = generate_vcs(boogie, opts, sources);
-        return PreparedVerification::unbatched(boogie, vcs, Vec::new(), decl_cache);
+        return PreparedVerification::unbatched(
+            &boogie.decls,
+            boogie.core_decl_count,
+            vcs,
+            Vec::new(),
+            decl_cache,
+        );
     }
 
     let trigger_index = TriggerIndex::build(&boogie.decls);
     let lowered = flat_map_procs(&procs, |proc_decl| {
-        lower_proc_plans(boogie, &trigger_index, proc_decl, split_every_assert)
+        lower_proc_plans(&boogie.decls, &trigger_index, proc_decl, split_every_assert)
     });
     let mut vcs = Vec::with_capacity(lowered.len());
     let mut plans = Vec::with_capacity(lowered.len());
@@ -496,11 +633,42 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
                 vcs[idx].smt2 = emit_smt2_cached(&plans[idx].0, &plans[idx].1, &decl_cache, opts);
             }
         }
-        return PreparedVerification::unbatched(boogie, vcs, plans, decl_cache);
+        return PreparedVerification::unbatched(
+            &boogie.decls,
+            boogie.core_decl_count,
+            vcs,
+            plans,
+            decl_cache,
+        );
     }
 
+    let text = if skip_eager_smt2 {
+        ScriptText::Nothing
+    } else {
+        ScriptText::All
+    };
+    batch_plans(
+        &boogie.decls,
+        boogie.core_decl_count,
+        (vcs, plans),
+        decl_cache,
+        opts,
+        text,
+    )
+}
+
+/// Find the shared declarations of at least two lowered VCs and group the VCs into batches.
+#[allow(clippy::too_many_lines)]
+fn batch_plans<'a>(
+    decls: &'a [BoogieDecl],
+    core_decl_count: usize,
+    (mut vcs, plans): (Vec<VerificationCondition>, Vec<(VcPlan, PrunedDecls<'a>)>),
+    decl_cache: DeclSmtCache<'a>,
+    opts: &DafnyOptions,
+    text: ScriptText,
+) -> PreparedVerification<'a> {
     let (shared_indices, shared_set, eligible_shared) = compute_shared_decls(&plans, opts);
-    let shared_preamble = if skip_eager_smt2 || shared_indices.is_empty() {
+    let shared_preamble = if text == ScriptText::Nothing || shared_indices.is_empty() {
         String::new()
     } else {
         emit_shared_preamble(&shared_indices, &decl_cache, opts)
@@ -521,7 +689,6 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
             .push(idx);
     }
 
-    let core_decl_count = boogie.core_decl_count;
     let wf_targets: Vec<Option<&str>> = vcs
         .iter()
         .map(|vc| {
@@ -603,7 +770,7 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
     let build_one = |bi: usize| {
         let members = &batch_groups[bi];
         let uses_shared = has_shared && members.iter().all(|&i| eligible_shared[i]);
-        let (smt2, smt2_delta) = if skip_eager_smt2 {
+        let (smt2, smt2_delta) = if text != ScriptText::All {
             (String::new(), String::new())
         } else if let [i] = members[..] {
             let (plan, pruned) = &plans[i];
@@ -657,8 +824,8 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
         vcs,
         batches,
         shared_preamble,
-        boogie_decls: &boogie.decls,
-        core_decl_count: boogie.core_decl_count,
+        boogie_decls: decls,
+        core_decl_count,
         shared_indices,
         shared_set,
         eligible_shared,

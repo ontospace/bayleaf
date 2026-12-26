@@ -3,6 +3,8 @@
 //! Designed for Cloudflare Workers (`workerd`) and browser environments with
 //! zero filesystem, OS thread, or subprocess access.
 
+mod session;
+
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -20,11 +22,20 @@ use bayleaf_syntax::{
     FunctionKind, LoadedUnit, MethodKind, format_dafny_source, has_errors, lex,
     load_program_in_memory, parse,
 };
-use bayleaf_vc::{
-    VcBatch, VerificationCondition, generate_vcs, prepare_vcs_batched, prepare_vcs_batched_filtered,
-};
 use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
+
+use crate::session::{Lowered, MAX_JS_STRING, PART_BYTES, Scripts, Shape};
+
+#[wasm_bindgen]
+extern "C" {
+    /// A JavaScript function that receives one part of a session.
+    #[wasm_bindgen(typescript_type = "(part: string) => void")]
+    pub type PartSink;
+
+    #[wasm_bindgen(method, catch)]
+    fn call(this: &PartSink, this_arg: &JsValue, part: &str) -> Result<JsValue, JsValue>;
+}
 
 /// Return the Bayleaf crate version.
 #[wasm_bindgen]
@@ -137,72 +148,6 @@ pub fn resolve_dafny(source: &str, filename: &str) -> String {
     }
 }
 
-/// `proved_flags` selects session mode: shared-preamble deltas plus per-VC fast-path results.
-fn vcs_to_json(
-    sources: &SourceMap,
-    vcs: &[VerificationCondition],
-    proved_flags: Option<&[bool]>,
-) -> String {
-    json_array(vcs.iter().enumerate().map(|(i, vc)| {
-        let sp = span_to_json(sources, vc.span);
-        let smt2_body = if proved_flags.is_some() && vc.uses_shared {
-            &vc.smt2_delta
-        } else {
-            &vc.smt2
-        };
-        let session_fields = proved_flags.map_or_else(String::new, |flags| {
-            let proved = flags.get(i).copied().unwrap_or(false);
-            format!(
-                "\"uses_shared\":{},\"proved_by_fast_path\":{proved},",
-                vc.uses_shared
-            )
-        });
-        let flag_names = json_array(vc.flag_names.iter().map(|f| json_string(f)));
-        let assertions = json_array(vc.assertions.iter().map(|a| {
-            let asp = span_to_json(sources, a.span);
-            let rsp = a
-                .related
-                .map_or_else(|| "null".to_owned(), |r| span_to_json(sources, r));
-            let rmsg = a
-                .related_message
-                .as_deref()
-                .map_or_else(|| "null".to_owned(), json_string);
-            format!(
-                "{{\"id\":{},\"span\":{asp},\"message\":{},\"related\":{rsp},\"related_message\":{rmsg}}}",
-                a.id,
-                json_string(&a.message)
-            )
-        }));
-        format!(
-            "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},{session_fields}\"smt2\":{},\"flag_names\":{flag_names},\"assertions\":{assertions}}}",
-            json_string(&vc.name),
-            json_string(&vc.member_name),
-            json_string(vc.kind),
-            json_string(smt2_body)
-        )
-    }))
-}
-
-fn batches_to_json(batches: &[VcBatch], session_mode: bool) -> String {
-    json_array(batches.iter().map(|batch| {
-        let vc_indices = json_array(batch.vc_indices.iter().map(ToString::to_string));
-        let body = if session_mode && batch.uses_shared {
-            &batch.smt2_delta
-        } else {
-            &batch.smt2
-        };
-        let session_fields = if session_mode {
-            format!("\"uses_shared\":{},", batch.uses_shared)
-        } else {
-            String::new()
-        };
-        format!(
-            "{{\"vc_indices\":{vc_indices},{session_fields}\"smt2\":{}}}",
-            json_string(body)
-        )
-    }))
-}
-
 /// Compile an in-memory Dafny source string all the way to SMT-LIB2 VCs.
 ///
 /// Returns JSON: `{"ok":bool,"diagnostics":[...],"vcs":[...]}`.
@@ -214,15 +159,11 @@ pub fn compile_to_vcs(source: &str, filename: &str, timeout_secs: u32) -> String
         Ok(pair) => pair,
         Err(err_json) => return err_json,
     };
-    let rewritten = rewrite_program(&resolved, &opts);
-    let boogie = translate_to_boogie(&rewritten, &opts);
-    let vcs = generate_vcs(&boogie, &opts, &sources);
-    let ok = resolved.warnings.is_empty() || opts.allow_warnings;
-    format!(
-        "{{\"ok\":{ok},\"diagnostics\":{},\"vcs\":{}}}",
-        diagnostics_to_json(&sources, &resolved.warnings),
-        vcs_to_json(&sources, &vcs, None)
-    )
+    let shape = Shape {
+        scripts: Scripts::Standalone,
+        rich: false,
+    };
+    Lowered::new(sources, resolved, &opts, shape).into_json(&[], MAX_JS_STRING)
 }
 
 /// Compile an in-memory Dafny source string into disjunctive SMT-LIB2 batches plus
@@ -237,19 +178,11 @@ pub fn compile_to_vcs_batched(source: &str, filename: &str, timeout_secs: u32) -
         Ok(pair) => pair,
         Err(err_json) => return err_json,
     };
-    let rewritten = rewrite_program(&resolved, &opts);
-    let boogie = translate_to_boogie(&rewritten, &opts);
-    let mut prepared = prepare_vcs_batched(&boogie, &opts, &sources);
-    for i in 0..prepared.vcs.len() {
-        prepared.materialize_vc_smt2(i, &opts);
-    }
-    let ok = resolved.warnings.is_empty() || opts.allow_warnings;
-    format!(
-        "{{\"ok\":{ok},\"diagnostics\":{},\"vcs\":{},\"batches\":{}}}",
-        diagnostics_to_json(&sources, &resolved.warnings),
-        vcs_to_json(&sources, &prepared.vcs, None),
-        batches_to_json(&prepared.batches, false)
-    )
+    let shape = Shape {
+        scripts: Scripts::Batched,
+        rich: false,
+    };
+    Lowered::new(sources, resolved, &opts, shape).into_json(&[], MAX_JS_STRING)
 }
 
 /// Compile an in-memory Dafny source string into a shared preamble plus compact
@@ -263,6 +196,10 @@ pub fn compile_to_vcs_session(source: &str, filename: &str, timeout_secs: u32) -
 /// Compile an in-memory Dafny source into a shared preamble and deltas, filtered by prefix.
 ///
 /// Filters procedures by comma-separated `member_name` prefixes (empty string includes all).
+///
+/// A result that is too large for one JavaScript string, or for the memory of the module, is
+/// `{"ok":false,...}` with an error diagnostic. [`compile_to_vcs_session_parts`] has no limit on
+/// the total size.
 #[wasm_bindgen]
 #[must_use]
 pub fn compile_to_vcs_session_filtered(
@@ -272,42 +209,70 @@ pub fn compile_to_vcs_session_filtered(
     member_prefixes_csv: &str,
 ) -> String {
     let opts = default_opts(timeout_secs);
-    let (sources, resolved) = match parse_and_resolve(source, filename, &opts, true) {
-        Ok(pair) => pair,
-        Err(err_json) => {
-            return err_json.replacen(
-                "{\"ok\":false,",
-                "{\"ok\":false,\"shared_preamble\":\"\",",
-                1,
-            );
-        }
-    };
-    let prefixes: Vec<&str> = member_prefixes_csv
-        .split(',')
+    match parse_and_resolve(source, filename, &opts, true) {
+        Ok((sources, resolved)) => Lowered::new(sources, resolved, &opts, PLAIN_SESSION)
+            .into_json(&split_prefixes(member_prefixes_csv), MAX_JS_STRING),
+        Err(err_json) => err_json.replacen(
+            "{\"ok\":false,",
+            "{\"ok\":false,\"shared_preamble\":\"\",",
+            1,
+        ),
+    }
+}
+
+const PLAIN_SESSION: Shape = Shape {
+    scripts: Scripts::Session,
+    rich: false,
+};
+
+const RICH_SESSION: Shape = Shape {
+    scripts: Scripts::Session,
+    rich: true,
+};
+
+fn split_prefixes(csv: &str) -> Vec<&str> {
+    csv.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .collect();
-    let rewritten = rewrite_program(&resolved, &opts);
-    let boogie = translate_to_boogie(&rewritten, &opts);
-    let mut prepared = prepare_vcs_batched_filtered(&boogie, &opts, &sources, &prefixes);
-    let proved_flags: Vec<bool> = (0..prepared.vcs.len())
-        .map(|i| {
-            prepared.plan_and_pruned(i).is_some_and(|(plan, pruned)| {
-                bayleaf_prover::try_prove_unsat(prepared.boogie_decls(), plan, pruned).is_some()
-            })
-        })
-        .collect();
-    for i in 0..prepared.vcs.len() {
-        prepared.materialize_vc_delta(i, &opts);
+        .collect()
+}
+
+/// Compile the same session as [`compile_to_vcs_session_filtered`], and give it to `on_part` in
+/// parts, for a program whose complete result is too large for one string.
+///
+/// Each part is a JSON object. The first part is
+/// `{"ok":bool,"diagnostics":[...],"shared_preamble":string,"vc_count":n,"batch_count":n}`. Each
+/// later part is `{"vcs":[...],"batches":[...]}` with the next items, all `vcs` before all
+/// `batches`.
+///
+/// Returns JSON: `{"ok":bool,"diagnostics":[...],"complete":bool}`. `complete` is `false` if the
+/// source has errors, in which case there are no parts, or if the memory was not sufficient.
+///
+/// # Errors
+///
+/// Stops with the exception of `on_part` if it throws one.
+#[wasm_bindgen]
+pub fn compile_to_vcs_session_parts(
+    source: &str,
+    filename: &str,
+    timeout_secs: u32,
+    member_prefixes_csv: &str,
+    on_part: &PartSink,
+) -> Result<String, JsValue> {
+    let opts = default_opts(timeout_secs);
+    match parse_and_resolve(source, filename, &opts, true) {
+        Ok((sources, resolved)) => Lowered::new(sources, resolved, &opts, PLAIN_SESSION)
+            .into_parts(
+                &split_prefixes(member_prefixes_csv),
+                PART_BYTES,
+                &mut |part| on_part.call(&JsValue::UNDEFINED, part).map(|_| ()),
+            ),
+        Err(err_json) => Ok(incomplete_json(&err_json)),
     }
-    let ok = resolved.warnings.is_empty() || opts.allow_warnings;
-    format!(
-        "{{\"ok\":{ok},\"diagnostics\":{},\"shared_preamble\":{},\"vcs\":{},\"batches\":{}}}",
-        diagnostics_to_json(&sources, &resolved.warnings),
-        json_string(&prepared.shared_preamble),
-        vcs_to_json(&sources, &prepared.vcs, Some(&proved_flags)),
-        batches_to_json(&prepared.batches, true)
-    )
+}
+
+fn incomplete_json(err_json: &str) -> String {
+    err_json.replacen("{\"ok\":false,", "{\"ok\":false,\"complete\":false,", 1)
 }
 
 fn parse_wasm_opts(opts_json: &str) -> (DafnyOptions, Vec<String>) {
@@ -724,64 +689,6 @@ fn load_and_resolve_project(
     }
 }
 
-fn vcs_to_rich_session_json(
-    sources: &SourceMap,
-    vcs: &[VerificationCondition],
-    proved_info: &[(bool, usize)],
-) -> String {
-    let mut out = String::from("[");
-    for (i, vc) in vcs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let sp = span_to_range_json(sources, vc.span);
-        let smt2_body = if vc.uses_shared {
-            vc.smt2_delta.as_str()
-        } else {
-            vc.smt2.as_str()
-        };
-        let (proved, steps) = proved_info.get(i).copied().unwrap_or((false, 0));
-        let _ = write!(
-            out,
-            "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{sp},\"uses_shared\":{},\"proved_by_fast_path\":{proved},\"fast_path_steps\":{steps},\"smt2\":{},\"flag_names\":[",
-            json_string(&vc.name),
-            json_string(&vc.member_name),
-            json_string(vc.kind),
-            vc.uses_shared,
-            json_string(smt2_body)
-        );
-        for (fi, f) in vc.flag_names.iter().enumerate() {
-            if fi > 0 {
-                out.push(',');
-            }
-            out.push_str(&json_string(f));
-        }
-        out.push_str("],\"assertions\":[");
-        for (ai, a) in vc.assertions.iter().enumerate() {
-            if ai > 0 {
-                out.push(',');
-            }
-            let asp = span_to_range_json(sources, a.span);
-            let rsp = a
-                .related
-                .map_or_else(|| "null".to_owned(), |r| span_to_range_json(sources, r));
-            let rmsg = a
-                .related_message
-                .as_deref()
-                .map_or_else(|| "null".to_owned(), json_string);
-            let _ = write!(
-                out,
-                "{{\"id\":{},\"span\":{asp},\"message\":{},\"related\":{rsp},\"related_message\":{rmsg}}}",
-                a.id,
-                json_string(&a.message)
-            );
-        }
-        out.push_str("]}");
-    }
-    out.push(']');
-    out
-}
-
 /// Format an in-memory Dafny source string after verifying it parses cleanly.
 ///
 /// Returns JSON: `{"ok":bool,"formatted":string,"diagnostics":[...]}`.
@@ -872,30 +779,31 @@ pub fn compile_project_to_vcs_session(
         }
     };
     let prefixes: Vec<&str> = prefixes_owned.iter().map(String::as_str).collect();
-    let rewritten = rewrite_program(&resolved, &opts);
-    let boogie = translate_to_boogie(&rewritten, &opts);
-    let mut prepared = prepare_vcs_batched_filtered(&boogie, &opts, &sources, &prefixes);
-    let proved_info: Vec<(bool, usize)> = (0..prepared.vcs.len())
-        .map(|i| {
-            prepared
-                .plan_and_pruned(i)
-                .and_then(|(plan, pruned)| {
-                    bayleaf_prover::try_prove_unsat(prepared.boogie_decls(), plan, pruned)
-                })
-                .map_or((false, 0), |cert| (true, count_cert_steps(&cert)))
-        })
-        .collect();
-    for i in 0..prepared.vcs.len() {
-        prepared.materialize_vc_delta(i, &opts);
+    Lowered::new(sources, resolved, &opts, RICH_SESSION).into_json(&prefixes, MAX_JS_STRING)
+}
+
+/// Compile the same session as [`compile_project_to_vcs_session`], and give it to `on_part` in
+/// the parts that [`compile_to_vcs_session_parts`] describes.
+///
+/// # Errors
+///
+/// Stops with the exception of `on_part` if it throws one.
+#[wasm_bindgen]
+pub fn compile_project_to_vcs_session_parts(
+    files_json: &str,
+    entry_file: &str,
+    opts_json: &str,
+    on_part: &PartSink,
+) -> Result<String, JsValue> {
+    let (opts, prefixes_owned) = parse_wasm_opts(opts_json);
+    let prefixes: Vec<&str> = prefixes_owned.iter().map(String::as_str).collect();
+    match load_and_resolve_project(files_json, entry_file, &opts) {
+        Ok((sources, resolved, _)) => Lowered::new(sources, resolved, &opts, RICH_SESSION)
+            .into_parts(&prefixes, PART_BYTES, &mut |part| {
+                on_part.call(&JsValue::UNDEFINED, part).map(|_| ())
+            }),
+        Err(err_json) => Ok(incomplete_json(&err_json)),
     }
-    let ok = resolved.warnings.is_empty() || opts.allow_warnings;
-    format!(
-        "{{\"ok\":{ok},\"diagnostics\":{},\"shared_preamble\":{},\"vcs\":{},\"batches\":{}}}",
-        diagnostics_to_rich_json(&sources, &resolved.warnings),
-        json_string(&prepared.shared_preamble),
-        vcs_to_rich_session_json(&sources, &prepared.vcs, &proved_info),
-        batches_to_json(&prepared.batches, true)
-    )
 }
 
 /// Format a raw Z3 `(get-model)` response into readable counterexample text and bindings.
