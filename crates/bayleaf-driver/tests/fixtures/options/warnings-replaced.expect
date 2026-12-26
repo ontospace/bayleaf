@@ -1,0 +1,11 @@
+resolve repl.dfy
+repl.dfy(10,14): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+repl.dfy(5,14): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+repl.dfy(8,7): Related location: refining module
+repl.dfy(5,14): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+repl.dfy(13,7): Related location: refining module
+repl.dfy(8,7): Error: a replaceable module may only be replaced once
+repl.dfy(13,7): Related location: other replacing module
+repl.dfy(13,7): Error: modules 'Replacement1' and 'Replacement2' both have CompileName 'FooModule'
+2 resolution/type errors detected in repl.dfy
+[exit 2]
