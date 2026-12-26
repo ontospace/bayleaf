@@ -58,6 +58,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
       - name: Install Rust wasm32 toolchain and tools
         shell: bash
         run: |
@@ -78,6 +81,7 @@ jobs:
           echo "bayleaf_wasm_bg.wasm gzipped bytes: ${gzip_bytes}"
           test "${gzip_bytes}" -lt 10485760
           node npm/bayleaf/test/resolve.test.js
+          node npm/bayleaf/test/trap.test.js
       - uses: actions/upload-artifact@v5
         with:
           name: bayleaf-wasm-pkg

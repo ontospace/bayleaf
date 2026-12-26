@@ -146,3 +146,20 @@ fn objects_of_traits_have_the_same_rank() {
     assert!(out.contains("verified, 0 errors"), "{out}");
     assert_errors(src, 2);
 }
+
+/// Dafny copies the clause of a function to its `by method` body, with the inferred `reads` set.
+#[test]
+fn a_by_method_body_has_the_frame_of_its_function() {
+    let program = |arg: &str| {
+        format!(
+            "class C {{ var x: int
+  function A(k: nat): int reads this {{ if k == 0 then x else A(k - 1) }} by method {{ if k == 0 {{ return x; }} var t := A({arg}); return t; }}
+}}
+function G(c: C, k: nat): int reads c {{ if k == 0 then c.x else G(c, k - 1) }} by method {{ if k == 0 {{ return c.x; }} var t := G(c, k - 1); return t; }}
+function H(a: array<int>, k: nat): int reads a requires k <= a.Length {{ if k == 0 then 0 else H(a, k - 1) + a[k - 1] }} by method {{ if k == 0 {{ return 0; }} var t := H(a, k - 1); return t + a[k - 1]; }}
+"
+        )
+    };
+    assert_errors(&program("k - 1"), 0);
+    assert_errors(&program("k"), 1);
+}

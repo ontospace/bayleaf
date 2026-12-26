@@ -36,14 +36,14 @@ const CHANGES: &[Change] = &[
     ),
     (
         "subset",
-        "function K(): int { 7 }\ntype S = x: int | x > K() witness *\nlemma T(s: S) { assert s > 6; }\n",
+        "function K(): int { 7 }\ntype S = x: int | x > K() witness *\nlemma T(q: seq<S>) requires |q| == 1 { assert q[0] > 6; }\n",
         "{ 7 }",
         "{ 5 }",
         1,
     ),
     (
         "subset_B",
-        "abstract module A {\n  function K(): int\n  type S = x: int | x > K() witness *\n}\nmodule B refines A {\n  function K(): int { 7 }\n  lemma T(s: S) { assert s > 6; }\n}\n",
+        "abstract module A {\n  function K(): int\n  type S = x: int | x > K() witness *\n}\nmodule B refines A {\n  function K(): int { 7 }\n  lemma T(q: seq<S>) requires |q| == 1 { assert q[0] > 6; }\n}\n",
         "{ 7 }",
         "{ 5 }",
         1,
@@ -106,7 +106,7 @@ const CHANGES: &[Change] = &[
     ),
     (
         "newtype_w",
-        "function K(): int { 7 }\nnewtype S = x: int | x > K() witness 8\nmethod T(s: S) { assert s as int > 6; }\n",
+        "function K(): int { 7 }\nnewtype S = x: int | x > K() witness 8\nmethod T(q: seq<S>) requires |q| == 1 { assert q[0] as int > 6; }\n",
         "{ 7 }\n",
         "{ 5 }\n",
         1,

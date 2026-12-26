@@ -3724,6 +3724,29 @@ method Bad(x: int) returns (b: Boxed) {
     );
 }
 
+/// With the heap as an array of Z3, the solver did not end for this method and ignored its limits.
+#[test]
+fn many_new_objects_in_one_method_verify() {
+    let news = ["int", "bool", "char", "seq<int>"].repeat(6);
+    let news: Vec<_> = (0..)
+        .zip(news)
+        .map(|(i, ty)| format!("  var c{i} := new C<{ty}>();"))
+        .collect();
+    let news = news.join("\n");
+    let src = format!(
+        r"class C<T(0)> {{
+  var t: T
+  constructor () {{ }}
+}}
+method Test() {{
+{news}
+  assert c0 != c4;
+}}
+"
+    );
+    assert_verify_ok(&["--verification-time-limit:15"], &src, "24 new objects");
+}
+
 /// Dafny checks the whole statement after the proof. After the statement it assumes only that the
 /// values are well-formed.
 #[test]
@@ -4243,4 +4266,41 @@ method N(k: int) { }
         })
         .collect();
     assert_eq!(silent, Vec::<usize>::new(), "{out}");
+}
+
+/// The induction hypothesis has the triggers of its quantifier, here `delete(x, xs)`.
+#[test]
+fn induction_hypotheses_use_the_triggers_of_the_quantifier() {
+    assert_verify_ok(
+        &["--induction", "3"],
+        r"
+datatype Bool = False | True
+datatype Nat = Zero | Suc(Nat)
+datatype List = Nil | Cons(Nat, List)
+ghost function not(b: Bool): Bool
+{
+  match b
+  case False => True
+  case True => False
+}
+ghost function mem(x: Nat, xs: List): Bool
+{
+  match xs
+  case Nil => False
+  case Cons(y, ys) => if x == y then True else mem(x, ys)
+}
+ghost function delete(n: Nat, xs: List): List
+{
+  match xs
+  case Nil => Nil
+  case Cons(y, ys) =>
+    if y == n then delete(n, ys) else Cons(y, delete(n, ys))
+}
+lemma P37()
+  ensures forall x, xs :: not(mem(x, delete(x, xs))) == True;
+{
+}
+",
+        "induction over nested calls",
+    );
 }

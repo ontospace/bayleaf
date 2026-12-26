@@ -3,15 +3,13 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use bayleaf_resolve::{
     DatatypeHir, DefId, FieldHir, FunctionHir, LocalId, NewtypeHir, ResolvedProgram, SubsetTypeHir,
     Ty, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
-    TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+    TypedStmt, TypedStmtKind, TypedVarInit,
 };
 
 use crate::ir::ast::{
-    AssertMeta, BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort,
+    AssertMeta, BBinOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort,
 };
-use crate::lower::expr::{
-    LoweredOperand, combine_binary, emit_wf_cmds, lower_expr, lower_observed, wf_expr,
-};
+use crate::lower::expr::{emit_wf_cmds, lower_expr, wf_expr};
 use crate::lower::stmt::{emit_proc_wf, lower_iterator_body_proc, lower_method_impl};
 use crate::lower::{
     LowerCtx, conjunction, heap_monotonic_axiom, read_alloc, ref_is_alloc_expr, type_param_mapping,
@@ -1955,7 +1953,7 @@ impl LowerCtx<'_> {
         let value = self.unbox_expr(read.clone(), ty);
         let is_allocated = read_alloc(h.clone(), obj.clone());
         let facts = [
-            self.type_constraint(&value, ty),
+            self.is_constraint(&value, ty),
             self.dtype_assumption(&value, ty),
             self.alloc_constraint(&value, ty, &h)
                 .map(|a| BoogieExpr::implies(is_allocated.clone(), a)),
@@ -2636,7 +2634,7 @@ fn emit_dt_ctor_is_and_lit(
 ) {
     let mut prem = BoogieExpr::BoolLit(true);
     for (f_idx, field) in ctor.params.iter().enumerate() {
-        if let Some(c) = ctx.type_constraint(&arg_exprs[f_idx], &field.ty) {
+        if let Some(c) = ctx.is_constraint(&arg_exprs[f_idx], &field.ty) {
             prem = BoogieExpr::and(prem, c);
         }
     }
@@ -2761,7 +2759,7 @@ fn emit_datatype_exhaustiveness_axioms(
                 vec![dvar.clone()],
             );
             let fc = [
-                ctx.type_constraint(&f_expr, &field.ty),
+                ctx.is_constraint(&f_expr, &field.ty),
                 LowerCtx::quant_binder_type_guard(&f_expr, &field.ty),
             ]
             .into_iter()
@@ -3149,7 +3147,7 @@ fn emit_instantiated_ctor_axioms(
     for (f_idx, field) in ctor.params.iter().enumerate() {
         let inst_ty = field.ty.substitute_params(mapping);
         let coerced = ctx.coerce_to_expected_sort(arg_exprs[f_idx].clone(), &field.ty, &inst_ty);
-        if let Some(c) = ctx.type_constraint(&coerced, &inst_ty) {
+        if let Some(c) = ctx.is_constraint(&coerced, &inst_ty) {
             prem = BoogieExpr::and(prem, c);
         }
     }
@@ -3178,7 +3176,7 @@ fn emit_instantiated_ctor_axioms(
             vec![d_var.clone()],
         );
         let coerced = ctx.coerce_to_expected_sort(f_expr.clone(), &field.ty, &inst_ty);
-        if let Some(fc) = ctx.type_constraint(&coerced, &inst_ty) {
+        if let Some(fc) = ctx.is_constraint(&coerced, &inst_ty) {
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: BoogieExpr::forall(
                     vec![("d".to_owned(), BoogieSort::Datatype)],
@@ -3381,23 +3379,59 @@ fn emit_subsets(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         let base_sort = ctx.sort_of_ty(&sub.base);
         let env = HashMap::from([(sub.binder.id, BoogieExpr::var(&sub.binder.name))]);
         let body = lower_expr(ctx, &sub.constraint, &env, None);
-        ctx.decls.push(BoogieDecl::Function {
-            name: pred_fn.clone(),
-            params: vec![(sub.binder.name.clone(), base_sort)],
-            ret: BoogieSort::Bool,
-            body: Some(body),
-            uses: vec![pred_fn.clone()],
-        });
+        let params = vec![(sub.binder.name.clone(), base_sort)];
+        define_constraint(ctx, &pred_fn, &params, &body);
         emit_witness_wf_proc(
             ctx,
             &sub.name,
             &format!("Subset#{}", sub.boogie_name),
             Some(&pred_fn),
+            Some((&sub.binder, &sub.constraint)),
             &sub.base,
             &sub.witness,
             sub.file_id,
             sub.span,
         );
+    }
+}
+
+/// Defines the constraint of a type: `.pred` for checks and `.where` for facts about variables.
+fn define_constraint(
+    ctx: &mut LowerCtx<'_>,
+    pred: &str,
+    params: &[(String, BoogieSort)],
+    body: &BoogieExpr,
+) {
+    define_can_call(ctx, pred, params, body);
+    let where_name = pred.replace(".pred", ".where");
+    for name in [pred.to_owned(), where_name] {
+        ctx.decls.push(BoogieDecl::Function {
+            name: name.clone(),
+            params: params.to_vec(),
+            ret: BoogieSort::Bool,
+            body: Some(body.clone()),
+            uses: vec![name],
+        });
+    }
+}
+
+/// Defines `name#canCall` for a predicate `name` that is only a name for `body`.
+fn define_can_call(
+    ctx: &mut LowerCtx<'_>,
+    name: &str,
+    params: &[(String, BoogieSort)],
+    body: &BoogieExpr,
+) {
+    if let Some(can_calls) = ctx.can_call.assumption(body) {
+        let can_call = format!("{name}#canCall");
+        ctx.decls.push(BoogieDecl::Function {
+            name: can_call.clone(),
+            params: params.to_vec(),
+            ret: BoogieSort::Bool,
+            body: Some(can_calls),
+            uses: vec![can_call.clone()],
+        });
+        ctx.can_call.insert(name, can_call, 0);
     }
 }
 
@@ -3413,13 +3447,8 @@ fn emit_newtypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             let mut env = HashMap::new();
             env.insert(binder.id, BoogieExpr::var(&binder.name));
             let body = lower_expr(ctx, constraint, &env, None);
-            ctx.decls.push(BoogieDecl::Function {
-                name: pred_name.clone(),
-                params: vec![(binder.name.clone(), base_sort)],
-                ret: BoogieSort::Bool,
-                body: Some(body),
-                uses: vec![pred_name.clone()],
-            });
+            let params = vec![(binder.name.clone(), base_sort)];
+            define_constraint(ctx, &pred_name, &params, &body);
             Some(pred_name)
         } else {
             None
@@ -3429,6 +3458,7 @@ fn emit_newtypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             &nt.name,
             &format!("Newtype#{}", nt.boogie_name),
             pred_fn.as_deref(),
+            nt.binder.as_ref().zip(nt.constraint.as_ref()),
             &nt.base,
             &nt.witness,
             nt.file_id,
@@ -3512,6 +3542,7 @@ fn emit_witness_wf_proc(
     display_name: &str,
     boogie_prefix: &str,
     pred_fn: Option<&str>,
+    constraint: Option<(&bayleaf_resolve::VarDeclHir, &TypedExpr)>,
     base: &Ty,
     witness: &bayleaf_resolve::TypedWitness,
     file_id: bayleaf_core::FileId,
@@ -3523,8 +3554,24 @@ fn emit_witness_wf_proc(
         return;
     }
     let mut cmds = Vec::new();
+    let mut params = Vec::new();
+    if let Some((binder, constraint)) = constraint {
+        let value = BoogieExpr::var(&binder.name);
+        params.push((binder.name.clone(), ctx.sort_of_ty(base)));
+        let mut checks: Vec<BoogieCmd> = (ctx.type_constraint(&value, base))
+            .map(BoogieCmd::Assume)
+            .into_iter()
+            .collect();
+        let env = HashMap::from([(binder.id, value)]);
+        let mut items = Vec::new();
+        let prev_ghost = std::mem::replace(&mut ctx.in_ghost_wf, true);
+        wf_expr(ctx, constraint, &env, None, &mut items);
+        emit_wf_cmds(ctx, items, &mut checks);
+        ctx.in_ghost_wf = prev_ghost;
+        cmds.extend(super::stmt::separate_check(checks));
+    }
     match witness {
-        bayleaf_resolve::TypedWitness::Star => return,
+        bayleaf_resolve::TypedWitness::Star => {}
         bayleaf_resolve::TypedWitness::Expr(w_expr)
         | bayleaf_resolve::TypedWitness::Ghost(w_expr) => {
             let env = HashMap::new();
@@ -3533,7 +3580,7 @@ fn emit_witness_wf_proc(
             emit_wf_cmds(ctx, wf_guards, &mut cmds);
             let lw = lower_expr(ctx, w_expr, &env, None);
             let coerced = ctx.coerce_to_expected_sort(lw, &w_expr.ty, base);
-            if let Some(tc) = ctx.type_constraint(&coerced, base) {
+            if let Some(tc) = ctx.is_constraint(&coerced, base) {
                 let meta = ctx.alloc_assert(
                     w_expr.span,
                     None,
@@ -3553,9 +3600,7 @@ fn emit_witness_wf_proc(
             }
         }
         bayleaf_resolve::TypedWitness::Default => {
-            if !push_default_witness_checks(ctx, display_name, pred_fn, base, span, &mut cmds) {
-                return;
-            }
+            push_default_witness_checks(ctx, display_name, pred_fn, base, span, &mut cmds);
         }
     }
     if cmds.is_empty() {
@@ -3571,7 +3616,7 @@ fn emit_witness_wf_proc(
         resource_limit: None,
         time_limit: None,
         span,
-        params: Vec::new(),
+        params,
         locals: Vec::new(),
         body: cmds,
         has_call: ctx.has_call,
@@ -3585,13 +3630,13 @@ fn push_default_witness_checks(
     base: &Ty,
     span: bayleaf_core::Span,
     cmds: &mut Vec<BoogieCmd>,
-) -> bool {
+) {
     match default_witness_expr(ctx, base) {
-        DefaultWitness::Skip => return false,
+        DefaultWitness::Skip => (),
         DefaultWitness::SomeExpr(w) => {
-            let base_tc = ctx.type_constraint(&w, base);
+            let base_tc = ctx.is_constraint(&w, base);
             if base_tc.is_none() && pred_fn.is_none() {
-                return false;
+                return;
             }
             if let Some(tc) = base_tc {
                 let meta = ctx.alloc_assert(
@@ -3615,10 +3660,10 @@ fn push_default_witness_checks(
         DefaultWitness::ExistsCheck => {
             let d_name = "$w".to_owned();
             let d = BoogieExpr::var(&d_name);
-            let base_tc = ctx.type_constraint(&d, base);
+            let base_tc = ctx.is_constraint(&d, base);
             let pred_check = pred_fn.map(|pfn| BoogieExpr::app(pfn, vec![d]));
             let body = match (base_tc, pred_check) {
-                (None, None) => return false,
+                (None, None) => return,
                 (Some(a), None) | (None, Some(a)) => a,
                 (Some(a), Some(b)) => BoogieExpr::and(a, b),
             };
@@ -3641,7 +3686,6 @@ fn push_default_witness_checks(
             ));
         }
     }
-    true
 }
 
 fn emit_const_type_constraint(
@@ -3659,7 +3703,7 @@ fn emit_const_type_constraint(
         }
         return;
     }
-    if let Some(tc) = ctx.type_constraint(lowered, ty) {
+    if let Some(tc) = ctx.is_constraint(lowered, ty) {
         let meta = ctx.alloc_assert(
             expr.span,
             None,
@@ -3888,7 +3932,7 @@ fn emit_const(ctx: &mut LowerCtx<'_>, c: &bayleaf_resolve::ConstHir) {
         .and_then(|oty| const_receiver_guard(ctx, oty, c));
     if guard != Some(BoogieExpr::BoolLit(false)) {
         for fact in [
-            ctx.type_constraint(&c_app, &c.ty),
+            ctx.is_constraint(&c_app, &c.ty),
             LowerCtx::quant_binder_type_guard(&c_app, &c.ty),
             owner_ty
                 .as_ref()
@@ -3932,7 +3976,9 @@ fn emit_const(ctx: &mut LowerCtx<'_>, c: &bayleaf_resolve::ConstHir) {
             });
         }
         if !revealed_per_use && !super::expr::boogie_expr_mentions_var(&rhs, "$Heap") {
-            let eq = BoogieExpr::eq(c_app.clone(), rhs.clone());
+            let eq = ctx
+                .can_call
+                .with_assumption_of(&rhs, BoogieExpr::eq(c_app.clone(), rhs.clone()));
             let axiom = if guarded {
                 BoogieExpr::implies(BoogieExpr::var(reveal_name), eq)
             } else {
@@ -4030,12 +4076,21 @@ fn emit_trait_dispatch_bridge(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         BoogieExpr::int(i64::from(owner_id.0)),
     );
     let uses = vec![tf.boogie_name.clone()];
+    let can_call = BoogieExpr::implies(
+        ctx.can_call
+            .assumption(&tf_app)
+            .unwrap_or(BoogieExpr::BoolLit(true)),
+        ctx.can_call
+            .assumption(&f_coerced)
+            .unwrap_or(BoogieExpr::BoolLit(true)),
+    );
+    let same = BoogieExpr::eq(tf_app.clone(), f_coerced);
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             qvars,
-            vec![vec![tf_app.clone()]],
+            vec![vec![tf_app]],
             None,
-            BoogieExpr::implies(dtype_guard, BoogieExpr::eq(tf_app, f_coerced)),
+            BoogieExpr::implies(dtype_guard, BoogieExpr::and(can_call, same)),
         ),
         uses,
     });
@@ -4632,7 +4687,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             params: req_params.clone(),
             ret: BoogieSort::Bool,
             body: None,
-            uses: uses.clone(),
+            uses: Vec::new(),
         });
 
         let reveal_name = format!("reveal_{}", f.boogie_name);
@@ -4652,6 +4707,21 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         let req_args: Vec<BoogieExpr> =
             req_params.iter().map(|(n, _)| BoogieExpr::var(n)).collect();
         let can_call_app = BoogieExpr::app(&can_call, req_args.clone());
+        let self_call = super::can_call::SelfCall {
+            boogie_name: f.boogie_name.clone(),
+            args: req_args.clone(),
+            app: BoogieExpr::app(&f.boogie_name, {
+                let layer = BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]);
+                (f.is_recursive.then_some(layer).into_iter())
+                    .chain(
+                        params
+                            .iter()
+                            .skip(usize::from(f.is_recursive))
+                            .map(|(n, _)| BoogieExpr::var(n)),
+                    )
+                    .collect()
+            }),
+        };
         let req_app = BoogieExpr::app(&req_fn, req_args);
 
         ctx.cur_this = f
@@ -4674,6 +4744,20 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         }
         for req in &f.requires {
             req_conj = BoogieExpr::and(req_conj, lower_expr(ctx, &req.expr, &env, None));
+        }
+
+        // The callers check this text and not `#requires`, which gives `#canCall`: the axioms of
+        // the function must not help to prove its precondition or its termination.
+        if !f.requires.is_empty() {
+            let precondition = format!("{}#pre", f.boogie_name);
+            define_can_call(ctx, &precondition, &req_params, &req_conj);
+            ctx.decls.push(BoogieDecl::Function {
+                name: precondition,
+                params: req_params.clone(),
+                ret: BoogieSort::Bool,
+                body: Some(req_conj.clone()),
+                uses: Vec::new(),
+            });
         }
 
         // Quantified variables of the consequence and definition axioms.
@@ -4704,7 +4788,6 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             BoogieExpr::app(&f.boogie_name, full)
         };
 
-        let can_call_req = req_conj.clone();
         // `#canCall` with the value parameters replaced by their literal forms.
         let can_call_prefix: Vec<BoogieExpr> = req_params[..req_params.len() - value_params.len()]
             .iter()
@@ -4717,14 +4800,18 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             )
         };
         // #requires axiom + #requires ==> #canCall
+        let requires_uses = vec![req_fn];
+        let req_fact = ctx
+            .can_call
+            .with_assumption_of(&req_conj, BoogieExpr::eq(req_app.clone(), req_conj.clone()));
         if req_params.is_empty() {
             ctx.decls.push(BoogieDecl::Axiom {
-                expr: BoogieExpr::eq(req_app.clone(), req_conj),
-                uses: uses.clone(),
+                expr: req_fact,
+                uses: requires_uses.clone(),
             });
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: BoogieExpr::implies(req_app, can_call_app.clone()),
-                uses: uses.clone(),
+                uses: requires_uses,
             });
         } else {
             ctx.decls.push(BoogieDecl::Axiom {
@@ -4732,9 +4819,9 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     req_params.clone(),
                     vec![vec![req_app.clone()]],
                     None,
-                    BoogieExpr::eq(req_app.clone(), req_conj.clone()),
+                    req_fact,
                 ),
-                uses: uses.clone(),
+                uses: requires_uses.clone(),
             });
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: BoogieExpr::forall(
@@ -4743,20 +4830,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     None,
                     BoogieExpr::implies(req_app, can_call_app.clone()),
                 ),
-                uses: uses.clone(),
-            });
-            // Also trigger `#canCall` directly on valid calls so functions with satisfied
-            // preconditions reduce in callers/lemmas even without explicit `#requires` calls.
-            let direct_call =
-                f_call_with_ly(f.is_recursive.then(|| ly_var.clone()), val_args.clone());
-            ctx.decls.push(BoogieDecl::Axiom {
-                expr: BoogieExpr::forall(
-                    def_qvars.clone(),
-                    vec![vec![direct_call]],
-                    None,
-                    BoogieExpr::implies(req_conj, can_call_app.clone()),
-                ),
-                uses: uses.clone(),
+                uses: requires_uses,
             });
         }
         super::coinduction::emit_extreme_predicate_prefix(
@@ -4766,7 +4840,6 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             &type_tag_vars,
             &req_params,
             &val_args,
-            &can_call_req,
             &can_call,
             &env,
         );
@@ -4827,6 +4900,9 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         }
         ctx.def_rec_scc = None;
         if !matches!(conseq, BoogieExpr::BoolLit(true)) {
+            ctx.can_call.self_call = Some(self_call.clone());
+            let conseq = ctx.can_call.with_assumption(conseq);
+            ctx.can_call.self_call = None;
             let axiom_body = BoogieExpr::implies(can_call_app.clone(), conseq);
             let expr = if def_qvars.is_empty() {
                 axiom_body
@@ -4855,13 +4931,12 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             let def_lhs = f_call_with_ly(f.is_recursive.then(|| ls_ly.clone()), val_args);
             ctx.def_rec_scc = f.is_recursive.then_some((f.scc_id, f.id));
             let body_fuel = f.is_recursive.then(|| ly_var.clone());
-            let extra_can_calls =
-                collect_body_can_call_conj(ctx, body, &env, body_fuel.as_ref(), f.id, f.scc_id);
             let raw_body_expr = lower_expr(ctx, body, &env, body_fuel);
             let body_expr = ctx.coerce_to_expected_sort(raw_body_expr, &body.ty, &f.return_ty);
             ctx.def_rec_scc = None;
+            let can_calls = ctx.can_call.assumption(&body_expr);
             let eq = BoogieExpr::eq(def_lhs.clone(), body_expr);
-            let rhs_conj = match extra_can_calls.into_iter().reduce(BoogieExpr::and) {
+            let rhs_conj = match can_calls {
                 Some(can_calls) => BoogieExpr::and(can_calls, eq),
                 None => eq,
             };
@@ -4919,7 +4994,10 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     let lit_body =
                         ctx.coerce_to_expected_sort(raw_lit_body, &body.ty, &f.return_ty);
                     ctx.lit_unroll_scc = None;
-                    let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
+                    let lit_eq = ctx.can_call.with_assumption_of(
+                        &lit_body,
+                        BoogieExpr::eq(lit_lhs.clone(), lit_body.clone()),
+                    );
                     ctx.decls.push(BoogieDecl::Axiom {
                         expr: BoogieExpr::forall(
                             def_qvars,
@@ -4948,7 +5026,10 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                 let raw_lit_body = lower_expr(ctx, body, &lit_env, None);
                 let lit_body = ctx.coerce_to_expected_sort(raw_lit_body, &body.ty, &f.return_ty);
                 ctx.lit_unroll_all_rec = false;
-                let lit_eq = BoogieExpr::eq(lit_lhs.clone(), lit_body);
+                let lit_eq = ctx.can_call.with_assumption_of(
+                    &lit_body,
+                    BoogieExpr::eq(lit_lhs.clone(), lit_body.clone()),
+                );
                 ctx.decls.push(BoogieDecl::Axiom {
                     expr: BoogieExpr::forall(
                         req_params,
@@ -4973,7 +5054,9 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             && !f.verify_disabled
             && (!f.is_included || ctx.opts.verify_included_files)
         {
+            ctx.can_call.self_call = Some(self_call);
             emit_proc_wf(ctx, f);
+            ctx.can_call.self_call = None;
         }
 
         // Optional `by method` implementation procedure
@@ -4983,813 +5066,6 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         {
             crate::lower::stmt::lower_function_by_method(ctx, f);
         }
-    }
-}
-
-fn collect_body_can_call_conj(
-    ctx: &mut LowerCtx<'_>,
-    expr: &bayleaf_resolve::TypedExpr,
-    env: &HashMap<bayleaf_resolve::LocalId, BoogieExpr>,
-    fuel: Option<&BoogieExpr>,
-    self_id: DefId,
-    self_scc: Option<usize>,
-) -> Vec<BoogieExpr> {
-    let mut out = Vec::new();
-    let mut guards = Vec::new();
-    let bound = HashSet::new();
-    collect_can_calls_walk(
-        ctx,
-        expr,
-        env,
-        fuel,
-        self_id,
-        self_scc,
-        &bound,
-        &mut guards,
-        &mut out,
-    );
-    out
-}
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn collect_can_calls_walk(
-    ctx: &mut LowerCtx<'_>,
-    expr: &bayleaf_resolve::TypedExpr,
-    env: &HashMap<bayleaf_resolve::LocalId, BoogieExpr>,
-    fuel: Option<&BoogieExpr>,
-    self_id: DefId,
-    self_scc: Option<usize>,
-    bound: &HashSet<bayleaf_resolve::LocalId>,
-    guards: &mut Vec<BoogieExpr>,
-    out: &mut Vec<BoogieExpr>,
-) {
-    use bayleaf_resolve::TypedExprKind;
-    match &expr.kind {
-        TypedExprKind::FunctionCall {
-            func,
-            owner_args,
-            type_args,
-            receiver,
-            args,
-            prefix_k,
-        } => {
-            if ctx.functions_by_id.get(func).copied().is_some_and(|f| {
-                crate::lower::expr::is_function_value_ref(f, type_args, &expr.ty, args)
-            }) {
-                if let Some(r) = receiver {
-                    collect_can_calls_walk(
-                        ctx, r, env, fuel, self_id, self_scc, bound, guards, out,
-                    );
-                }
-                return;
-            }
-            if let Some(k) = prefix_k {
-                collect_can_calls_walk(ctx, k, env, fuel, self_id, self_scc, bound, guards, out);
-            }
-            if let Some(r) = receiver {
-                collect_can_calls_walk(ctx, r, env, fuel, self_id, self_scc, bound, guards, out);
-            }
-            for a in args {
-                collect_can_calls_walk(ctx, a, env, fuel, self_id, self_scc, bound, guards, out);
-            }
-            let same_scc = *func == self_id
-                || self_scc.is_some_and(|s| {
-                    ctx.functions_by_id
-                        .get(func)
-                        .is_some_and(|f| f.scc_id == Some(s))
-                });
-            if !same_scc
-                && !expr_uses_any_local(expr, bound)
-                && let Some(callee) = ctx.functions_by_id.get(func).copied()
-            {
-                let mut req_args = Vec::new();
-                if matches!(
-                    callee.kind,
-                    bayleaf_syntax::FunctionKind::TwostatePredicate
-                        | bayleaf_syntax::FunctionKind::TwostateFunction
-                ) {
-                    req_args.push(ctx.old_heap.clone());
-                }
-                if ctx.heap_funcs.contains(&callee.id) {
-                    req_args.push(ctx.cur_heap.clone());
-                }
-                req_args.extend(ctx.fn_tag_args(callee, owner_args, type_args));
-                if !callee.is_static
-                    && let Some(tp) = &callee.this_param
-                    && let Some(r) = receiver
-                {
-                    let lr = lower_expr(ctx, r, env, fuel.cloned());
-                    req_args.push(ctx.coerce_to_expected_sort(lr, &r.ty, &tp.ty));
-                }
-                for (i, a) in args.iter().enumerate() {
-                    let la = lower_expr(ctx, a, env, fuel.cloned());
-                    let coerced = if let Some(p) = callee.params.get(i) {
-                        ctx.coerce_to_expected_sort(la, &a.ty, &p.ty)
-                    } else {
-                        la
-                    };
-                    req_args.push(coerced);
-                }
-                let can_call_expr =
-                    BoogieExpr::app(format!("{}#canCall", callee.boogie_name), req_args);
-                let guarded = match guards.iter().cloned().reduce(BoogieExpr::and) {
-                    Some(cond) => BoogieExpr::implies(cond, can_call_expr),
-                    None => can_call_expr,
-                };
-                out.push(guarded);
-            }
-        }
-        TypedExprKind::Let {
-            is_such_that: false,
-            vars,
-            rhs,
-            body,
-            ..
-        } => {
-            if vars.len() == rhs.len() {
-                let mut inner_env = env.clone();
-                let mut inner_bound = bound.clone();
-                let mut binds = Vec::new();
-                for (v, r) in vars.iter().zip(rhs.iter()) {
-                    collect_can_calls_walk(
-                        ctx, r, env, fuel, self_id, self_scc, bound, guards, out,
-                    );
-                    if expr_uses_any_local(r, bound) {
-                        inner_bound.insert(v.id);
-                    } else {
-                        let lname = format!("let_{}", v.id.0);
-                        let lr = lower_expr(ctx, r, env, fuel.cloned());
-                        let coerced = ctx.coerce_to_expected_sort(lr, &r.ty, &v.ty);
-                        inner_env.insert(v.id, BoogieExpr::var(&lname));
-                        binds.push((lname, coerced));
-                    }
-                }
-                let mut inner_out = Vec::new();
-                collect_can_calls_walk(
-                    ctx,
-                    body,
-                    &inner_env,
-                    fuel,
-                    self_id,
-                    self_scc,
-                    &inner_bound,
-                    guards,
-                    &mut inner_out,
-                );
-                if !inner_out.is_empty() {
-                    let conj = conjunction(inner_out);
-                    if binds.is_empty() {
-                        out.push(conj);
-                    } else {
-                        out.push(BoogieExpr::Let(binds, Box::new(conj)));
-                    }
-                }
-            }
-        }
-        TypedExprKind::Quantifier {
-            binders,
-            range,
-            body,
-            ..
-        } => {
-            let mut inner_bound = bound.clone();
-            for b in binders {
-                inner_bound.insert(b.id);
-            }
-            if let Some(r) = range {
-                collect_can_calls_walk(
-                    ctx,
-                    r,
-                    env,
-                    fuel,
-                    self_id,
-                    self_scc,
-                    &inner_bound,
-                    guards,
-                    out,
-                );
-            }
-            collect_can_calls_walk(
-                ctx,
-                body,
-                env,
-                fuel,
-                self_id,
-                self_scc,
-                &inner_bound,
-                guards,
-                out,
-            );
-        }
-        TypedExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            collect_can_calls_walk(ctx, cond, env, fuel, self_id, self_scc, bound, guards, out);
-            if !expr_uses_any_local(cond, bound) {
-                let lc = lower_expr(ctx, cond, env, fuel.cloned());
-                guards.push(lc.clone());
-                collect_can_calls_walk(
-                    ctx,
-                    then_branch,
-                    env,
-                    fuel,
-                    self_id,
-                    self_scc,
-                    bound,
-                    guards,
-                    out,
-                );
-                guards.pop();
-                guards.push(BoogieExpr::not(lc));
-                collect_can_calls_walk(
-                    ctx,
-                    else_branch,
-                    env,
-                    fuel,
-                    self_id,
-                    self_scc,
-                    bound,
-                    guards,
-                    out,
-                );
-                guards.pop();
-            }
-        }
-        TypedExprKind::Binary { op, left, right } => {
-            if is_guarding_connective(*op) {
-                collect_can_calls_connective(
-                    ctx, *op, left, right, env, fuel, self_id, self_scc, bound, guards, out,
-                );
-            } else {
-                collect_can_calls_walk(ctx, left, env, fuel, self_id, self_scc, bound, guards, out);
-                collect_can_calls_walk(
-                    ctx, right, env, fuel, self_id, self_scc, bound, guards, out,
-                );
-            }
-        }
-        TypedExprKind::Unary { expr: inner, .. }
-        | TypedExprKind::Cardinality(inner)
-        | TypedExprKind::Cast { expr: inner, .. }
-        | TypedExprKind::FieldRead {
-            receiver: inner, ..
-        } => {
-            collect_can_calls_walk(ctx, inner, env, fuel, self_id, self_scc, bound, guards, out);
-        }
-        _ => {}
-    }
-}
-
-/// Connectives whose left operand guards the `#canCall` conjuncts of the right operand.
-const fn is_guarding_connective(op: bayleaf_syntax::BinOp) -> bool {
-    matches!(
-        op,
-        bayleaf_syntax::BinOp::And | bayleaf_syntax::BinOp::Or | bayleaf_syntax::BinOp::Implies
-    )
-}
-
-/// Collects from `left`, then from `right` under a guard from `left`. If `left` uses a local in
-/// `bound`, there is no guard and `right` is skipped. Returns the lowered `left`, or `None` if it
-/// uses a local in `bound`.
-#[allow(clippy::too_many_arguments)]
-fn collect_can_calls_connective(
-    ctx: &mut LowerCtx<'_>,
-    op: bayleaf_syntax::BinOp,
-    left: &TypedExpr,
-    right: &TypedExpr,
-    env: &HashMap<LocalId, BoogieExpr>,
-    fuel: Option<&BoogieExpr>,
-    self_id: DefId,
-    self_scc: Option<usize>,
-    bound: &HashSet<LocalId>,
-    guards: &mut Vec<BoogieExpr>,
-    out: &mut Vec<BoogieExpr>,
-) -> Option<LoweredOperand> {
-    let LoweredOperand {
-        expr: lowered,
-        is_repeatable,
-    } = collect_can_calls_and_lower_operand(
-        ctx, left, env, fuel, self_id, self_scc, bound, guards, out,
-    )?;
-    guards.push(if op == bayleaf_syntax::BinOp::Or {
-        BoogieExpr::not(lowered)
-    } else {
-        lowered
-    });
-    collect_can_calls_walk(ctx, right, env, fuel, self_id, self_scc, bound, guards, out);
-    let expr = match guards.pop()? {
-        BoogieExpr::Unary(BUnOp::Not, inner) if op == bayleaf_syntax::BinOp::Or => *inner,
-        guard => guard,
-    };
-    Some(LoweredOperand {
-        expr,
-        is_repeatable,
-    })
-}
-
-/// Collects from `expr`, then lowers it. Returns `None` if `expr` uses a local in `bound`.
-///
-/// For a chain of connectives this extends the lowered left operand of the inner node, and the
-/// `bound` check of that operand, instead of repeating both for the whole prefix. An operand that
-/// takes fresh names or emits declarations is lowered again, because the repeat is visible in the
-/// output.
-#[allow(clippy::too_many_arguments)]
-fn collect_can_calls_and_lower_operand(
-    ctx: &mut LowerCtx<'_>,
-    expr: &TypedExpr,
-    env: &HashMap<LocalId, BoogieExpr>,
-    fuel: Option<&BoogieExpr>,
-    self_id: DefId,
-    self_scc: Option<usize>,
-    bound: &HashSet<LocalId>,
-    guards: &mut Vec<BoogieExpr>,
-    out: &mut Vec<BoogieExpr>,
-) -> Option<LoweredOperand> {
-    if let TypedExprKind::Binary { op, left, right } = &expr.kind
-        && is_guarding_connective(*op)
-    {
-        let lowered_left = collect_can_calls_connective(
-            ctx, *op, left, right, env, fuel, self_id, self_scc, bound, guards, out,
-        )?;
-        if expr_uses_any_local(right, bound) {
-            return None;
-        }
-        if lowered_left.is_repeatable {
-            return Some(lower_observed(ctx, |ctx| {
-                let lowered_right = lower_expr(ctx, right, env, fuel.cloned());
-                combine_binary(
-                    ctx,
-                    *op,
-                    lowered_left.expr,
-                    lowered_right,
-                    &left.ty,
-                    &right.ty,
-                )
-            }));
-        }
-    } else {
-        collect_can_calls_walk(ctx, expr, env, fuel, self_id, self_scc, bound, guards, out);
-        if expr_uses_any_local(expr, bound) {
-            return None;
-        }
-    }
-    Some(lower_observed(ctx, |ctx| {
-        lower_expr(ctx, expr, env, fuel.cloned())
-    }))
-}
-
-fn without_var_decls(set: &HashSet<LocalId>, vars: &[VarDeclHir]) -> HashSet<LocalId> {
-    let mut inner = set.clone();
-    for v in vars {
-        inner.remove(&v.id);
-    }
-    inner
-}
-
-fn collect_pattern_bound_ids(pat: &TypedPattern, out: &mut Vec<LocalId>) {
-    match pat {
-        TypedPattern::Wildcard(..) | TypedPattern::Lit(_) => {}
-        TypedPattern::Var(v) => out.push(v.id),
-        TypedPattern::Ctor { args, .. } | TypedPattern::Tuple { elems: args, .. } => {
-            for a in args {
-                collect_pattern_bound_ids(a, out);
-            }
-        }
-        TypedPattern::Or { left, right, .. } => {
-            collect_pattern_bound_ids(left, out);
-            collect_pattern_bound_ids(right, out);
-        }
-    }
-}
-
-fn assign_lhs_uses_any_local(lhs: &TypedAssignLhs, set: &HashSet<LocalId>) -> bool {
-    match lhs {
-        TypedAssignLhs::Local(id, ..) => set.contains(id),
-        TypedAssignLhs::Field { receiver, .. } => expr_uses_any_local(receiver, set),
-        TypedAssignLhs::Index {
-            receiver, indices, ..
-        } => {
-            expr_uses_any_local(receiver, set)
-                || indices.iter().any(|i| expr_uses_any_local(i, set))
-        }
-    }
-}
-
-fn any_expr_uses_local(exprs: &[TypedExpr], set: &HashSet<LocalId>) -> bool {
-    exprs.iter().any(|e| expr_uses_any_local(e, set))
-}
-
-fn any_stmt_uses_local(stmts: &[TypedStmt], set: &HashSet<LocalId>) -> bool {
-    stmts.iter().any(|s| stmt_uses_any_local(s, set))
-}
-
-fn opt_expr_uses_local(expr: Option<&TypedExpr>, set: &HashSet<LocalId>) -> bool {
-    expr.is_some_and(|e| expr_uses_any_local(e, set))
-}
-
-fn stmt_uses_any_local(stmt: &TypedStmt, set: &HashSet<LocalId>) -> bool {
-    if set.is_empty() {
-        return false;
-    }
-    match &stmt.kind {
-        TypedStmtKind::Block(stmts) => any_stmt_uses_local(stmts, set),
-        TypedStmtKind::VarDecl { vars, init } => init.as_ref().is_some_and(|i| match i {
-            TypedVarInit::Assign(rhs) => rhs.iter().any(|r| match r {
-                TypedAssignRhs::Expr(e) => expr_uses_any_local(e, set),
-                TypedAssignRhs::Havoc(_) => false,
-            }),
-            TypedVarInit::SuchThat {
-                predicate: pred, ..
-            } => expr_uses_any_local(pred, &without_var_decls(set, vars)),
-        }),
-        TypedStmtKind::Assign { lhs, rhs } => {
-            lhs.iter().any(|l| assign_lhs_uses_any_local(l, set))
-                || rhs.iter().any(|r| match r {
-                    TypedAssignRhs::Expr(e) => expr_uses_any_local(e, set),
-                    TypedAssignRhs::Havoc(_) => false,
-                })
-        }
-        TypedStmtKind::AssignSuchThat { lhs, predicate } => {
-            lhs.iter().any(|l| assign_lhs_uses_any_local(l, set))
-                || expr_uses_any_local(predicate, set)
-        }
-        TypedStmtKind::MethodCall {
-            receiver,
-            args,
-            outs,
-            by_block,
-            ..
-        } => {
-            opt_expr_uses_local(receiver.as_ref(), set)
-                || any_expr_uses_local(args, set)
-                || outs.iter().any(|o| assign_lhs_uses_any_local(o, set))
-                || by_block
-                    .as_deref()
-                    .is_some_and(|b| any_stmt_uses_local(b, set))
-        }
-        TypedStmtKind::ExprStmt(e)
-        | TypedStmtKind::Assume { expr: e, .. }
-        | TypedStmtKind::AssumeWf { expr: e } => expr_uses_any_local(e, set),
-        TypedStmtKind::Assert { expr, by_block, .. } => {
-            expr_uses_any_local(expr, set)
-                || by_block
-                    .as_deref()
-                    .is_some_and(|b| any_stmt_uses_local(b, set))
-        }
-        TypedStmtKind::Expect { expr, msg } => {
-            expr_uses_any_local(expr, set) || opt_expr_uses_local(msg.as_ref(), set)
-        }
-        TypedStmtKind::Return { values }
-        | TypedStmtKind::Print(values)
-        | TypedStmtKind::Modify { frames: values, .. }
-        | TypedStmtKind::Yield(values) => any_expr_uses_local(values, set),
-        TypedStmtKind::Label { stmt: inner, .. } => stmt_uses_any_local(inner, set),
-        TypedStmtKind::Reveal { .. }
-        | TypedStmtKind::ConstructorDivider
-        | TypedStmtKind::Hide { .. }
-        | TypedStmtKind::Break { .. }
-        | TypedStmtKind::Continue { .. } => false,
-        TypedStmtKind::If { .. }
-        | TypedStmtKind::IfCase { .. }
-        | TypedStmtKind::While { .. }
-        | TypedStmtKind::For { .. }
-        | TypedStmtKind::Match { .. }
-        | TypedStmtKind::Calc { .. }
-        | TypedStmtKind::Forall { .. }
-        | TypedStmtKind::Opaque { .. } => stmt_compound_uses_any_local(stmt, set),
-    }
-}
-
-fn loop_stmt_uses_any_local(stmt: &TypedStmt, set: &HashSet<LocalId>) -> bool {
-    match &stmt.kind {
-        TypedStmtKind::While {
-            cond,
-            invariants,
-            decreases,
-            modifies,
-            body,
-        } => {
-            opt_expr_uses_local(cond.as_ref(), set)
-                || invariants
-                    .iter()
-                    .any(|cl| expr_uses_any_local(&cl.expr, set))
-                || decreases.iter().any(|d| match d {
-                    TypedDecreases::Expr(e) => expr_uses_any_local(e, set),
-                    TypedDecreases::Star(_) => false,
-                })
-                || any_expr_uses_local(modifies, set)
-                || body.as_deref().is_some_and(|b| any_stmt_uses_local(b, set))
-        }
-        TypedStmtKind::For {
-            var,
-            start,
-            end,
-            invariants,
-            decreases,
-            modifies,
-            body,
-            ..
-        } => {
-            let mut inner = set.clone();
-            inner.remove(&var.id);
-            expr_uses_any_local(start, set)
-                || opt_expr_uses_local(end.as_ref(), set)
-                || invariants
-                    .iter()
-                    .any(|cl| expr_uses_any_local(&cl.expr, &inner))
-                || decreases.iter().any(|d| match d {
-                    TypedDecreases::Expr(e) => expr_uses_any_local(e, &inner),
-                    TypedDecreases::Star(_) => false,
-                })
-                || any_expr_uses_local(modifies, &inner)
-                || body
-                    .as_deref()
-                    .is_some_and(|b| any_stmt_uses_local(b, &inner))
-        }
-        _ => false,
-    }
-}
-
-fn stmt_compound_uses_any_local(stmt: &TypedStmt, set: &HashSet<LocalId>) -> bool {
-    match &stmt.kind {
-        TypedStmtKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            opt_expr_uses_local(cond.as_ref(), set)
-                || any_stmt_uses_local(then_branch, set)
-                || else_branch
-                    .as_deref()
-                    .is_some_and(|el| stmt_uses_any_local(el, set))
-        }
-        TypedStmtKind::IfCase { cases } => cases
-            .iter()
-            .any(|(g, body, _)| expr_uses_any_local(g, set) || any_stmt_uses_local(body, set)),
-        TypedStmtKind::While { .. } | TypedStmtKind::For { .. } => {
-            loop_stmt_uses_any_local(stmt, set)
-        }
-        TypedStmtKind::Match { scrutinee, cases } => {
-            expr_uses_any_local(scrutinee, set)
-                || cases.iter().any(|c| {
-                    let mut bound = Vec::new();
-                    collect_pattern_bound_ids(&c.pattern, &mut bound);
-                    let mut inner = set.clone();
-                    for id in bound {
-                        inner.remove(&id);
-                    }
-                    any_stmt_uses_local(&c.body, &inner)
-                })
-        }
-        TypedStmtKind::Calc { lines, .. } => lines.iter().any(|l| {
-            expr_uses_any_local(&l.expr, set) || l.hints.iter().any(|h| any_stmt_uses_local(h, set))
-        }),
-        TypedStmtKind::Forall {
-            binders,
-            range,
-            ensures,
-            body,
-        } => {
-            let inner = without_var_decls(set, binders);
-            opt_expr_uses_local(range.as_ref(), &inner)
-                || any_expr_uses_local(ensures, &inner)
-                || body
-                    .as_deref()
-                    .is_some_and(|b| any_stmt_uses_local(b, &inner))
-        }
-        TypedStmtKind::Opaque { ensures, body } => {
-            ensures.iter().any(|e| expr_uses_any_local(&e.expr, set))
-                || any_stmt_uses_local(body, set)
-        }
-        _ => false,
-    }
-}
-
-fn expr_uses_any_local(expr: &TypedExpr, set: &HashSet<LocalId>) -> bool {
-    if set.is_empty() {
-        return false;
-    }
-    match &expr.kind {
-        TypedExprKind::Local(id, _) => set.contains(id),
-        TypedExprKind::Unary { expr: inner, .. }
-        | TypedExprKind::Cardinality(inner)
-        | TypedExprKind::Cast { expr: inner, .. }
-        | TypedExprKind::IsType { expr: inner, .. }
-        | TypedExprKind::DatatypeDiscriminator {
-            receiver: inner, ..
-        }
-        | TypedExprKind::DatatypeDestructor {
-            receiver: inner, ..
-        }
-        | TypedExprKind::FieldRead {
-            receiver: inner, ..
-        }
-        | TypedExprKind::ConstRef(_, _, Some(inner), _)
-        | TypedExprKind::TupleIndex {
-            receiver: inner, ..
-        }
-        | TypedExprKind::ArrayLength {
-            receiver: inner, ..
-        }
-        | TypedExprKind::MapMember {
-            receiver: inner, ..
-        }
-        | TypedExprKind::RealFloor(inner)
-        | TypedExprKind::Old { expr: inner, .. }
-        | TypedExprKind::Fresh { expr: inner, .. }
-        | TypedExprKind::Allocated(inner)
-        | TypedExprKind::Assigned(inner)
-        | TypedExprKind::MultiSetFrom(inner) => expr_uses_any_local(inner, set),
-        TypedExprKind::Binary { left, right, .. }
-        | TypedExprKind::SeqComprehension {
-            len: left,
-            init: right,
-        } => expr_uses_any_local(left, set) || expr_uses_any_local(right, set),
-        TypedExprKind::ChainedRel { first, ops } => {
-            expr_uses_any_local(first, set) || ops.iter().any(|(_, r)| expr_uses_any_local(r, set))
-        }
-        TypedExprKind::PrefixEq { k, left, right, .. } => {
-            expr_uses_any_local(k, set)
-                || expr_uses_any_local(left, set)
-                || expr_uses_any_local(right, set)
-        }
-        TypedExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            expr_uses_any_local(cond, set)
-                || expr_uses_any_local(then_branch, set)
-                || expr_uses_any_local(else_branch, set)
-        }
-        TypedExprKind::IndexUpdate {
-            receiver,
-            index,
-            value,
-        } => {
-            expr_uses_any_local(receiver, set)
-                || expr_uses_any_local(index, set)
-                || expr_uses_any_local(value, set)
-        }
-        TypedExprKind::Tuple(_)
-        | TypedExprKind::SeqDisplay(_)
-        | TypedExprKind::SetDisplay { .. }
-        | TypedExprKind::MultiSetDisplay(_)
-        | TypedExprKind::DatatypeCtor { .. }
-        | TypedExprKind::NewObject { .. }
-        | TypedExprKind::Unchanged { .. }
-        | TypedExprKind::MapDisplay { .. }
-        | TypedExprKind::DatatypeUpdate { .. }
-        | TypedExprKind::FunctionCall { .. }
-        | TypedExprKind::Apply { .. }
-        | TypedExprKind::ArrowRequires { .. }
-        | TypedExprKind::ArrowReads { .. } => expr_agg_uses_any_local(expr, set),
-        TypedExprKind::Let { .. }
-        | TypedExprKind::SetComprehension { .. }
-        | TypedExprKind::Quantifier { .. }
-        | TypedExprKind::Lambda { .. }
-        | TypedExprKind::Match { .. }
-        | TypedExprKind::Index { .. }
-        | TypedExprKind::Slice { .. }
-        | TypedExprKind::MemLoc { .. }
-        | TypedExprKind::NewArray { .. }
-        | TypedExprKind::StmtExpr { .. } => expr_compound_uses_any_local(expr, set),
-        TypedExprKind::BoolLit(_)
-        | TypedExprKind::IntLit(_)
-        | TypedExprKind::RealLit(_)
-        | TypedExprKind::CharLit(..)
-        | TypedExprKind::StringLit(..)
-        | TypedExprKind::ConstRef(..)
-        | TypedExprKind::This
-        | TypedExprKind::Null
-        | TypedExprKind::Error
-        | TypedExprKind::Unreachable => false,
-    }
-}
-
-fn expr_agg_uses_any_local(expr: &TypedExpr, set: &HashSet<LocalId>) -> bool {
-    match &expr.kind {
-        TypedExprKind::Tuple(xs)
-        | TypedExprKind::SeqDisplay(xs)
-        | TypedExprKind::SetDisplay { elems: xs, .. }
-        | TypedExprKind::MultiSetDisplay(xs)
-        | TypedExprKind::DatatypeCtor { args: xs, .. }
-        | TypedExprKind::NewObject { args: xs, .. }
-        | TypedExprKind::Unchanged { exprs: xs, .. } => any_expr_uses_local(xs, set),
-        TypedExprKind::MapDisplay { entries, .. } => entries
-            .iter()
-            .any(|(k, v)| expr_uses_any_local(k, set) || expr_uses_any_local(v, set)),
-        TypedExprKind::DatatypeUpdate {
-            receiver, updates, ..
-        } => {
-            expr_uses_any_local(receiver, set)
-                || updates.iter().any(|(_, v)| expr_uses_any_local(v, set))
-        }
-        TypedExprKind::FunctionCall {
-            receiver,
-            args,
-            prefix_k,
-            ..
-        } => {
-            opt_expr_uses_local(prefix_k.as_deref(), set)
-                || opt_expr_uses_local(receiver.as_deref(), set)
-                || any_expr_uses_local(args, set)
-        }
-        TypedExprKind::Apply { callee, args }
-        | TypedExprKind::ArrowRequires { callee, args }
-        | TypedExprKind::ArrowReads { callee, args } => {
-            expr_uses_any_local(callee, set) || any_expr_uses_local(args, set)
-        }
-        _ => false,
-    }
-}
-
-fn expr_compound_uses_any_local(expr: &TypedExpr, set: &HashSet<LocalId>) -> bool {
-    match &expr.kind {
-        TypedExprKind::Let {
-            vars,
-            is_such_that,
-            rhs,
-            body,
-            ..
-        } => {
-            let inner = without_var_decls(set, vars);
-            let rhs_set = if *is_such_that { &inner } else { set };
-            any_expr_uses_local(rhs, rhs_set) || expr_uses_any_local(body, &inner)
-        }
-        TypedExprKind::SetComprehension {
-            binders,
-            range,
-            term,
-            map_val,
-            triggers,
-            ..
-        } => {
-            let inner = without_var_decls(set, binders);
-            opt_expr_uses_local(range.as_deref(), &inner)
-                || opt_expr_uses_local(term.as_deref(), &inner)
-                || opt_expr_uses_local(map_val.as_deref(), &inner)
-                || triggers.iter().any(|tg| any_expr_uses_local(tg, &inner))
-        }
-        TypedExprKind::Quantifier {
-            binders,
-            range,
-            body,
-            triggers,
-            ..
-        } => {
-            let inner = without_var_decls(set, binders);
-            opt_expr_uses_local(range.as_deref(), &inner)
-                || expr_uses_any_local(body, &inner)
-                || triggers.iter().any(|tg| any_expr_uses_local(tg, &inner))
-        }
-        TypedExprKind::Lambda {
-            params,
-            requires,
-            reads,
-            body,
-            ..
-        } => {
-            let inner = without_var_decls(set, params);
-            any_expr_uses_local(requires, &inner)
-                || any_expr_uses_local(reads, &inner)
-                || expr_uses_any_local(body, &inner)
-        }
-        TypedExprKind::Match { scrutinee, cases } => {
-            expr_uses_any_local(scrutinee, set)
-                || cases.iter().any(|c| {
-                    let mut bound = Vec::new();
-                    collect_pattern_bound_ids(&c.pattern, &mut bound);
-                    let mut inner = set.clone();
-                    for id in bound {
-                        inner.remove(&id);
-                    }
-                    expr_uses_any_local(&c.body, &inner)
-                })
-        }
-        TypedExprKind::Index { receiver, indices } => {
-            expr_uses_any_local(receiver, set) || any_expr_uses_local(indices, set)
-        }
-        TypedExprKind::Slice {
-            receiver,
-            start,
-            end,
-        } => {
-            expr_uses_any_local(receiver, set)
-                || opt_expr_uses_local(start.as_deref(), set)
-                || opt_expr_uses_local(end.as_deref(), set)
-        }
-        TypedExprKind::MemLoc {
-            receiver, indices, ..
-        } => opt_expr_uses_local(receiver.as_deref(), set) || any_expr_uses_local(indices, set),
-        TypedExprKind::NewArray { dims, init, .. } => {
-            any_expr_uses_local(dims, set) || opt_expr_uses_local(init.as_deref(), set)
-        }
-        TypedExprKind::StmtExpr { stmt, expr } => {
-            stmt_uses_any_local(stmt, set) || expr_uses_any_local(expr, set)
-        }
-        _ => false,
     }
 }
 
