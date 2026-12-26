@@ -564,10 +564,14 @@ pub fn expand_project_includes(project_dir: &Path, project: &ProjectConfigFile) 
     for include in includes {
         if !include.contains('*') {
             let direct = PathBuf::from(include);
-            if direct.is_file() {
+            if direct.is_file()
+                && direct
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dfy"))
+            {
                 files.push(direct);
+                continue;
             }
-            continue;
         }
         // The search starts at the last folder without a wildcard.
         let folder: PathBuf = Path::new(include)
