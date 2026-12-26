@@ -1958,12 +1958,13 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
                 | FunctionKind::TwostateFunction
                 | FunctionKind::TwostatePredicate
         )
-        || !f.reads.is_empty()
-        || ctx.heap_funcs.contains(&f.id)
     {
         return orig;
     }
     let Some(f_body) = &f.body else {
+        return orig;
+    };
+    let Some(can_call) = ctx.can_call.call_fact(&orig) else {
         return orig;
     };
     if !f.is_recursive && !expr_contains_quantifier(f_body) && !expr_calls_recursive_fn(ctx, f_body)
@@ -1972,13 +1973,11 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
     }
 
     let owner_tags = ctx.owner_tag_args(f.enclosing_datatype, f.is_static, owner_args);
-    let mut can_call_args = owner_tags.clone();
     let mut f_env = HashMap::new();
     let mut bound_tp_tags = Vec::with_capacity(f.type_params.len());
     for (i, tp) in f.type_params.iter().enumerate() {
         let ta = type_args.get(i).cloned().unwrap_or(Ty::Int);
         let tag = ctx.type_tag_expr(&ta);
-        can_call_args.push(tag.clone());
         bound_tp_tags.push((tp.id, tag, ta));
     }
 
@@ -1993,7 +1992,6 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
         } else {
             return orig;
         };
-        can_call_args.push(coerced_this.clone());
         f_env.insert(tp.id, coerced_this.clone());
         Some((coerced_this, ctx.sort_of_ty(&tp.ty)))
     } else {
@@ -2006,7 +2004,6 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
         };
         let la = lower_expr(ctx, a, env, Some(assert_fuel.clone()));
         let coerced = ctx.coerce_to_expected_sort(la, &a.ty, &p.ty);
-        can_call_args.push(coerced.clone());
         f_env.insert(p.id, coerced);
     }
 
@@ -2024,7 +2021,6 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
         ctx.cur_this_sort = Some(cts);
     }
 
-    let can_call = BoogieExpr::app(format!("{}#canCall", f.boogie_name), can_call_args);
     inlined.push(func);
     let expanded = lower_assert_expr_inner(ctx, f_body, &f_env, assert_fuel, Some(inlined));
     inlined.pop();

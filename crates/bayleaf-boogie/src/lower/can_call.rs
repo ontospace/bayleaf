@@ -230,6 +230,17 @@ impl CanCallSymbols {
         }
     }
 
+    /// `#canCall` for the call `call` itself, without its arguments.
+    #[must_use]
+    pub fn call_fact(&self, call: &BoogieExpr) -> Option<BoogieExpr> {
+        let BoogieExpr::App(name, args) = call else {
+            return None;
+        };
+        let symbol = self.symbols.get(name)?;
+        let args = args.get(symbol.skipped_args..).unwrap_or_default();
+        Some(BoogieExpr::app(&symbol.name, args.to_vec()))
+    }
+
     fn push_call(&self, name: &str, args: &[BoogieExpr], out: &mut Vec<BoogieExpr>) {
         // A function value gives access to the axioms of its function through its precondition.
         if let Some(arity) = name.strip_prefix("Apply#") {
