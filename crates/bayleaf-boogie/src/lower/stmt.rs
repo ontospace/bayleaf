@@ -3169,11 +3169,15 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         None
     };
     ctx.contains_hide = m.body.as_deref().is_some_and(contains_hide);
+    // Dafny copies the clause of a function to its by-method body, with the inferred frame.
+    let by_method_frame = (ctx.functions_by_id.get(&m.id))
+        .filter(|f| !f.reads_star)
+        .map(|f| f.reads.as_slice());
     ctx.caller = CallerMeasure::new(
         ctx,
         (m.id, m.scc_id),
         (&m.decreases, m.has_explicit_decreases),
-        None,
+        by_method_frame,
         m.this_param.as_ref(),
         &m.params,
         &env,
