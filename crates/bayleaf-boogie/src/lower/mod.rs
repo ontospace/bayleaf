@@ -1818,7 +1818,7 @@ impl<'a> LowerCtx<'a> {
             && matches!(element_type(&e.ty), Some(Ty::Arrow { .. }))
             && let Some(narrow) = elems
                 .iter()
-                .find(|x| element_type(&e.ty).is_some_and(|elem| !accepts_arguments(&x.ty, elem)))
+                .find(|x| element_type(&e.ty).is_some_and(|elem| !is_value_subtype(&x.ty, elem)))
             && let Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) = ty.to_mut()
         {
             **elem = narrow.ty.clone();
