@@ -747,6 +747,9 @@ impl HirVisitor for FreeVars<'_> {
             } => self.uses_heap |= is_mutable_field(self.ctx, &receiver.ty, *owner, field),
             TypedExprKind::MemLoc { .. }
             | TypedExprKind::Apply { .. }
+            | TypedExprKind::ArrowRequires { .. }
+            | TypedExprKind::ArrowReads { .. }
+            | TypedExprKind::Unchanged { .. }
             | TypedExprKind::Allocated(_) => self.uses_heap = true,
             TypedExprKind::Index { receiver, .. }
             | TypedExprKind::Slice { receiver, .. }

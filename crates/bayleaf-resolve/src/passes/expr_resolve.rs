@@ -7633,7 +7633,12 @@ pub fn resolve_pattern(
         }
         Pattern::Or { left, right, span } => {
             let rl = resolve_pattern(ctx, scope, left, expected_ty);
+            // A name in both patterns is no duplicate; another check rejects the variables.
+            let of_left = scope.frames.last_mut().map(std::mem::take);
             let rr = resolve_pattern(ctx, scope, right, expected_ty);
+            if let (Some(frame), Some(names)) = (scope.frames.last_mut(), of_left) {
+                frame.extend(names);
+            }
             TypedPattern::Or {
                 left: Box::new(rl),
                 right: Box::new(rr),

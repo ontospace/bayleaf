@@ -4382,11 +4382,8 @@ fn resolve_forall_stmt(
     let errors = ctx.diagnostics.len();
     let r_body = body.map(|b| resolve_block(ctx, scope, b));
     scope.pop_frame();
-    if let Some(body) = body
-        && ensures.is_empty()
-        && errors == ctx.diagnostics.len()
-        && !super::warnings::has_known_conclusion(body)
-    {
+    let is_known = body.map_or(r_binders.is_empty(), super::warnings::has_known_conclusion);
+    if ensures.is_empty() && errors == ctx.diagnostics.len() && !is_known {
         ctx.warning(span, "the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause");
     }
     TypedStmt {
