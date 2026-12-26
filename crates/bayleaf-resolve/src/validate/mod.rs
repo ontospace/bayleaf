@@ -19,7 +19,7 @@ mod traits;
 mod type_args;
 mod type_identity;
 mod types;
-pub mod visitor;
+mod underspecified;
 mod written_types;
 
 use bayleaf_core::{DafnyOptions, Span};
@@ -30,8 +30,10 @@ use std::collections::HashSet;
 use crate::model::scope::ResolverCtx;
 use crate::passes::decl_resolve::PendingUnits;
 
+pub use crate::model::visitor;
 pub(crate) use bound_inference::solve_type_bounds;
 pub use types::validate_pre_finalize;
+pub use underspecified::underspecified_types;
 
 /// Post-resolution semantic validation pass over non-included user declarations.
 pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &DafnyOptions) {

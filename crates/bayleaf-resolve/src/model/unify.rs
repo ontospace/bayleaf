@@ -7,6 +7,8 @@ use crate::model::types::Ty;
 pub struct TypeUnifier {
     bindings: Vec<Option<Ty>>,
     numeric_proxies: HashSet<u32>,
+    /// The numeric proxies that come from real literals.
+    real_proxies: HashSet<u32>,
     /// Changes made while a checkpoint is open, oldest first.
     trail: Vec<UndoStep>,
     open_checkpoints: usize,
@@ -47,6 +49,36 @@ impl TypeUnifier {
     }
 
     /// Start recording changes so that they can be undone.
+    /// The type of a real literal, which can still become a newtype.
+    pub fn fresh_real_proxy(&mut self) -> Ty {
+        let proxy = self.fresh_int_proxy();
+        if let Ty::Proxy(id) = proxy {
+            self.real_proxies.insert(id);
+        }
+        proxy
+    }
+
+    /// The type of a number when nothing else is known about it.
+    #[must_use]
+    pub fn default_number(&self, id: u32) -> Option<Ty> {
+        if self.real_proxies.contains(&id) {
+            Some(Ty::Real)
+        } else {
+            self.numeric_proxies.contains(&id).then_some(Ty::Int)
+        }
+    }
+
+    /// Gives the type `real` to all real literals that have no other type.
+    pub fn bind_open_reals(&mut self) {
+        let mut open: Vec<u32> = self.real_proxies.iter().copied().collect();
+        open.sort_unstable();
+        for id in open {
+            if let (root, None) = self.follow_proxies(id) {
+                self.set_binding(root, Ty::Real);
+            }
+        }
+    }
+
     pub fn checkpoint(&mut self) -> UnifierCheckpoint {
         self.open_checkpoints += 1;
         UnifierCheckpoint {
@@ -83,6 +115,7 @@ impl TypeUnifier {
                 }
                 UndoStep::NumericMark(id) => {
                     self.numeric_proxies.remove(&id);
+                    self.real_proxies.remove(&id);
                 }
             }
         }
@@ -133,9 +166,26 @@ impl TypeUnifier {
             return false;
         }
         if self.numeric_proxies.contains(&id) {
+            let is_real = self.real_proxies.contains(&id);
             match resolved_target.unwrap_ghost() {
                 Ty::Proxy(tid) => {
+                    let is_other_number = self.numeric_proxies.contains(tid)
+                        && self.real_proxies.contains(tid) != is_real;
+                    if is_other_number {
+                        return false;
+                    }
                     self.mark_numeric(*tid);
+                    if is_real {
+                        self.real_proxies.insert(*tid);
+                    }
+                }
+                t if is_real => {
+                    if !matches!(
+                        t.unwrap_newtype_and_subset_base(),
+                        Ty::Real | Ty::Proxy(_) | Ty::Error
+                    ) {
+                        return false;
+                    }
                 }
                 t if t.is_int_family()
                     || matches!(
@@ -187,7 +237,8 @@ impl TypeUnifier {
             (Ty::Proxy(id), other) | (other, Ty::Proxy(id)) => self.bind_proxy(id, &other),
             (Ty::Bool, Ty::Bool)
             | (Ty::Field, Ty::Field)
-            | (Ty::Int | Ty::Nat | Ty::Ordinal, Ty::Int | Ty::Nat | Ty::Ordinal)
+            | (Ty::Int | Ty::Nat, Ty::Int | Ty::Nat)
+            | (Ty::Ordinal, Ty::Ordinal)
             | (Ty::Real, Ty::Real)
             | (Ty::Char, Ty::Char)
             | (

@@ -49,6 +49,7 @@ pub fn resolve_units(
             pending.included_files.insert(unit.file_id);
             ctx.included_files.insert(unit.file_id);
         }
+        ctx.assign_ops.extend(&unit.program.assign_ops);
         register_declarations(
             &mut ctx,
             &unit.program.decls,
@@ -74,19 +75,27 @@ pub fn resolve_units(
     check_extends_and_overrides(&mut ctx, &pending, opts);
     resolve_all_bodies(&mut ctx, &pending, opts);
     passes::pretype::solve_deferred_members(&mut ctx);
+    ctx.unifier.bind_open_reals();
+    passes::operands::check_deferred_operands(&mut ctx);
     compute_recursion_sccs(&mut ctx);
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
     passes::expr_resolve::infer_remaining_cast_types(&mut ctx);
     crate::validate::solve_type_bounds(&mut ctx);
     crate::validate::validate_pre_finalize(&mut ctx, &pending, opts);
+    let underspecified = crate::validate::underspecified_types(&ctx, &pending);
     finalize_program_types(&mut ctx);
     passes::refine_modules::record_replaced_defs(&mut ctx, &pending);
     crate::validate::validate_program(&mut ctx, &pending, opts);
     if ctx.diagnostics.is_empty() {
-        passes::refine_modules::check_replacements(&mut ctx, &pending);
+        for (span, message) in underspecified {
+            ctx.error(span, message);
+        }
     }
     crate::validate::skip_dependent_modules(&mut ctx, &pending, units);
+    if ctx.diagnostics.is_empty() {
+        passes::refine_modules::check_replacements(&mut ctx, &pending);
+    }
     ctx.program.next_def_id = ctx.next_def_id();
     ctx.program.next_local_id = ctx.next_local_id();
     let modules = &ctx.program.refining_modules;

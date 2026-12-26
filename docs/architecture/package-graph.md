@@ -149,8 +149,8 @@ flowchart TD
 | `crates/bayleaf-vc` | L5 `vc` | 6 | 4039 | 6 | 2 | `bayleaf-boogie`, `bayleaf-core` |
 | `crates/bayleaf-boogie` | L4 `boogie` | 14 | 35948 | 7 | 4 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax` |
 | `crates/bayleaf-rewrite` | L3 `rewrite` | 4 | 8560 | 5 | 3 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
-| `crates/bayleaf-resolve` | L2 `resolve` | 41 | 43915 | 8 | 2 | `bayleaf-core`, `bayleaf-syntax` |
-| `crates/bayleaf-syntax` | L1 `syntax` | 17 | 11402 | 9 | 1 | `bayleaf-core` |
+| `crates/bayleaf-resolve` | L2 `resolve` | 45 | 46740 | 8 | 2 | `bayleaf-core`, `bayleaf-syntax` |
+| `crates/bayleaf-syntax` | L1 `syntax` | 17 | 11410 | 9 | 1 | `bayleaf-core` |
 | `crates/bayleaf-core` | L0 `core` | 8 | 2774 | 13 | 0 | — |
 
 ## Documented Gaps

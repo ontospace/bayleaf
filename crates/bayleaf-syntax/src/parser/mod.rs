@@ -49,6 +49,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) allow_stmt_expr_semi: bool,
     pub(crate) allow_unparen_lambda: bool,
     pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) assign_ops: std::collections::HashMap<bayleaf_core::Span, bayleaf_core::Span>,
     /// Position of the last syntax error, reported or not (Coco's `errDist`).
     pub(crate) last_syn_err: Option<usize>,
 }
@@ -66,6 +67,7 @@ impl<'a> Parser<'a> {
             allow_stmt_expr_semi: false,
             allow_unparen_lambda: true,
             diagnostics: Vec::new(),
+            assign_ops: std::collections::HashMap::new(),
             last_syn_err: None,
         }
     }
@@ -373,6 +375,7 @@ impl<'a> Parser<'a> {
         Program {
             includes,
             decls,
+            assign_ops: std::mem::take(&mut self.assign_ops),
             span: start.merge(end),
         }
     }

@@ -3738,3 +3738,73 @@ fn reveal_has_an_effect_through_an_object() {
         assert_verify_err(&[], &method(""), asserted);
     }
 }
+
+/// The lines with a verification error.
+fn error_lines(extra_args: &[&str], src: &str) -> Vec<usize> {
+    let (_, out) = verify_src(extra_args, src);
+    let mut lines: Vec<usize> = (out.lines())
+        .filter(|line| line.contains("): Error"))
+        .filter_map(|line| line.split_once('(')?.1.split(',').next()?.parse().ok())
+        .collect();
+    lines.dedup();
+    lines
+}
+
+#[test]
+fn inferred_number_types_follow_the_old_type_system() {
+    let src = r"
+method A1(n: nat) { var x := n; x := x - 1; } // error
+method A2(n: nat) { var x := n; x := -1; } // error
+method A3(n: nat) { var x := n; x := *; assert x >= 0; }
+method A4(n: nat, i: int) { var x := n; x := i; }
+method A5(n: nat) { var x := n; x := 2 * x; x := *; assert x >= 0; }
+method A6(n: nat, m: nat) { var x := n; x := n - m; }
+method A7(n: nat) { var x := n + 1; x := *; assert x >= 0; } // error
+method A8(s: seq<int>) { var i := |s|; i := i - 1; }
+method A9(n: nat) { var i := 1; i := n; i := *; assert i >= 0; }
+";
+    assert_eq!(error_lines(&[], src), [2, 3, 8]);
+}
+
+#[test]
+fn inferred_number_types_follow_the_new_type_system() {
+    let src = r"
+method A1(n: nat) { var x := n; x := x - 1; }
+method A2(n: nat) { var x := n; x := -1; }
+method A3(n: nat) { var x := n; x := *; assert x >= 0; }
+method A4(n: nat, i: int) { var x := n; x := i; }
+method A5(n: nat) { var x := n; x := 2 * x; x := *; assert x >= 0; } // error
+method A6(n: nat) { var x := n; x := 3; x := *; assert x >= 0; } // error
+";
+    assert_eq!(error_lines(&["--type-system-refresh"], src), [6, 7]);
+}
+
+#[test]
+fn joined_types_keep_their_constraints() {
+    let src = r"
+type N10 = x: nat | 10 <= x < 20 witness *
+type N20 = x: nat | 20 <= x < 30 witness *
+method B1(a: N10, b: N20) { var x := a; x := b; x := *; assert x >= 0; }
+method B2(a: N10, b: N20) { var x := a; x := b; x := *; assert x >= 10; } // error
+method B3(n: nat, i: int) { var y := [n]; y := [i]; assert |y| == 1; }
+method B4(f: int -> nat, h: int -> int) { var g := f; g := h; } // error
+method B5(n: nat, i: int) { var x := (n, i); x := (i, n); } // error
+";
+    assert_eq!(error_lines(&[], src), [5, 7, 8]);
+}
+
+#[test]
+fn joined_reference_types_prove_nothing_new() {
+    let src = r"
+trait T extends object { }
+class A extends T { constructor() {} }
+class B extends T { constructor() {} }
+method Id<X>(x: X, y: X) returns (z: X) ensures z == x || z == y { z := x; }
+method C1(a: A, b: B) { var y := [a]; y := [b]; assert y[0] == b; }
+method C2(a: A, b: B) { var y := [a]; y := [b]; assert false; } // error
+method C3(a: A, b: B) { var c := Id(a, b); assert c == a || c == b; }
+method C4(a: A, b: B) { var c := Id(a, b); assert c == a; } // error
+method C5(a: A) { var z := (a, 1); z := (null, 1); } // error
+";
+    assert_eq!(error_lines(&[], src), [7, 9, 10]);
+}
