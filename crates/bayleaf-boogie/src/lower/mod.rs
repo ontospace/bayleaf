@@ -1741,10 +1741,10 @@ impl<'a> LowerCtx<'a> {
         let used = &self.partial_arrow_arities;
         used.set(used.get() | 1 << params.len());
         let requires = BoogieExpr::app(format!("Requires#{}", params.len()), args);
-        let body = match guards.into_iter().reduce(BoogieExpr::and) {
-            Some(guard) => BoogieExpr::implies(guard, requires.clone()),
-            None => requires.clone(),
-        };
+        let body = (guards.into_iter().reduce(BoogieExpr::and)).map_or_else(
+            || requires.clone(),
+            |guard| BoogieExpr::implies(guard, requires.clone()),
+        );
         Some(if vars.is_empty() {
             body
         } else {
