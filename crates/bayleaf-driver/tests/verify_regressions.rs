@@ -4357,3 +4357,40 @@ method N(k: int) { }
         .collect();
     assert_eq!(silent, Vec::<usize>::new(), "{out}");
 }
+
+/// The induction hypothesis has the triggers of its quantifier, here `delete(x, xs)`.
+#[test]
+fn induction_hypotheses_use_the_triggers_of_the_quantifier() {
+    assert_verify_ok(
+        &["--induction", "3"],
+        r"
+datatype Bool = False | True
+datatype Nat = Zero | Suc(Nat)
+datatype List = Nil | Cons(Nat, List)
+ghost function not(b: Bool): Bool
+{
+  match b
+  case False => True
+  case True => False
+}
+ghost function mem(x: Nat, xs: List): Bool
+{
+  match xs
+  case Nil => False
+  case Cons(y, ys) => if x == y then True else mem(x, ys)
+}
+ghost function delete(n: Nat, xs: List): List
+{
+  match xs
+  case Nil => Nil
+  case Cons(y, ys) =>
+    if y == n then delete(n, ys) else Cons(y, delete(n, ys))
+}
+lemma P37()
+  ensures forall x, xs :: not(mem(x, delete(x, xs))) == True;
+{
+}
+",
+        "induction over nested calls",
+    );
+}
