@@ -169,6 +169,107 @@ method M(e: E) { var z := e; z := 1; }",
 function F(n: E): int { n } method M(s: set<E>) requires s != {} { var y :| y in s && F(y) == y; var z := y; z := 1; }",
         &[(2, 114)],
     ),
+    (
+        "method M(s: set<nat>) requires s != {} { ghost var q := var y :| y in s; y; q := *; assert q >= 0; }",
+        &[(1, 84)],
+    ),
+    (
+        "method M(s: set<nat>) requires s != {} { ghost var q := var y :| y in s; y; q := -1; }",
+        &[],
+    ),
+    (
+        "method M(f: int --> int, g: int -> int) { var s := [g, f]; }",
+        &[],
+    ),
+    (
+        "method M(s: set<nat>) requires s != {} { ghost var y :| y in s; var q := var y :| y == 3; y; q := -1; ghost var r := (var y :| y in s; y); r := -1; }",
+        &[],
+    ),
+    (
+        "method M(s: set<nat>) requires s != {} { var q := var y :| y in s && y == y; y; q := *; assert q >= 0; }",
+        &[(1, 50), (1, 88)],
+    ),
+    (
+        "method M(f: int --> int, g: int -> int, b: bool) { var s := [g, f]; assert s[0].requires(1); var t := [g]; t := *; assert |t| > 0 ==> t[0].requires(1); }",
+        &[],
+    ),
+    (
+        "type E = x: int | x % 2 == 0
+method U(n: nat) {} method V(n: E) {}
+method M() { var y :| y == 4; U(y); V(y); var z := y; z := *; assert z >= 0; }",
+        &[(3, 62)],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var y :| y in s; var z := [y, n]; z := [-1]; }",
+        &[(1, 89)],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var z := [|s|]; z := [-1]; }",
+        &[],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var z := (|s|, 1); z := (-1, 1); }",
+        &[],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var z := [n]; z := [-1]; }",
+        &[(1, 69)],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var z := [n]; var i := -1; z := [i]; }",
+        &[(1, 72)],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var z := set y | y in s :: y; z := {-1}; }",
+        &[],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var z := set y | y in s :: (y, n); z := {(-1, 1)}; }",
+        &[],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var y :| y in s; var z := {y}; z := {-1}; var m := map[y := n]; m := map[-1 := 1]; }",
+        &[],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var z := map y | y in s :: y; z := map[-1 := -1]; }",
+        &[],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var z := var k := n; k; z := -1; }",
+        &[(1, 78)],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var z := var k := |s|; k; z := -1; }",
+        &[],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var z := seq(3, i => i); z := [-1]; }",
+        &[],
+    ),
+    (
+        "method M(s: set<nat>) { var z := map y: nat | y in s :: y; z := map[-1 := -1]; }",
+        &[(1, 68)],
+    ),
+    (
+        "method M(s: set<nat>) { var z := set y: nat | y in s; z := {-1}; }",
+        &[(1, 60)],
+    ),
+    (
+        "function U(n: nat): nat { n } type E = x: int | x % 2 == 0
+function V(n: E): int { n }
+method M() { var y :| y == 4; var u := U(y); var v := V(y); y := *; assert y >= 0; }",
+        &[(3, 68)],
+    ),
+    (
+        "function U(n: nat): nat { n }
+method M() { var y :| y == 4; var u := U(y); y := *; assert y >= 0; }",
+        &[],
+    ),
+    (
+        "method M(s: set<nat>, n: nat) requires s != {} { var y :| y in s; y := *; assert y >= 0; }",
+        &[(1, 74)],
+    ),
 ];
 
 /// The verifier compares the constraints in the type arguments of a datatype. The arguments of a
@@ -319,6 +420,199 @@ method M(o: O<C>, i: O<C?>) requires i.N? { var c := i; c := o; }",
     ),
 ];
 
+/// A function that accepts fewer arguments than its new arrow type has a proof obligation.
+const ARROW_PARAMETERS: &[Case] = &[
+    (
+        "function Ap<A, B>(f: A -> B, s: A): B { f(s) }
+function N(x: nat): nat { x }
+method Main() { var y := Ap(N, -1); assert y == N(-1); }",
+        &[(3, 31)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function Map<A, B>(f: A -> B, s: seq<A>): seq<B>
+method M(s: seq<nat>, i: seq<int>) { var x := Map(N, s); x := *; assert forall j :: 0 <= j < |x| ==> x[j] >= 0; var y := Map(N, i); }",
+        &[(3, 125)],
+    ),
+    (
+        "function Map<A, B>(f: A -> B, s: seq<A>): seq<B>
+function N(x: nat): nat { x } method M(i: seq<int>) { var y := Map(N, i); }",
+        &[(2, 67)],
+    ),
+    (
+        "function Ap<A, B>(f: A -> B, s: A): B { f(s) }
+function N(x: nat): nat { x } method M(i: int) { var y := Ap(N, i); }",
+        &[(2, 61)],
+    ),
+    (
+        "function Ap<A, B>(f: A -> B, s: seq<A>): bool { true }
+function N(x: nat): nat { x } method M(i: seq<int>, j: seq<nat>) { var y := Ap(N, i); var z := Ap(N, j); }",
+        &[(2, 79)],
+    ),
+    (
+        "function Map<A, B>(s: seq<A>, f: A -> B): seq<B>
+function N(x: nat): nat { x }
+method Main(i: seq<int>) { var y := Map(i, N); }",
+        &[(3, 43)],
+    ),
+    (
+        "function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B
+function N(x: nat, y: nat): nat { x + y }
+method Main(i: seq<int>) { var y := Fold(N, 0, i); var z := Fold(N, -1, [1]); }",
+        &[(3, 41), (3, 68)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+method M() { var f: int -> nat := N; }",
+        &[(2, 34)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+method M() { var f: int --> nat := N; }",
+        &[(2, 35)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+method M() { var f: int ~> nat := N; }",
+        &[(2, 34)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+method M(g: nat --> nat) { var f: int --> nat := g; }",
+        &[(2, 49)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+method M(g: nat -> nat) { var f: int -> nat := g; }",
+        &[(2, 47)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+method M() { var f: int -> nat := (x: nat) => x; }",
+        &[(2, 34)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+method M() { var f: int -> int := (x: nat) => x; }",
+        &[(2, 34)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+method M(g: int -> nat) { var f: nat -> int := g; }",
+        &[],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P(x: int): int requires x > 0 { x } method M() { var f: nat -> int := P; }",
+        &[(2, 79)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+method M() { var f: seq<int -> int> := [N]; }",
+        &[(2, 39)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+method M(b: bool, g: nat -> nat) { var f: int -> int := if b then g else N; }",
+        &[(2, 66), (2, 73)],
+    ),
+];
+
+/// A number as an argument takes the type of the other arguments.
+const NUMBER_ARGUMENTS: &[Case] = &[
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := P(n, -1); }",
+        &[(4, 68)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := P(-1, n); }",
+        &[(4, 65)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Q(-1, s); }",
+        &[(4, 65)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := E(z, -1); }",
+        &[(4, 68)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Ap(N, i - 1); }",
+        &[(4, 66)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Ap(N, |s| - 1); }",
+        &[(4, 66)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Ms(N, [-1]); }",
+        &[(4, 69)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Fold(N2, 0, [-1]); }",
+        &[(4, 75)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Fold(N2, -1, s); }",
+        &[(4, 72)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Fold(N2, i, s); }",
+        &[(4, 68)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Q(i, s); }",
+        &[],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Ap(N, (-1)); }",
+        &[(4, 70)],
+    ),
+    (
+        "function N(x: nat): nat { x }
+function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
+function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
+method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Ap(N, 1 - 2); }",
+        &[(4, 71)],
+    ),
+];
+
 fn error_positions(src: &str) -> Vec<(usize, usize)> {
     let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
     let mut out = Vec::new();
@@ -349,4 +643,14 @@ fn a_bound_variable_gives_its_base_type() {
 #[test]
 fn constraints_in_invariant_arguments_are_proof_obligations() {
     check(INVARIANT_ARGUMENTS);
+}
+
+#[test]
+fn an_arrow_type_with_more_arguments_is_a_proof_obligation() {
+    check(ARROW_PARAMETERS);
+}
+
+#[test]
+fn a_number_does_not_decide_a_type_argument() {
+    check(NUMBER_ARGUMENTS);
 }
