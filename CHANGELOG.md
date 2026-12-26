@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Fixed false proofs: a function could use its own postcondition before its termination check, for example in a lambda expression or in `seq(3, i => F(i))`. As in Dafny, facts about a call are now known only where the call is well-formed.
+- Fixed false proofs: a cast, an assignment, an argument or a result that goes from a parent type to a child type now needs a proof of the dynamic type, and a type test is no longer true for each object. The same check exists for type arguments, elements of displays and arrays, `return` of a value outside of a subset type, and casts between numbers. Programs without such a proof no longer verify, as in Dafny.
 - A function with a precondition or a `reads` clause is not a value of type `A -> B`, and `requires` and `reads` of a function value are ghost. The constraint of a subset type or newtype must be well-formed.
 - The checks and preconditions contain the bodies of the predicates, as in Dafny. Some programs that had a time-out now verify.
 - Options that had no effect now work as in Dafny: `--warn-shadowing`, `--warn-missing-constructor-parentheses`, `--find-project`, and `--methods-to-test`. An unknown key or a wrong value type in `[options]` of `dfyconfig.toml` gives the message of Dafny.
