@@ -1468,7 +1468,7 @@ fn lower_expr_ops<S: BuildHasher + Clone>(
         } => {
             let li = lower_expr(ctx, inner, env, fuel);
             let coerced = ctx.coerce_to_expected_sort(li, &inner.ty, target);
-            ctx.type_constraint(&coerced, target)
+            ctx.is_constraint(&coerced, target)
                 .unwrap_or(BoogieExpr::BoolLit(true))
         }
         TypedExprKind::DatatypeCtor {
@@ -7832,7 +7832,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                 all_bounds = BoogieExpr::and(all_bounds, bounds_d);
             }
             let val = lower_expr(ctx, expr, env, fuel.cloned());
-            if let Some(tc) = ctx.type_constraint(&val, elem) {
+            if let Some(tc) = ctx.is_constraint(&val, elem) {
                 out.push(WfItem::Assume(BoogieExpr::implies(
                     BoogieExpr::and(BoogieExpr::neq(lr, BoogieExpr::var("null")), all_bounds),
                     tc,
@@ -7957,7 +7957,7 @@ fn wf_destructor_expr<S: BuildHasher + Clone>(
     };
     if !dt.type_params.is_empty() {
         let val = lower_expr(ctx, expr, env, fuel.cloned());
-        if let Some(tc) = ctx.type_constraint(&val, &expr.ty) {
+        if let Some(tc) = ctx.is_constraint(&val, &expr.ty) {
             out.push(WfItem::Assume(match guard {
                 Some(c) => BoogieExpr::implies(c, tc),
                 None => tc,
@@ -8124,7 +8124,7 @@ fn wf_cast_expr<S: BuildHasher + Clone>(
     }
     if matches!(to, Ty::Subset { .. } | Ty::Newtype { .. }) {
         let casted = lower_expr(ctx, expr, env, fuel.cloned());
-        if let Some(tc) = ctx.type_constraint(&casted, to) {
+        if let Some(tc) = ctx.is_constraint(&casted, to) {
             out.push(WfItem::Assert(
                 sp,
                 format!("conversion might not satisfy '{to}'"),
@@ -8933,7 +8933,7 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
                 ));
             }
             let val = lower_expr(ctx, expr, env, fuel.cloned());
-            if let Some(tc) = ctx.type_constraint(&val, &expr.ty) {
+            if let Some(tc) = ctx.is_constraint(&val, &expr.ty) {
                 out.push(WfItem::Assume(BoogieExpr::implies(
                     BoogieExpr::neq(lr, BoogieExpr::var("null")),
                     tc,
@@ -9294,7 +9294,7 @@ fn wf_const_ref<S: BuildHasher + Clone>(
         return;
     }
     let val = lower_expr(ctx, expr, env, fuel.cloned());
-    if let Some(tc) = ctx.type_constraint(&val, &expr.ty) {
+    if let Some(tc) = ctx.is_constraint(&val, &expr.ty) {
         out.push(WfItem::Assume(match typed_receiver {
             Some(guard) => BoogieExpr::implies(guard, tc),
             None => tc,

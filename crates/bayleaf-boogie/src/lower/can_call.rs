@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieExpr};
+use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr};
 use crate::lower::expr::boogie_expr_mentions_var;
 
 /// How to write `#canCall` for a function symbol.
@@ -34,6 +34,11 @@ pub struct SelfCall {
 pub struct CanCallSymbols {
     pub symbols: HashMap<String, CanCallSymbol>,
     pub self_call: Option<SelfCall>,
+    /// Facts of the current procedure that give no assumption for their calls. Dafny has none for
+    /// the predicate of a such-that statement.
+    pub plain_facts: Vec<BoogieExpr>,
+    /// The next procedure already has its assumptions.
+    pub is_done: bool,
 }
 
 impl CanCallSymbols {
@@ -41,6 +46,40 @@ impl CanCallSymbols {
         let name = can_call;
         self.symbols
             .insert(symbol.to_owned(), CanCallSymbol { name, skipped_args });
+    }
+
+    /// Adds to each axiom about the type of a value the `#canCall` facts of the constraints in it,
+    /// as the axiom of `$Is` in Dafny does.
+    pub fn complete_type_axioms(&self, decls: &mut [BoogieDecl]) {
+        let is_constraint = |name: &String| name.ends_with(".pred");
+        let symbols = (self.symbols.iter())
+            .filter(|(name, _)| is_constraint(name))
+            .map(|(name, symbol)| (name.clone(), symbol.clone()))
+            .collect();
+        let constraints = Self {
+            symbols,
+            ..Self::default()
+        };
+        if constraints.symbols.is_empty() {
+            return;
+        }
+        for decl in decls {
+            let BoogieDecl::Axiom { expr, .. } = decl else {
+                continue;
+            };
+            let fact = match expr {
+                BoogieExpr::Quant {
+                    is_forall: true,
+                    body,
+                    ..
+                } => body.as_mut(),
+                other => other,
+            };
+            if let Some(can_calls) = constraints.assumption(fact) {
+                let rest = std::mem::replace(fact, BoogieExpr::BoolLit(true));
+                *fact = BoogieExpr::and(can_calls, rest);
+            }
+        }
     }
 
     /// `expr` together with the assumption for its calls.
@@ -211,6 +250,7 @@ impl CanCallSymbols {
         for cmd in cmds {
             let mut parts = Vec::new();
             match &cmd {
+                BoogieCmd::Assume(expr) if self.plain_facts.contains(expr) => {}
                 BoogieCmd::Assert(_, expr) | BoogieCmd::Assume(expr) => {
                     self.collect(expr, &mut parts);
                 }

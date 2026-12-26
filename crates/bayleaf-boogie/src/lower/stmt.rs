@@ -1306,18 +1306,16 @@ fn ensures_of_result(f: &FunctionHir, clause: &TypedExpr) -> (TypedExpr, LocalId
     (clause, result_id)
 }
 
-/// The `ensures` clauses of a function without a body must be well-formed for each result.
-fn check_ensures_of_bodyless_function(
+/// The `ensures` clauses of a function must be well-formed for each result, also for a result that
+/// the body does not give.
+fn check_ensures_for_each_result(
     ctx: &mut LowerCtx<'_>,
     f: &FunctionHir,
     env: &HashMap<LocalId, BoogieExpr>,
     (measure, types): (&[BoogieExpr], &[Ty]),
-    locals: &mut Vec<(String, BoogieSort)>,
+    result: BoogieExpr,
     out: &mut Vec<BoogieCmd>,
 ) {
-    let result = format!("res_{}", f.id.0);
-    locals.push((result.clone(), ctx.sort_of_ty(&f.return_ty)));
-    let result = BoogieExpr::var(result);
     assume_var_constraints(ctx, &result, &f.return_ty, out);
     let mut env = env.clone();
     for ens in &f.ensures {
@@ -1583,7 +1581,24 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     };
     check_trait_override_decreases(ctx, f, &env, &dec_exprs, &dec_tys, &mut body);
 
+    let ret_var = format!("res_{}", f.id.0);
+    locals.push((ret_var.clone(), ctx.sort_of_ty(&f.return_ty)));
     if let Some(fbody) = &f.body {
+        // Like Dafny, check `reads` here only for a function without a body.
+        let reads_frames = ctx.cur_reads_frames.take();
+        let mut ensures_wf = Vec::new();
+        ctx.set_caller_part(CallerPart::Postcondition);
+        check_ensures_for_each_result(
+            ctx,
+            f,
+            &env,
+            (&dec_exprs, &dec_tys),
+            BoogieExpr::var(&ret_var),
+            &mut ensures_wf,
+        );
+        body.extend(separate_check(ensures_wf));
+        ctx.cur_reads_frames = reads_frames;
+
         ctx.in_ghost_wf = f.is_ghost;
         let fuel = f.is_recursive.then(|| BoogieExpr::var("$LZ"));
         let mut obs = Vec::new();
@@ -1599,10 +1614,6 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         emit_wf_cmds(ctx, obs, &mut body);
 
         // Bind body result to check postconditions + return type constraint
-        let ret_var = format!("res_{}", f.id.0);
-        let ret_sort = ctx.sort_of_ty(&f.return_ty);
-        locals.push((ret_var.clone(), ret_sort));
-
         ctx.def_rec_scc = f.is_recursive.then_some((f.scc_id, f.id));
         let raw_lowered = lower_expr(ctx, fbody, &env, fuel);
         let lowered_body = ctx.coerce_to_expected_sort(raw_lowered, &fbody.ty, &f.return_ty);
@@ -1666,9 +1677,6 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                 f.this_param.is_some(),
                 self_var_id,
             );
-            let mut e_obs = Vec::new();
-            wf_expr(ctx, &replaced, &ens_env, ls_lz.as_ref(), &mut e_obs);
-            emit_wf_cmds(ctx, e_obs, &mut body);
             ctx.ensures_rec_scc = f.is_recursive.then_some((f.scc_id, f.id));
             let e_assert = lower_assert_expr(ctx, &replaced, &ens_env, Some(default_fuel()));
             ctx.ensures_rec_scc = None;
@@ -1688,12 +1696,12 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     }
     if f.body.is_none() {
         ctx.set_caller_part(CallerPart::Postcondition);
-        check_ensures_of_bodyless_function(
+        check_ensures_for_each_result(
             ctx,
             f,
             &env,
             (&dec_exprs, &dec_tys),
-            &mut locals,
+            BoogieExpr::var(ret_var),
             &mut body,
         );
     }
@@ -2258,7 +2266,7 @@ fn ctor_type_facts(ctx: &LowerCtx<'_>, m: &MethodHir) -> Vec<BoogieExpr> {
             && ctx.lacks_default(c.is_ghost, &c.ty)
         {
             let app = ctor_const_app(ctx, m, c);
-            facts.extend(ctx.type_constraint(&app, &c.ty));
+            facts.extend(ctx.is_constraint(&app, &c.ty));
             facts.extend(LowerCtx::quant_binder_type_guard(&app, &c.ty));
             facts.extend(ctx.dtype_assumption(&app, &c.ty));
         }
@@ -2281,7 +2289,7 @@ fn ctor_type_facts(ctx: &LowerCtx<'_>, m: &MethodHir) -> Vec<BoogieExpr> {
                 facts.extend(ctx.field_type_axiom(&name, &f.ty, None, this));
                 let args = vec![ctx.cur_heap.clone(), this.clone(), BoogieExpr::var(name)];
                 let value = ctx.unbox_expr(BoogieExpr::app("read", args), &f.ty);
-                facts.extend(ctx.type_constraint(&value, &f.ty));
+                facts.extend(ctx.is_constraint(&value, &f.ty));
             }
         }
     }
@@ -5081,7 +5089,9 @@ fn lower_var_decl_such_that(
             out,
         );
     }
-    out.push(BoogieCmd::Assume(lower_expr(pb.ctx, pred, &pb.env, fuel)));
+    let fact = lower_expr(pb.ctx, pred, &pb.env, fuel);
+    pb.ctx.can_call.plain_facts.push(fact.clone());
+    out.push(BoogieCmd::Assume(fact));
 }
 
 fn lower_var_decl_stmt(
@@ -5173,7 +5183,7 @@ fn lower_assign_single_rhs_expr(
     };
     let tc_opt = match src_ty {
         Some(sty) => pb.ctx.assert_type_constraint(&lv, sty, ty),
-        None => pb.ctx.type_constraint(&lv, ty),
+        None => pb.ctx.is_constraint(&lv, ty),
     };
     if let Some(tc) = tc_opt {
         let meta = pb.ctx.alloc_assert(
@@ -5989,12 +5999,9 @@ fn lower_assign_such_that_stmt(
         );
     }
     realize_assign_such_that_targets(pb, &prepared, lhs, out);
-    out.push(BoogieCmd::Assume(lower_expr(
-        pb.ctx,
-        predicate,
-        &pb.env,
-        Some(fuel),
-    )));
+    let fact = lower_expr(pb.ctx, predicate, &pb.env, Some(fuel));
+    pb.ctx.can_call.plain_facts.push(fact.clone());
+    out.push(BoogieCmd::Assume(fact));
     mark_lhs_defass(pb, lhs, &[], out);
 }
 
@@ -9728,7 +9735,7 @@ fn invariants_with_calls_guard(
 }
 
 /// A branch that makes the checks in `cmds` and then stops. `None` if there is no check.
-fn separate_check(mut cmds: Vec<BoogieCmd>) -> Option<BoogieCmd> {
+pub(super) fn separate_check(mut cmds: Vec<BoogieCmd>) -> Option<BoogieCmd> {
     if !cmds.iter().any(cmd_has_assert) {
         return None;
     }

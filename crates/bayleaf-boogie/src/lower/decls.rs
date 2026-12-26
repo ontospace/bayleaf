@@ -1953,7 +1953,7 @@ impl LowerCtx<'_> {
         let value = self.unbox_expr(read.clone(), ty);
         let is_allocated = read_alloc(h.clone(), obj.clone());
         let facts = [
-            self.type_constraint(&value, ty),
+            self.is_constraint(&value, ty),
             self.dtype_assumption(&value, ty),
             self.alloc_constraint(&value, ty, &h)
                 .map(|a| BoogieExpr::implies(is_allocated.clone(), a)),
@@ -2634,7 +2634,7 @@ fn emit_dt_ctor_is_and_lit(
 ) {
     let mut prem = BoogieExpr::BoolLit(true);
     for (f_idx, field) in ctor.params.iter().enumerate() {
-        if let Some(c) = ctx.type_constraint(&arg_exprs[f_idx], &field.ty) {
+        if let Some(c) = ctx.is_constraint(&arg_exprs[f_idx], &field.ty) {
             prem = BoogieExpr::and(prem, c);
         }
     }
@@ -2759,7 +2759,7 @@ fn emit_datatype_exhaustiveness_axioms(
                 vec![dvar.clone()],
             );
             let fc = [
-                ctx.type_constraint(&f_expr, &field.ty),
+                ctx.is_constraint(&f_expr, &field.ty),
                 LowerCtx::quant_binder_type_guard(&f_expr, &field.ty),
             ]
             .into_iter()
@@ -3147,7 +3147,7 @@ fn emit_instantiated_ctor_axioms(
     for (f_idx, field) in ctor.params.iter().enumerate() {
         let inst_ty = field.ty.substitute_params(mapping);
         let coerced = ctx.coerce_to_expected_sort(arg_exprs[f_idx].clone(), &field.ty, &inst_ty);
-        if let Some(c) = ctx.type_constraint(&coerced, &inst_ty) {
+        if let Some(c) = ctx.is_constraint(&coerced, &inst_ty) {
             prem = BoogieExpr::and(prem, c);
         }
     }
@@ -3176,7 +3176,7 @@ fn emit_instantiated_ctor_axioms(
             vec![d_var.clone()],
         );
         let coerced = ctx.coerce_to_expected_sort(f_expr.clone(), &field.ty, &inst_ty);
-        if let Some(fc) = ctx.type_constraint(&coerced, &inst_ty) {
+        if let Some(fc) = ctx.is_constraint(&coerced, &inst_ty) {
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: BoogieExpr::forall(
                     vec![("d".to_owned(), BoogieSort::Datatype)],
@@ -3379,29 +3379,39 @@ fn emit_subsets(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         let base_sort = ctx.sort_of_ty(&sub.base);
         let env = HashMap::from([(sub.binder.id, BoogieExpr::var(&sub.binder.name))]);
         let body = lower_expr(ctx, &sub.constraint, &env, None);
-        define_can_call(
-            ctx,
-            &pred_fn,
-            &[(sub.binder.name.clone(), base_sort.clone())],
-            &body,
-        );
-        ctx.decls.push(BoogieDecl::Function {
-            name: pred_fn.clone(),
-            params: vec![(sub.binder.name.clone(), base_sort)],
-            ret: BoogieSort::Bool,
-            body: Some(body),
-            uses: vec![pred_fn.clone()],
-        });
+        let params = vec![(sub.binder.name.clone(), base_sort)];
+        define_constraint(ctx, &pred_fn, params, body);
         emit_witness_wf_proc(
             ctx,
             &sub.name,
             &format!("Subset#{}", sub.boogie_name),
             Some(&pred_fn),
+            Some((&sub.binder, &sub.constraint)),
             &sub.base,
             &sub.witness,
             sub.file_id,
             sub.span,
         );
+    }
+}
+
+/// Defines the constraint of a type: `.pred` for checks and `.where` for facts about variables.
+fn define_constraint(
+    ctx: &mut LowerCtx<'_>,
+    pred: &str,
+    params: Vec<(String, BoogieSort)>,
+    body: BoogieExpr,
+) {
+    define_can_call(ctx, pred, &params, &body);
+    let where_name = pred.replace(".pred", ".where");
+    for name in [pred.to_owned(), where_name] {
+        ctx.decls.push(BoogieDecl::Function {
+            name: name.clone(),
+            params: params.clone(),
+            ret: BoogieSort::Bool,
+            body: Some(body.clone()),
+            uses: vec![name],
+        });
     }
 }
 
@@ -3437,19 +3447,8 @@ fn emit_newtypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             let mut env = HashMap::new();
             env.insert(binder.id, BoogieExpr::var(&binder.name));
             let body = lower_expr(ctx, constraint, &env, None);
-            define_can_call(
-                ctx,
-                &pred_name,
-                &[(binder.name.clone(), base_sort.clone())],
-                &body,
-            );
-            ctx.decls.push(BoogieDecl::Function {
-                name: pred_name.clone(),
-                params: vec![(binder.name.clone(), base_sort)],
-                ret: BoogieSort::Bool,
-                body: Some(body),
-                uses: vec![pred_name.clone()],
-            });
+            let params = vec![(binder.name.clone(), base_sort)];
+            define_constraint(ctx, &pred_name, params, body);
             Some(pred_name)
         } else {
             None
@@ -3459,6 +3458,7 @@ fn emit_newtypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             &nt.name,
             &format!("Newtype#{}", nt.boogie_name),
             pred_fn.as_deref(),
+            nt.binder.as_ref().zip(nt.constraint.as_ref()),
             &nt.base,
             &nt.witness,
             nt.file_id,
@@ -3542,6 +3542,7 @@ fn emit_witness_wf_proc(
     display_name: &str,
     boogie_prefix: &str,
     pred_fn: Option<&str>,
+    constraint: Option<(&VarDeclHir, &TypedExpr)>,
     base: &Ty,
     witness: &bayleaf_resolve::TypedWitness,
     file_id: bayleaf_core::FileId,
@@ -3553,8 +3554,24 @@ fn emit_witness_wf_proc(
         return;
     }
     let mut cmds = Vec::new();
+    let mut params = Vec::new();
+    if let Some((binder, constraint)) = constraint {
+        let value = BoogieExpr::var(&binder.name);
+        params.push((binder.name.clone(), ctx.sort_of_ty(base)));
+        let mut checks: Vec<BoogieCmd> = (ctx.type_constraint(&value, base))
+            .map(BoogieCmd::Assume)
+            .into_iter()
+            .collect();
+        let env = HashMap::from([(binder.id, value)]);
+        let mut items = Vec::new();
+        let prev_ghost = std::mem::replace(&mut ctx.in_ghost_wf, true);
+        wf_expr(ctx, constraint, &env, None, &mut items);
+        emit_wf_cmds(ctx, items, &mut checks);
+        ctx.in_ghost_wf = prev_ghost;
+        cmds.extend(super::stmt::separate_check(checks));
+    }
     match witness {
-        bayleaf_resolve::TypedWitness::Star => return,
+        bayleaf_resolve::TypedWitness::Star => {}
         bayleaf_resolve::TypedWitness::Expr(w_expr)
         | bayleaf_resolve::TypedWitness::Ghost(w_expr) => {
             let env = HashMap::new();
@@ -3563,7 +3580,7 @@ fn emit_witness_wf_proc(
             emit_wf_cmds(ctx, wf_guards, &mut cmds);
             let lw = lower_expr(ctx, w_expr, &env, None);
             let coerced = ctx.coerce_to_expected_sort(lw, &w_expr.ty, base);
-            if let Some(tc) = ctx.type_constraint(&coerced, base) {
+            if let Some(tc) = ctx.is_constraint(&coerced, base) {
                 let meta = ctx.alloc_assert(
                     w_expr.span,
                     None,
@@ -3583,9 +3600,7 @@ fn emit_witness_wf_proc(
             }
         }
         bayleaf_resolve::TypedWitness::Default => {
-            if !push_default_witness_checks(ctx, display_name, pred_fn, base, span, &mut cmds) {
-                return;
-            }
+            push_default_witness_checks(ctx, display_name, pred_fn, base, span, &mut cmds);
         }
     }
     if cmds.is_empty() {
@@ -3601,7 +3616,7 @@ fn emit_witness_wf_proc(
         resource_limit: None,
         time_limit: None,
         span,
-        params: Vec::new(),
+        params,
         locals: Vec::new(),
         body: cmds,
         has_call: ctx.has_call,
@@ -3619,7 +3634,7 @@ fn push_default_witness_checks(
     match default_witness_expr(ctx, base) {
         DefaultWitness::Skip => return false,
         DefaultWitness::SomeExpr(w) => {
-            let base_tc = ctx.type_constraint(&w, base);
+            let base_tc = ctx.is_constraint(&w, base);
             if base_tc.is_none() && pred_fn.is_none() {
                 return false;
             }
@@ -3645,7 +3660,7 @@ fn push_default_witness_checks(
         DefaultWitness::ExistsCheck => {
             let d_name = "$w".to_owned();
             let d = BoogieExpr::var(&d_name);
-            let base_tc = ctx.type_constraint(&d, base);
+            let base_tc = ctx.is_constraint(&d, base);
             let pred_check = pred_fn.map(|pfn| BoogieExpr::app(pfn, vec![d]));
             let body = match (base_tc, pred_check) {
                 (None, None) => return false,
@@ -3689,7 +3704,7 @@ fn emit_const_type_constraint(
         }
         return;
     }
-    if let Some(tc) = ctx.type_constraint(lowered, ty) {
+    if let Some(tc) = ctx.is_constraint(lowered, ty) {
         let meta = ctx.alloc_assert(
             expr.span,
             None,
@@ -3918,7 +3933,7 @@ fn emit_const(ctx: &mut LowerCtx<'_>, c: &bayleaf_resolve::ConstHir) {
         .and_then(|oty| const_receiver_guard(ctx, oty, c));
     if guard != Some(BoogieExpr::BoolLit(false)) {
         for fact in [
-            ctx.type_constraint(&c_app, &c.ty),
+            ctx.is_constraint(&c_app, &c.ty),
             LowerCtx::quant_binder_type_guard(&c_app, &c.ty),
             owner_ty
                 .as_ref()
@@ -4775,17 +4790,18 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             )
         };
         // #requires axiom + #requires ==> #canCall
+        let requires_uses = vec![req_fn.clone()];
         let req_fact = ctx
             .can_call
             .with_assumption_of(&req_conj, BoogieExpr::eq(req_app.clone(), req_conj.clone()));
         if req_params.is_empty() {
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: req_fact,
-                uses: uses.clone(),
+                uses: requires_uses.clone(),
             });
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: BoogieExpr::implies(req_app, can_call_app.clone()),
-                uses: uses.clone(),
+                uses: requires_uses.clone(),
             });
         } else {
             ctx.decls.push(BoogieDecl::Axiom {
@@ -4795,7 +4811,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     None,
                     req_fact,
                 ),
-                uses: uses.clone(),
+                uses: requires_uses.clone(),
             });
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: BoogieExpr::forall(
@@ -4804,7 +4820,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     None,
                     BoogieExpr::implies(req_app, can_call_app.clone()),
                 ),
-                uses: uses.clone(),
+                uses: requires_uses.clone(),
             });
         }
         super::coinduction::emit_extreme_predicate_prefix(
