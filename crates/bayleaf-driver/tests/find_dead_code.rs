@@ -166,10 +166,10 @@ fn long_methods_and_many_loop_copies_are_fast() {
     // Dafny prints the full path of a file outside the current directory.
     assert!(out.starts_with(&format!("Code at {path}(")), "{out}");
 
-    let nested = observe("differences/nested_loops", &["--loop-unroll", "12"]);
-    assert!(nested.contains(&"Out of 13 basic blocks, 11 are reachable.".to_owned()));
-    let long = observe("differences/while_noinv", &["--loop-unroll", "1500"]);
-    assert!(long.contains(&"Out of 8 basic blocks, 7 are reachable.".to_owned()));
+    let nested = observe("nested_loops", &["--loop-unroll", "12"]);
+    assert!(nested.contains(&"Out of 13 basic blocks, 13 are reachable.".to_owned()));
+    let long = observe("while_noinv", &["--loop-unroll", "1500"]);
+    assert!(long.contains(&"Out of 8 basic blocks, 8 are reachable.".to_owned()));
 }
 
 #[test]
