@@ -340,7 +340,14 @@ pub(super) fn check_function_call<S: BuildHasher + Clone>(
     else {
         return Vec::new();
     };
-    if ctx.cur_reads_frames.is_none() || !callee.reads_star && callee.reads.is_empty() {
+    // As in Dafny, the frame of `reads {}` is so clearly empty that there is no check.
+    let is_empty = |frame: &TypedExpr| match &frame.kind {
+        TypedExprKind::SetDisplay { elems, .. } | TypedExprKind::MultiSetDisplay(elems) => {
+            elems.is_empty()
+        }
+        _ => false,
+    };
+    if ctx.cur_reads_frames.is_none() || !callee.reads_star && callee.reads.iter().all(is_empty) {
         return Vec::new();
     }
     let message = "insufficient reads clause to invoke function";

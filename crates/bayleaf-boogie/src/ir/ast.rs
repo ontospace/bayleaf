@@ -388,19 +388,21 @@ pub struct BoogieProc {
 pub const TRACKER_PREFIX: &str = "$defass_";
 
 impl BoogieProc {
-    /// The procedure asserts that a variable has a value.
+    /// The procedure asserts that a variable has a value, or it has a check that is literally true.
+    /// There is no query for these checks, but Boogie counts the procedure.
     #[must_use]
-    pub fn asserts_an_assignment(&self) -> bool {
-        fn is_tracker(e: &BoogieExpr) -> bool {
+    pub fn has_known_check(&self) -> bool {
+        fn is_known(e: &BoogieExpr) -> bool {
             match e {
                 BoogieExpr::Var(name) => name.starts_with(TRACKER_PREFIX),
-                BoogieExpr::Binary(BBinOp::Implies, _, e) => is_tracker(e),
+                BoogieExpr::BoolLit(value) => *value,
+                BoogieExpr::Binary(BBinOp::Implies, _, e) => is_known(e),
                 _ => false,
             }
         }
         fn in_cmds(cmds: &[BoogieCmd]) -> bool {
             cmds.iter().any(|cmd| match cmd {
-                BoogieCmd::Assert(_, e) => is_tracker(e),
+                BoogieCmd::Assert(_, e) => is_known(e),
                 BoogieCmd::Block(body) | BoogieCmd::LoopScope { body, .. } => in_cmds(body),
                 BoogieCmd::If {
                     then_cmds,

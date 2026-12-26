@@ -707,7 +707,7 @@ fn arguments_that_read_nothing_need_no_reads_clause() {
             &[],
         ),
         (
-            "function C(f: int --> int): int requires f.requires(2) { Union(f, 2) }",
+            "function U(f: int --> int): int requires f.requires(2) { Union(f, 2) }",
             &[],
         ),
         (
@@ -891,6 +891,11 @@ fn checks_that_always_hold_count() {
             "class C { var v: int function V(): int reads this { v } function G(): int reads this { V() } function H(c: C): int reads c, this { c.V() } }",
             vec!["C.V", "C.G", "C.H"],
         ),
+        // There is no check for `reads {}`.
+        (
+            "class C { function Z(): int reads {} { 1 } function Y(): int reads this { Z() } function W(): int reads this`w { w } var w: int }",
+            vec!["C.W"],
+        ),
     ] {
         let opts = parse_cli_args(["verify", "--no-cache", "--stdin", "--log-format", "text"])
             .expect("parse opts");
@@ -909,4 +914,41 @@ fn checks_that_always_hold_count() {
             "{program}\n{output}"
         );
     }
+}
+
+/// The lines with an error of Dafny 4.11.0 for a file in the folder of the fixtures.
+fn lines_with_errors(name: &str) -> Vec<u32> {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let file = folder.join(name).to_string_lossy().into_owned();
+    let args = ["verify", "--no-cache", "--show-snippets:false", &file];
+    let opts = parse_cli_args(args.map(str::to_owned)).expect("parse opts");
+    let mut out = Vec::new();
+    run_with_options(&opts, None, &mut out);
+    let output = String::from_utf8(out).expect("text");
+    let mut lines: Vec<u32> = (output.lines())
+        .filter(|line| line.contains(": Error: "))
+        .filter_map(|line| line.split_once(".dfy(")?.1.split_once(',')?.0.parse().ok())
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines
+}
+
+/// A function of type `->` or `-->` keeps what its type says where it becomes a value of type `~>`.
+#[test]
+fn a_wider_arrow_type_keeps_the_facts_of_the_function() {
+    let expected = [35, 36, 38, 40, 41, 42, 43];
+    assert_eq!(lines_with_errors("function_values_widened.dfy"), expected);
+}
+
+/// The reads checks of a precondition know all that Dafny assumes on the path to the check.
+#[test]
+fn reads_checks_of_a_precondition_know_the_clause() {
+    let expected = [
+        6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 25, 28, 30, 31,
+    ];
+    assert_eq!(
+        lines_with_errors("function_values_in_clauses.dfy"),
+        expected
+    );
 }

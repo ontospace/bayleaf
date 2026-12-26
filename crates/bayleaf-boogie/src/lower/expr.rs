@@ -6707,6 +6707,31 @@ pub fn wf_expr<S: BuildHasher + Clone>(
     wf_expr_inner(ctx, expr, env, None, fuel, out);
 }
 
+/// Well-formedness of a precondition. Its reads checks come after all preconditions, where Dafny
+/// also knows each part of a clause that it assumed on the path to the check: the operand of a
+/// connective, the condition of an `if`, and the body of a quantifier for the same bound variables.
+pub(super) fn wf_precondition<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    expr: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) {
+    ctx.in_precondition = true;
+    wf_expr_inner(ctx, expr, env, None, fuel, out);
+    ctx.in_precondition = false;
+}
+
+/// Gives the reads checks in `items` the fact `known`.
+fn assume_in_reads_checks(items: &mut [WfItem], known: &BoogieExpr) {
+    for item in items {
+        if let WfItem::Reads(_, _, check) | WfItem::ReadsOnly(_, _, check) = item {
+            let goal = std::mem::replace(check, BoogieExpr::BoolLit(true));
+            *check = BoogieExpr::implies(known.clone(), goal);
+        }
+    }
+}
+
 pub fn wf_expr_with_callee_decreases<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -7443,7 +7468,11 @@ fn wf_connective<S: BuildHasher + Clone>(
     out: &mut Vec<WfItem>,
 ) -> Option<LoweredOperand> {
     let (first, second) = connective_operands(op, left, right)?;
+    let start = out.len();
     let mut lowered = wf_and_lower_operand(ctx, first, env, current_fn, fuel, out);
+    if ctx.in_precondition && op != BinOp::And {
+        assume_in_reads_checks(out.get_mut(start..).unwrap_or_default(), &lowered.expr);
+    }
     if op == BinOp::Or {
         lowered.expr = BoogieExpr::not(lowered.expr);
     }
@@ -7677,6 +7706,15 @@ fn wf_quantifier_expr<S: BuildHasher + Clone>(
         range_guard.as_ref(),
         &mut inner_obs,
     );
+    let is_reads_check = |item: &WfItem| matches!(item, WfItem::Reads(..) | WfItem::ReadsOnly(..));
+    if ctx.in_precondition && inner_obs.iter().any(is_reads_check) {
+        let body = lower_expr(ctx, body, &q_env, None);
+        let known = match range_guard {
+            Some(range) => BoogieExpr::and(range, body),
+            None => body,
+        };
+        assume_in_reads_checks(&mut inner_obs, &known);
+    }
     close_wf_items(inner_obs, &qvars, tg.as_ref(), out);
 }
 
@@ -7743,8 +7781,10 @@ fn wf_let_such_that<S: BuildHasher + Clone>(
     };
     let mut pred_obs = Vec::new();
     wf_expr_inner(ctx, pred, &q_env, current_fn, fuel, &mut pred_obs);
-    close_wf_items(pred_obs, &qvars, type_guard.as_ref(), out);
     let lp = lower_expr(ctx, pred, &q_env, None);
+    // In a function, the reads checks come after the body, where the predicate is known.
+    assume_in_reads_checks(&mut pred_obs, &lp);
+    close_wf_items(pred_obs, &qvars, type_guard.as_ref(), out);
     let exists_body = match type_guard {
         Some(t) => BoogieExpr::and(t, lp),
         None => lp,
@@ -7892,6 +7932,7 @@ fn wf_let_expr<S: BuildHasher + Clone>(
                     tc,
                 ));
             }
+            out.extend((ctx.widened_arrow_fact(&coerced, r, &v.ty)).map(WfItem::Assume));
             binds.push((vname.clone(), coerced));
             l_env.insert(v.id, BoogieExpr::var(vname));
         } else {
@@ -8417,6 +8458,8 @@ fn wf_argument_type(
             WfItem::AssertType(a.span, format!("{message} '{}'", c.ty), c.constraint)
         });
     }
+    let param_ty = param_ty.substitute_params(type_args);
+    out.extend((ctx.widened_arrow_fact(value, a, &param_ty)).map(WfItem::Assume));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9011,6 +9054,15 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<WfItem>,
 ) {
+    let in_precondition = ctx.in_precondition;
+    let is_assumed_in_parts = match &expr.kind {
+        TypedExprKind::Quantifier { .. } | TypedExprKind::If { .. } => true,
+        TypedExprKind::Binary { op, left, right } => {
+            connective_operands(*op, left, right).is_some()
+        }
+        _ => false,
+    };
+    ctx.in_precondition &= is_assumed_in_parts;
     let prev_co = ctx.in_codatatype_ctor;
     if !matches!(
         &expr.kind,
@@ -9024,6 +9076,7 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
     }
     wf_expr_inner_body(ctx, expr, env, current_fn, fuel, out);
     ctx.in_codatatype_ctor = prev_co;
+    ctx.in_precondition = in_precondition;
 }
 
 /// Checks an argument of the call at `call`. A text outside the call is the default value of the
@@ -9076,9 +9129,13 @@ fn wf_expr_inner_body<S: BuildHasher + Clone>(
         } => {
             let was_co = ctx.in_codatatype_ctor;
             ctx.in_codatatype_ctor = false;
+            let start = out.len();
             wf_expr_inner(ctx, cond, env, current_fn, fuel, out);
             ctx.in_codatatype_ctor = was_co;
             let c_expr = lower_expr(ctx, cond, env, None);
+            if ctx.in_precondition {
+                assume_in_reads_checks(out.get_mut(start..).unwrap_or_default(), &c_expr);
+            }
             wf_expr_guarded(ctx, then_branch, env, current_fn, fuel, Some(&c_expr), out);
             let not_c = BoogieExpr::not(c_expr);
             wf_expr_guarded(ctx, else_branch, env, current_fn, fuel, Some(&not_c), out);

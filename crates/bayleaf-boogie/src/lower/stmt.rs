@@ -20,6 +20,7 @@ use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, close_wf_items, contains_hide, emit_wf_cmds,
     expr_contains_hide, forget_reads_checks, lower_assert_expr, lower_expr, lower_fact_expr,
     obj_in_lowered_frames, postpone_reads_checks, wf_expr, wf_expr_with_callee_decreases,
+    wf_precondition,
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
@@ -1540,7 +1541,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     let mut reads_checks = Vec::new();
     for req in &f.requires {
         let mut req_obs = Vec::new();
-        wf_expr(ctx, &req.expr, &env, None, &mut req_obs);
+        wf_precondition(ctx, &req.expr, &env, None, &mut req_obs);
         postpone_reads_checks(&mut req_obs, &mut reads_checks);
         emit_wf_cmds(ctx, req_obs, &mut body);
         let req_expr = lower_expr(ctx, &req.expr, &env, None);
@@ -1665,7 +1666,10 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             }
         }
 
-        if let Some(tc) = ctx.value_constraint(&BoogieExpr::var(&ret_var), fbody, &f.return_ty) {
+        let result = BoogieExpr::var(&ret_var);
+        let fact = ctx.widened_arrow_fact(&result, fbody, &f.return_ty);
+        body.extend(fact.map(BoogieCmd::Assume));
+        if let Some(tc) = ctx.value_constraint(&result, fbody, &f.return_ty) {
             let meta = ctx.alloc_assert(
                 fbody.span,
                 None,
@@ -2521,6 +2525,9 @@ impl ProcBuilder<'_, '_> {
         if p.is_default_argument(arg) {
             return;
         }
+        let param_ty = p.ty.substitute_params(type_args);
+        let fact = self.ctx.widened_arrow_fact(value, arg, &param_ty);
+        out.extend(fact.map(BoogieCmd::Assume));
         let Some(c) = self.ctx.argument_constraint(value, arg, &p.ty, type_args) else {
             return;
         };
@@ -3188,7 +3195,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             req.expr.clone()
         };
         let mut req_obs = Vec::new();
-        wf_expr(ctx, &eff_req, &env, fuel.as_ref(), &mut req_obs);
+        wf_precondition(ctx, &eff_req, &env, fuel.as_ref(), &mut req_obs);
         postpone_reads_checks(&mut req_obs, &mut reads_checks);
         emit_wf_cmds(ctx, req_obs, wf_cmds.as_mut().unwrap_or(&mut pre_cmds));
         let mut req_expr = lower_fact_expr(ctx, &eff_req, &env, fuel.clone());
@@ -4680,6 +4687,8 @@ fn eval_parallel_rhs(
             );
             out.push(BoogieCmd::Assert(meta, tc));
         }
+        let fact = pb.ctx.widened_arrow_fact(&coerced, e, &target_ty);
+        out.extend(fact.map(BoogieCmd::Assume));
         let rtmp = pb.ctx.fresh_var("assign_rhs");
         pb.locals
             .push((rtmp.clone(), pb.ctx.sort_of_ty(&target_ty)));
@@ -4881,6 +4890,8 @@ fn lower_var_decl_assign_init(
                         Some(*vsp),
                         out,
                     );
+                    let fact = pb.ctx.widened_arrow_fact(&coerced, e, vty);
+                    out.extend(fact.map(BoogieCmd::Assume));
                     if let Some(tc) = pb.ctx.value_constraint(&coerced, e, vty) {
                         let meta = pb.ctx.alloc_assert(
                             e.span,
@@ -5537,6 +5548,8 @@ fn lower_assign_local_item(
         let le = lower_rhs_with_alloc(pb, e, fuel, out);
         let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, lty);
         emit_invariant_ref_assert(pb.ctx, &coerced, &e.ty, lty, e.span, lsp, out);
+        let fact = pb.ctx.widened_arrow_fact(&coerced, e, lty);
+        out.extend(fact.map(BoogieCmd::Assume));
         if let Some(tc) = pb.ctx.value_constraint(&coerced, e, lty) {
             let meta = pb.ctx.alloc_assert(
                 e.span,
@@ -7698,6 +7711,8 @@ fn lower_stmt_jump_or_label(
                         emit_invariant_ref_assert(
                             pb.ctx, &coerced, &val.ty, &rty, val.span, None, out,
                         );
+                        let fact = pb.ctx.widened_arrow_fact(&coerced, val, &rty);
+                        out.extend(fact.map(BoogieCmd::Assume));
                         // The return point checks only the constraints of the type itself.
                         let own = pb.ctx.own_type(val);
                         if let Some(fits) = pb.ctx.arrow_constraint(&coerced, &own, &rty) {
