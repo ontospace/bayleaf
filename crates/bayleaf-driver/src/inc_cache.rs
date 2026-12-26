@@ -92,6 +92,12 @@ impl ProgramCache {
         hash_str_slice(&mut h, &opts.filter_position);
         h.update_bool(opts.verify_included_files);
         h.update_bool(opts.isolate_assertions);
+        if opts.standard_libraries {
+            h.update_bool(matches!(
+                opts.translate_target.as_deref(),
+                Some("rs" | "cpp" | "dfy")
+            ));
+        }
         hash_opt_u64(&mut h, opts.max_resource_count);
         h.update_usize(opts.log_format.len());
         for spec in &opts.log_format {

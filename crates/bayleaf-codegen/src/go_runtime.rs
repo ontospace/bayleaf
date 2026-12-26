@@ -586,10 +586,151 @@ type DafnySet struct {
 	Elems []any
 }
 
+func dafnyKeyHash(v any) uint64 {
+	v = DafnyForce(v)
+	signedHash := func(n int64) uint64 {
+		if n >= 0 {
+			return uint64(n) * 0x9e3779b97f4a7c15
+		}
+		return (^uint64(0) ^ uint64(-n)) * 0x9e3779b97f4a7c15 ^ 0x517cc1b727220a95
+	}
+	switch x := v.(type) {
+	case nil:
+		return 0x9e3779b97f4a7c15
+	case bool:
+		if x {
+			return 1
+		}
+		return 2
+	case *big.Int:
+		if x.IsInt64() {
+			return signedHash(x.Int64())
+		}
+		if x.IsUint64() {
+			return x.Uint64() * 0x9e3779b97f4a7c15
+		}
+		h := uint64(0xcbf29ce484222325)
+		if x.Sign() < 0 {
+			h = (h ^ 1) * 0x100000001b3
+		}
+		for _, w := range x.Bits() {
+			h = (h ^ uint64(w)) * 0x100000001b3
+		}
+		return h
+	case DafnyChar:
+		return uint64(x.Code)*0x9e3779b97f4a7c15 ^ 0x517cc1b727220a95
+	case string:
+		h := uint64(0xcbf29ce484222325)
+		for i := 0; i < len(x); i++ {
+			h = (h ^ uint64(x[i])) * 0x100000001b3
+		}
+		return h
+	case DafnyStr:
+		h := uint64(0xcbf29ce484222325)
+		for _, c := range x.Codes {
+			ch := uint64(c)*0x9e3779b97f4a7c15 ^ 0x517cc1b727220a95
+			h = (h ^ ch) * 0x100000001b3
+		}
+		return h
+	case int:
+		return signedHash(int64(x))
+	case int8:
+		return signedHash(int64(x))
+	case int16:
+		return signedHash(int64(x))
+	case int32:
+		return signedHash(int64(x))
+	case int64:
+		return signedHash(x)
+	case uint:
+		return uint64(x) * 0x9e3779b97f4a7c15
+	case uint64:
+		return x * 0x9e3779b97f4a7c15
+	case uint32:
+		return uint64(x) * 0x9e3779b97f4a7c15
+	case uint16:
+		return uint64(x) * 0x9e3779b97f4a7c15
+	case uint8:
+		return uint64(x) * 0x9e3779b97f4a7c15
+	case DafnyTuple:
+		h := uint64(0xcbf29ce484222325)
+		for _, e := range x.Elems {
+			h = (h ^ dafnyKeyHash(e)) * 0x100000001b3
+		}
+		return h
+	case DafnySeq:
+		h := uint64(0xcbf29ce484222325)
+		for _, e := range x.Elems {
+			h = (h ^ dafnyKeyHash(e)) * 0x100000001b3
+		}
+		return h
+	case DafnyReal:
+		h := uint64(0xcbf29ce484222325)
+		h = (h ^ dafnyKeyHash(x.Num)) * 0x100000001b3
+		h = (h ^ dafnyKeyHash(x.Den)) * 0x100000001b3
+		return h
+	case DafnySet:
+		var h uint64
+		for _, e := range x.Elems {
+			h += dafnyKeyHash(e)
+		}
+		return h
+	case DafnyMultiSet:
+		var h uint64
+		for _, p := range x.Pairs {
+			h += dafnyKeyHash(p.Key) ^ dafnyKeyHash(p.Val)
+		}
+		return h
+	case DafnyMap:
+		var h uint64
+		for _, p := range x.Entries {
+			h += dafnyKeyHash(p.Key) ^ dafnyKeyHash(p.Val)
+		}
+		return h
+	case DafnyDt:
+		if x.DafnyIsCo() {
+			return 0
+		}
+		vals := x.DafnyFieldValues()
+		if x.DafnyUnwrapped() && len(vals) == 1 {
+			return dafnyKeyHash(vals[0])
+		}
+		h := uint64(0xcbf29ce484222325)
+		tag := x.DafnyTag()
+		for i := 0; i < len(tag); i++ {
+			h = (h ^ uint64(tag[i])) * 0x100000001b3
+		}
+		for _, e := range vals {
+			h = (h ^ dafnyKeyHash(e)) * 0x100000001b3
+		}
+		return h
+	default:
+		return 0
+	}
+}
+
 func NewDafnySet(items []any) DafnySet {
 	s := DafnySet{Elems: make([]any, 0, len(items))}
+	if len(items) < 16 {
+		for _, item := range items {
+			if !s.Contains(item) {
+				s.Elems = append(s.Elems, item)
+			}
+		}
+		return s
+	}
+	buckets := make(map[uint64][]int, len(items))
 	for _, item := range items {
-		if !s.Contains(item) {
+		h := dafnyKeyHash(item)
+		dup := false
+		for _, idx := range buckets[h] {
+			if DafnyEq(s.Elems[idx], item) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			buckets[h] = append(buckets[h], len(s.Elems))
 			s.Elems = append(s.Elems, item)
 		}
 	}
@@ -608,6 +749,28 @@ func (s DafnySet) Contains(x any) bool {
 func (s DafnySet) Union(other DafnySet) DafnySet {
 	res := make([]any, len(s.Elems), len(s.Elems)+len(other.Elems))
 	copy(res, s.Elems)
+	if len(s.Elems)+len(other.Elems) >= 16 {
+		buckets := make(map[uint64][]int, len(res)+len(other.Elems))
+		for i, e := range res {
+			h := dafnyKeyHash(e)
+			buckets[h] = append(buckets[h], i)
+		}
+		for _, e := range other.Elems {
+			h := dafnyKeyHash(e)
+			dup := false
+			for _, idx := range buckets[h] {
+				if DafnyEq(res[idx], e) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				buckets[h] = append(buckets[h], len(res))
+				res = append(res, e)
+			}
+		}
+		return DafnySet{Elems: res}
+	}
 	for _, e := range other.Elems {
 		if !s.Contains(e) {
 			res = append(res, e)
@@ -617,6 +780,22 @@ func (s DafnySet) Union(other DafnySet) DafnySet {
 }
 func (s DafnySet) Inter(other DafnySet) DafnySet {
 	res := make([]any, 0)
+	if len(s.Elems) >= 16 && len(other.Elems) >= 16 {
+		buckets := make(map[uint64][]int, len(other.Elems))
+		for i, e := range other.Elems {
+			h := dafnyKeyHash(e)
+			buckets[h] = append(buckets[h], i)
+		}
+		for _, e := range s.Elems {
+			for _, idx := range buckets[dafnyKeyHash(e)] {
+				if DafnyEq(other.Elems[idx], e) {
+					res = append(res, e)
+					break
+				}
+			}
+		}
+		return DafnySet{Elems: res}
+	}
 	for _, e := range s.Elems {
 		if other.Contains(e) {
 			res = append(res, e)
@@ -626,6 +805,26 @@ func (s DafnySet) Inter(other DafnySet) DafnySet {
 }
 func (s DafnySet) Diff(other DafnySet) DafnySet {
 	res := make([]any, 0)
+	if len(s.Elems) >= 16 && len(other.Elems) >= 16 {
+		buckets := make(map[uint64][]int, len(other.Elems))
+		for i, e := range other.Elems {
+			h := dafnyKeyHash(e)
+			buckets[h] = append(buckets[h], i)
+		}
+		for _, e := range s.Elems {
+			found := false
+			for _, idx := range buckets[dafnyKeyHash(e)] {
+				if DafnyEq(other.Elems[idx], e) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				res = append(res, e)
+			}
+		}
+		return DafnySet{Elems: res}
+	}
 	for _, e := range s.Elems {
 		if !other.Contains(e) {
 			res = append(res, e)
@@ -683,10 +882,33 @@ type DafnyMultiSet struct {
 
 func NewDafnyMultiSet(pairs []DafnyPair) DafnyMultiSet {
 	out := make([]DafnyPair, 0, len(pairs))
+	if len(pairs) < 16 {
+		for _, p := range pairs {
+			c := p.Val.(*big.Int)
+			if c.Sign() > 0 {
+				out = dafnyAddCount(out, p.Key, c)
+			}
+		}
+		return DafnyMultiSet{Pairs: out}
+	}
+	buckets := make(map[uint64][]int, len(pairs))
 	for _, p := range pairs {
 		c := p.Val.(*big.Int)
-		if c.Sign() > 0 {
-			out = dafnyAddCount(out, p.Key, c)
+		if c.Sign() <= 0 {
+			continue
+		}
+		h := dafnyKeyHash(p.Key)
+		merged := false
+		for _, idx := range buckets[h] {
+			if DafnyEq(out[idx].Key, p.Key) {
+				out[idx].Val = new(big.Int).Add(out[idx].Val.(*big.Int), c)
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			buckets[h] = append(buckets[h], len(out))
+			out = append(out, DafnyPair{Key: p.Key, Val: new(big.Int).Set(c)})
 		}
 	}
 	return DafnyMultiSet{Pairs: out}
@@ -803,8 +1025,27 @@ type DafnyMap struct {
 
 func NewDafnyMap(entries []DafnyPair) DafnyMap {
 	out := make([]DafnyPair, 0, len(entries))
+	if len(entries) < 16 {
+		for _, p := range entries {
+			out = dafnyPut(out, p)
+		}
+		return DafnyMap{Entries: out}
+	}
+	buckets := make(map[uint64][]int, len(entries))
 	for _, p := range entries {
-		out = dafnyPut(out, p)
+		h := dafnyKeyHash(p.Key)
+		replaced := false
+		for _, idx := range buckets[h] {
+			if DafnyEq(out[idx].Key, p.Key) {
+				out[idx].Val = p.Val
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			buckets[h] = append(buckets[h], len(out))
+			out = append(out, p)
+		}
 	}
 	return DafnyMap{Entries: out}
 }

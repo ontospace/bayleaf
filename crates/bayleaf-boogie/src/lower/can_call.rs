@@ -114,12 +114,20 @@ impl CanCallSymbols {
     /// The assumption for the calls in `expr`, or `None` if it has no calls.
     #[must_use]
     pub fn assumption(&self, expr: &BoogieExpr) -> Option<BoogieExpr> {
+        self.assumption_with(expr, false)
+    }
+
+    fn assumption_with(&self, expr: &BoogieExpr, in_assert: bool) -> Option<BoogieExpr> {
         let mut parts = Vec::new();
-        self.collect(expr, &mut parts);
+        self.collect_with(expr, in_assert, &mut parts);
         parts.into_iter().reduce(BoogieExpr::and)
     }
 
     fn collect(&self, expr: &BoogieExpr, out: &mut Vec<BoogieExpr>) {
+        self.collect_with(expr, false, out);
+    }
+
+    fn collect_with(&self, expr: &BoogieExpr, in_assert: bool, out: &mut Vec<BoogieExpr>) {
         match expr {
             BoogieExpr::BoolLit(_)
             | BoogieExpr::IntLit(_)
@@ -134,7 +142,7 @@ impl CanCallSymbols {
             }
             BoogieExpr::App(name, args) => {
                 for arg in args {
-                    self.collect(arg, out);
+                    self.collect_with(arg, in_assert, out);
                 }
                 self.push_call(name, args, out);
             }
@@ -143,33 +151,33 @@ impl CanCallSymbols {
             | BoogieExpr::BvExtract(_, _, inner)
             | BoogieExpr::BvToInt(inner)
             | BoogieExpr::IntToBv(_, inner)
-            | BoogieExpr::ConstArray(_, _, inner) => self.collect(inner, out),
+            | BoogieExpr::ConstArray(_, _, inner) => self.collect_with(inner, in_assert, out),
             BoogieExpr::Binary(BBinOp::And | BBinOp::Or | BBinOp::Implies, ..) => {
-                self.collect_connective(expr, out);
+                self.collect_connective(expr, in_assert, out);
             }
             BoogieExpr::Binary(_, left, right) | BoogieExpr::Select(left, right) => {
-                self.collect(left, out);
-                self.collect(right, out);
+                self.collect_with(left, in_assert, out);
+                self.collect_with(right, in_assert, out);
             }
             BoogieExpr::Store(map, key, value) => {
-                self.collect(map, out);
-                self.collect(key, out);
-                self.collect(value, out);
+                self.collect_with(map, in_assert, out);
+                self.collect_with(key, in_assert, out);
+                self.collect_with(value, in_assert, out);
             }
             BoogieExpr::Ite(cond, then_branch, else_branch) => {
-                self.collect(cond, out);
-                if let Some(part) = self.assumption(then_branch) {
+                self.collect_with(cond, false, out);
+                if let Some(part) = self.assumption_with(then_branch, false) {
                     push_new(out, BoogieExpr::implies((**cond).clone(), part));
                 }
-                if let Some(part) = self.assumption(else_branch) {
+                if let Some(part) = self.assumption_with(else_branch, false) {
                     push_new(out, BoogieExpr::implies(negate(cond), part));
                 }
             }
             BoogieExpr::Let(binds, body) => {
                 for (_, value) in binds {
-                    self.collect(value, out);
+                    self.collect_with(value, false, out);
                 }
-                if let Some(part) = self.assumption(body) {
+                if let Some(part) = self.assumption_with(body, in_assert) {
                     let used: Vec<_> = binds
                         .iter()
                         .filter(|(name, _)| boogie_expr_mentions_var(&part, name))
@@ -186,12 +194,13 @@ impl CanCallSymbols {
                 }
             }
             BoogieExpr::Quant {
+                is_forall,
                 vars,
                 triggers,
                 body,
                 ..
             } => {
-                if let Some(part) = self.assumption(body) {
+                if let Some(part) = self.assumption_with(body, false) {
                     let added;
                     let triggers = if triggers.is_empty() {
                         added = self.call_triggers(vars, body);
@@ -199,7 +208,14 @@ impl CanCallSymbols {
                     } else {
                         triggers
                     };
-                    push_new(out, close_over(vars, triggers, part));
+                    // In `Assert`, `guarded_goal` already injects `#canCall` inside untriggered
+                    // `forall` goals reachable via `And` / `Implies` RHS; emitting an untriggered
+                    // positive assumption (e.g. from let-such-that uniqueness
+                    // `forall wst, wst2 :: P(wst) && P(wst2) ==> ...`) causes Cartesian-product
+                    // E-matching blowups.
+                    if !(in_assert && *is_forall && triggers.is_empty()) {
+                        push_new(out, close_over(vars, triggers, part));
+                    }
                 }
             }
         }
@@ -207,12 +223,19 @@ impl CanCallSymbols {
 
     /// Goes through the operands from left to right. Each operand has the previous ones as guards,
     /// one time only: `a ==> (A && (b ==> B))`.
-    fn collect_connective(&self, expr: &BoogieExpr, out: &mut Vec<BoogieExpr>) {
+    fn collect_connective(&self, expr: &BoogieExpr, in_assert: bool, out: &mut Vec<BoogieExpr>) {
+        // `guarded_goal` only enters `And` and the RHS of `Implies`, never `Or` or `Implies` LHS.
+        let is_and_or_implies =
+            matches!(expr, BoogieExpr::Binary(BBinOp::And | BBinOp::Implies, ..));
+        let propagate = in_assert && is_and_or_implies;
+        let is_implies = matches!(expr, BoogieExpr::Binary(BBinOp::Implies, ..));
         let mut operands = Vec::new();
         push_operands(expr, &mut operands);
+        let last_idx = operands.len().saturating_sub(1);
         let mut rest: Option<BoogieExpr> = None;
-        for (operand, guard) in operands.into_iter().rev() {
-            let own = self.assumption(operand);
+        for (i, (operand, guard)) in operands.into_iter().enumerate().rev() {
+            let op_in_assert = propagate && (!is_implies || i == last_idx);
+            let own = self.assumption_with(operand, op_in_assert);
             let guarded = rest.map(|part| {
                 BoogieExpr::implies(
                     match guard {
@@ -403,6 +426,8 @@ impl CanCallSymbols {
             BoogieExpr::Binary(op @ BBinOp::Implies, left, right) => {
                 BoogieExpr::Binary(op, left, Box::new(self.guarded_goal(*right)))
             }
+            // Do not descend into `Let`: injecting recursive `#canCall` hypotheses inside
+            // let-such-that uniqueness `forall` goals triggers E-matching blowups (git-issue-867).
             BoogieExpr::Quant {
                 is_forall: true,
                 vars,
@@ -453,8 +478,11 @@ impl CanCallSymbols {
             let mut parts = Vec::new();
             match &cmd {
                 BoogieCmd::Assume(expr) if self.plain_facts.contains(expr) => {}
-                BoogieCmd::Assert(_, expr) | BoogieCmd::Assume(expr) => {
-                    self.collect(expr, &mut parts);
+                BoogieCmd::Assert(_, expr) => {
+                    self.collect_with(expr, true, &mut parts);
+                }
+                BoogieCmd::Assume(expr) => {
+                    self.collect_with(expr, false, &mut parts);
                 }
                 BoogieCmd::Assign(assigns) => {
                     for (_, value) in assigns {
@@ -617,5 +645,57 @@ fn parts(expr: &BoogieExpr) -> Vec<&BoogieExpr> {
             values.chain(std::iter::once(&**body)).collect()
         }
         BoogieExpr::Quant { body, .. } => vec![body],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CanCallSymbols;
+    use crate::ir::ast::{BBinOp, BoogieExpr, BoogieSort};
+
+    #[test]
+    fn assumption_in_assert_skips_untriggered_but_keeps_triggered_forall_in_implies_and_let() {
+        let mut syms = CanCallSymbols::default();
+        syms.insert("P", "P#canCall".to_owned(), 0);
+        let x = BoogieExpr::var("x");
+        // `P(x + 1)` has an arithmetic op, so `call_triggers` cannot form a valid trigger.
+        let p_x_plus_1 = BoogieExpr::app(
+            "P",
+            vec![BoogieExpr::bin(BBinOp::Add, x.clone(), BoogieExpr::int(1))],
+        );
+        let untriggered = BoogieExpr::forall(
+            vec![("x".to_owned(), BoogieSort::Int)],
+            Vec::new(),
+            None,
+            BoogieExpr::bin(BBinOp::Eq, p_x_plus_1, BoogieExpr::int(0)),
+        );
+        let nested_untrig = BoogieExpr::implies(
+            BoogieExpr::var("cond"),
+            BoogieExpr::Let(
+                vec![("y".to_owned(), BoogieExpr::int(1))],
+                Box::new(untriggered),
+            ),
+        );
+        assert!(syms.assumption_with(&nested_untrig, false).is_some());
+        assert!(syms.assumption_with(&nested_untrig, true).is_none());
+
+        let triggered = BoogieExpr::forall(
+            vec![("x".to_owned(), BoogieSort::Int)],
+            Vec::new(),
+            None,
+            BoogieExpr::bin(
+                BBinOp::Eq,
+                BoogieExpr::app("P", vec![x]),
+                BoogieExpr::int(0),
+            ),
+        );
+        let nested_trig = BoogieExpr::implies(
+            BoogieExpr::var("cond"),
+            BoogieExpr::Let(
+                vec![("y".to_owned(), BoogieExpr::int(1))],
+                Box::new(triggered),
+            ),
+        );
+        assert!(syms.assumption_with(&nested_trig, true).is_some());
     }
 }

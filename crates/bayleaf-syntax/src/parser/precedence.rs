@@ -13,6 +13,17 @@ use crate::parser::spec::expr_origin;
 /// Puts the warnings about unusual indentation in `program`. The warnings of one function or
 /// method are in the order of Dafny.
 pub fn lint_precedence(program: &mut Program, tokens: &[Token], sources: &SourceMap, file: FileId) {
+    lint_precedence_with(program, tokens, sources, file, false);
+}
+
+/// Like [`lint_precedence`], optionally skipping `TopDecl::Module` subtrees (libraries).
+pub fn lint_precedence_with(
+    program: &mut Program,
+    tokens: &[Token],
+    sources: &SourceMap,
+    file: FileId,
+    skip_modules: bool,
+) {
     let Some(source) = sources.get(file) else {
         return;
     };
@@ -20,6 +31,7 @@ pub fn lint_precedence(program: &mut Program, tokens: &[Token], sources: &Source
         tokens,
         source,
         found: Vec::new(),
+        skip_modules,
     };
     linter.decls(&program.decls);
     program.precedence_warnings = linter.found;
@@ -32,13 +44,14 @@ struct Linter<'a> {
     tokens: &'a [Token],
     source: &'a SourceFile,
     found: Vec<PrecedenceWarning>,
+    skip_modules: bool,
 }
 
 impl Linter<'_> {
     fn decls(&mut self, decls: &[TopDecl]) {
         for decl in decls {
             match decl {
-                TopDecl::Module(d) => self.decls(&d.decls),
+                TopDecl::Module(d) if !self.skip_modules => self.decls(&d.decls),
                 TopDecl::Class(d) => self.decls(&d.members),
                 TopDecl::Trait(d) => self.decls(&d.members),
                 TopDecl::Datatype(d) => self.decls(&d.members),

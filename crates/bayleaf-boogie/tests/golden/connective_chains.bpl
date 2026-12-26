@@ -371,14 +371,19 @@ procedure {:verboseName "PlainAnd (well-formedness)"} CheckWellformed$$_module._
 {
   var res_4: bool;
   assert {:msg "index out of range"} ((LitInt(3) < Seq#Length(v_4)) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_4))));
-  assert {:msg "index out of range"} (((LitInt(3) < Seq#Length(v_4)) && (v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_4))));
-  assert {:msg "possible division by zero"} (((LitInt(3) < Seq#Length(v_4)) && (v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0))))) ==> (v_5 != 0));
-  assert {:msg "index out of range"} ((((LitInt(3) < Seq#Length(v_4)) && (v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0))))) && (v_6 < Div(Unbox_Int(Seq#Index(v_4, LitInt(1))), v_5))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_4))));
-  assert {:msg "function precondition could not be proved"} ((((LitInt(3) < Seq#Length(v_4)) && (v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0))))) && (v_6 < Div(Unbox_Int(Seq#Index(v_4, LitInt(1))), v_5))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_4, LitInt(2)))));
+  if (((LitInt(3) < Seq#Length(v_4)) && (v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_4)));
+    assert {:msg "possible division by zero"} (v_5 != 0);
+  }
+  if ((((LitInt(3) < Seq#Length(v_4)) && (v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0))))) && (v_6 < Div(Unbox_Int(Seq#Index(v_4, LitInt(1))), v_5)))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_4)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_4, LitInt(2))));
+  }
   assume ((LitInt(3) < Seq#Length(v_4)) ==> ((v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0)))) ==> ((v_6 < Div(Unbox_Int(Seq#Index(v_4, LitInt(1))), v_5)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_4, LitInt(2)))))));
-  assert {:msg "index out of range"} (((((LitInt(3) < Seq#Length(v_4)) && (v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0))))) && (v_6 < Div(Unbox_Int(Seq#Index(v_4, LitInt(1))), v_5))) && _module.__default.P(Unbox_Int(Seq#Index(v_4, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_4))));
-  assume ((LitInt(3) < Seq#Length(v_4)) ==> ((v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0)))) ==> ((v_6 < Div(Unbox_Int(Seq#Index(v_4, LitInt(1))), v_5)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_4, LitInt(2)))))));
-  assert {:msg "possible division by zero"} (((((LitInt(3) < Seq#Length(v_4)) && (v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0))))) && (v_6 < Div(Unbox_Int(Seq#Index(v_4, LitInt(1))), v_5))) && _module.__default.P(Unbox_Int(Seq#Index(v_4, LitInt(2))))) ==> (v_6 != 0));
+  if (((((LitInt(3) < Seq#Length(v_4)) && (v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0))))) && (v_6 < Div(Unbox_Int(Seq#Index(v_4, LitInt(1))), v_5))) && _module.__default.P(Unbox_Int(Seq#Index(v_4, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_4)));
+    assert {:msg "possible division by zero"} (v_6 != 0);
+  }
   assume ((LitInt(3) < Seq#Length(v_4)) ==> ((v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0)))) ==> ((v_6 < Div(Unbox_Int(Seq#Index(v_4, LitInt(1))), v_5)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_4, LitInt(2)))))));
   res_4 := (((((LitInt(3) < Seq#Length(v_4)) && (v_5 < Unbox_Int(Seq#Index(v_4, LitInt(0))))) && (v_6 < Div(Unbox_Int(Seq#Index(v_4, LitInt(1))), v_5))) && _module.__default.P(Unbox_Int(Seq#Index(v_4, LitInt(2))))) && (Mod(Unbox_Int(Seq#Index(v_4, LitInt(3))), v_6) == LitInt(0)));
   assume (_module.__default.PlainAnd(v_4, v_5, v_6) == res_4);
@@ -388,14 +393,19 @@ procedure {:verboseName "PlainOr (well-formedness)"} CheckWellformed$$_module.__
 {
   var res_5: bool;
   assert {:msg "index out of range"} (!((Seq#Length(v_7) <= LitInt(3))) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_7))));
-  assert {:msg "index out of range"} (!(((Seq#Length(v_7) <= LitInt(3)) || (v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0)))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_7))));
-  assert {:msg "possible division by zero"} (!(((Seq#Length(v_7) <= LitInt(3)) || (v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0)))))) ==> (v_8 != 0));
-  assert {:msg "index out of range"} (!((((Seq#Length(v_7) <= LitInt(3)) || (v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0))))) || (v_9 < Div(Unbox_Int(Seq#Index(v_7, LitInt(1))), v_8)))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_7))));
-  assert {:msg "function precondition could not be proved"} (!((((Seq#Length(v_7) <= LitInt(3)) || (v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0))))) || (v_9 < Div(Unbox_Int(Seq#Index(v_7, LitInt(1))), v_8)))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_7, LitInt(2)))));
+  if (!(((Seq#Length(v_7) <= LitInt(3)) || (v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_7)));
+    assert {:msg "possible division by zero"} (v_8 != 0);
+  }
+  if (!((((Seq#Length(v_7) <= LitInt(3)) || (v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0))))) || (v_9 < Div(Unbox_Int(Seq#Index(v_7, LitInt(1))), v_8))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_7)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_7, LitInt(2))));
+  }
   assume (!((Seq#Length(v_7) <= LitInt(3))) ==> (!((v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0))))) ==> (!((v_9 < Div(Unbox_Int(Seq#Index(v_7, LitInt(1))), v_8))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_7, LitInt(2)))))));
-  assert {:msg "index out of range"} (!(((((Seq#Length(v_7) <= LitInt(3)) || (v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0))))) || (v_9 < Div(Unbox_Int(Seq#Index(v_7, LitInt(1))), v_8))) || _module.__default.P(Unbox_Int(Seq#Index(v_7, LitInt(2)))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_7))));
-  assume (!((Seq#Length(v_7) <= LitInt(3))) ==> (!((v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0))))) ==> (!((v_9 < Div(Unbox_Int(Seq#Index(v_7, LitInt(1))), v_8))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_7, LitInt(2)))))));
-  assert {:msg "possible division by zero"} (!(((((Seq#Length(v_7) <= LitInt(3)) || (v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0))))) || (v_9 < Div(Unbox_Int(Seq#Index(v_7, LitInt(1))), v_8))) || _module.__default.P(Unbox_Int(Seq#Index(v_7, LitInt(2)))))) ==> (v_9 != 0));
+  if (!(((((Seq#Length(v_7) <= LitInt(3)) || (v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0))))) || (v_9 < Div(Unbox_Int(Seq#Index(v_7, LitInt(1))), v_8))) || _module.__default.P(Unbox_Int(Seq#Index(v_7, LitInt(2))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_7)));
+    assert {:msg "possible division by zero"} (v_9 != 0);
+  }
   assume (!((Seq#Length(v_7) <= LitInt(3))) ==> (!((v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0))))) ==> (!((v_9 < Div(Unbox_Int(Seq#Index(v_7, LitInt(1))), v_8))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_7, LitInt(2)))))));
   res_5 := (((((Seq#Length(v_7) <= LitInt(3)) || (v_8 < Unbox_Int(Seq#Index(v_7, LitInt(0))))) || (v_9 < Div(Unbox_Int(Seq#Index(v_7, LitInt(1))), v_8))) || _module.__default.P(Unbox_Int(Seq#Index(v_7, LitInt(2))))) || (Mod(Unbox_Int(Seq#Index(v_7, LitInt(3))), v_9) == LitInt(0)));
   assume (_module.__default.PlainOr(v_7, v_8, v_9) == res_5);
@@ -404,11 +414,17 @@ procedure {:verboseName "PlainOr (well-formedness)"} CheckWellformed$$_module.__
 procedure {:verboseName "ImpliesRight (well-formedness)"} CheckWellformed$$_module.__default.ImpliesRight(v_10: Seq, v_11: int, v_12: int)
 {
   var res_6: bool;
-  assert {:msg "index out of range"} ((LitInt(3) < Seq#Length(v_10)) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_10))));
-  assert {:msg "index out of range"} ((LitInt(3) < Seq#Length(v_10)) ==> ((v_11 < Unbox_Int(Seq#Index(v_10, LitInt(0)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_10)))));
-  assert {:msg "possible division by zero"} ((LitInt(3) < Seq#Length(v_10)) ==> ((v_11 < Unbox_Int(Seq#Index(v_10, LitInt(0)))) ==> (v_11 != 0)));
-  assert {:msg "index out of range"} ((LitInt(3) < Seq#Length(v_10)) ==> ((v_11 < Unbox_Int(Seq#Index(v_10, LitInt(0)))) ==> ((v_12 < Div(Unbox_Int(Seq#Index(v_10, LitInt(1))), v_11)) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_10))))));
-  assert {:msg "function precondition could not be proved"} ((LitInt(3) < Seq#Length(v_10)) ==> ((v_11 < Unbox_Int(Seq#Index(v_10, LitInt(0)))) ==> ((v_12 < Div(Unbox_Int(Seq#Index(v_10, LitInt(1))), v_11)) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_10, LitInt(2)))))));
+  if ((LitInt(3) < Seq#Length(v_10))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_10)));
+    if ((v_11 < Unbox_Int(Seq#Index(v_10, LitInt(0))))) {
+      assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_10)));
+      assert {:msg "possible division by zero"} (v_11 != 0);
+      if ((v_12 < Div(Unbox_Int(Seq#Index(v_10, LitInt(1))), v_11))) {
+        assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_10)));
+        assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_10, LitInt(2))));
+      }
+    }
+  }
   assume ((LitInt(3) < Seq#Length(v_10)) ==> ((v_11 < Unbox_Int(Seq#Index(v_10, LitInt(0)))) ==> ((v_12 < Div(Unbox_Int(Seq#Index(v_10, LitInt(1))), v_11)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_10, LitInt(2)))))));
   res_6 := ((LitInt(3) < Seq#Length(v_10)) ==> ((v_11 < Unbox_Int(Seq#Index(v_10, LitInt(0)))) ==> ((v_12 < Div(Unbox_Int(Seq#Index(v_10, LitInt(1))), v_11)) ==> _module.__default.P(Unbox_Int(Seq#Index(v_10, LitInt(2)))))));
   assume (_module.__default.ImpliesRight(v_10, v_11, v_12) == res_6);
@@ -418,10 +434,14 @@ procedure {:verboseName "ImpliesLeft (well-formedness)"} CheckWellformed$$_modul
 {
   var res_7: bool;
   assert {:msg "index out of range"} ((LitInt(3) < Seq#Length(v_13)) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_13))));
-  assert {:msg "index out of range"} (((LitInt(3) < Seq#Length(v_13)) ==> (v_14 < Unbox_Int(Seq#Index(v_13, LitInt(0))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_13))));
-  assert {:msg "possible division by zero"} (((LitInt(3) < Seq#Length(v_13)) ==> (v_14 < Unbox_Int(Seq#Index(v_13, LitInt(0))))) ==> (v_14 != 0));
-  assert {:msg "index out of range"} ((((LitInt(3) < Seq#Length(v_13)) ==> (v_14 < Unbox_Int(Seq#Index(v_13, LitInt(0))))) ==> (v_15 < Div(Unbox_Int(Seq#Index(v_13, LitInt(1))), v_14))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_13))));
-  assert {:msg "function precondition could not be proved"} ((((LitInt(3) < Seq#Length(v_13)) ==> (v_14 < Unbox_Int(Seq#Index(v_13, LitInt(0))))) ==> (v_15 < Div(Unbox_Int(Seq#Index(v_13, LitInt(1))), v_14))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_13, LitInt(2)))));
+  if (((LitInt(3) < Seq#Length(v_13)) ==> (v_14 < Unbox_Int(Seq#Index(v_13, LitInt(0)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_13)));
+    assert {:msg "possible division by zero"} (v_14 != 0);
+  }
+  if ((((LitInt(3) < Seq#Length(v_13)) ==> (v_14 < Unbox_Int(Seq#Index(v_13, LitInt(0))))) ==> (v_15 < Div(Unbox_Int(Seq#Index(v_13, LitInt(1))), v_14)))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_13)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_13, LitInt(2))));
+  }
   assume ((((LitInt(3) < Seq#Length(v_13)) ==> (v_14 < Unbox_Int(Seq#Index(v_13, LitInt(0))))) ==> (v_15 < Div(Unbox_Int(Seq#Index(v_13, LitInt(1))), v_14))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_13, LitInt(2)))));
   res_7 := ((((LitInt(3) < Seq#Length(v_13)) ==> (v_14 < Unbox_Int(Seq#Index(v_13, LitInt(0))))) ==> (v_15 < Div(Unbox_Int(Seq#Index(v_13, LitInt(1))), v_14))) ==> _module.__default.P(Unbox_Int(Seq#Index(v_13, LitInt(2)))));
   assume (_module.__default.ImpliesLeft(v_13, v_14, v_15) == res_7);
@@ -430,11 +450,17 @@ procedure {:verboseName "ImpliesLeft (well-formedness)"} CheckWellformed$$_modul
 procedure {:verboseName "ExpliesChain (well-formedness)"} CheckWellformed$$_module.__default.ExpliesChain(v_16: Seq, v_17: int, v_18: int)
 {
   var res_8: bool;
-  assert {:msg "index out of range"} ((LitInt(3) < Seq#Length(v_16)) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_16))));
-  assert {:msg "index out of range"} ((LitInt(3) < Seq#Length(v_16)) ==> ((v_17 < Unbox_Int(Seq#Index(v_16, LitInt(0)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_16)))));
-  assert {:msg "possible division by zero"} ((LitInt(3) < Seq#Length(v_16)) ==> ((v_17 < Unbox_Int(Seq#Index(v_16, LitInt(0)))) ==> (v_17 != 0)));
-  assert {:msg "index out of range"} ((LitInt(3) < Seq#Length(v_16)) ==> ((v_17 < Unbox_Int(Seq#Index(v_16, LitInt(0)))) ==> ((v_18 < Div(Unbox_Int(Seq#Index(v_16, LitInt(1))), v_17)) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_16))))));
-  assert {:msg "function precondition could not be proved"} ((LitInt(3) < Seq#Length(v_16)) ==> ((v_17 < Unbox_Int(Seq#Index(v_16, LitInt(0)))) ==> ((v_18 < Div(Unbox_Int(Seq#Index(v_16, LitInt(1))), v_17)) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_16, LitInt(2)))))));
+  if ((LitInt(3) < Seq#Length(v_16))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_16)));
+    if ((v_17 < Unbox_Int(Seq#Index(v_16, LitInt(0))))) {
+      assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_16)));
+      assert {:msg "possible division by zero"} (v_17 != 0);
+      if ((v_18 < Div(Unbox_Int(Seq#Index(v_16, LitInt(1))), v_17))) {
+        assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_16)));
+        assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_16, LitInt(2))));
+      }
+    }
+  }
   assume ((LitInt(3) < Seq#Length(v_16)) ==> ((v_17 < Unbox_Int(Seq#Index(v_16, LitInt(0)))) ==> ((v_18 < Div(Unbox_Int(Seq#Index(v_16, LitInt(1))), v_17)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_16, LitInt(2)))))));
   res_8 := ((LitInt(3) < Seq#Length(v_16)) ==> ((v_17 < Unbox_Int(Seq#Index(v_16, LitInt(0)))) ==> ((v_18 < Div(Unbox_Int(Seq#Index(v_16, LitInt(1))), v_17)) ==> _module.__default.P(Unbox_Int(Seq#Index(v_16, LitInt(2)))))));
   assume (_module.__default.ExpliesChain(v_16, v_17, v_18) == res_8);
@@ -444,10 +470,14 @@ procedure {:verboseName "ExpliesNested (well-formedness)"} CheckWellformed$$_mod
 {
   var res_9: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_19)));
-  assert {:msg "index out of range"} ((((v_20 < Unbox_Int(Seq#Index(v_19, LitInt(0)))) && (LitInt(3) < Seq#Length(v_19))) && (LitInt(0) < v_20)) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_19))));
-  assert {:msg "possible division by zero"} ((((v_20 < Unbox_Int(Seq#Index(v_19, LitInt(0)))) && (LitInt(3) < Seq#Length(v_19))) && (LitInt(0) < v_20)) ==> (v_20 != 0));
-  assert {:msg "index out of range"} (((((v_20 < Unbox_Int(Seq#Index(v_19, LitInt(0)))) && (LitInt(3) < Seq#Length(v_19))) && (LitInt(0) < v_20)) ==> (v_21 < Div(Unbox_Int(Seq#Index(v_19, LitInt(1))), v_20))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_19))));
-  assert {:msg "function precondition could not be proved"} (((((v_20 < Unbox_Int(Seq#Index(v_19, LitInt(0)))) && (LitInt(3) < Seq#Length(v_19))) && (LitInt(0) < v_20)) ==> (v_21 < Div(Unbox_Int(Seq#Index(v_19, LitInt(1))), v_20))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_19, LitInt(2)))));
+  if ((((v_20 < Unbox_Int(Seq#Index(v_19, LitInt(0)))) && (LitInt(3) < Seq#Length(v_19))) && (LitInt(0) < v_20))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_19)));
+    assert {:msg "possible division by zero"} (v_20 != 0);
+  }
+  if (((((v_20 < Unbox_Int(Seq#Index(v_19, LitInt(0)))) && (LitInt(3) < Seq#Length(v_19))) && (LitInt(0) < v_20)) ==> (v_21 < Div(Unbox_Int(Seq#Index(v_19, LitInt(1))), v_20)))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_19)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_19, LitInt(2))));
+  }
   assume (((((v_20 < Unbox_Int(Seq#Index(v_19, LitInt(0)))) && (LitInt(3) < Seq#Length(v_19))) && (LitInt(0) < v_20)) ==> (v_21 < Div(Unbox_Int(Seq#Index(v_19, LitInt(1))), v_20))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_19, LitInt(2)))));
   res_9 := (((((v_20 < Unbox_Int(Seq#Index(v_19, LitInt(0)))) && (LitInt(3) < Seq#Length(v_19))) && (LitInt(0) < v_20)) ==> (v_21 < Div(Unbox_Int(Seq#Index(v_19, LitInt(1))), v_20))) ==> _module.__default.P(Unbox_Int(Seq#Index(v_19, LitInt(2)))));
   assume (_module.__default.ExpliesNested(v_19, v_20, v_21) == res_9);
@@ -457,16 +487,21 @@ procedure {:verboseName "Mixed (well-formedness)"} CheckWellformed$$_module.__de
 {
   var res_10: bool;
   assert {:msg "index out of range"} ((LitInt(3) < Seq#Length(v_22)) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_22))));
-  assert {:msg "index out of range"} (!(((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0)))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_22))));
-  assert {:msg "possible division by zero"} (!(((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0)))))) ==> (v_23 != 0));
-  assert {:msg "index out of range"} ((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_22))));
-  assert {:msg "function precondition could not be proved"} ((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_22, LitInt(2)))));
+  if (!(((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_22)));
+    assert {:msg "possible division by zero"} (v_23 != 0);
+  }
+  if ((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23)))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_22)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_22, LitInt(2))));
+    assume _module.__default.P#canCall(Unbox_Int(Seq#Index(v_22, LitInt(2))));
+    assert {:msg "index out of range"} (!(_module.__default.P(Unbox_Int(Seq#Index(v_22, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_22))));
+  }
   assume ((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_22, LitInt(2)))));
-  assert {:msg "index out of range"} ((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23))) ==> (!(_module.__default.P(Unbox_Int(Seq#Index(v_22, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_22)))));
-  assume ((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_22, LitInt(2)))));
-  assert {:msg "index out of range"} (((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23))) && (_module.__default.P(Unbox_Int(Seq#Index(v_22, LitInt(2)))) || (LitInt(0) < Unbox_Int(Seq#Index(v_22, LitInt(3)))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_22))));
-  assume ((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_22, LitInt(2)))));
-  assert {:msg "possible division by zero"} (((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23))) && (_module.__default.P(Unbox_Int(Seq#Index(v_22, LitInt(2)))) || (LitInt(0) < Unbox_Int(Seq#Index(v_22, LitInt(3)))))) ==> (v_24 != 0));
+  if (((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23))) && (_module.__default.P(Unbox_Int(Seq#Index(v_22, LitInt(2)))) || (LitInt(0) < Unbox_Int(Seq#Index(v_22, LitInt(3))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_22)));
+    assert {:msg "possible division by zero"} (v_24 != 0);
+  }
   assume ((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_22, LitInt(2)))));
   res_10 := (((((LitInt(3) < Seq#Length(v_22)) && (v_23 < Unbox_Int(Seq#Index(v_22, LitInt(0))))) || (v_24 < Div(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_23))) && (_module.__default.P(Unbox_Int(Seq#Index(v_22, LitInt(2)))) || (LitInt(0) < Unbox_Int(Seq#Index(v_22, LitInt(3)))))) ==> (Mod(Unbox_Int(Seq#Index(v_22, LitInt(1))), v_24) == LitInt(0)));
   assume (_module.__default.Mixed(v_22, v_23, v_24) == res_10);
@@ -477,9 +512,13 @@ procedure {:verboseName "Literals (well-formedness)"} CheckWellformed$$_module._
   var res_11: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_25)));
   assert {:msg "index out of range"} ((v_26 < Unbox_Int(Seq#Index(v_25, LitInt(0)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_25))));
-  assert {:msg "index out of range"} (!(((v_26 < Unbox_Int(Seq#Index(v_25, LitInt(0)))) && (v_26 < Unbox_Int(Seq#Index(v_25, LitInt(1)))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_25))));
-  assert {:msg "possible division by zero"} (!(((v_26 < Unbox_Int(Seq#Index(v_25, LitInt(0)))) && (v_26 < Unbox_Int(Seq#Index(v_25, LitInt(1)))))) ==> (v_26 != 0));
-  assert {:msg "index out of range"} (!((((v_26 < Unbox_Int(Seq#Index(v_25, LitInt(0)))) && (v_26 < Unbox_Int(Seq#Index(v_25, LitInt(1))))) || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_25, LitInt(2))), v_26)))) ==> (!(false) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_25)))));
+  if (!(((v_26 < Unbox_Int(Seq#Index(v_25, LitInt(0)))) && (v_26 < Unbox_Int(Seq#Index(v_25, LitInt(1))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_25)));
+    assert {:msg "possible division by zero"} (v_26 != 0);
+  }
+  if (!((((v_26 < Unbox_Int(Seq#Index(v_25, LitInt(0)))) && (v_26 < Unbox_Int(Seq#Index(v_25, LitInt(1))))) || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_25, LitInt(2))), v_26))))) {
+    assert {:msg "index out of range"} (!(false) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_25))));
+  }
   assert {:msg "index out of range"} (!(((((v_26 < Unbox_Int(Seq#Index(v_25, LitInt(0)))) && (v_26 < Unbox_Int(Seq#Index(v_25, LitInt(1))))) || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_25, LitInt(2))), v_26))) || (LitInt(0) < Unbox_Int(Seq#Index(v_25, LitInt(3)))))) ==> ((0 <= LitInt(4)) && (LitInt(4) < Seq#Length(v_25))));
   res_11 := (((((v_26 < Unbox_Int(Seq#Index(v_25, LitInt(0)))) && (v_26 < Unbox_Int(Seq#Index(v_25, LitInt(1))))) || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_25, LitInt(2))), v_26))) || (LitInt(0) < Unbox_Int(Seq#Index(v_25, LitInt(3))))) || (LitInt(0) < Unbox_Int(Seq#Index(v_25, LitInt(4)))));
   assume (_module.__default.Literals(v_25, v_26) == res_11);
@@ -490,10 +529,14 @@ procedure {:verboseName "LiteralImplies (well-formedness)"} CheckWellformed$$_mo
   var res_12: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_27)));
   assert {:msg "index out of range"} ((v_28 < Unbox_Int(Seq#Index(v_27, LitInt(0)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_27))));
-  assert {:msg "index out of range"} (((v_28 < Unbox_Int(Seq#Index(v_27, LitInt(0)))) ==> (v_28 < Unbox_Int(Seq#Index(v_27, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_27))));
-  assert {:msg "possible division by zero"} (((v_28 < Unbox_Int(Seq#Index(v_27, LitInt(0)))) ==> (v_28 < Unbox_Int(Seq#Index(v_27, LitInt(1))))) ==> (v_28 != 0));
-  assert {:msg "index out of range"} ((((v_28 < Unbox_Int(Seq#Index(v_27, LitInt(0)))) ==> (v_28 < Unbox_Int(Seq#Index(v_27, LitInt(1))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_27, LitInt(2))), v_28))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_27))));
-  assert {:msg "function precondition could not be proved"} ((((v_28 < Unbox_Int(Seq#Index(v_27, LitInt(0)))) ==> (v_28 < Unbox_Int(Seq#Index(v_27, LitInt(1))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_27, LitInt(2))), v_28))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_27, LitInt(3)))));
+  if (((v_28 < Unbox_Int(Seq#Index(v_27, LitInt(0)))) ==> (v_28 < Unbox_Int(Seq#Index(v_27, LitInt(1)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_27)));
+    assert {:msg "possible division by zero"} (v_28 != 0);
+  }
+  if ((((v_28 < Unbox_Int(Seq#Index(v_27, LitInt(0)))) ==> (v_28 < Unbox_Int(Seq#Index(v_27, LitInt(1))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_27, LitInt(2))), v_28)))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_27)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_27, LitInt(3))));
+  }
   assume (((v_28 < Unbox_Int(Seq#Index(v_27, LitInt(0)))) ==> (v_28 < Unbox_Int(Seq#Index(v_27, LitInt(1))))) ==> ((LitInt(0) < Div(Unbox_Int(Seq#Index(v_27, LitInt(2))), v_28)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_27, LitInt(3))))));
   res_12 := ((((v_28 < Unbox_Int(Seq#Index(v_27, LitInt(0)))) ==> (v_28 < Unbox_Int(Seq#Index(v_27, LitInt(1))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_27, LitInt(2))), v_28))) && _module.__default.P(Unbox_Int(Seq#Index(v_27, LitInt(3)))));
   assume (_module.__default.LiteralImplies(v_27, v_28) == res_12);
@@ -504,8 +547,10 @@ procedure {:verboseName "NegatedSpine (well-formedness)"} CheckWellformed$$_modu
   var res_13: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_29)));
   assert {:msg "index out of range"} (!(!((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(0)))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_29))));
-  assert {:msg "index out of range"} (!((!((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(0))))) || !((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(1))))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_29))));
-  assert {:msg "function precondition could not be proved"} (!((!((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(0))))) || !((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(1))))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_29, LitInt(2)))));
+  if (!((!((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(0))))) || !((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(1)))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_29)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_29, LitInt(2))));
+  }
   assume ((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(0)))) ==> ((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_29, LitInt(2))))));
   assert {:msg "index out of range"} (!(((!((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(0))))) || !((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(1)))))) || !(_module.__default.P(Unbox_Int(Seq#Index(v_29, LitInt(2))))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_29))));
   assume ((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(0)))) ==> ((v_30 < Unbox_Int(Seq#Index(v_29, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_29, LitInt(2))))));
@@ -516,17 +561,24 @@ procedure {:verboseName "NegatedSpine (well-formedness)"} CheckWellformed$$_modu
 procedure {:verboseName "Quantified (well-formedness)"} CheckWellformed$$_module.__default.Quantified(v_31: Seq, v_32: int, v_33: int)
 {
   var res_14: bool;
-  assert {:msg "index out of range"} ((LitInt(3) < Seq#Length(v_31)) ==> (forall wq_96: int :: (((LitInt(0) <= wq_96) && (wq_96 < Seq#Length(v_31))) ==> ((0 <= wq_96) && (wq_96 < Seq#Length(v_31))))));
-  assert {:msg "possible division by zero"} ((LitInt(3) < Seq#Length(v_31)) ==> (forall wq_96: int :: (((LitInt(0) <= wq_96) && (wq_96 < Seq#Length(v_31))) ==> (v_32 != 0))));
+  if ((LitInt(3) < Seq#Length(v_31))) {
+    assert {:msg "index out of range"} (forall wq_96: int :: (((LitInt(0) <= wq_96) && (wq_96 < Seq#Length(v_31))) ==> ((0 <= wq_96) && (wq_96 < Seq#Length(v_31)))));
+    assert {:msg "possible division by zero"} (forall wq_96: int :: (((LitInt(0) <= wq_96) && (wq_96 < Seq#Length(v_31))) ==> (v_32 != 0)));
+  }
   assert {:msg "index out of range"} (((LitInt(3) < Seq#Length(v_31)) && (forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32))))) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_31))));
-  assert {:msg "index out of range"} ((((LitInt(3) < Seq#Length(v_31)) && (forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32))))) && (v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0))))) ==> (forall wq_97: int :: (((LitInt(0) <= wq_97) && (wq_97 < Seq#Length(v_31))) ==> ((0 <= wq_97) && (wq_97 < Seq#Length(v_31))))));
-  assert {:msg "possible division by zero"} ((((LitInt(3) < Seq#Length(v_31)) && (forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32))))) && (v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0))))) ==> (forall wq_97: int :: (((LitInt(0) <= wq_97) && (wq_97 < Seq#Length(v_31))) ==> (v_32 != 0))));
-  assert {:msg "index out of range"} (((((LitInt(3) < Seq#Length(v_31)) && (forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32))))) && (v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0))))) && (exists q_97: int :: { Seq#Index(v_31, q_97) } (((LitInt(0) <= q_97) && (q_97 < Seq#Length(v_31))) && (Mod(Unbox_Int(Seq#Index(v_31, q_97)), v_32) == LitInt(0))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_31))));
-  assert {:msg "function precondition could not be proved"} (((((LitInt(3) < Seq#Length(v_31)) && (forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32))))) && (v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0))))) && (exists q_97: int :: { Seq#Index(v_31, q_97) } (((LitInt(0) <= q_97) && (q_97 < Seq#Length(v_31))) && (Mod(Unbox_Int(Seq#Index(v_31, q_97)), v_32) == LitInt(0))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_31, LitInt(1)))));
+  if ((((LitInt(3) < Seq#Length(v_31)) && (forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32))))) && (v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0)))))) {
+    assert {:msg "index out of range"} (forall wq_97: int :: (((LitInt(0) <= wq_97) && (wq_97 < Seq#Length(v_31))) ==> ((0 <= wq_97) && (wq_97 < Seq#Length(v_31)))));
+    assert {:msg "possible division by zero"} (forall wq_97: int :: (((LitInt(0) <= wq_97) && (wq_97 < Seq#Length(v_31))) ==> (v_32 != 0)));
+  }
+  if (((((LitInt(3) < Seq#Length(v_31)) && (forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32))))) && (v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0))))) && (exists q_97: int :: { Seq#Index(v_31, q_97) } (((LitInt(0) <= q_97) && (q_97 < Seq#Length(v_31))) && (Mod(Unbox_Int(Seq#Index(v_31, q_97)), v_32) == LitInt(0)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_31)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_31, LitInt(1))));
+  }
   assume ((LitInt(3) < Seq#Length(v_31)) ==> ((forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32)))) ==> ((v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0)))) ==> ((exists q_97: int :: { Seq#Index(v_31, q_97) } (((LitInt(0) <= q_97) && (q_97 < Seq#Length(v_31))) && (Mod(Unbox_Int(Seq#Index(v_31, q_97)), v_32) == LitInt(0)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_31, LitInt(1))))))));
-  assert {:msg "index out of range"} ((((((LitInt(3) < Seq#Length(v_31)) && (forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32))))) && (v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0))))) && (exists q_97: int :: { Seq#Index(v_31, q_97) } (((LitInt(0) <= q_97) && (q_97 < Seq#Length(v_31))) && (Mod(Unbox_Int(Seq#Index(v_31, q_97)), v_32) == LitInt(0))))) && _module.__default.P(Unbox_Int(Seq#Index(v_31, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_31))));
-  assume ((LitInt(3) < Seq#Length(v_31)) ==> ((forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32)))) ==> ((v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0)))) ==> ((exists q_97: int :: { Seq#Index(v_31, q_97) } (((LitInt(0) <= q_97) && (q_97 < Seq#Length(v_31))) && (Mod(Unbox_Int(Seq#Index(v_31, q_97)), v_32) == LitInt(0)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_31, LitInt(1))))))));
-  assert {:msg "possible division by zero"} ((((((LitInt(3) < Seq#Length(v_31)) && (forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32))))) && (v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0))))) && (exists q_97: int :: { Seq#Index(v_31, q_97) } (((LitInt(0) <= q_97) && (q_97 < Seq#Length(v_31))) && (Mod(Unbox_Int(Seq#Index(v_31, q_97)), v_32) == LitInt(0))))) && _module.__default.P(Unbox_Int(Seq#Index(v_31, LitInt(1))))) ==> (v_33 != 0));
+  if ((((((LitInt(3) < Seq#Length(v_31)) && (forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32))))) && (v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0))))) && (exists q_97: int :: { Seq#Index(v_31, q_97) } (((LitInt(0) <= q_97) && (q_97 < Seq#Length(v_31))) && (Mod(Unbox_Int(Seq#Index(v_31, q_97)), v_32) == LitInt(0))))) && _module.__default.P(Unbox_Int(Seq#Index(v_31, LitInt(1)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_31)));
+    assert {:msg "possible division by zero"} (v_33 != 0);
+  }
   assume ((LitInt(3) < Seq#Length(v_31)) ==> ((forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32)))) ==> ((v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0)))) ==> ((exists q_97: int :: { Seq#Index(v_31, q_97) } (((LitInt(0) <= q_97) && (q_97 < Seq#Length(v_31))) && (Mod(Unbox_Int(Seq#Index(v_31, q_97)), v_32) == LitInt(0)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_31, LitInt(1))))))));
   res_14 := ((((((LitInt(3) < Seq#Length(v_31)) && (forall q_96: int :: { Seq#Index(v_31, q_96) } (((LitInt(0) <= q_96) && (q_96 < Seq#Length(v_31))) ==> (v_33 < Div(Unbox_Int(Seq#Index(v_31, q_96)), v_32))))) && (v_32 < Unbox_Int(Seq#Index(v_31, LitInt(0))))) && (exists q_97: int :: { Seq#Index(v_31, q_97) } (((LitInt(0) <= q_97) && (q_97 < Seq#Length(v_31))) && (Mod(Unbox_Int(Seq#Index(v_31, q_97)), v_32) == LitInt(0))))) && _module.__default.P(Unbox_Int(Seq#Index(v_31, LitInt(1))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_31, LitInt(2))), v_33)));
   assume (_module.__default.Quantified(v_31, v_32, v_33) == res_14);
@@ -538,10 +590,14 @@ procedure {:verboseName "QuantifiedOr (well-formedness)"} CheckWellformed$$_modu
   assert {:msg "index out of range"} (forall wq_98: int :: (((LitInt(0) <= wq_98) && (wq_98 < Seq#Length(v_34))) ==> ((0 <= wq_98) && (wq_98 < Seq#Length(v_34)))));
   assert {:msg "possible division by zero"} (forall wq_98: int :: (((LitInt(0) <= wq_98) && (wq_98 < Seq#Length(v_34))) ==> (v_35 != 0)));
   assert {:msg "index out of range"} (!((exists q_98: int :: { Seq#Index(v_34, q_98) } (((LitInt(0) <= q_98) && (q_98 < Seq#Length(v_34))) && (Mod(Unbox_Int(Seq#Index(v_34, q_98)), v_35) == LitInt(0))))) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_34))));
-  assert {:msg "index out of range"} (!(((exists q_98: int :: { Seq#Index(v_34, q_98) } (((LitInt(0) <= q_98) && (q_98 < Seq#Length(v_34))) && (Mod(Unbox_Int(Seq#Index(v_34, q_98)), v_35) == LitInt(0)))) || (v_35 < Unbox_Int(Seq#Index(v_34, LitInt(0)))))) ==> (forall wq_99: int :: (((LitInt(0) <= wq_99) && (wq_99 < Seq#Length(v_34))) ==> ((0 <= wq_99) && (wq_99 < Seq#Length(v_34))))));
-  assert {:msg "possible division by zero"} (!(((exists q_98: int :: { Seq#Index(v_34, q_98) } (((LitInt(0) <= q_98) && (q_98 < Seq#Length(v_34))) && (Mod(Unbox_Int(Seq#Index(v_34, q_98)), v_35) == LitInt(0)))) || (v_35 < Unbox_Int(Seq#Index(v_34, LitInt(0)))))) ==> (forall wq_99: int :: (((LitInt(0) <= wq_99) && (wq_99 < Seq#Length(v_34))) ==> (v_35 != 0))));
-  assert {:msg "index out of range"} (!((((exists q_98: int :: { Seq#Index(v_34, q_98) } (((LitInt(0) <= q_98) && (q_98 < Seq#Length(v_34))) && (Mod(Unbox_Int(Seq#Index(v_34, q_98)), v_35) == LitInt(0)))) || (v_35 < Unbox_Int(Seq#Index(v_34, LitInt(0))))) || (forall q_99: int :: { Seq#Index(v_34, q_99) } (((LitInt(0) <= q_99) && (q_99 < Seq#Length(v_34))) ==> (v_36 < Div(Unbox_Int(Seq#Index(v_34, q_99)), v_35)))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_34))));
-  assert {:msg "function precondition could not be proved"} (!((((exists q_98: int :: { Seq#Index(v_34, q_98) } (((LitInt(0) <= q_98) && (q_98 < Seq#Length(v_34))) && (Mod(Unbox_Int(Seq#Index(v_34, q_98)), v_35) == LitInt(0)))) || (v_35 < Unbox_Int(Seq#Index(v_34, LitInt(0))))) || (forall q_99: int :: { Seq#Index(v_34, q_99) } (((LitInt(0) <= q_99) && (q_99 < Seq#Length(v_34))) ==> (v_36 < Div(Unbox_Int(Seq#Index(v_34, q_99)), v_35)))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_34, LitInt(1)))));
+  if (!(((exists q_98: int :: { Seq#Index(v_34, q_98) } (((LitInt(0) <= q_98) && (q_98 < Seq#Length(v_34))) && (Mod(Unbox_Int(Seq#Index(v_34, q_98)), v_35) == LitInt(0)))) || (v_35 < Unbox_Int(Seq#Index(v_34, LitInt(0))))))) {
+    assert {:msg "index out of range"} (forall wq_99: int :: (((LitInt(0) <= wq_99) && (wq_99 < Seq#Length(v_34))) ==> ((0 <= wq_99) && (wq_99 < Seq#Length(v_34)))));
+    assert {:msg "possible division by zero"} (forall wq_99: int :: (((LitInt(0) <= wq_99) && (wq_99 < Seq#Length(v_34))) ==> (v_35 != 0)));
+  }
+  if (!((((exists q_98: int :: { Seq#Index(v_34, q_98) } (((LitInt(0) <= q_98) && (q_98 < Seq#Length(v_34))) && (Mod(Unbox_Int(Seq#Index(v_34, q_98)), v_35) == LitInt(0)))) || (v_35 < Unbox_Int(Seq#Index(v_34, LitInt(0))))) || (forall q_99: int :: { Seq#Index(v_34, q_99) } (((LitInt(0) <= q_99) && (q_99 < Seq#Length(v_34))) ==> (v_36 < Div(Unbox_Int(Seq#Index(v_34, q_99)), v_35))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_34)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_34, LitInt(1))));
+  }
   assume (!((exists q_98: int :: { Seq#Index(v_34, q_98) } (((LitInt(0) <= q_98) && (q_98 < Seq#Length(v_34))) && (Mod(Unbox_Int(Seq#Index(v_34, q_98)), v_35) == LitInt(0))))) ==> (!((v_35 < Unbox_Int(Seq#Index(v_34, LitInt(0))))) ==> (!((forall q_99: int :: { Seq#Index(v_34, q_99) } (((LitInt(0) <= q_99) && (q_99 < Seq#Length(v_34))) ==> (v_36 < Div(Unbox_Int(Seq#Index(v_34, q_99)), v_35))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_34, LitInt(1)))))));
   res_15 := ((((exists q_98: int :: { Seq#Index(v_34, q_98) } (((LitInt(0) <= q_98) && (q_98 < Seq#Length(v_34))) && (Mod(Unbox_Int(Seq#Index(v_34, q_98)), v_35) == LitInt(0)))) || (v_35 < Unbox_Int(Seq#Index(v_34, LitInt(0))))) || (forall q_99: int :: { Seq#Index(v_34, q_99) } (((LitInt(0) <= q_99) && (q_99 < Seq#Length(v_34))) ==> (v_36 < Div(Unbox_Int(Seq#Index(v_34, q_99)), v_35))))) || _module.__default.P(Unbox_Int(Seq#Index(v_34, LitInt(1)))));
   assume (_module.__default.QuantifiedOr(v_34, v_35, v_36) == res_15);
@@ -553,10 +609,14 @@ procedure {:verboseName "Lets (well-formedness)"} CheckWellformed$$_module.__def
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_37)));
   assert {:msg "possible division by zero"} (var wlet_100 := Unbox_Int(Seq#Index(v_37, LitInt(0))); (v_38 != 0));
   assert {:msg "index out of range"} ((var let_100 := Unbox_Int(Seq#Index(v_37, LitInt(0))); (LitInt(0) < Div(let_100, v_38))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_37))));
-  assert {:msg "index out of range"} (((var let_100 := Unbox_Int(Seq#Index(v_37, LitInt(0))); (LitInt(0) < Div(let_100, v_38))) && (v_38 < Unbox_Int(Seq#Index(v_37, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_37))));
-  assert {:msg "possible division by zero"} (((var let_100 := Unbox_Int(Seq#Index(v_37, LitInt(0))); (LitInt(0) < Div(let_100, v_38))) && (v_38 < Unbox_Int(Seq#Index(v_37, LitInt(1))))) ==> (var wlet_101 := Unbox_Int(Seq#Index(v_37, LitInt(2))), wlet_102 := v_39; (wlet_102 != 0)));
-  assert {:msg "index out of range"} ((((var let_100 := Unbox_Int(Seq#Index(v_37, LitInt(0))); (LitInt(0) < Div(let_100, v_38))) && (v_38 < Unbox_Int(Seq#Index(v_37, LitInt(1))))) && (var let_101 := Unbox_Int(Seq#Index(v_37, LitInt(2))), let_102 := v_39; (LitInt(0) < Div(let_101, let_102)))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_37))));
-  assert {:msg "function precondition could not be proved"} ((((var let_100 := Unbox_Int(Seq#Index(v_37, LitInt(0))); (LitInt(0) < Div(let_100, v_38))) && (v_38 < Unbox_Int(Seq#Index(v_37, LitInt(1))))) && (var let_101 := Unbox_Int(Seq#Index(v_37, LitInt(2))), let_102 := v_39; (LitInt(0) < Div(let_101, let_102)))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_37, LitInt(3)))));
+  if (((var let_100 := Unbox_Int(Seq#Index(v_37, LitInt(0))); (LitInt(0) < Div(let_100, v_38))) && (v_38 < Unbox_Int(Seq#Index(v_37, LitInt(1)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_37)));
+    assert {:msg "possible division by zero"} (var wlet_101 := Unbox_Int(Seq#Index(v_37, LitInt(2))), wlet_102 := v_39; (wlet_102 != 0));
+  }
+  if ((((var let_100 := Unbox_Int(Seq#Index(v_37, LitInt(0))); (LitInt(0) < Div(let_100, v_38))) && (v_38 < Unbox_Int(Seq#Index(v_37, LitInt(1))))) && (var let_101 := Unbox_Int(Seq#Index(v_37, LitInt(2))), let_102 := v_39; (LitInt(0) < Div(let_101, let_102))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_37)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_37, LitInt(3))));
+  }
   assume ((var let_100 := Unbox_Int(Seq#Index(v_37, LitInt(0))); (LitInt(0) < Div(let_100, v_38))) ==> ((v_38 < Unbox_Int(Seq#Index(v_37, LitInt(1)))) ==> ((var let_101 := Unbox_Int(Seq#Index(v_37, LitInt(2))), let_102 := v_39; (LitInt(0) < Div(let_101, let_102))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_37, LitInt(3)))))));
   assert {:msg "index out of range"} (((((var let_100 := Unbox_Int(Seq#Index(v_37, LitInt(0))); (LitInt(0) < Div(let_100, v_38))) && (v_38 < Unbox_Int(Seq#Index(v_37, LitInt(1))))) && (var let_101 := Unbox_Int(Seq#Index(v_37, LitInt(2))), let_102 := v_39; (LitInt(0) < Div(let_101, let_102)))) && _module.__default.P(Unbox_Int(Seq#Index(v_37, LitInt(3))))) ==> ((0 <= LitInt(4)) && (LitInt(4) < Seq#Length(v_37))));
   assume ((var let_100 := Unbox_Int(Seq#Index(v_37, LitInt(0))); (LitInt(0) < Div(let_100, v_38))) ==> ((v_38 < Unbox_Int(Seq#Index(v_37, LitInt(1)))) ==> ((var let_101 := Unbox_Int(Seq#Index(v_37, LitInt(2))), let_102 := v_39; (LitInt(0) < Div(let_101, let_102))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_37, LitInt(3)))))));
@@ -570,12 +630,15 @@ procedure {:verboseName "SuchThatFirst (well-formedness)"} CheckWellformed$$_mod
   assert {:msg "cannot establish the existence of LHS values that satisfy the such-that predicate"} ((v_41 < (v_41 + 1)) || ((v_41 < 0) || (exists wst_103: int :: (v_41 < wst_103))));
   assert {:msg "possible division by zero"} (forall wst_103: int :: ((v_41 < wst_103) ==> (v_41 != 0)));
   assert {:msg "index out of range"} ((LitInt(0) < Div(LetST_1(v_41), v_41)) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_40))));
-  assert {:msg "index out of range"} (((LitInt(0) < Div(LetST_2(v_41), v_41)) && (v_41 < Unbox_Int(Seq#Index(v_40, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_40))));
-  assert {:msg "function precondition could not be proved"} (((LitInt(0) < Div(LetST_2(v_41), v_41)) && (v_41 < Unbox_Int(Seq#Index(v_40, LitInt(1))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_40, LitInt(2)))));
+  if (((LitInt(0) < Div(LetST_2(v_41), v_41)) && (v_41 < Unbox_Int(Seq#Index(v_40, LitInt(1)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_40)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_40, LitInt(2))));
+  }
   assume ((LitInt(0) < Div(LetST_3(v_41), v_41)) ==> ((v_41 < Unbox_Int(Seq#Index(v_40, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_40, LitInt(2))))));
-  assert {:msg "index out of range"} ((((LitInt(0) < Div(LetST_3(v_41), v_41)) && (v_41 < Unbox_Int(Seq#Index(v_40, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_40, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_40))));
-  assume ((LitInt(0) < Div(LetST_3(v_41), v_41)) ==> ((v_41 < Unbox_Int(Seq#Index(v_40, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_40, LitInt(2))))));
-  assert {:msg "possible division by zero"} ((((LitInt(0) < Div(LetST_3(v_41), v_41)) && (v_41 < Unbox_Int(Seq#Index(v_40, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_40, LitInt(2))))) ==> (v_41 != 0));
+  if ((((LitInt(0) < Div(LetST_3(v_41), v_41)) && (v_41 < Unbox_Int(Seq#Index(v_40, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_40, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_40)));
+    assert {:msg "possible division by zero"} (v_41 != 0);
+  }
   assume ((LitInt(0) < Div(LetST_4(v_41), v_41)) ==> ((v_41 < Unbox_Int(Seq#Index(v_40, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_40, LitInt(2))))));
   res_17 := ((((LitInt(0) < Div(LetST_4(v_41), v_41)) && (v_41 < Unbox_Int(Seq#Index(v_40, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_40, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_40, LitInt(3))), v_41)));
   assume (_module.__default.SuchThatFirst(v_40, v_41) == res_17);
@@ -586,14 +649,19 @@ procedure {:verboseName "SuchThatMiddle (well-formedness)"} CheckWellformed$$_mo
   var res_18: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_42)));
   assert {:msg "index out of range"} ((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_42))));
-  assert {:msg "cannot establish the existence of LHS values that satisfy the such-that predicate"} (((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1))))) ==> ((v_43 < (v_43 + 1)) || ((v_43 < 0) || (exists wst_104: int :: (v_43 < wst_104)))));
-  assert {:msg "possible division by zero"} (((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1))))) ==> (forall wst_104: int :: ((v_43 < wst_104) ==> (v_43 != 0))));
-  assert {:msg "index out of range"} ((((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1))))) && (LitInt(0) < Div(LetST_6(v_43), v_43))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_42))));
-  assert {:msg "function precondition could not be proved"} ((((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1))))) && (LitInt(0) < Div(LetST_6(v_43), v_43))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_42, LitInt(2)))));
+  if (((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1)))))) {
+    assert {:msg "cannot establish the existence of LHS values that satisfy the such-that predicate"} ((v_43 < (v_43 + 1)) || ((v_43 < 0) || (exists wst_104: int :: (v_43 < wst_104))));
+    assert {:msg "possible division by zero"} (forall wst_104: int :: ((v_43 < wst_104) ==> (v_43 != 0)));
+  }
+  if ((((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1))))) && (LitInt(0) < Div(LetST_6(v_43), v_43)))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_42)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_42, LitInt(2))));
+  }
   assume ((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) ==> ((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1)))) ==> ((LitInt(0) < Div(LetST_7(v_43), v_43)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_42, LitInt(2)))))));
-  assert {:msg "index out of range"} (((((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1))))) && (LitInt(0) < Div(LetST_7(v_43), v_43))) && _module.__default.P(Unbox_Int(Seq#Index(v_42, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_42))));
-  assume ((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) ==> ((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1)))) ==> ((LitInt(0) < Div(LetST_7(v_43), v_43)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_42, LitInt(2)))))));
-  assert {:msg "possible division by zero"} (((((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1))))) && (LitInt(0) < Div(LetST_7(v_43), v_43))) && _module.__default.P(Unbox_Int(Seq#Index(v_42, LitInt(2))))) ==> (v_43 != 0));
+  if (((((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1))))) && (LitInt(0) < Div(LetST_7(v_43), v_43))) && _module.__default.P(Unbox_Int(Seq#Index(v_42, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_42)));
+    assert {:msg "possible division by zero"} (v_43 != 0);
+  }
   assume ((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) ==> ((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1)))) ==> ((LitInt(0) < Div(LetST_8(v_43), v_43)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_42, LitInt(2)))))));
   res_18 := (((((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1))))) && (LitInt(0) < Div(LetST_8(v_43), v_43))) && _module.__default.P(Unbox_Int(Seq#Index(v_42, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_42, LitInt(3))), v_43)));
   assume (_module.__default.SuchThatMiddle(v_42, v_43) == res_18);
@@ -604,12 +672,15 @@ procedure {:verboseName "SuchThatLast (well-formedness)"} CheckWellformed$$_modu
   var res_19: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_44)));
   assert {:msg "index out of range"} (!((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_44))));
-  assert {:msg "index out of range"} (!(((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0)))) || (v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1)))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_44))));
-  assert {:msg "function precondition could not be proved"} (!(((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0)))) || (v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1)))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_44, LitInt(2)))));
+  if (!(((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0)))) || (v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_44)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_44, LitInt(2))));
+  }
   assume (!((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0))))) ==> (!((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_44, LitInt(2))))));
-  assert {:msg "cannot establish the existence of LHS values that satisfy the such-that predicate"} (!((((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0)))) || (v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))) || _module.__default.P(Unbox_Int(Seq#Index(v_44, LitInt(2)))))) ==> ((v_45 < (v_45 + 1)) || ((v_45 < 0) || (exists wst_105: int :: (v_45 < wst_105)))));
-  assume (!((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0))))) ==> (!((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_44, LitInt(2))))));
-  assert {:msg "possible division by zero"} (!((((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0)))) || (v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))) || _module.__default.P(Unbox_Int(Seq#Index(v_44, LitInt(2)))))) ==> (forall wst_105: int :: ((v_45 < wst_105) ==> (v_45 != 0))));
+  if (!((((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0)))) || (v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))) || _module.__default.P(Unbox_Int(Seq#Index(v_44, LitInt(2))))))) {
+    assert {:msg "cannot establish the existence of LHS values that satisfy the such-that predicate"} ((v_45 < (v_45 + 1)) || ((v_45 < 0) || (exists wst_105: int :: (v_45 < wst_105))));
+    assert {:msg "possible division by zero"} (forall wst_105: int :: ((v_45 < wst_105) ==> (v_45 != 0)));
+  }
   assume (!((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0))))) ==> (!((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_44, LitInt(2))))));
   res_19 := ((((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0)))) || (v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))) || _module.__default.P(Unbox_Int(Seq#Index(v_44, LitInt(2))))) || (LitInt(0) < Div(LetST_10(v_45), v_45)));
   assume (_module.__default.SuchThatLast(v_44, v_45) == res_19);
@@ -619,12 +690,15 @@ procedure {:verboseName "CompFirst (well-formedness)"} CheckWellformed$$_module.
 {
   var res_20: bool;
   assert {:msg "index out of range"} ((LitInt(0) < Set#Card(Comp_12(v_47))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_46))));
-  assert {:msg "index out of range"} (((LitInt(0) < Set#Card(Comp_13(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_46))));
-  assert {:msg "function precondition could not be proved"} (((LitInt(0) < Set#Card(Comp_13(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_46, LitInt(2)))));
+  if (((LitInt(0) < Set#Card(Comp_13(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_46)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_46, LitInt(2))));
+  }
   assume ((LitInt(0) < Set#Card(Comp_14(v_47))) ==> ((v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_46, LitInt(2))))));
-  assert {:msg "index out of range"} ((((LitInt(0) < Set#Card(Comp_14(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_46, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_46))));
-  assume ((LitInt(0) < Set#Card(Comp_14(v_47))) ==> ((v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_46, LitInt(2))))));
-  assert {:msg "possible division by zero"} ((((LitInt(0) < Set#Card(Comp_14(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_46, LitInt(2))))) ==> (v_47 != 0));
+  if ((((LitInt(0) < Set#Card(Comp_14(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_46, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_46)));
+    assert {:msg "possible division by zero"} (v_47 != 0);
+  }
   assume ((LitInt(0) < Set#Card(Comp_15(v_47))) ==> ((v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_46, LitInt(2))))));
   res_20 := ((((LitInt(0) < Set#Card(Comp_15(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_46, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_46, LitInt(3))), v_47)));
   assume (_module.__default.CompFirst(v_46, v_47) == res_20);
@@ -635,12 +709,15 @@ procedure {:verboseName "CompMiddle (well-formedness)"} CheckWellformed$$_module
   var res_21: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_48)));
   assert {:msg "index out of range"} (((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_17(v_49)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_48))));
-  assert {:msg "index out of range"} ((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_18(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_48))));
-  assert {:msg "function precondition could not be proved"} ((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_18(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_48, LitInt(2)))));
+  if ((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_18(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_48)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_48, LitInt(2))));
+  }
   assume ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) ==> ((LitInt(0) < Set#Card(Comp_19(v_49))) ==> ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_48, LitInt(2)))))));
-  assert {:msg "index out of range"} (((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_19(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_48, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_48))));
-  assume ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) ==> ((LitInt(0) < Set#Card(Comp_19(v_49))) ==> ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_48, LitInt(2)))))));
-  assert {:msg "possible division by zero"} (((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_19(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_48, LitInt(2))))) ==> (v_49 != 0));
+  if (((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_19(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_48, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_48)));
+    assert {:msg "possible division by zero"} (v_49 != 0);
+  }
   assume ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) ==> ((LitInt(0) < Set#Card(Comp_20(v_49))) ==> ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_48, LitInt(2)))))));
   res_21 := (((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_20(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_48, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_48, LitInt(3))), v_49)));
   assume (_module.__default.CompMiddle(v_48, v_49) == res_21);
@@ -651,8 +728,10 @@ procedure {:verboseName "CompLast (well-formedness)"} CheckWellformed$$_module._
   var res_22: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_50)));
   assert {:msg "index out of range"} ((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_50))));
-  assert {:msg "index out of range"} (((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_50))));
-  assert {:msg "function precondition could not be proved"} (((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_50, LitInt(2)))));
+  if (((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_50)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_50, LitInt(2))));
+  }
   assume (((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_50, LitInt(2)))));
   res_22 := ((((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_50, LitInt(2))))) && (LitInt(0) < Set#Card(Comp_22(v_51))));
   assume (_module.__default.CompLast(v_50, v_51) == res_22);
@@ -664,15 +743,20 @@ procedure {:verboseName "MapAndSeqComp (well-formedness)"} CheckWellformed$$_mod
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_52)));
   assert {:msg "element may not be in domain"} ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> Map#Domain(Comp_25(v_53))[Box_Int(LitInt(3))]);
   assert {:msg "index out of range"} (((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_26(v_53))[Box_Int(LitInt(3))]))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_52))));
-  assert {:msg "seq length might be negative"} ((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_27(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) ==> (0 <= LitInt(5)));
-  assert {:msg "function precondition could not be proved"} ((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_27(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) ==> (forall $seq_i: int :: (((0 <= $seq_i) && ($seq_i < LitInt(5))) ==> Requires#1(LambdaHandle_28(v_53), Box_Int($seq_i)))));
-  assert {:msg "index out of range"} ((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_27(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(SeqGen_24(LitInt(5), v_53)))));
-  assert {:msg "index out of range"} (((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_29(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_52))));
-  assert {:msg "function precondition could not be proved"} (((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_29(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_52, LitInt(2)))));
+  if ((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_27(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))))) {
+    assert {:msg "seq length might be negative"} (0 <= LitInt(5));
+    assert {:msg "function precondition could not be proved"} (forall $seq_i: int :: (((0 <= $seq_i) && ($seq_i < LitInt(5))) ==> Requires#1(LambdaHandle_28(v_53), Box_Int($seq_i))));
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(SeqGen_24(LitInt(5), v_53))));
+  }
+  if (((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_29(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_52)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_52, LitInt(2))));
+  }
   assume ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> ((LitInt(0) < Unbox_Int(Map#Elements(Comp_30(v_53))[Box_Int(LitInt(3))])) ==> ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))) ==> ((LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_52, LitInt(2))))))));
-  assert {:msg "index out of range"} ((((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_30(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2))))) && _module.__default.P(Unbox_Int(Seq#Index(v_52, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_52))));
-  assume ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> ((LitInt(0) < Unbox_Int(Map#Elements(Comp_30(v_53))[Box_Int(LitInt(3))])) ==> ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))) ==> ((LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_52, LitInt(2))))))));
-  assert {:msg "possible division by zero"} ((((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_30(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2))))) && _module.__default.P(Unbox_Int(Seq#Index(v_52, LitInt(2))))) ==> (v_53 != 0));
+  if ((((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_30(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2))))) && _module.__default.P(Unbox_Int(Seq#Index(v_52, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_52)));
+    assert {:msg "possible division by zero"} (v_53 != 0);
+  }
   assume ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> ((LitInt(0) < Unbox_Int(Map#Elements(Comp_31(v_53))[Box_Int(LitInt(3))])) ==> ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))) ==> ((LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_52, LitInt(2))))))));
   res_23 := ((((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_31(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2))))) && _module.__default.P(Unbox_Int(Seq#Index(v_52, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_52, LitInt(3))), v_53)));
   assume (_module.__default.MapAndSeqComp(v_52, v_53) == res_23);
@@ -684,13 +768,15 @@ procedure {:verboseName "LambdaFirst (well-formedness)"} CheckWellformed$$_modul
   assume Requires#1(LambdaHandle_28(v_55), Box_Int(LitInt(3)));
   assert {:msg "index out of range"} ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_54))));
   assume Requires#1(LambdaHandle_28(v_55), Box_Int(LitInt(3)));
-  assert {:msg "index out of range"} (((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_54))));
-  assume Requires#1(LambdaHandle_28(v_55), Box_Int(LitInt(3)));
-  assert {:msg "function precondition could not be proved"} (((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_54, LitInt(2)))));
+  if (((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_54)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_54, LitInt(2))));
+  }
   assume (Requires#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) ==> ((v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_54, LitInt(2)))))));
-  assert {:msg "index out of range"} ((((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_54, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_54))));
-  assume (Requires#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) ==> ((v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_54, LitInt(2)))))));
-  assert {:msg "possible division by zero"} ((((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_54, LitInt(2))))) ==> (v_55 != 0));
+  if ((((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_54, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_54)));
+    assert {:msg "possible division by zero"} (v_55 != 0);
+  }
   assume (Requires#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) ==> ((v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_54, LitInt(2)))))));
   res_24 := ((((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_54, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_54, LitInt(3))), v_55)));
   assume (_module.__default.LambdaFirst(v_54, v_55) == res_24);
@@ -703,13 +789,15 @@ procedure {:verboseName "LambdaMiddle (well-formedness)"} CheckWellformed$$_modu
   assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> Requires#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))));
   assert {:msg "index out of range"} (((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_56))));
   assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> Requires#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))));
-  assert {:msg "index out of range"} ((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_56))));
-  assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> Requires#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))));
-  assert {:msg "function precondition could not be proved"} ((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_56, LitInt(2)))));
+  if ((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_56)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_56, LitInt(2))));
+  }
   assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> (Requires#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))))) ==> ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_56, LitInt(2))))))));
-  assert {:msg "index out of range"} (((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_56, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_56))));
-  assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> (Requires#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))))) ==> ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_56, LitInt(2))))))));
-  assert {:msg "possible division by zero"} (((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_56, LitInt(2))))) ==> (v_57 != 0));
+  if (((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_56, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_56)));
+    assert {:msg "possible division by zero"} (v_57 != 0);
+  }
   assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> (Requires#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))))) ==> ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_56, LitInt(2))))))));
   res_25 := (((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_56, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_56, LitInt(3))), v_57)));
   assume (_module.__default.LambdaMiddle(v_56, v_57) == res_25);
@@ -719,12 +807,15 @@ procedure {:verboseName "LambdaLast (well-formedness)"} CheckWellformed$$_module
 {
   var res_26: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_58)));
-  assert {:msg "index out of range"} (!((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_58))));
-  assert {:msg "function precondition could not be proved"} (!((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_58, LitInt(2)))));
+  if (!((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_58)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_58, LitInt(2))));
+  }
   assume (!((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_58, LitInt(2)))));
-  assert {:msg "index out of range"} (!(((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0)))) || _module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2)))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_58))));
-  assume (!((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_58, LitInt(2)))));
-  assert {:msg "possible division by zero"} (!(((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0)))) || _module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2)))))) ==> (v_59 != 0));
+  if (!(((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0)))) || _module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_58)));
+    assert {:msg "possible division by zero"} (v_59 != 0);
+  }
   assume (!((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0))))) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_58, LitInt(2)))) && (!(_module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2))))) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_58, LitInt(3))), v_59))) ==> Requires#1(LambdaHandle_33(v_59), Box_Int(LitInt(3)))))));
   res_26 := ((((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0)))) || _module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2))))) || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_58, LitInt(3))), v_59))) || (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_33(v_59), Box_Int(LitInt(3))))));
   assume (_module.__default.LambdaLast(v_58, v_59) == res_26);
@@ -737,13 +828,15 @@ procedure {:verboseName "FunctionValue (well-formedness)"} CheckWellformed$$_mod
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_61)));
   assert {:msg "index out of range"} (((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_61))));
   assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_34) ==> Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))));
-  assert {:msg "index out of range"} ((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_61))));
-  assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_34) ==> Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))));
-  assert {:msg "function precondition could not be proved"} ((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_61, LitInt(2)))));
+  if ((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_61)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_61, LitInt(2))));
+  }
   assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_34) ==> (Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))) && (Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_61, LitInt(2))))))));
-  assert {:msg "index out of range"} (((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) && _module.__default.P(Unbox_Int(Seq#Index(v_61, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_61))));
-  assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_34) ==> (Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))) && (Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_61, LitInt(2))))))));
-  assert {:msg "possible division by zero"} (((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) && _module.__default.P(Unbox_Int(Seq#Index(v_61, LitInt(2))))) ==> (v_62 != 0));
+  if (((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) && _module.__default.P(Unbox_Int(Seq#Index(v_61, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_61)));
+    assert {:msg "possible division by zero"} (v_62 != 0);
+  }
   assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_34) ==> (Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))) && (Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_61, LitInt(2))))))));
   res_27 := (((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) && _module.__default.P(Unbox_Int(Seq#Index(v_61, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_61, LitInt(3))), v_62)));
   assume (_module.__default.FunctionValue(v_60, v_61, v_62) == res_27);
@@ -753,12 +846,15 @@ procedure {:verboseName "StringFirst (well-formedness)"} CheckWellformed$$_modul
 {
   var res_28: bool;
   assert {:msg "index out of range"} (Seq#Equal(v_63, LitSeq($StrLit#0)) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_64))));
-  assert {:msg "index out of range"} ((Seq#Equal(v_63, LitSeq($StrLit#0)) && (v_65 < Unbox_Int(Seq#Index(v_64, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_64))));
-  assert {:msg "function precondition could not be proved"} ((Seq#Equal(v_63, LitSeq($StrLit#0)) && (v_65 < Unbox_Int(Seq#Index(v_64, LitInt(1))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_64, LitInt(2)))));
+  if ((Seq#Equal(v_63, LitSeq($StrLit#0)) && (v_65 < Unbox_Int(Seq#Index(v_64, LitInt(1)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_64)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_64, LitInt(2))));
+  }
   assume (Seq#Equal(v_63, LitSeq($StrLit#0)) ==> ((v_65 < Unbox_Int(Seq#Index(v_64, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_64, LitInt(2))))));
-  assert {:msg "index out of range"} (((Seq#Equal(v_63, LitSeq($StrLit#0)) && (v_65 < Unbox_Int(Seq#Index(v_64, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_64, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_64))));
-  assume (Seq#Equal(v_63, LitSeq($StrLit#0)) ==> ((v_65 < Unbox_Int(Seq#Index(v_64, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_64, LitInt(2))))));
-  assert {:msg "possible division by zero"} (((Seq#Equal(v_63, LitSeq($StrLit#0)) && (v_65 < Unbox_Int(Seq#Index(v_64, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_64, LitInt(2))))) ==> (v_65 != 0));
+  if (((Seq#Equal(v_63, LitSeq($StrLit#0)) && (v_65 < Unbox_Int(Seq#Index(v_64, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_64, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_64)));
+    assert {:msg "possible division by zero"} (v_65 != 0);
+  }
   assume (Seq#Equal(v_63, LitSeq($StrLit#0)) ==> ((v_65 < Unbox_Int(Seq#Index(v_64, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_64, LitInt(2))))));
   res_28 := (((Seq#Equal(v_63, LitSeq($StrLit#0)) && (v_65 < Unbox_Int(Seq#Index(v_64, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_64, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_64, LitInt(3))), v_65)));
   assume (_module.__default.StringFirst(v_63, v_64, v_65) == res_28);
@@ -769,12 +865,15 @@ procedure {:verboseName "StringMiddle (well-formedness)"} CheckWellformed$$_modu
   var res_29: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_67)));
   assert {:msg "index out of range"} (((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(0)))) && !(Seq#Equal(v_66, LitSeq($StrLit#1)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_67))));
-  assert {:msg "index out of range"} (((((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(0)))) && !(Seq#Equal(v_66, LitSeq($StrLit#1)))) && (v_68 < Unbox_Int(Seq#Index(v_67, LitInt(1))))) && !(Seq#Equal(v_67, LitSeq($SeqLit#0)))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_67))));
-  assert {:msg "function precondition could not be proved"} (((((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(0)))) && !(Seq#Equal(v_66, LitSeq($StrLit#1)))) && (v_68 < Unbox_Int(Seq#Index(v_67, LitInt(1))))) && !(Seq#Equal(v_67, LitSeq($SeqLit#0)))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_67, LitInt(2)))));
+  if (((((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(0)))) && !(Seq#Equal(v_66, LitSeq($StrLit#1)))) && (v_68 < Unbox_Int(Seq#Index(v_67, LitInt(1))))) && !(Seq#Equal(v_67, LitSeq($SeqLit#0))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_67)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_67, LitInt(2))));
+  }
   assume ((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(0)))) ==> (!(Seq#Equal(v_66, LitSeq($StrLit#1))) ==> ((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(1)))) ==> (!(Seq#Equal(v_67, LitSeq($SeqLit#0))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_67, LitInt(2))))))));
-  assert {:msg "index out of range"} ((((((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(0)))) && !(Seq#Equal(v_66, LitSeq($StrLit#1)))) && (v_68 < Unbox_Int(Seq#Index(v_67, LitInt(1))))) && !(Seq#Equal(v_67, LitSeq($SeqLit#0)))) && _module.__default.P(Unbox_Int(Seq#Index(v_67, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_67))));
-  assume ((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(0)))) ==> (!(Seq#Equal(v_66, LitSeq($StrLit#1))) ==> ((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(1)))) ==> (!(Seq#Equal(v_67, LitSeq($SeqLit#0))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_67, LitInt(2))))))));
-  assert {:msg "possible division by zero"} ((((((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(0)))) && !(Seq#Equal(v_66, LitSeq($StrLit#1)))) && (v_68 < Unbox_Int(Seq#Index(v_67, LitInt(1))))) && !(Seq#Equal(v_67, LitSeq($SeqLit#0)))) && _module.__default.P(Unbox_Int(Seq#Index(v_67, LitInt(2))))) ==> (v_68 != 0));
+  if ((((((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(0)))) && !(Seq#Equal(v_66, LitSeq($StrLit#1)))) && (v_68 < Unbox_Int(Seq#Index(v_67, LitInt(1))))) && !(Seq#Equal(v_67, LitSeq($SeqLit#0)))) && _module.__default.P(Unbox_Int(Seq#Index(v_67, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_67)));
+    assert {:msg "possible division by zero"} (v_68 != 0);
+  }
   assume ((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(0)))) ==> (!(Seq#Equal(v_66, LitSeq($StrLit#1))) ==> ((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(1)))) ==> (!(Seq#Equal(v_67, LitSeq($SeqLit#0))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_67, LitInt(2))))))));
   res_29 := ((((((v_68 < Unbox_Int(Seq#Index(v_67, LitInt(0)))) && !(Seq#Equal(v_66, LitSeq($StrLit#1)))) && (v_68 < Unbox_Int(Seq#Index(v_67, LitInt(1))))) && !(Seq#Equal(v_67, LitSeq($SeqLit#0)))) && _module.__default.P(Unbox_Int(Seq#Index(v_67, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_67, LitInt(3))), v_68)));
   assume (_module.__default.StringMiddle(v_66, v_67, v_68) == res_29);
@@ -784,12 +883,15 @@ procedure {:verboseName "StringLast (well-formedness)"} CheckWellformed$$_module
 {
   var res_30: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_70)));
-  assert {:msg "index out of range"} ((v_71 < Unbox_Int(Seq#Index(v_70, LitInt(0)))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_70))));
-  assert {:msg "function precondition could not be proved"} ((v_71 < Unbox_Int(Seq#Index(v_70, LitInt(0)))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_70, LitInt(2)))));
+  if ((v_71 < Unbox_Int(Seq#Index(v_70, LitInt(0))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_70)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_70, LitInt(2))));
+  }
   assume ((v_71 < Unbox_Int(Seq#Index(v_70, LitInt(0)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_70, LitInt(2)))));
-  assert {:msg "index out of range"} (((v_71 < Unbox_Int(Seq#Index(v_70, LitInt(0)))) && _module.__default.P(Unbox_Int(Seq#Index(v_70, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_70))));
-  assume ((v_71 < Unbox_Int(Seq#Index(v_70, LitInt(0)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_70, LitInt(2)))));
-  assert {:msg "possible division by zero"} (((v_71 < Unbox_Int(Seq#Index(v_70, LitInt(0)))) && _module.__default.P(Unbox_Int(Seq#Index(v_70, LitInt(2))))) ==> (v_71 != 0));
+  if (((v_71 < Unbox_Int(Seq#Index(v_70, LitInt(0)))) && _module.__default.P(Unbox_Int(Seq#Index(v_70, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_70)));
+    assert {:msg "possible division by zero"} (v_71 != 0);
+  }
   assume ((v_71 < Unbox_Int(Seq#Index(v_70, LitInt(0)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_70, LitInt(2)))));
   res_30 := ((((v_71 < Unbox_Int(Seq#Index(v_70, LitInt(0)))) && _module.__default.P(Unbox_Int(Seq#Index(v_70, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_70, LitInt(3))), v_71))) && Seq#Equal(v_69, LitSeq($StrLit#2)));
   assume (_module.__default.StringLast(v_69, v_70, v_71) == res_30);
@@ -799,16 +901,21 @@ procedure {:verboseName "StatementExpr (well-formedness)"} CheckWellformed$$_mod
 {
   var res_31: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_72)));
-  assert {:msg "index out of range"} ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_72))));
-  assert {:msg "assertion might not hold"} ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) ==> (LitInt(0) < Unbox_Int(Seq#Index(v_72, LitInt(1)))));
-  assume ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) ==> (LitInt(0) < Unbox_Int(Seq#Index(v_72, LitInt(1)))));
-  assert {:msg "index out of range"} ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_72))));
-  assert {:msg "index out of range"} (((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) && (v_73 < Unbox_Int(Seq#Index(v_72, LitInt(1))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_72))));
-  assert {:msg "function precondition could not be proved"} (((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) && (v_73 < Unbox_Int(Seq#Index(v_72, LitInt(1))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_72, LitInt(2)))));
+  if ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_72)));
+    assert {:msg "assertion might not hold"} (LitInt(0) < Unbox_Int(Seq#Index(v_72, LitInt(1))));
+    assume (LitInt(0) < Unbox_Int(Seq#Index(v_72, LitInt(1))));
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_72)));
+  }
+  if (((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) && (v_73 < Unbox_Int(Seq#Index(v_72, LitInt(1)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_72)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_72, LitInt(2))));
+  }
   assume ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) ==> ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_72, LitInt(2))))));
-  assert {:msg "index out of range"} ((((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) && (v_73 < Unbox_Int(Seq#Index(v_72, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_72, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_72))));
-  assume ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) ==> ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_72, LitInt(2))))));
-  assert {:msg "possible division by zero"} ((((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) && (v_73 < Unbox_Int(Seq#Index(v_72, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_72, LitInt(2))))) ==> (v_73 != 0));
+  if ((((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) && (v_73 < Unbox_Int(Seq#Index(v_72, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_72, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_72)));
+    assert {:msg "possible division by zero"} (v_73 != 0);
+  }
   assume ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) ==> ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_72, LitInt(2))))));
   res_31 := ((((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0)))) && (v_73 < Unbox_Int(Seq#Index(v_72, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_72, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_72, LitInt(3))), v_73)));
   assume (_module.__default.StatementExpr(v_72, v_73) == res_31);
@@ -823,19 +930,26 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   assume ((v_74 == null) || Unbox_Bool(read($Heap, v_74, alloc)));
   assume ((v_75 != null) ==> (dtype(v_75) == 1));
   assume ((v_75 == null) || Unbox_Bool(read($Heap, v_75, alloc)));
-  assert {:msg "target object might be null"} (!((v_75 == null)) ==> (v_75 != null));
-  assert {:msg "insufficient reads clause to read field"} true;
-  assert {:msg "target object might be null"} ((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) ==> (v_74 != null));
-  assert {:msg "insufficient reads clause to read field"} true;
-  assert {:msg "target object might be null"} ((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) ==> (v_75 != null));
-  assert {:msg "insufficient reads clause to read field"} true;
-  assert {:msg "possible division by zero"} ((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) ==> (Unbox_Int(read($Heap, v_75, _module.Cell.data)) != 0));
-  assert {:msg "index out of range"} (((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_76))));
-  assert {:msg "function precondition could not be proved"} (((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_76, LitInt(2)))));
+  if (!((v_75 == null))) {
+    assert {:msg "target object might be null"} (v_75 != null);
+    assert {:msg "insufficient reads clause to read field"} true;
+  }
+  if ((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data))))) {
+    assert {:msg "target object might be null"} (v_74 != null);
+    assert {:msg "insufficient reads clause to read field"} true;
+    assert {:msg "target object might be null"} (v_75 != null);
+    assert {:msg "insufficient reads clause to read field"} true;
+    assert {:msg "possible division by zero"} (Unbox_Int(read($Heap, v_75, _module.Cell.data)) != 0);
+  }
+  if (((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_76)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_76, LitInt(2))));
+  }
   assume (!((v_75 == null)) ==> ((v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data))) ==> ((LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_76, LitInt(2)))))));
-  assert {:msg "index out of range"} ((((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data))))) && _module.__default.P(Unbox_Int(Seq#Index(v_76, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_76))));
-  assume (!((v_75 == null)) ==> ((v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data))) ==> ((LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_76, LitInt(2)))))));
-  assert {:msg "possible division by zero"} ((((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data))))) && _module.__default.P(Unbox_Int(Seq#Index(v_76, LitInt(2))))) ==> (v_77 != 0));
+  if ((((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data))))) && _module.__default.P(Unbox_Int(Seq#Index(v_76, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_76)));
+    assert {:msg "possible division by zero"} (v_77 != 0);
+  }
   assume (!((v_75 == null)) ==> ((v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data))) ==> ((LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_76, LitInt(2)))))));
   res_32 := ((((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data))))) && _module.__default.P(Unbox_Int(Seq#Index(v_76, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_76, LitInt(3))), v_77)));
   assume (_module.__default.Heap($Heap, v_74, v_75, v_76, v_77) == res_32);
@@ -853,17 +967,22 @@ procedure {:verboseName "TwoState (well-formedness)"} CheckWellformed$$_module._
   assume ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc)));
   assert {:msg "target object might be null"} (v_78 != null);
   assert {:msg "target object might not be allocated in the old state"} ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc)));
-  assert {:msg "target object might be null"} ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> (v_78 != null));
-  assert {:msg "insufficient reads clause to read field"} true;
-  assert {:msg "target object might be null"} ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> (v_78 != null));
-  assert {:msg "target object might not be allocated in the old state"} ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc))));
-  assert {:msg "possible division by zero"} ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> (Unbox_Int(read($Heap_old, v_78, _module.Cell.data)) != 0));
-  assert {:msg "index out of range"} (((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_78, _module.Cell.data)), Unbox_Int(read($Heap_old, v_78, _module.Cell.data))))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_79))));
-  assert {:msg "function precondition could not be proved"} (((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_78, _module.Cell.data)), Unbox_Int(read($Heap_old, v_78, _module.Cell.data))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_79, LitInt(2)))));
+  if ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data)))) {
+    assert {:msg "target object might be null"} (v_78 != null);
+    assert {:msg "insufficient reads clause to read field"} true;
+    assert {:msg "target object might be null"} (v_78 != null);
+    assert {:msg "target object might not be allocated in the old state"} ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc)));
+    assert {:msg "possible division by zero"} (Unbox_Int(read($Heap_old, v_78, _module.Cell.data)) != 0);
+  }
+  if (((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_78, _module.Cell.data)), Unbox_Int(read($Heap_old, v_78, _module.Cell.data)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_79)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_79, LitInt(2))));
+  }
   assume ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> ((LitInt(0) < Div(Unbox_Int(read($Heap, v_78, _module.Cell.data)), Unbox_Int(read($Heap_old, v_78, _module.Cell.data)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_79, LitInt(2))))));
-  assert {:msg "index out of range"} ((((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_78, _module.Cell.data)), Unbox_Int(read($Heap_old, v_78, _module.Cell.data))))) && _module.__default.P(Unbox_Int(Seq#Index(v_79, LitInt(2))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_79))));
-  assume ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> ((LitInt(0) < Div(Unbox_Int(read($Heap, v_78, _module.Cell.data)), Unbox_Int(read($Heap_old, v_78, _module.Cell.data)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_79, LitInt(2))))));
-  assert {:msg "possible division by zero"} ((((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_78, _module.Cell.data)), Unbox_Int(read($Heap_old, v_78, _module.Cell.data))))) && _module.__default.P(Unbox_Int(Seq#Index(v_79, LitInt(2))))) ==> (v_80 != 0));
+  if ((((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_78, _module.Cell.data)), Unbox_Int(read($Heap_old, v_78, _module.Cell.data))))) && _module.__default.P(Unbox_Int(Seq#Index(v_79, LitInt(2)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_79)));
+    assert {:msg "possible division by zero"} (v_80 != 0);
+  }
   assume ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) ==> ((LitInt(0) < Div(Unbox_Int(read($Heap, v_78, _module.Cell.data)), Unbox_Int(read($Heap_old, v_78, _module.Cell.data)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_79, LitInt(2))))));
   res_33 := ((((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_78, _module.Cell.data)), Unbox_Int(read($Heap_old, v_78, _module.Cell.data))))) && _module.__default.P(Unbox_Int(Seq#Index(v_79, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_79, LitInt(3))), v_80)));
   assume (_module.__default.TwoState($Heap_old, $Heap, v_78, v_79, v_80) == res_33);
@@ -874,13 +993,19 @@ procedure {:verboseName "BitVectors (well-formedness)"} CheckWellformed$$_module
   var res_34: bool;
   assume (v_83 == 0);
   assert {:msg "possible division by zero"} (v_82 != 0bv8);
-  assert {:msg "when converting shift amount to a bit vector, the value to be converted might not fit in bv4"} ((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8)) ==> ((0 <= LitInt(1)) && (LitInt(1) < 16)));
-  assert {:msg "shift amount must not exceed the width of the result (8)"} ((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8)) ==> (LitInt(1) <= 8));
-  assert {:msg "rotate amount must be non-negative"} (((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8)) && !((bvshl(v_81, 1bv8) == v_82))) ==> (0 <= LitInt(2)));
-  assert {:msg "rotate amount must not exceed the width of the result (8)"} (((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8)) && !((bvshl(v_81, 1bv8) == v_82))) ==> (LitInt(2) <= 8));
+  if ((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8))) {
+    assert {:msg "when converting shift amount to a bit vector, the value to be converted might not fit in bv4"} ((0 <= LitInt(1)) && (LitInt(1) < 16));
+    assert {:msg "shift amount must not exceed the width of the result (8)"} (LitInt(1) <= 8);
+  }
+  if (((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8)) && !((bvshl(v_81, 1bv8) == v_82)))) {
+    assert {:msg "rotate amount must be non-negative"} (0 <= LitInt(2));
+    assert {:msg "rotate amount must not exceed the width of the result (8)"} (LitInt(2) <= 8);
+  }
   assert {:msg "index out of range"} ((((((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8)) && !((bvshl(v_81, 1bv8) == v_82))) && bvuge(bvor(bvshl(v_81, 2bv8), bvlshr(v_81, bvsub(8bv8, 2bv8))), v_82)) && (v_83 == v_83)) && (LitInt(0) <= v_83)) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_84))));
-  assert {:msg "index out of range"} (((((((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8)) && !((bvshl(v_81, 1bv8) == v_82))) && bvuge(bvor(bvshl(v_81, 2bv8), bvlshr(v_81, bvsub(8bv8, 2bv8))), v_82)) && (v_83 == v_83)) && (LitInt(0) <= v_83)) && (LitInt(0) < Unbox_Int(Seq#Index(v_84, LitInt(0))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_84))));
-  assert {:msg "function precondition could not be proved"} (((((((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8)) && !((bvshl(v_81, 1bv8) == v_82))) && bvuge(bvor(bvshl(v_81, 2bv8), bvlshr(v_81, bvsub(8bv8, 2bv8))), v_82)) && (v_83 == v_83)) && (LitInt(0) <= v_83)) && (LitInt(0) < Unbox_Int(Seq#Index(v_84, LitInt(0))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_84, LitInt(1)))));
+  if (((((((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8)) && !((bvshl(v_81, 1bv8) == v_82))) && bvuge(bvor(bvshl(v_81, 2bv8), bvlshr(v_81, bvsub(8bv8, 2bv8))), v_82)) && (v_83 == v_83)) && (LitInt(0) <= v_83)) && (LitInt(0) < Unbox_Int(Seq#Index(v_84, LitInt(0)))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_84)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_84, LitInt(1))));
+  }
   assume (bvugt(bvudiv(v_81, v_82), 1bv8) ==> ((bvand(v_81, v_82) == 0bv8) ==> (!((bvshl(v_81, 1bv8) == v_82)) ==> (bvuge(bvor(bvshl(v_81, 2bv8), bvlshr(v_81, bvsub(8bv8, 2bv8))), v_82) ==> ((v_83 == v_83) ==> ((LitInt(0) <= v_83) ==> ((LitInt(0) < Unbox_Int(Seq#Index(v_84, LitInt(0)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_84, LitInt(1)))))))))));
   res_34 := (((((((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8)) && !((bvshl(v_81, 1bv8) == v_82))) && bvuge(bvor(bvshl(v_81, 2bv8), bvlshr(v_81, bvsub(8bv8, 2bv8))), v_82)) && (v_83 == v_83)) && (LitInt(0) <= v_83)) && (LitInt(0) < Unbox_Int(Seq#Index(v_84, LitInt(0))))) && _module.__default.P(Unbox_Int(Seq#Index(v_84, LitInt(1)))));
   assume (_module.__default.BitVectors(v_81, v_82, v_83, v_84) == res_34);
@@ -907,18 +1032,28 @@ procedure {:verboseName "Relations (well-formedness)"} CheckWellformed$$_module.
 procedure {:verboseName "M (well-formedness)"} CheckWellformed$$_module.__default.M(v_92: Seq, v_93: int, v_94: int)
 {
   var v_95: bool;
-  assert {:msg "index out of range"} (((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93)) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_92))));
-  assert {:msg "possible division by zero"} (((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93)) ==> (v_93 != 0));
+  if (((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_92)));
+    assert {:msg "possible division by zero"} (v_93 != 0);
+  }
   assert {:msg "index out of range"} ((((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93)) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) ==> (forall wq_114: int :: (((LitInt(0) <= wq_114) && (wq_114 < Seq#Length(v_92))) ==> ((0 <= wq_114) && (wq_114 < Seq#Length(v_92))))));
-  assert {:msg "index out of range"} (((((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93)) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) && (forall q_114: int :: { Seq#Index(v_92, q_114) } (((LitInt(0) <= q_114) && (q_114 < Seq#Length(v_92))) ==> (LitInt(0) < Unbox_Int(Seq#Index(v_92, q_114)))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_92))));
-  assert {:msg "function precondition could not be proved"} (((((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93)) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) && (forall q_114: int :: { Seq#Index(v_92, q_114) } (((LitInt(0) <= q_114) && (q_114 < Seq#Length(v_92))) ==> (LitInt(0) < Unbox_Int(Seq#Index(v_92, q_114)))))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(1)))));
+  if (((((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93)) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) && (forall q_114: int :: { Seq#Index(v_92, q_114) } (((LitInt(0) <= q_114) && (q_114 < Seq#Length(v_92))) ==> (LitInt(0) < Unbox_Int(Seq#Index(v_92, q_114))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_92)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(1))));
+  }
   assume ((LitInt(5) < Seq#Length(v_92)) ==> ((LitInt(0) < v_93) ==> ((LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93)) ==> ((forall q_114: int :: { Seq#Index(v_92, q_114) } (((LitInt(0) <= q_114) && (q_114 < Seq#Length(v_92))) ==> (LitInt(0) < Unbox_Int(Seq#Index(v_92, q_114))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(1))))))));
   assume (((((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93)) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) && (forall q_114: int :: { Seq#Index(v_92, q_114) } (((LitInt(0) <= q_114) && (q_114 < Seq#Length(v_92))) ==> (LitInt(0) < Unbox_Int(Seq#Index(v_92, q_114)))))) && (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1)))) && (LitInt(3) < Unbox_Int(Seq#Index(v_92, LitInt(1))))));
-  assert {:msg "index out of range"} (v_95 ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_92))));
-  assert {:msg "index out of range"} (v_95 ==> ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_92)))));
-  assert {:msg "possible division by zero"} (v_95 ==> ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> (v_93 != 0)));
-  assert {:msg "index out of range"} (v_95 ==> (((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_92)))));
-  assert {:msg "function precondition could not be proved"} (v_95 ==> (((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(2))))));
+  if (v_95) {
+    assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_92)));
+    if ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0))))) {
+      assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_92)));
+      assert {:msg "possible division by zero"} (v_93 != 0);
+    }
+    if (((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)))) {
+      assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_92)));
+      assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(2))));
+    }
+  }
   assume (v_95 ==> ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))))));
   assume (v_95 ==> (((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))));
 }
@@ -930,22 +1065,31 @@ procedure {:verboseName "M (correctness)"} Impl$$_module.__default.M(v_92: Seq, 
   assume ((LitInt(5) < Seq#Length(v_92)) ==> ((LitInt(0) < v_93) ==> ((LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93)) ==> ((forall q_114: int :: { Seq#Index(v_92, q_114) } (((LitInt(0) <= q_114) && (q_114 < Seq#Length(v_92))) ==> (LitInt(0) < Unbox_Int(Seq#Index(v_92, q_114))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(1))))))));
   assume (((((LitInt(5) < Seq#Length(v_92)) && (LitInt(0) < v_93)) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) && (forall q_114: int :: { Seq#Index(v_92, q_114) } (((LitInt(0) <= q_114) && (q_114 < Seq#Length(v_92))) ==> (LitInt(0) < Unbox_Int(Seq#Index(v_92, q_114)))))) && (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1)))) && (LitInt(3) < Unbox_Int(Seq#Index(v_92, LitInt(1))))));
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_92)));
-  assert {:msg "index out of range"} ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_92))));
-  assert {:msg "possible division by zero"} ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> (v_93 != 0));
-  assert {:msg "index out of range"} (((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) ==> ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_92))));
-  assert {:msg "function precondition could not be proved"} (((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(2)))));
+  if ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_92)));
+    assert {:msg "possible division by zero"} (v_93 != 0);
+  }
+  if (((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_92)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(2))));
+  }
   assume ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))) && (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2)))) ==> Requires#1(LambdaHandle_28(v_93), Box_Int(LitInt(3)))))));
-  assert {:msg "index out of range"} (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_93), Box_Int(LitInt(3)))))) ==> ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_92))));
-  assume ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))) && (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2)))) ==> Requires#1(LambdaHandle_28(v_93), Box_Int(LitInt(3)))))));
-  assert {:msg "possible division by zero"} (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_93), Box_Int(LitInt(3)))))) ==> (v_93 != 0));
+  if (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_93), Box_Int(LitInt(3))))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_92)));
+    assert {:msg "possible division by zero"} (v_93 != 0);
+  }
   assume ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))) && (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2)))) ==> Requires#1(LambdaHandle_28(v_93), Box_Int(LitInt(3)))))));
   v_95 := (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_93), Box_Int(LitInt(3)))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(3))), v_93)));
   $defass_ret_95 := true;
   assert {:msg "variable 'r', which is subject to definite-assignment rules, might be uninitialized here"} $defass_ret_95;
-  assert {:msg "index out of range"} (!(v_95) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_92))));
-  assert {:msg "possible division by zero"} (!(v_95) ==> (v_93 != 0));
-  assert {:msg "index out of range"} (!((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_92))));
-  assert {:msg "function precondition could not be proved"} (!((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93)))) ==> _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(1)))));
+  if (!(v_95)) {
+    assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_92)));
+    assert {:msg "possible division by zero"} (v_93 != 0);
+  }
+  if (!((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))))) {
+    assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_92)));
+    assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(1))));
+  }
   assume (!(v_95) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(1))))));
   assert {:msg "assertion might not hold"} (((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) || _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1))))) || (LitInt(0) < Set#Card(Comp_35(v_93))));
   assume (!(v_95) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(1))))));

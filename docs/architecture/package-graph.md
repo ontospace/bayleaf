@@ -141,16 +141,16 @@ flowchart TD
 | `fuzz` | L8 `entrypoints` | 4 | 93 | 0 | 6 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax`, `bayleaf-vc` |
 | `npm/bayleaf` | L8 `entrypoints` | 2 | 442 | 0 | 0 | — |
 | `tools/compat-harness` | L8 `entrypoints` | 5 | 2218 | 0 | 0 | — |
-| `crates/bayleaf-driver` | L7 `orchestration` | 19 | 10676 | 1 | 9 | `bayleaf-boogie`, `bayleaf-codegen`, `bayleaf-core`, `bayleaf-prover`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-smt`, `bayleaf-syntax`, `bayleaf-vc` |
-| `crates/bayleaf-lsp` | L7 `orchestration` | 5 | 2918 | 1 | 7 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-smt`, `bayleaf-syntax`, `bayleaf-vc` |
-| `crates/bayleaf-codegen` | L6 `backends` | 29 | 45762 | 2 | 3 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
-| `crates/bayleaf-prover` | L6 `backends` | 4 | 3412 | 2 | 2 | `bayleaf-boogie`, `bayleaf-vc` |
-| `crates/bayleaf-smt` | L6 `backends` | 11 | 4293 | 2 | 3 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-vc` |
-| `crates/bayleaf-vc` | L5 `vc` | 6 | 4492 | 6 | 2 | `bayleaf-boogie`, `bayleaf-core` |
-| `crates/bayleaf-boogie` | L4 `boogie` | 18 | 41459 | 7 | 4 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax` |
-| `crates/bayleaf-rewrite` | L3 `rewrite` | 4 | 8686 | 5 | 3 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
-| `crates/bayleaf-resolve` | L2 `resolve` | 56 | 54076 | 8 | 2 | `bayleaf-core`, `bayleaf-syntax` |
-| `crates/bayleaf-syntax` | L1 `syntax` | 18 | 12599 | 9 | 1 | `bayleaf-core` |
+| `crates/bayleaf-driver` | L7 `orchestration` | 19 | 10929 | 1 | 9 | `bayleaf-boogie`, `bayleaf-codegen`, `bayleaf-core`, `bayleaf-prover`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-smt`, `bayleaf-syntax`, `bayleaf-vc` |
+| `crates/bayleaf-lsp` | L7 `orchestration` | 5 | 2963 | 1 | 7 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-smt`, `bayleaf-syntax`, `bayleaf-vc` |
+| `crates/bayleaf-codegen` | L6 `backends` | 29 | 46471 | 2 | 3 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
+| `crates/bayleaf-prover` | L6 `backends` | 4 | 3448 | 2 | 2 | `bayleaf-boogie`, `bayleaf-vc` |
+| `crates/bayleaf-smt` | L6 `backends` | 11 | 4516 | 2 | 3 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-vc` |
+| `crates/bayleaf-vc` | L5 `vc` | 6 | 4633 | 6 | 2 | `bayleaf-boogie`, `bayleaf-core` |
+| `crates/bayleaf-boogie` | L4 `boogie` | 18 | 41760 | 7 | 4 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax` |
+| `crates/bayleaf-rewrite` | L3 `rewrite` | 4 | 8850 | 5 | 3 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
+| `crates/bayleaf-resolve` | L2 `resolve` | 56 | 54305 | 8 | 2 | `bayleaf-core`, `bayleaf-syntax` |
+| `crates/bayleaf-syntax` | L1 `syntax` | 18 | 12825 | 9 | 1 | `bayleaf-core` |
 | `crates/bayleaf-core` | L0 `core` | 11 | 4296 | 13 | 0 | — |
 
 ## Documented Gaps

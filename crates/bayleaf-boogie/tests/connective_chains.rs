@@ -31,7 +31,8 @@ fn assert_golden(src: &str, expected: &str) {
     assert_eq!(actual.len(), expected.len());
 }
 
-/// The golden text was captured before well-formedness lowering shared the lowered left operand.
+/// The golden text was captured before well-formedness lowering shared the lowered left operand,
+/// and updated when guarded well-formedness obligations switched to `if (cond)` blocks.
 /// Fresh-name numbers and emitted declarations are part of the comparison.
 #[test]
 fn chains_lower_to_the_golden_text() {

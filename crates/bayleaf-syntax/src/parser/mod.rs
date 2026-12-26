@@ -7,7 +7,9 @@ pub mod spec;
 pub mod stmt;
 pub mod ty;
 
-use bayleaf_core::{DafnyOptions, Diagnostic, Span};
+use bayleaf_core::{
+    DafnyOptions, Diagnostic, FunctionSyntax, GeneralTraits, QuantifierSyntax, Span,
+};
 
 pub use expr::{expr_span, frame_span};
 pub use precedence::lint_precedence;
@@ -46,11 +48,36 @@ static EOF_TOKEN: Token = Token {
     after_newline: false,
 };
 
+/// The 6 option fields that [`Parser`] actually reads (`Copy`, avoiding `DafnyOptions` clones).
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct ParserOptions {
+    pub(crate) allow_deprecation: bool,
+    pub(crate) function_syntax: FunctionSyntax,
+    pub(crate) general_traits: GeneralTraits,
+    pub(crate) quantifier_syntax: QuantifierSyntax,
+    pub(crate) referrers: bool,
+    pub(crate) unicode_char: bool,
+}
+
+impl ParserOptions {
+    fn from_dafny(opts: &DafnyOptions) -> Self {
+        Self {
+            allow_deprecation: opts.allow_deprecation,
+            function_syntax: opts.function_syntax,
+            general_traits: opts.general_traits,
+            quantifier_syntax: opts.quantifier_syntax,
+            referrers: opts.referrers,
+            unicode_char: opts.unicode_char,
+        }
+    }
+}
+
 /// Parse a token stream into a [`Program`] and the parser's errors and warnings, in
 /// report order.
 #[must_use]
 pub fn parse(tokens: &[Token], opts: &DafnyOptions) -> (Program, Vec<Diagnostic>) {
-    let mut parser = Parser::new(tokens, opts.clone());
+    let mut parser = Parser::new(tokens, ParserOptions::from_dafny(opts));
     let program = parser.parse_program();
     (program, parser.diagnostics)
 }
@@ -62,7 +89,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) depth: usize,
     /// The number of enclosing operators and prefixes that a loop parsed.
     pub(crate) chain: usize,
-    pub(crate) opts: DafnyOptions,
+    pub(crate) opts: ParserOptions,
     pub(crate) allow_pipe_binop: bool,
     pub(crate) pending_gt: bool,
     pub(crate) allow_stmt_expr_semi: bool,
@@ -74,7 +101,7 @@ pub(crate) struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    pub(crate) fn new(tokens: &'a [Token], opts: DafnyOptions) -> Self {
+    pub(crate) fn new(tokens: &'a [Token], opts: ParserOptions) -> Self {
         Self {
             tokens,
             pos: 0,
@@ -157,16 +184,28 @@ impl<'a> Parser<'a> {
         self.pending_gt || self.at(&TokenKind::Gt) || self.at(&TokenKind::ShiftRight)
     }
 
+    pub(crate) fn bump(&mut self) -> Span {
+        if self.pending_gt {
+            self.pending_gt = false;
+            return self.current().span;
+        }
+        let span = self.current().span;
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        span
+    }
+
     pub(crate) fn expect_gt(&mut self) -> Span {
         if self.pending_gt {
             self.pending_gt = false;
             return self.prev_span();
         }
         if self.at(&TokenKind::Gt) {
-            return self.advance().span;
+            return self.bump();
         }
         if self.at(&TokenKind::ShiftRight) {
-            let sp = self.advance().span;
+            let sp = self.bump();
             self.pending_gt = true;
             return sp;
         }
@@ -196,7 +235,7 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn eat(&mut self, kind: &TokenKind) -> bool {
         if self.at(kind) {
-            self.advance();
+            self.bump();
             true
         } else {
             false
@@ -205,7 +244,7 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn expect(&mut self, kind: &TokenKind) -> Span {
         if self.at(kind) {
-            self.advance().span
+            self.bump()
         } else {
             self.syn_err(format!("{} expected", token_name(kind)));
             self.la_span()
@@ -222,22 +261,22 @@ impl<'a> Parser<'a> {
     }
 
     fn try_parse_ident(&mut self) -> Option<Ident> {
-        let tok = self.current().clone();
-        let name = match &tok.kind {
-            TokenKind::KwReveal => "reveal".to_owned(),
-            kind => ident_name(kind)?,
+        let (name, span, is_opaque) = {
+            let tok = self.current();
+            let name = match &tok.kind {
+                TokenKind::KwReveal => "reveal".to_owned(),
+                kind => ident_name(kind)?,
+            };
+            (name, tok.span, tok.kind == TokenKind::KwOpaque)
         };
-        self.advance();
-        if tok.kind == TokenKind::KwOpaque {
+        self.bump();
+        if is_opaque {
             self.deprecated(
-                tok.span,
+                span,
                 "opaque is deprecated as an identifier. It will soon become a reserved word. Use a different name.",
             );
         }
-        Some(Ident {
-            name,
-            span: tok.span,
-        })
+        Some(Ident { name, span })
     }
 
     fn missing_ident(&mut self, production: &str) -> Ident {
@@ -261,13 +300,11 @@ impl<'a> Parser<'a> {
     }
 
     fn try_parse_digits(&mut self) -> Option<Ident> {
-        let TokenKind::IntLit(name) = self.peek_kind(0).clone() else {
-            return None;
+        let name = match self.peek_kind(0) {
+            TokenKind::IntLit(name) if is_digits(self.peek_kind(0)) => name.clone(),
+            _ => return None,
         };
-        if !is_digits(self.peek_kind(0)) {
-            return None;
-        }
-        let span = self.advance().span;
+        let span = self.bump();
         Some(Ident { name, span })
     }
 

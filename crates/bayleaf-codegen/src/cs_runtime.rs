@@ -419,6 +419,66 @@ pub const CS_PRELUDE: &str = r#"
         public override string ToString() => DafnyToString(this);
     }
 
+    private static int DafnyKeyHash(object? v) {
+        v = DafnyForce(v);
+        if (v is null) return 1001;
+        if (v is BigInteger || v is int || v is long) return DafnyInt(v).GetHashCode();
+        if (v is DafnyReal r) return unchecked(r.Num.GetHashCode() * 31 + r.Den.GetHashCode());
+        if (v is DafnyStr s) {
+            int hashCode = 1;
+            foreach (var c in s.Codes) hashCode = (hashCode << 3) | (hashCode >> 29) ^ DafnyHash(new DafnyChar(c));
+            return hashCode;
+        }
+        if (v is DafnySeq q) {
+            int hashCode = 1;
+            foreach (var e in q.Elems) hashCode = (hashCode << 3) | (hashCode >> 29) ^ DafnyKeyHash(e);
+            return hashCode;
+        }
+        if (v is DafnyTuple t) {
+            int hashCode = 1;
+            foreach (var e in t.Elems) hashCode = (hashCode << 3) | (hashCode >> 29) ^ DafnyKeyHash(e);
+            return hashCode;
+        }
+        if (v is DafnyDt d) {
+            if (d._isCo) return 0;
+            var vals = d._fieldValues();
+            if (d._unwrapped && vals.Length == 1) return DafnyKeyHash(vals[0]);
+            ulong hash = 5381;
+            hash = unchecked((hash << 5) + hash + (ulong)d._tagIndex);
+            foreach (var f in vals) hash = unchecked((hash << 5) + hash + (ulong)DafnyKeyHash(f));
+            return unchecked((int)hash);
+        }
+        if (v is DafnySet set) {
+            int h = 0;
+            foreach (var e in set.Elems) h = unchecked(h + DafnyKeyHash(e));
+            return h;
+        }
+        if (v is DafnyMultiSet ms) {
+            int h = 0;
+            foreach (var (k, c) in ms.Pairs) h = unchecked(h + (DafnyKeyHash(k) ^ c.GetHashCode()));
+            return h;
+        }
+        if (v is DafnyMap m) {
+            int h = 0;
+            foreach (var (k, val) in m.Entries) h = unchecked(h + (DafnyKeyHash(k) ^ DafnyKeyHash(val)));
+            return h;
+        }
+        return DafnyHash(v);
+    }
+
+    private readonly struct DafnyKeyBox : IEquatable<DafnyKeyBox> {
+        public readonly object? Val;
+        public readonly int Hash;
+        public DafnyKeyBox(object? val) {
+            var f = DafnyForce(val);
+            Val = f;
+            Hash = DafnyKeyHash(f);
+        }
+        public bool Equals(DafnyKeyBox other) => DafnyKeyEq(Val, other.Val);
+        public override bool Equals(object? obj) => obj is DafnyKeyBox other && Equals(other);
+        public override int GetHashCode() => Hash;
+    }
+
     public sealed class DafnySet {
         public readonly List<object?> Elems;
         public DafnySet() { Elems = new List<object?>(); }
@@ -428,23 +488,39 @@ pub const CS_PRELUDE: &str = r#"
             foreach (var e in Elems) hashCode *= DafnyHash(e) + 3;
             return hashCode;
         }
+        private HashSet<DafnyKeyBox>? _index;
+        private HashSet<DafnyKeyBox> EnsureIndex() {
+            if (_index != null) return _index;
+            var hs = new HashSet<DafnyKeyBox>(Elems.Count);
+            foreach (var e in Elems) hs.Add(new DafnyKeyBox(e));
+            _index = hs;
+            return hs;
+        }
         public DafnySet(IEnumerable<object?> items) {
             Elems = new List<object?>();
+            var seen = new HashSet<DafnyKeyBox>();
             foreach (var item in items) {
-                if (!Contains(item)) Elems.Add(item);
+                if (seen.Add(new DafnyKeyBox(item))) Elems.Add(item);
             }
+            if (Elems.Count >= 16) _index = seen;
         }
         // Takes ownership of a fresh list that has no duplicates under DafnyEq.
-        private DafnySet(List<object?> unique, bool isUnique) { Elems = unique; }
-        internal static DafnySet OfUnique(List<object?> unique) => new DafnySet(unique, true);
+        private DafnySet(List<object?> unique, HashSet<DafnyKeyBox>? index) { Elems = unique; _index = index; }
+        internal static DafnySet OfUnique(List<object?> unique) => new DafnySet(unique, null);
         public static DafnySet FromItems(params object?[] items) => new DafnySet(items);
         public int Count => Elems.Count;
         public bool Contains(object? x) {
+            if (Elems.Count >= 16 || _index != null) return EnsureIndex().Contains(new DafnyKeyBox(x));
             foreach (var e in Elems) if (DafnyKeyEq(e, x)) return true;
             return false;
         }
         public DafnySet Union(DafnySet other) {
             var res = new List<object?>(Elems);
+            if (Elems.Count + other.Elems.Count >= 16) {
+                var seen = new HashSet<DafnyKeyBox>(EnsureIndex());
+                foreach (var e in other.Elems) if (seen.Add(new DafnyKeyBox(e))) res.Add(e);
+                return new DafnySet(res, seen);
+            }
             foreach (var e in other.Elems) if (!Contains(e)) res.Add(e);
             return OfUnique(res);
         }
@@ -482,27 +558,35 @@ pub const CS_PRELUDE: &str = r#"
 
     public sealed class DafnyMultiSet {
         public readonly List<(object? Key, BigInteger Count)> Pairs;
+        private Dictionary<DafnyKeyBox, int>? _index;
+        private Dictionary<DafnyKeyBox, int> EnsureIndex() {
+            if (_index != null) return _index;
+            var map = new Dictionary<DafnyKeyBox, int>(Pairs.Count);
+            for (int i = 0; i < Pairs.Count; i++) map[new DafnyKeyBox(Pairs[i].Key)] = i;
+            _index = map;
+            return map;
+        }
         public override bool Equals(object? obj) => DafnyEq(this, obj);
         public override int GetHashCode() => DafnyHashPairs(Pairs.ConvertAll(p => (p.Key, (object?)p.Count)));
-        public DafnyMultiSet() { Pairs = new List<(object?, BigInteger)>(); }
+        public DafnyMultiSet() { Pairs = new List<(object? Key, BigInteger Count)>(); }
         public DafnyMultiSet(IEnumerable<(object?, BigInteger)> pairs) {
-            Pairs = new List<(object?, BigInteger)>();
+            Pairs = new List<(object? Key, BigInteger Count)>();
+            var map = new Dictionary<DafnyKeyBox, int>();
             foreach (var (k, c) in pairs) {
-                if (c > 0) Add(Pairs, k, c);
-            }
-        }
-        private static void Add(List<(object? Key, BigInteger Count)> pairs, object? k, BigInteger c) {
-            for (int i = 0; i < pairs.Count; i++) {
-                if (DafnyKeyEq(pairs[i].Key, k)) {
-                    pairs[i] = (pairs[i].Key, pairs[i].Count + c);
-                    return;
+                if (c <= 0) continue;
+                var kb = new DafnyKeyBox(k);
+                if (map.TryGetValue(kb, out var idx)) {
+                    Pairs[idx] = (Pairs[idx].Key, Pairs[idx].Count + c);
+                } else {
+                    map[kb] = Pairs.Count;
+                    Pairs.Add((k, c));
                 }
             }
-            pairs.Add((k, c));
+            if (Pairs.Count >= 16) _index = map;
         }
         // Takes ownership of a fresh list with unique keys and positive counts.
-        private DafnyMultiSet(List<(object? Key, BigInteger Count)> unique, bool isUnique) { Pairs = unique; }
-        private static DafnyMultiSet OfUnique(List<(object? Key, BigInteger Count)> unique) => new DafnyMultiSet(unique, true);
+        private DafnyMultiSet(List<(object? Key, BigInteger Count)> unique, Dictionary<DafnyKeyBox, int>? index) { Pairs = unique; _index = index; }
+        private static DafnyMultiSet OfUnique(List<(object? Key, BigInteger Count)> unique) => new DafnyMultiSet(unique, null);
         public static DafnyMultiSet FromItems(params object?[] items) => FromIter(items);
         public static DafnyMultiSet FromIter(IEnumerable<object?> items) {
             var ps = new List<(object?, BigInteger)>();
@@ -510,6 +594,9 @@ pub const CS_PRELUDE: &str = r#"
             return new DafnyMultiSet(ps);
         }
         public BigInteger CountOf(object? k) {
+            if (Pairs.Count >= 16 || _index != null) {
+                return EnsureIndex().TryGetValue(new DafnyKeyBox(k), out var idx) ? Pairs[idx].Count : BigInteger.Zero;
+            }
             foreach (var (ek, ec) in Pairs) if (DafnyKeyEq(ek, k)) return ec;
             return BigInteger.Zero;
         }
@@ -527,9 +614,19 @@ pub const CS_PRELUDE: &str = r#"
             return OfUnique(ps);
         }
         public DafnyMultiSet Union(DafnyMultiSet other) {
-            var ps = new List<(object?, BigInteger)>(Pairs);
-            foreach (var (k, c) in other.Pairs) Add(ps, k, c);
-            return OfUnique(ps);
+            var ps = new List<(object? Key, BigInteger Count)>(Pairs);
+            var map = new Dictionary<DafnyKeyBox, int>(ps.Count + other.Pairs.Count);
+            for (int i = 0; i < ps.Count; i++) map[new DafnyKeyBox(ps[i].Key)] = i;
+            foreach (var (k, c) in other.Pairs) {
+                var kb = new DafnyKeyBox(k);
+                if (map.TryGetValue(kb, out var idx)) {
+                    ps[idx] = (ps[idx].Key, ps[idx].Count + c);
+                } else {
+                    map[kb] = ps.Count;
+                    ps.Add((k, c));
+                }
+            }
+            return new DafnyMultiSet(ps, ps.Count >= 16 ? map : null);
         }
         public DafnyMultiSet Diff(DafnyMultiSet other) {
             var ps = new List<(object?, BigInteger)>();
@@ -559,44 +656,84 @@ pub const CS_PRELUDE: &str = r#"
 
     public sealed class DafnyMap {
         public readonly List<(object? Key, object? Val)> Entries;
+        private Dictionary<DafnyKeyBox, int>? _index;
+        private Dictionary<DafnyKeyBox, int> EnsureIndex() {
+            if (_index != null) return _index;
+            var map = new Dictionary<DafnyKeyBox, int>(Entries.Count);
+            for (int i = 0; i < Entries.Count; i++) map[new DafnyKeyBox(Entries[i].Key)] = i;
+            _index = map;
+            return map;
+        }
         public override bool Equals(object? obj) => DafnyEq(this, obj);
         public override int GetHashCode() => DafnyHashPairs(Entries);
-        public DafnyMap() { Entries = new List<(object?, object?)>(); }
+        public DafnyMap() { Entries = new List<(object? Key, object? Val)>(); }
         public DafnyMap(IEnumerable<(object?, object?)> entries) {
-            Entries = new List<(object?, object?)>();
-            foreach (var (k, v) in entries) Put(Entries, k, v);
-        }
-        // A later equal key replaces both the key and the value, in place.
-        private static void Put(List<(object? Key, object? Val)> entries, object? k, object? v) {
-            for (int i = 0; i < entries.Count; i++) {
-                if (DafnyKeyEq(entries[i].Key, k)) {
-                    entries[i] = (k, v);
-                    return;
+            Entries = new List<(object? Key, object? Val)>();
+            var map = new Dictionary<DafnyKeyBox, int>();
+            foreach (var (k, v) in entries) {
+                var kb = new DafnyKeyBox(k);
+                if (map.TryGetValue(kb, out var idx)) {
+                    Entries[idx] = (k, v);
+                } else {
+                    map[kb] = Entries.Count;
+                    Entries.Add((k, v));
                 }
             }
-            entries.Add((k, v));
+            if (Entries.Count >= 16) _index = map;
         }
         // Takes ownership of a fresh list with unique keys.
-        private DafnyMap(List<(object? Key, object? Val)> unique, bool isUnique) { Entries = unique; }
-        private static DafnyMap OfUnique(List<(object? Key, object? Val)> unique) => new DafnyMap(unique, true);
+        private DafnyMap(List<(object? Key, object? Val)> unique, Dictionary<DafnyKeyBox, int>? index) { Entries = unique; _index = index; }
+        private static DafnyMap OfUnique(List<(object? Key, object? Val)> unique) => new DafnyMap(unique, null);
         public int Count => Entries.Count;
         public bool Contains(object? k) {
+            if (Entries.Count >= 16 || _index != null) return EnsureIndex().ContainsKey(new DafnyKeyBox(k));
             foreach (var (ek, _) in Entries) if (DafnyKeyEq(ek, k)) return true;
             return false;
         }
         public object? Get(object? k) {
+            if (Entries.Count >= 16 || _index != null) {
+                if (EnsureIndex().TryGetValue(new DafnyKeyBox(k), out var idx)) return Entries[idx].Val;
+                throw new KeyNotFoundException();
+            }
             foreach (var (ek, ev) in Entries) if (DafnyKeyEq(ek, k)) return ev;
             throw new KeyNotFoundException();
         }
         public DafnyMap Update(object? k, object? v) {
-            var es = new List<(object?, object?)>(Entries);
-            Put(es, k, v);
+            var es = new List<(object? Key, object? Val)>(Entries);
+            if (Entries.Count >= 16 || _index != null) {
+                var map = new Dictionary<DafnyKeyBox, int>(EnsureIndex());
+                var kb = new DafnyKeyBox(k);
+                if (map.TryGetValue(kb, out var idx)) {
+                    es[idx] = (k, v);
+                } else {
+                    map[kb] = es.Count;
+                    es.Add((k, v));
+                }
+                return new DafnyMap(es, map);
+            }
+            for (int i = 0; i < es.Count; i++) {
+                if (DafnyKeyEq(es[i].Key, k)) {
+                    es[i] = (k, v);
+                    return OfUnique(es);
+                }
+            }
+            es.Add((k, v));
             return OfUnique(es);
         }
         public DafnyMap Union(DafnyMap other) {
-            var es = new List<(object?, object?)>(Entries);
-            foreach (var (k, v) in other.Entries) Put(es, k, v);
-            return OfUnique(es);
+            var es = new List<(object? Key, object? Val)>(Entries);
+            var map = new Dictionary<DafnyKeyBox, int>(es.Count + other.Entries.Count);
+            for (int i = 0; i < es.Count; i++) map[new DafnyKeyBox(es[i].Key)] = i;
+            foreach (var (k, v) in other.Entries) {
+                var kb = new DafnyKeyBox(k);
+                if (map.TryGetValue(kb, out var idx)) {
+                    es[idx] = (k, v);
+                } else {
+                    map[kb] = es.Count;
+                    es.Add((k, v));
+                }
+            }
+            return new DafnyMap(es, es.Count >= 16 ? map : null);
         }
         public DafnyMap Diff(DafnySet keys) {
             var es = new List<(object?, object?)>();
@@ -706,7 +843,35 @@ pub const CS_PRELUDE: &str = r#"
             for (int i = 0; i < qa.Elems.Count; i++) if (!DafnySameReals(qa.Elems[i], qb.Elems[i])) return false;
         }
         if (a is DafnyMap ma && b is DafnyMap mb) {
-            foreach (var (k, v) in ma.Entries) if (!DafnySameReals(v, mb.Get(k))) return false;
+            foreach (var (k, v) in ma.Entries) {
+                bool matched = false;
+                foreach (var (ok, ov) in mb.Entries) {
+                    if (DafnyEq(k, ok)) {
+                        if (!DafnySameReals(k, ok) || !DafnySameReals(v, ov)) return false;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return false;
+            }
+        }
+        if (a is DafnySet sa && b is DafnySet sb) {
+            foreach (var e in sa.Elems) {
+                bool matched = false;
+                foreach (var f in sb.Elems) {
+                    if (DafnyKeyEq(e, f)) { matched = true; break; }
+                }
+                if (!matched) return false;
+            }
+        }
+        if (a is DafnyMultiSet msa && b is DafnyMultiSet msb) {
+            foreach (var (k, _) in msa.Pairs) {
+                bool matched = false;
+                foreach (var (ok, _) in msb.Pairs) {
+                    if (DafnyKeyEq(k, ok)) { matched = true; break; }
+                }
+                if (!matched) return false;
+            }
         }
         object?[] va = [], vb = [];
         if (a is DafnyTuple ta && b is DafnyTuple tb) { va = ta.Elems; vb = tb.Elems; }

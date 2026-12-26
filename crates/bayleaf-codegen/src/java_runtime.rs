@@ -397,26 +397,110 @@ pub const JAVA_PRELUDE: &str = r#"
         @Override public String toString() { return DafnyToString(this); }
     }
 
+    private static int DafnyKeyHash(Object v) {
+        v = DafnyForce(v);
+        if (v == null) return 0;
+        if (v instanceof BigInteger || v instanceof java.lang.Integer || v instanceof Long || v instanceof DafnyUnsigned) {
+            return DafnyInt(v).hashCode();
+        }
+        if (v instanceof DafnyReal r) {
+            return 31 * r.num.hashCode() + r.den.hashCode();
+        }
+        if (v instanceof DafnyStr s) {
+            int h = 1;
+            for (int c : s.codes) h = 31 * h + DafnyHash(new DafnyChar(c));
+            return h;
+        }
+        if (v instanceof DafnySeq q) {
+            int h = 1;
+            for (Object e : q.elems) h = 31 * h + DafnyKeyHash(e);
+            return h;
+        }
+        if (v instanceof DafnyTuple t) {
+            int h = 1;
+            for (Object e : t.elems) h = 31 * h + DafnyKeyHash(e);
+            return h;
+        }
+        if (v instanceof DafnyDt d) {
+            if (d._isCo()) return 0;
+            Object[] vals = d._fieldValues();
+            if (d._unwrapped() && vals.length == 1) return DafnyKeyHash(vals[0]);
+            long hash = 5381;
+            hash = ((hash << 5) + hash) + d._tagIndex();
+            for (Object f : vals) hash = ((hash << 5) + hash) + DafnyKeyHash(f);
+            return (int) hash;
+        }
+        if (v instanceof DafnySet s) {
+            int h = 0;
+            for (Object e : s.elems) h += DafnyKeyHash(e);
+            return h;
+        }
+        if (v instanceof DafnyMultiSet ms) {
+            int h = 0;
+            for (DafnyPair p : ms.pairs) h += DafnyKeyHash(p.key) ^ DafnyKeyHash(p.val);
+            return h;
+        }
+        if (v instanceof DafnyMap m) {
+            int h = 0;
+            for (DafnyPair p : m.entries) h += DafnyKeyHash(p.key) ^ DafnyKeyHash(p.val);
+            return h;
+        }
+        return DafnyHash(v);
+    }
+
+    private static final class DafnyKeyBox {
+        final Object val;
+        final int hash;
+        DafnyKeyBox(Object val) {
+            Object f = DafnyForce(val);
+            this.val = f;
+            this.hash = DafnyKeyHash(f);
+        }
+        @Override public int hashCode() { return hash; }
+        @Override public boolean equals(Object obj) {
+            return obj instanceof DafnyKeyBox && DafnyKeyEq(val, ((DafnyKeyBox) obj).val);
+        }
+    }
+
     public static final class DafnySet {
         public final List<Object> elems;
+        private java.util.HashSet<DafnyKeyBox> index;
+        private java.util.HashSet<DafnyKeyBox> ensureIndex() {
+            if (index != null) return index;
+            java.util.HashSet<DafnyKeyBox> hs = new java.util.HashSet<>(Math.max(16, elems.size() * 2));
+            for (Object e : elems) hs.add(new DafnyKeyBox(e));
+            index = hs;
+            return hs;
+        }
         public DafnySet() { this.elems = new ArrayList<>(); }
         public DafnySet(Iterable<Object> items) {
             this.elems = new ArrayList<>();
+            java.util.HashSet<DafnyKeyBox> seen = new java.util.HashSet<>();
             for (Object item : items) {
-                if (!contains(item)) elems.add(item);
+                if (seen.add(new DafnyKeyBox(item))) elems.add(item);
             }
+            if (elems.size() >= 16) this.index = seen;
         }
         // Takes ownership of a fresh list that has no duplicates under DafnyEq.
-        private DafnySet(ArrayList<Object> unique, boolean isUnique) { this.elems = unique; }
-        static DafnySet ofUnique(ArrayList<Object> unique) { return new DafnySet(unique, true); }
+        private DafnySet(ArrayList<Object> unique, java.util.HashSet<DafnyKeyBox> index) {
+            this.elems = unique;
+            this.index = index;
+        }
+        static DafnySet ofUnique(ArrayList<Object> unique) { return new DafnySet(unique, null); }
         public static DafnySet fromItems(Object... items) { return new DafnySet(Arrays.asList(items)); }
         public int count() { return elems.size(); }
         public boolean contains(Object x) {
+            if (elems.size() >= 16 || index != null) return ensureIndex().contains(new DafnyKeyBox(x));
             for (Object e : elems) if (DafnyKeyEq(e, x)) return true;
             return false;
         }
         public DafnySet union(DafnySet other) {
             ArrayList<Object> res = new ArrayList<>(elems);
+            if (elems.size() + other.elems.size() >= 16) {
+                java.util.HashSet<DafnyKeyBox> seen = new java.util.HashSet<>(ensureIndex());
+                for (Object e : other.elems) if (seen.add(new DafnyKeyBox(e))) res.add(e);
+                return new DafnySet(res, seen);
+            }
             for (Object e : other.elems) if (!contains(e)) res.add(e);
             return ofUnique(res);
         }
@@ -466,27 +550,39 @@ pub const JAVA_PRELUDE: &str = r#"
 
     public static final class DafnyMultiSet {
         public final List<DafnyPair> pairs;
+        private java.util.HashMap<DafnyKeyBox, Integer> index;
+        private java.util.HashMap<DafnyKeyBox, Integer> ensureIndex() {
+            if (index != null) return index;
+            java.util.HashMap<DafnyKeyBox, Integer> map = new java.util.HashMap<>(Math.max(16, pairs.size() * 2));
+            for (int i = 0; i < pairs.size(); i++) map.put(new DafnyKeyBox(pairs.get(i).key), i);
+            index = map;
+            return map;
+        }
         public DafnyMultiSet() { this.pairs = new ArrayList<>(); }
         public DafnyMultiSet(Iterable<DafnyPair> items) {
             this.pairs = new ArrayList<>();
+            java.util.HashMap<DafnyKeyBox, Integer> map = new java.util.HashMap<>();
             for (DafnyPair p : items) {
                 BigInteger c = (BigInteger) p.val;
-                if (c.signum() > 0) add(pairs, p.key, c);
-            }
-        }
-        private static void add(List<DafnyPair> pairs, Object k, BigInteger c) {
-            for (int i = 0; i < pairs.size(); i++) {
-                if (DafnyKeyEq(pairs.get(i).key, k)) {
-                    BigInteger nc = ((BigInteger) pairs.get(i).val).add(c);
-                    pairs.set(i, new DafnyPair(pairs.get(i).key, nc));
-                    return;
+                if (c.signum() <= 0) continue;
+                DafnyKeyBox kb = new DafnyKeyBox(p.key);
+                Integer idx = map.get(kb);
+                if (idx != null) {
+                    DafnyPair old = pairs.get(idx);
+                    pairs.set(idx, new DafnyPair(old.key, ((BigInteger) old.val).add(c)));
+                } else {
+                    map.put(kb, pairs.size());
+                    pairs.add(new DafnyPair(p.key, c));
                 }
             }
-            pairs.add(new DafnyPair(k, c));
+            if (pairs.size() >= 16) this.index = map;
         }
         // Takes ownership of a fresh list with unique keys and positive counts.
-        private DafnyMultiSet(ArrayList<DafnyPair> unique, boolean isUnique) { this.pairs = unique; }
-        private static DafnyMultiSet ofUnique(ArrayList<DafnyPair> unique) { return new DafnyMultiSet(unique, true); }
+        private DafnyMultiSet(ArrayList<DafnyPair> unique, java.util.HashMap<DafnyKeyBox, Integer> index) {
+            this.pairs = unique;
+            this.index = index;
+        }
+        private static DafnyMultiSet ofUnique(ArrayList<DafnyPair> unique) { return new DafnyMultiSet(unique, null); }
         public static DafnyMultiSet fromItems(Object... items) { return fromIter(Arrays.asList(items)); }
         public static DafnyMultiSet fromIter(Iterable<Object> items) {
             ArrayList<DafnyPair> ps = new ArrayList<>();
@@ -494,6 +590,10 @@ pub const JAVA_PRELUDE: &str = r#"
             return new DafnyMultiSet(ps);
         }
         public BigInteger countOf(Object k) {
+            if (pairs.size() >= 16 || index != null) {
+                Integer idx = ensureIndex().get(new DafnyKeyBox(k));
+                return idx != null ? (BigInteger) pairs.get(idx).val : BigInteger.ZERO;
+            }
             for (DafnyPair p : pairs) if (DafnyKeyEq(p.key, k)) return (BigInteger) p.val;
             return BigInteger.ZERO;
         }
@@ -510,8 +610,21 @@ pub const JAVA_PRELUDE: &str = r#"
         }
         public DafnyMultiSet union(DafnyMultiSet other) {
             ArrayList<DafnyPair> ps = new ArrayList<>(pairs);
-            for (DafnyPair p : other.pairs) add(ps, p.key, (BigInteger) p.val);
-            return ofUnique(ps);
+            java.util.HashMap<DafnyKeyBox, Integer> map = new java.util.HashMap<>(Math.max(16, (ps.size() + other.pairs.size()) * 2));
+            for (int i = 0; i < ps.size(); i++) map.put(new DafnyKeyBox(ps.get(i).key), i);
+            for (DafnyPair p : other.pairs) {
+                DafnyKeyBox kb = new DafnyKeyBox(p.key);
+                Integer idx = map.get(kb);
+                BigInteger c = (BigInteger) p.val;
+                if (idx != null) {
+                    DafnyPair old = ps.get(idx);
+                    ps.set(idx, new DafnyPair(old.key, ((BigInteger) old.val).add(c)));
+                } else {
+                    map.put(kb, ps.size());
+                    ps.add(new DafnyPair(p.key, c));
+                }
+            }
+            return new DafnyMultiSet(ps, ps.size() >= 16 ? map : null);
         }
         public DafnyMultiSet diff(DafnyMultiSet other) {
             ArrayList<DafnyPair> ps = new ArrayList<>();
@@ -546,43 +659,90 @@ pub const JAVA_PRELUDE: &str = r#"
 
     public static final class DafnyMap {
         public final List<DafnyPair> entries;
+        private java.util.HashMap<DafnyKeyBox, Integer> index;
+        private java.util.HashMap<DafnyKeyBox, Integer> ensureIndex() {
+            if (index != null) return index;
+            java.util.HashMap<DafnyKeyBox, Integer> map = new java.util.HashMap<>(Math.max(16, entries.size() * 2));
+            for (int i = 0; i < entries.size(); i++) map.put(new DafnyKeyBox(entries.get(i).key), i);
+            index = map;
+            return map;
+        }
         public DafnyMap() { this.entries = new ArrayList<>(); }
         public DafnyMap(Iterable<DafnyPair> items) {
             this.entries = new ArrayList<>();
-            for (DafnyPair p : items) put(entries, p.key, p.val);
-        }
-        // A later equal key replaces both the key and the value, in place.
-        private static void put(List<DafnyPair> entries, Object k, Object v) {
-            for (int i = 0; i < entries.size(); i++) {
-                if (DafnyKeyEq(entries.get(i).key, k)) {
-                    entries.set(i, new DafnyPair(k, v));
-                    return;
+            java.util.HashMap<DafnyKeyBox, Integer> map = new java.util.HashMap<>();
+            for (DafnyPair p : items) {
+                DafnyKeyBox kb = new DafnyKeyBox(p.key);
+                Integer idx = map.get(kb);
+                if (idx != null) {
+                    entries.set(idx, new DafnyPair(p.key, p.val));
+                } else {
+                    map.put(kb, entries.size());
+                    entries.add(new DafnyPair(p.key, p.val));
                 }
             }
-            entries.add(new DafnyPair(k, v));
+            if (entries.size() >= 16) this.index = map;
         }
         // Takes ownership of a fresh list with unique keys.
-        private DafnyMap(ArrayList<DafnyPair> unique, boolean isUnique) { this.entries = unique; }
-        private static DafnyMap ofUnique(ArrayList<DafnyPair> unique) { return new DafnyMap(unique, true); }
+        private DafnyMap(ArrayList<DafnyPair> unique, java.util.HashMap<DafnyKeyBox, Integer> index) {
+            this.entries = unique;
+            this.index = index;
+        }
+        private static DafnyMap ofUnique(ArrayList<DafnyPair> unique) { return new DafnyMap(unique, null); }
         public static DafnyMap fromPairs(DafnyPair... pairs) { return new DafnyMap(Arrays.asList(pairs)); }
         public int count() { return entries.size(); }
         public boolean contains(Object k) {
+            if (entries.size() >= 16 || index != null) return ensureIndex().containsKey(new DafnyKeyBox(k));
             for (DafnyPair p : entries) if (DafnyKeyEq(p.key, k)) return true;
             return false;
         }
         public Object get(Object k) {
+            if (entries.size() >= 16 || index != null) {
+                Integer idx = ensureIndex().get(new DafnyKeyBox(k));
+                if (idx != null) return entries.get(idx).val;
+                throw new RuntimeException("key not found in map");
+            }
             for (DafnyPair p : entries) if (DafnyKeyEq(p.key, k)) return p.val;
             throw new RuntimeException("key not found in map");
         }
         public DafnyMap update(Object k, Object v) {
             ArrayList<DafnyPair> es = new ArrayList<>(entries);
-            put(es, k, v);
+            if (entries.size() >= 16 || index != null) {
+                java.util.HashMap<DafnyKeyBox, Integer> map = new java.util.HashMap<>(ensureIndex());
+                DafnyKeyBox kb = new DafnyKeyBox(k);
+                Integer idx = map.get(kb);
+                if (idx != null) {
+                    es.set(idx, new DafnyPair(k, v));
+                } else {
+                    map.put(kb, es.size());
+                    es.add(new DafnyPair(k, v));
+                }
+                return new DafnyMap(es, map);
+            }
+            for (int i = 0; i < es.size(); i++) {
+                if (DafnyKeyEq(es.get(i).key, k)) {
+                    es.set(i, new DafnyPair(k, v));
+                    return ofUnique(es);
+                }
+            }
+            es.add(new DafnyPair(k, v));
             return ofUnique(es);
         }
         public DafnyMap union(DafnyMap other) {
             ArrayList<DafnyPair> es = new ArrayList<>(entries);
-            for (DafnyPair p : other.entries) put(es, p.key, p.val);
-            return ofUnique(es);
+            java.util.HashMap<DafnyKeyBox, Integer> map = new java.util.HashMap<>(Math.max(16, (es.size() + other.entries.size()) * 2));
+            for (int i = 0; i < es.size(); i++) map.put(new DafnyKeyBox(es.get(i).key), i);
+            for (DafnyPair p : other.entries) {
+                DafnyKeyBox kb = new DafnyKeyBox(p.key);
+                Integer idx = map.get(kb);
+                if (idx != null) {
+                    es.set(idx, new DafnyPair(p.key, p.val));
+                } else {
+                    map.put(kb, es.size());
+                    es.add(new DafnyPair(p.key, p.val));
+                }
+            }
+            return new DafnyMap(es, es.size() >= 16 ? map : null);
         }
         public DafnyMap diff(DafnySet keys) {
             ArrayList<DafnyPair> es = new ArrayList<>();
@@ -694,7 +854,35 @@ pub const JAVA_PRELUDE: &str = r#"
             for (int i = 0; i < qa.elems.size(); i++) if (!DafnySameReals(qa.elems.get(i), qb.elems.get(i))) return false;
         }
         if (a instanceof DafnyMap ma && b instanceof DafnyMap mb) {
-            for (DafnyPair p : ma.entries) if (!DafnySameReals(p.val, mb.get(p.key))) return false;
+            for (DafnyPair p : ma.entries) {
+                boolean matched = false;
+                for (DafnyPair q : mb.entries) {
+                    if (DafnyEq(p.key, q.key)) {
+                        if (!DafnySameReals(p.key, q.key) || !DafnySameReals(p.val, q.val)) return false;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return false;
+            }
+        }
+        if (a instanceof DafnySet sa && b instanceof DafnySet sb) {
+            for (Object e : sa.elems) {
+                boolean matched = false;
+                for (Object f : sb.elems) {
+                    if (DafnyKeyEq(e, f)) { matched = true; break; }
+                }
+                if (!matched) return false;
+            }
+        }
+        if (a instanceof DafnyMultiSet msa && b instanceof DafnyMultiSet msb) {
+            for (DafnyPair p : msa.pairs) {
+                boolean matched = false;
+                for (DafnyPair q : msb.pairs) {
+                    if (DafnyKeyEq(p.key, q.key)) { matched = true; break; }
+                }
+                if (!matched) return false;
+            }
         }
         if (a instanceof DafnyTuple ta && b instanceof DafnyTuple tb) return DafnySameReals(ta.elems, tb.elems);
         if (a instanceof DafnyDt da && b instanceof DafnyDt db) {

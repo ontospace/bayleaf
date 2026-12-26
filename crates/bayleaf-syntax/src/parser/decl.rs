@@ -312,7 +312,7 @@ impl Parser<'_> {
         };
         self.check_decl_modifiers(&mut mods, "module", allowed);
         attrs.extend(self.parse_attributes());
-        let saved_opts = self.opts.clone();
+        let saved_opts = self.opts;
         self.apply_options_attrs(&attrs);
         let name = self.parse_module_name();
         let is_replaces = self.at(&TokenKind::KwReplaces);

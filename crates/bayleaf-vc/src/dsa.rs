@@ -270,7 +270,17 @@ fn infer_fallback_sort(expr: &BoogieExpr) -> BoogieSort {
 }
 
 fn subst_vars(expr: &BoogieExpr, map: &HashMap<String, String>) -> BoogieExpr {
+    let mut shadowed = Vec::new();
+    subst_vars_inner(expr, map, &mut shadowed)
+}
+
+fn subst_vars_inner<'a>(
+    expr: &'a BoogieExpr,
+    map: &HashMap<String, String>,
+    shadowed: &mut Vec<&'a str>,
+) -> BoogieExpr {
     match expr {
+        BoogieExpr::Var(name) if shadowed.contains(&name.as_str()) => expr.clone(),
         BoogieExpr::Var(name) => map
             .get(name)
             .map_or_else(|| expr.clone(), |rep| BoogieExpr::Var(rep.clone())),
@@ -281,48 +291,62 @@ fn subst_vars(expr: &BoogieExpr, map: &HashMap<String, String>) -> BoogieExpr {
         | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _) => expr.clone(),
         BoogieExpr::BvZeroExtend(k, inner) => {
-            BoogieExpr::BvZeroExtend(*k, Box::new(subst_vars(inner, map)))
+            BoogieExpr::BvZeroExtend(*k, Box::new(subst_vars_inner(inner, map, shadowed)))
         }
         BoogieExpr::BvExtract(hi, lo, inner) => {
-            BoogieExpr::BvExtract(*hi, *lo, Box::new(subst_vars(inner, map)))
+            BoogieExpr::BvExtract(*hi, *lo, Box::new(subst_vars_inner(inner, map, shadowed)))
         }
-        BoogieExpr::BvToInt(inner) => BoogieExpr::BvToInt(Box::new(subst_vars(inner, map))),
-        BoogieExpr::IntToBv(w, inner) => BoogieExpr::IntToBv(*w, Box::new(subst_vars(inner, map))),
-        BoogieExpr::App(f, args) => {
-            BoogieExpr::App(f.clone(), args.iter().map(|a| subst_vars(a, map)).collect())
+        BoogieExpr::BvToInt(inner) => {
+            BoogieExpr::BvToInt(Box::new(subst_vars_inner(inner, map, shadowed)))
         }
-        BoogieExpr::Unary(op, inner) => BoogieExpr::Unary(*op, Box::new(subst_vars(inner, map))),
+        BoogieExpr::IntToBv(w, inner) => {
+            BoogieExpr::IntToBv(*w, Box::new(subst_vars_inner(inner, map, shadowed)))
+        }
+        BoogieExpr::App(f, args) => BoogieExpr::App(
+            f.clone(),
+            args.iter()
+                .map(|a| subst_vars_inner(a, map, shadowed))
+                .collect(),
+        ),
+        BoogieExpr::Unary(op, inner) => {
+            BoogieExpr::Unary(*op, Box::new(subst_vars_inner(inner, map, shadowed)))
+        }
         BoogieExpr::Binary(op, l, r) => BoogieExpr::Binary(
             *op,
-            Box::new(subst_vars(l, map)),
-            Box::new(subst_vars(r, map)),
+            Box::new(subst_vars_inner(l, map, shadowed)),
+            Box::new(subst_vars_inner(r, map, shadowed)),
         ),
         BoogieExpr::Ite(c, t, e) => BoogieExpr::Ite(
-            Box::new(subst_vars(c, map)),
-            Box::new(subst_vars(t, map)),
-            Box::new(subst_vars(e, map)),
+            Box::new(subst_vars_inner(c, map, shadowed)),
+            Box::new(subst_vars_inner(t, map, shadowed)),
+            Box::new(subst_vars_inner(e, map, shadowed)),
         ),
-        BoogieExpr::Select(a, i) => {
-            BoogieExpr::Select(Box::new(subst_vars(a, map)), Box::new(subst_vars(i, map)))
-        }
+        BoogieExpr::Select(a, i) => BoogieExpr::Select(
+            Box::new(subst_vars_inner(a, map, shadowed)),
+            Box::new(subst_vars_inner(i, map, shadowed)),
+        ),
         BoogieExpr::Store(a, i, v) => BoogieExpr::Store(
-            Box::new(subst_vars(a, map)),
-            Box::new(subst_vars(i, map)),
-            Box::new(subst_vars(v, map)),
+            Box::new(subst_vars_inner(a, map, shadowed)),
+            Box::new(subst_vars_inner(i, map, shadowed)),
+            Box::new(subst_vars_inner(v, map, shadowed)),
         ),
-        BoogieExpr::ConstArray(idx_s, val_s, v) => {
-            BoogieExpr::ConstArray(idx_s.clone(), val_s.clone(), Box::new(subst_vars(v, map)))
-        }
+        BoogieExpr::ConstArray(idx_s, val_s, v) => BoogieExpr::ConstArray(
+            idx_s.clone(),
+            val_s.clone(),
+            Box::new(subst_vars_inner(v, map, shadowed)),
+        ),
         BoogieExpr::Let(binds, body) => {
             let new_binds: Vec<(String, BoogieExpr)> = binds
                 .iter()
-                .map(|(n, e)| (n.clone(), subst_vars(e, map)))
+                .map(|(n, e)| (n.clone(), subst_vars_inner(e, map, shadowed)))
                 .collect();
-            let mut inner_map = map.clone();
-            for (n, _) in &new_binds {
-                inner_map.remove(n);
+            let mark = shadowed.len();
+            for (n, _) in binds {
+                shadowed.push(n.as_str());
             }
-            BoogieExpr::Let(new_binds, Box::new(subst_vars(body, &inner_map)))
+            let new_body = subst_vars_inner(body, map, shadowed);
+            shadowed.truncate(mark);
+            BoogieExpr::Let(new_binds, Box::new(new_body))
         }
         BoogieExpr::Quant {
             is_forall,
@@ -331,19 +355,26 @@ fn subst_vars(expr: &BoogieExpr, map: &HashMap<String, String>) -> BoogieExpr {
             weight,
             body,
         } => {
-            let mut inner_map = map.clone();
+            let mark = shadowed.len();
             for (b, _) in vars {
-                inner_map.remove(b.as_str());
+                shadowed.push(b.as_str());
             }
+            let new_triggers = triggers
+                .iter()
+                .map(|tg| {
+                    tg.iter()
+                        .map(|t| subst_vars_inner(t, map, shadowed))
+                        .collect()
+                })
+                .collect();
+            let new_body = subst_vars_inner(body, map, shadowed);
+            shadowed.truncate(mark);
             BoogieExpr::Quant {
                 is_forall: *is_forall,
                 vars: vars.clone(),
-                triggers: triggers
-                    .iter()
-                    .map(|tg| tg.iter().map(|t| subst_vars(t, &inner_map)).collect())
-                    .collect(),
+                triggers: new_triggers,
                 weight: *weight,
-                body: Box::new(subst_vars(body, &inner_map)),
+                body: Box::new(new_body),
             }
         }
     }
