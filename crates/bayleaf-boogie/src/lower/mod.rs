@@ -1,4 +1,5 @@
 mod big_int;
+pub mod can_call;
 pub mod coinduction;
 pub mod decls;
 pub mod expr;
@@ -71,8 +72,13 @@ pub struct LowerCtx<'a> {
     pub requires_arities: BTreeSet<usize>,
     /// The arities of the partial arrow types that have a constraint, one bit for each.
     partial_arrow_arities: std::cell::Cell<u32>,
+    /// The same for `Reads`.
+    reading_arrow_arities: std::cell::Cell<u32>,
     pub reads_arities: BTreeSet<usize>,
     pub cur_reads_frames: Option<Vec<(BoogieExpr, Ty)>>,
+    /// In the postcondition of a function with a body, where Dafny does not check `reads`.
+    pub skips_reads_checks: bool,
+    pub can_call: can_call::CanCallSymbols,
     pub lambda_handles: HashMap<LambdaCaptureKey, String>,
     pub fn_handles: HashMap<(DefId, String, bool), String>,
     pub seq_gen_handles: HashMap<SeqGenCaptureKey, String>,
@@ -94,6 +100,8 @@ pub struct LowerCtx<'a> {
     pub in_codatatype_ctor: bool,
     pub heap_in_scope: bool,
     pub in_ghost_wf: bool,
+    /// The declaration has a `hide` statement: as in Dafny, no predicate is inlined there.
+    pub contains_hide: bool,
     /// See [`BoogieProc::has_call`].
     pub has_call: bool,
     /// The definite-assignment trackers of the fields, in the first division of a constructor.
@@ -215,14 +223,34 @@ pub(super) struct ArgumentConstraint {
     pub(super) is_known: bool,
 }
 
+const fn arrow_freedom(kind: bayleaf_syntax::ArrowKind) -> u8 {
+    match kind {
+        bayleaf_syntax::ArrowKind::Pure => 0,
+        bayleaf_syntax::ArrowKind::Partial => 1,
+        bayleaf_syntax::ArrowKind::Total => 2,
+    }
+}
+
+/// `src` is an arrow type that allows more preconditions or more `reads` than the arrow type `dst`.
+fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
+    let freedom = |ty: &Ty| match unwrap_ghost_ty(ty) {
+        Ty::Arrow { kind, .. } => Some(arrow_freedom(*kind)),
+        _ => None,
+    };
+    if let (Some(src), Some(dst)) = (element_type(src), element_type(dst)) {
+        return narrows_arrow(src, dst);
+    }
+    matches!((freedom(src), freedom(dst)), (Some(src), Some(dst)) if src > dst)
+}
+
 const fn is_partial_arrow(ty: &Ty) -> bool {
     matches!(ty, Ty::Arrow { kind, .. } if !matches!(kind, bayleaf_syntax::ArrowKind::Pure))
 }
 
 /// Each value of type `a` is a value of type `b`: the types are equal, or `b` is a base type of the
 /// subset type `a`, also for the elements of a sequence or a set. The kind of an arrow type (`->`,
-/// `-->`, `~>`) is not part of the comparison: the preconditions of calls depend on it, and not the
-/// type of the result.
+/// `-->`, `~>`) is not part of the comparison: see [`narrows_arrow`]. A function that accepts more
+/// arguments, or that has fewer results, is also a value of the arrow type.
 fn is_value_subtype(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (
@@ -236,8 +264,13 @@ fn is_value_subtype(a: &Ty, b: &Ty) -> bool {
                 ret: r2,
                 ..
             },
-        ) => p1 == p2 && r1 == r2,
+        ) => {
+            p1.len() == p2.len()
+                && p1.iter().zip(p2).all(|(a, b)| is_value_subtype(b, a))
+                && is_value_subtype(r1, r2)
+        }
         (Ty::Seq(a), Ty::Seq(b)) | (Ty::Set(a), Ty::Set(b)) => is_value_subtype(a, b),
+        (Ty::Nat, Ty::Int) => true,
         _ if a == b => true,
         (Ty::Subset { base, .. }, _) => is_value_subtype(base, b),
         _ => false,
@@ -489,6 +522,22 @@ fn has_static_member_of_generic_owner(program: &bayleaf_resolve::ResolvedProgram
         .any(|(is_static, owner)| is_static && owner.is_some_and(|o| generic.contains(&o)))
 }
 
+fn can_call_symbols(functions: &[FunctionHir]) -> can_call::CanCallSymbols {
+    let mut symbols = can_call::CanCallSymbols::default();
+    for f in functions {
+        let can_call = format!("{}#canCall", f.boogie_name);
+        if matches!(
+            f.kind,
+            bayleaf_syntax::FunctionKind::GreatestPredicate
+                | bayleaf_syntax::FunctionKind::LeastPredicate
+        ) {
+            symbols.insert(&format!("{}#", f.boogie_name), can_call.clone(), 2);
+        }
+        symbols.insert(&f.boogie_name, can_call, usize::from(f.is_recursive));
+    }
+    symbols
+}
+
 impl<'a> LowerCtx<'a> {
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -573,8 +622,11 @@ impl<'a> LowerCtx<'a> {
             apply_arities: (0..=6).collect(),
             requires_arities: BTreeSet::new(),
             partial_arrow_arities: std::cell::Cell::new(0),
+            reading_arrow_arities: std::cell::Cell::new(0),
             reads_arities: BTreeSet::new(),
             cur_reads_frames: None,
+            skips_reads_checks: false,
+            can_call: can_call_symbols(&prog.program.functions),
             lambda_handles: HashMap::new(),
             fn_handles: HashMap::new(),
             seq_gen_handles: HashMap::new(),
@@ -595,6 +647,7 @@ impl<'a> LowerCtx<'a> {
             in_codatatype_ctor: false,
             heap_in_scope: false,
             in_ghost_wf: false,
+            contains_hide: false,
             has_call: false,
             ctor_defass_fields: BTreeMap::new(),
             ctor_type_facts: Vec::new(),
@@ -682,6 +735,7 @@ impl<'a> LowerCtx<'a> {
         proc.body
             .iter_mut()
             .for_each(crate::ir::ast::BoogieCmd::assume_inherited);
+        self.can_call.finish_proc();
         self.procs.push(proc);
     }
 
@@ -1467,9 +1521,17 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// The fact that a variable or a result has type `ty`, as in a `where` clause of Dafny. The
+    /// constraint of a type of numbers, bitvectors or `bool` does not give `#canCall` here.
     #[must_use]
     pub fn type_constraint(&self, expr: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
-        self.type_constraint_at(expr, ty, 0)
+        self.type_constraint_at(expr, ty, 0, true)
+    }
+
+    /// Like `$Is(expr, ty)` in Dafny, which also gives `#canCall` for the calls in constraints.
+    #[must_use]
+    pub fn is_constraint(&self, expr: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+        self.type_constraint_at(expr, ty, 0, false)
     }
 
     #[must_use]
@@ -1544,10 +1606,87 @@ impl<'a> LowerCtx<'a> {
     ) -> Option<BoogieExpr> {
         let src = unwrap_ghost_ty(src_ty);
         let dst = unwrap_ghost_ty(dst_ty);
+        let arrow = self.arrow_constraint(expr, src, dst);
         if !self.ty_has_refinement_constraint(dst) && same_plain_concrete_ty(src, dst) {
+            return arrow;
+        }
+        let parts = [self.is_constraint(expr, dst_ty), arrow];
+        parts.into_iter().flatten().reduce(BoogieExpr::and)
+    }
+
+    /// A function of type `->` has no precondition, and only a function of type `~>` can read the
+    /// heap. The obligation that the function `expr` of type `src` is a value of the arrow type
+    /// `dst`.
+    pub(super) fn arrow_constraint(
+        &self,
+        expr: &BoogieExpr,
+        src: &Ty,
+        dst: &Ty,
+    ) -> Option<BoogieExpr> {
+        if !narrows_arrow(src, dst) {
             return None;
         }
-        self.type_constraint(expr, dst_ty)
+        // The elements of a multiset have no check.
+        if matches!(src, Ty::MultiSet(_)) {
+            return None;
+        }
+        let is_seq = matches!(src, Ty::Seq(_));
+        if let (Some(src), Some(dst)) = (element_type(src), element_type(dst)) {
+            let elem = BoogieExpr::var("$elem");
+            let is_in = if is_seq {
+                BoogieExpr::app("Seq#Contains", vec![expr.clone(), elem.clone()])
+            } else {
+                BoogieExpr::Select(Box::new(expr.clone()), Box::new(elem.clone()))
+            };
+            let fits = self.arrow_constraint(&self.unbox_expr(elem, dst), src, dst)?;
+            return Some(BoogieExpr::forall(
+                vec![("$elem".to_owned(), BoogieSort::Box)],
+                vec![vec![is_in.clone()]],
+                None,
+                BoogieExpr::implies(is_in, fits),
+            ));
+        }
+        let (Ty::Arrow { kind: from, .. }, Ty::Arrow { params, kind, .. }) = (src, dst) else {
+            return None;
+        };
+        let mut vars = Vec::new();
+        let mut args = vec![expr.clone()];
+        let mut guards = Vec::new();
+        for (index, ty) in params.iter().enumerate() {
+            let name = format!("$arg_{index}");
+            let arg = BoogieExpr::var(&name);
+            guards.extend(self.is_constraint(&arg, ty));
+            vars.push((name, self.sort_of_ty(ty)));
+            args.push(self.box_expr(arg, ty));
+        }
+        let arity = params.len();
+        let mut parts = Vec::new();
+        if *kind == bayleaf_syntax::ArrowKind::Pure {
+            let used = &self.partial_arrow_arities;
+            used.set(used.get() | 1 << arity);
+            parts.push(BoogieExpr::app(format!("Requires#{arity}"), args.clone()));
+        }
+        if *from == bayleaf_syntax::ArrowKind::Total {
+            let used = &self.reading_arrow_arities;
+            used.set(used.get() | 1 << arity);
+            parts.push(BoogieExpr::app(
+                "Set#Equal",
+                vec![
+                    BoogieExpr::app(format!("Reads#{arity}"), args),
+                    BoogieExpr::app("Set#Empty", Vec::new()),
+                ],
+            ));
+        }
+        let body = parts.into_iter().reduce(BoogieExpr::and)?;
+        let body = match guards.into_iter().reduce(BoogieExpr::and) {
+            Some(guard) => BoogieExpr::implies(guard, body),
+            None => body,
+        };
+        Some(if vars.is_empty() {
+            body
+        } else {
+            BoogieExpr::forall(vars, Vec::new(), None, body)
+        })
     }
 
     /// The obligation that `value`, the lowered form of `e`, has type `dst_ty`. As in Dafny, a
@@ -1558,10 +1697,90 @@ impl<'a> LowerCtx<'a> {
         e: &TypedExpr,
         dst_ty: &Ty,
     ) -> Option<BoogieExpr> {
-        if is_value_subtype(&e.ty, dst_ty) && has_checked_type(e) {
+        let own = self.own_type(e);
+        if is_value_subtype(&own, dst_ty) && has_checked_type(e) && !narrows_arrow(&own, dst_ty) {
             return None;
         }
-        self.assert_type_constraint(value, &e.ty, dst_ty)
+        self.assert_type_constraint(value, &own, dst_ty)
+    }
+
+    /// The type of `e`. As in Dafny, the clauses of a lambda expression and of a function decide
+    /// the kind of its arrow type; the resolver gives them a fixed kind.
+    pub(super) fn own_type<'e>(&self, e: &'e TypedExpr) -> std::borrow::Cow<'e, Ty> {
+        let mut ty = std::borrow::Cow::Borrowed(&e.ty);
+        if let Some(own) = self.own_arrow_kind(e)
+            && let Ty::Arrow { kind, .. } = &e.ty
+            && *kind != own
+            && let Ty::Arrow { kind, .. } = ty.to_mut()
+        {
+            *kind = own;
+        }
+        // The elements of a display decide the type of the elements.
+        if let TypedExprKind::SeqDisplay(elems) | TypedExprKind::SetDisplay { elems, .. } = &e.kind
+            && matches!(element_type(&e.ty), Some(Ty::Arrow { .. }))
+            && let Some(widest) = elems
+                .iter()
+                .filter_map(|x| self.own_arrow_kind(x))
+                .max_by_key(|kind| arrow_freedom(*kind))
+            && let Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) = ty.to_mut()
+            && let Ty::Arrow { kind, .. } = elem.as_mut()
+        {
+            *kind = widest;
+        }
+        ty
+    }
+
+    fn own_arrow_kind(&self, e: &TypedExpr) -> Option<bayleaf_syntax::ArrowKind> {
+        use bayleaf_syntax::ArrowKind;
+        let Ty::Arrow { kind, params, ret } = &e.ty else {
+            return None;
+        };
+        let of_clauses = |reads: bool, requires: bool| match (reads, requires) {
+            (true, _) => ArrowKind::Total,
+            (false, true) => ArrowKind::Partial,
+            (false, false) => ArrowKind::Pure,
+        };
+        let widest = |kinds: &mut dyn Iterator<Item = Option<ArrowKind>>| {
+            kinds.flatten().max_by_key(|kind| arrow_freedom(*kind))
+        };
+        match &e.kind {
+            TypedExprKind::Lambda {
+                reads,
+                reads_star,
+                requires,
+                ..
+            } => Some(of_clauses(
+                *reads_star || !reads.is_empty(),
+                !requires.is_empty(),
+            )),
+            // A function without arguments is the function itself, and not a call.
+            TypedExprKind::FunctionCall { func, args, .. } => {
+                let f = self.functions_by_id.get(func)?;
+                let is_value = args.len() < f.params.len()
+                    || (f.params.is_empty() && params.is_empty() && **ret == f.return_ty);
+                Some(if is_value {
+                    of_clauses(f.reads_star || !f.reads.is_empty(), !f.requires.is_empty())
+                } else {
+                    *kind
+                })
+            }
+            TypedExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => widest(
+                &mut [then_branch, else_branch]
+                    .into_iter()
+                    .map(|b| self.own_arrow_kind(b)),
+            ),
+            TypedExprKind::Match { cases, .. } => {
+                widest(&mut cases.iter().map(|c| self.own_arrow_kind(&c.body)))
+            }
+            TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. } => {
+                self.own_arrow_kind(body)
+            }
+            _ => Some(*kind),
+        }
     }
 
     /// The type of a parameter for one call, and the obligation that `arg` has this type. `value`
@@ -1575,14 +1794,15 @@ impl<'a> LowerCtx<'a> {
         type_args: &[(u32, Ty)],
     ) -> Option<ArgumentConstraint> {
         let ty = param_ty.substitute_params(type_args);
-        if is_value_subtype(&arg.ty, &ty) && has_checked_type(arg) {
+        let own = self.own_type(arg);
+        if is_value_subtype(&own, &ty) && has_checked_type(arg) && !narrows_arrow(&own, &ty) {
             if is_partial_arrow(&ty) {
                 return None;
             }
             // Only the part that does not depend on type arguments: it is cheap to prove, and
             // the proofs after the call use it as a fact.
-            let value = self.coerce_to_expected_sort(value.clone(), &arg.ty, param_ty);
-            let constraint = self.assert_type_constraint(&value, &arg.ty, param_ty)?;
+            let value = self.coerce_to_expected_sort(value.clone(), &own, param_ty);
+            let constraint = self.assert_type_constraint(&value, &own, param_ty)?;
             return Some(ArgumentConstraint {
                 is_known: true,
                 ty,
@@ -1597,8 +1817,8 @@ impl<'a> LowerCtx<'a> {
                 is_known: false,
             });
         }
-        let value = self.coerce_to_expected_sort(value.clone(), &arg.ty, &ty);
-        let constraint = self.assert_type_constraint(&value, &arg.ty, &ty)?;
+        let value = self.coerce_to_expected_sort(value.clone(), &own, &ty);
+        let constraint = self.assert_type_constraint(&value, &own, &ty)?;
         Some(ArgumentConstraint {
             ty,
             constraint,
@@ -1664,7 +1884,18 @@ impl<'a> LowerCtx<'a> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn type_constraint_at(&self, expr: &BoogieExpr, ty: &Ty, depth: usize) -> Option<BoogieExpr> {
+    fn type_constraint_at(
+        &self,
+        expr: &BoogieExpr,
+        ty: &Ty,
+        depth: usize,
+        is_where: bool,
+    ) -> Option<BoogieExpr> {
+        let form = if is_where && is_inline_constraint(ty) {
+            "where"
+        } else {
+            "pred"
+        };
         match ty {
             Ty::Nat => Some(BoogieExpr::bin(
                 BBinOp::Le,
@@ -1673,10 +1904,10 @@ impl<'a> LowerCtx<'a> {
             )),
             Ty::BitVec(0) => Some(BoogieExpr::eq(expr.clone(), BoogieExpr::int(0))),
             Ty::Subset { id, base, .. } => {
-                let mut acc = self.type_constraint_at(expr, base, depth);
+                let mut acc = self.type_constraint_at(expr, base, depth, is_where);
                 if let Some(sub) = self.subsets_by_id.get(id) {
                     let p = BoogieExpr::app(
-                        format!("Subset#{}.pred", sub.boogie_name),
+                        format!("Subset#{}.{form}", sub.boogie_name),
                         vec![expr.clone()],
                     );
                     conjoin(&mut acc, p);
@@ -1684,12 +1915,12 @@ impl<'a> LowerCtx<'a> {
                 acc
             }
             Ty::Newtype { id, base, .. } => {
-                let mut acc = self.type_constraint_at(expr, base, depth);
+                let mut acc = self.type_constraint_at(expr, base, depth, is_where);
                 if let Some(nt) = self.newtypes_by_id.get(id)
                     && nt.constraint.is_some()
                 {
                     let p = BoogieExpr::app(
-                        format!("Newtype#{}.pred", nt.boogie_name),
+                        format!("Newtype#{}.{form}", nt.boogie_name),
                         vec![expr.clone()],
                     );
                     conjoin(&mut acc, p);
@@ -1707,6 +1938,7 @@ impl<'a> LowerCtx<'a> {
                     ),
                     inner,
                     depth + 1,
+                    false,
                 )
                 .map(|elem_c| {
                     let idx_name = format!("$idx_{depth}");
@@ -1762,7 +1994,8 @@ impl<'a> LowerCtx<'a> {
                                 vec![expr.clone()],
                             );
                             let coerced = self.coerce_to_expected_sort(proj, &field.ty, &inst_ty);
-                            if let Some(fc) = self.type_constraint_at(&coerced, &inst_ty, depth + 1)
+                            if let Some(fc) =
+                                self.type_constraint_at(&coerced, &inst_ty, depth + 1, false)
                             {
                                 let guarded = BoogieExpr::implies(
                                     BoogieExpr::app(&disc, vec![expr.clone()]),
@@ -1789,7 +2022,8 @@ impl<'a> LowerCtx<'a> {
                             let rt = BoogieExpr::eq(self.box_expr(unboxed.clone(), e_ty), proj);
                             acc = BoogieExpr::and(acc, rt);
                         }
-                        if let Some(ec) = self.type_constraint_at(&unboxed, e_ty, depth + 1) {
+                        if let Some(ec) = self.type_constraint_at(&unboxed, e_ty, depth + 1, false)
+                        {
                             acc = BoogieExpr::and(acc, ec);
                         }
                     }
@@ -1799,33 +2033,43 @@ impl<'a> LowerCtx<'a> {
             Ty::Set(elem) | Ty::ISet(elem) if depth < 4 => {
                 let bx_name = format!("$bx_{depth}");
                 let bx_v = BoogieExpr::var(&bx_name);
-                self.type_constraint_at(&self.unbox_expr(bx_v.clone(), elem), elem, depth + 1)
-                    .map(|elem_c| {
-                        let mem = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx_v));
-                        BoogieExpr::forall(
-                            vec![(bx_name, BoogieSort::Box)],
-                            vec![vec![mem.clone()]],
-                            None,
-                            BoogieExpr::implies(mem, elem_c),
-                        )
-                    })
+                self.type_constraint_at(
+                    &self.unbox_expr(bx_v.clone(), elem),
+                    elem,
+                    depth + 1,
+                    false,
+                )
+                .map(|elem_c| {
+                    let mem = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx_v));
+                    BoogieExpr::forall(
+                        vec![(bx_name, BoogieSort::Box)],
+                        vec![vec![mem.clone()]],
+                        None,
+                        BoogieExpr::implies(mem, elem_c),
+                    )
+                })
             }
             Ty::MultiSet(elem) if depth < 4 => {
                 let bx_name = format!("$bx_{depth}");
                 let bx_v = BoogieExpr::var(&bx_name);
-                self.type_constraint_at(&self.unbox_expr(bx_v.clone(), elem), elem, depth + 1)
-                    .map(|elem_c| {
-                        let cnt = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx_v));
-                        BoogieExpr::forall(
-                            vec![(bx_name, BoogieSort::Box)],
-                            vec![vec![cnt.clone()]],
-                            None,
-                            BoogieExpr::implies(
-                                BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), cnt),
-                                elem_c,
-                            ),
-                        )
-                    })
+                self.type_constraint_at(
+                    &self.unbox_expr(bx_v.clone(), elem),
+                    elem,
+                    depth + 1,
+                    false,
+                )
+                .map(|elem_c| {
+                    let cnt = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx_v));
+                    BoogieExpr::forall(
+                        vec![(bx_name, BoogieSort::Box)],
+                        vec![vec![cnt.clone()]],
+                        None,
+                        BoogieExpr::implies(
+                            BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), cnt),
+                            elem_c,
+                        ),
+                    )
+                })
             }
             Ty::Map(k, v) | Ty::IMap(k, v) if depth < 4 => {
                 let bx_name = format!("$bx_{depth}");
@@ -1838,9 +2082,13 @@ impl<'a> LowerCtx<'a> {
                     Box::new(BoogieExpr::app("Map#Elements", vec![expr.clone()])),
                     Box::new(bx_v.clone()),
                 );
-                let kc = self.type_constraint_at(&self.unbox_expr(bx_v, k), k, depth + 1);
-                let vc =
-                    self.type_constraint_at(&self.unbox_expr(val_sel.clone(), v), v, depth + 1);
+                let kc = self.type_constraint_at(&self.unbox_expr(bx_v, k), k, depth + 1, false);
+                let vc = self.type_constraint_at(
+                    &self.unbox_expr(val_sel.clone(), v),
+                    v,
+                    depth + 1,
+                    false,
+                );
                 [kc, vc]
                     .into_iter()
                     .flatten()
@@ -1861,9 +2109,12 @@ impl<'a> LowerCtx<'a> {
                 for (i, p_ty) in params.iter().enumerate() {
                     let pname = format!("$ap_{depth}_{i}");
                     let pv = BoogieExpr::var(&pname);
-                    if let Some(pc) =
-                        self.type_constraint_at(&self.unbox_expr(pv.clone(), p_ty), p_ty, depth + 1)
-                    {
+                    if let Some(pc) = self.type_constraint_at(
+                        &self.unbox_expr(pv.clone(), p_ty),
+                        p_ty,
+                        depth + 1,
+                        false,
+                    ) {
                         param_guards.push(pc);
                     }
                     qvars.push((pname, BoogieSort::Box));
@@ -1871,12 +2122,13 @@ impl<'a> LowerCtx<'a> {
                 }
                 let app = BoogieExpr::app(format!("Apply#{}", params.len()), call_args.clone());
                 let unboxed_ret = self.unbox_expr(app.clone(), ret);
-                self.type_constraint_at(&unboxed_ret, ret, depth + 1)
+                self.type_constraint_at(&unboxed_ret, ret, depth + 1, false)
                     .map(|rc| {
+                        // `#canCall` of an application is `Requires`.
+                        let arities = &self.partial_arrow_arities;
+                        arities.set(arities.get() | 1 << params.len());
                         if *kind != bayleaf_syntax::ArrowKind::Pure {
                             // A partial function has a result only where `requires` holds.
-                            let arities = &self.partial_arrow_arities;
-                            arities.set(arities.get() | 1 << params.len());
                             param_guards.push(BoogieExpr::app(
                                 format!("Requires#{}", params.len()),
                                 call_args,
@@ -1920,7 +2172,7 @@ impl<'a> LowerCtx<'a> {
                 if matches!(under, Ty::Opaque { .. }) {
                     None
                 } else {
-                    self.type_constraint_at(expr, under, depth + 1)
+                    self.type_constraint_at(expr, under, depth + 1, is_where)
                 }
             }
             _ => None,
@@ -2469,6 +2721,8 @@ pub fn length_limit_axiom(limit: u32) -> BoogieDecl {
 fn finish_translation(mut ctx: LowerCtx<'_>, opts: &DafnyOptions) -> BoogieProgram {
     decls::lower_all_declarations(&mut ctx);
     expr::ensure_partial_arrow_decls(&mut ctx);
+    ctx.can_call.complete_type_axioms(&mut ctx.decls);
+    ctx.can_call.complete_procs(&mut ctx.procs);
     for proc in &mut ctx.procs {
         intervals::assume_loop_bounds(proc, opts.disable_nonlinear_arithmetic);
     }
@@ -2641,4 +2895,12 @@ fn same_plain_concrete_ty(src: &Ty, dst: &Ty) -> bool {
         }
         _ => false,
     }
+}
+
+/// Dafny writes the constraint of such a type into a `where` clause, and `$Is` for other types.
+fn is_inline_constraint(ty: &Ty) -> bool {
+    matches!(
+        ty.unwrap_newtype_and_subset_base(),
+        Ty::Int | Ty::Nat | Ty::Real | Ty::BitVec(_) | Ty::Bool
+    )
 }

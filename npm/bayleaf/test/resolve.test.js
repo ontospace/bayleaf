@@ -18,6 +18,7 @@ const wasmEntry = readFileSync(join(here, "../wasm/index.mjs"), "utf8")
 assert.ok(!wasmEntry.includes("WebAssembly.compile"), "wasm entry must not call WebAssembly.compile")
 assert.ok(wasmEntry.includes("export function compileToVcsBatched"), "wasm entry must export compileToVcsBatched")
 assert.ok(wasmEntry.includes("export function compileToVcsSession"), "wasm entry must export compileToVcsSession")
+assert.ok(wasmEntry.includes("export function compileToVcsSessionParts"), "wasm entry must export compileToVcsSessionParts")
 assert.ok(existsSync(join(here, "../wasm/pkg/bayleaf_wasm_bg.wasm")), "built bayleaf_wasm_bg.wasm must exist")
 
 console.log("resolve.test.js: PASS")

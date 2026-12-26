@@ -1017,6 +1017,13 @@ fn check_expr_sem(
         TypedExprKind::Apply { callee, args }
         | TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
+            // `requires` and `reads` of a function value are ghost functions.
+            if !sc.in_ghost && !matches!(expr.kind, TypedExprKind::Apply { .. }) {
+                diags.push((
+                    expr.span,
+                    "a call to a ghost function is allowed only in specification contexts (consider declaring the function without the 'ghost' keyword)".to_owned(),
+                ));
+            }
             check_expr_sem(ctx, meta, sc, ghosts, callee, diags);
             for a in args {
                 check_expr_sem(ctx, meta, sc, ghosts, a, diags);
@@ -2461,7 +2468,8 @@ pub(super) fn expr_references_ghost(
         TypedExprKind::Apply { callee, args }
         | TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
-            expr_references_ghost(ctx, meta, ghosts, callee)
+            !matches!(expr.kind, TypedExprKind::Apply { .. })
+                || expr_references_ghost(ctx, meta, ghosts, callee)
                 || args
                     .iter()
                     .any(|a| expr_references_ghost(ctx, meta, ghosts, a))

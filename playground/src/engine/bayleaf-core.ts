@@ -8,9 +8,9 @@ import type {
   DafnySymbol,
   VirtualFile,
 } from "../types"
+import { wasmLoader } from "./wasm-module"
 
 type BayleafWasmExports = {
-  default: (init?: { module_or_path?: string | URL } | string | URL) => Promise<unknown>
   version: () => string
   format_dafny: (source: string) => string
   analyze_project: (filesJson: string, entryFile: string, optsJson: string) => string
@@ -20,22 +20,7 @@ type BayleafWasmExports = {
   finalize_report: (compiledFile: string, verdictsTsv: string) => string
 }
 
-let modulePromise: Promise<BayleafWasmExports> | null = null
-
-export function loadBayleafCore(): Promise<BayleafWasmExports> {
-  if (!modulePromise) {
-    modulePromise = (async () => {
-      const url = `${import.meta.env.BASE_URL}wasm/core/bayleaf_wasm.js`
-      const mod = (await import(/* @vite-ignore */ url)) as BayleafWasmExports
-      await mod.default({ module_or_path: `${import.meta.env.BASE_URL}wasm/core/bayleaf_wasm_bg.wasm` })
-      return mod
-    })().catch((err) => {
-      modulePromise = null
-      throw err
-    })
-  }
-  return modulePromise
-}
+export const loadBayleafCore = wasmLoader<BayleafWasmExports>("core", "bayleaf_wasm")
 
 function toWasmOptsJson(opts: PlaygroundOptions, memberPrefixes?: string[]): string {
   const payload: Record<string, unknown> = {

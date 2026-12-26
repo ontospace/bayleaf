@@ -137,7 +137,9 @@ fn find_subset_vars(ctx: &ResolverCtx, body: &[TypedStmt], known: &HashSet<Span>
         used: HashSet::new(),
     };
     if !ctx.type_system_refresh && !ctx.open_vars.is_empty() {
-        body.iter().for_each(|stmt| finder.visit_stmt(stmt));
+        for stmt in body {
+            finder.visit_stmt(stmt);
+        }
     }
     let used = finder.used.iter().filter_map(|id| ctx.open_vars.get(id));
     known.iter().chain(used).copied().collect()

@@ -218,6 +218,68 @@ fn param_vars(params: &[(String, BoogieSort)]) -> Vec<BoogieExpr> {
     params.iter().map(|(n, _)| BoogieExpr::var(n)).collect()
 }
 
+/// Declares `symbol#canCall` with the axiom that it gives `#canCall` for the calls in `body`. The
+/// place that uses the lifted `symbol` does not show these calls.
+fn emit_lifted_can_call(
+    ctx: &mut LowerCtx<'_>,
+    symbol: &str,
+    params: &[(String, BoogieSort)],
+    bound: &[(String, BoogieSort)],
+    triggers: Vec<Vec<BoogieExpr>>,
+    body: &BoogieExpr,
+    uses: Vec<String>,
+) {
+    let Some(can_calls) = ctx.can_call.lifted_assumption(body) else {
+        return;
+    };
+    let name = format!("{symbol}#canCall");
+    ctx.decls.push(if params.is_empty() {
+        BoogieDecl::Const {
+            name: name.clone(),
+            sort: BoogieSort::Bool,
+            unique: false,
+            uses: uses.clone(),
+        }
+    } else {
+        BoogieDecl::Function {
+            name: name.clone(),
+            params: params.to_vec(),
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: uses.clone(),
+        }
+    });
+    let mut triggers = triggers;
+    if !bound.is_empty() {
+        let app = (!params.is_empty()).then(|| apply_or_var(symbol.to_owned(), param_vars(params)));
+        for calls in ctx.can_call.call_triggers(bound, body) {
+            let trigger = app.iter().cloned().chain(calls).collect();
+            if !triggers.contains(&trigger) {
+                triggers.push(trigger);
+            }
+        }
+    }
+    ctx.can_call.insert(symbol, name.clone(), 0);
+    let fact = BoogieExpr::implies(apply_or_var(name, param_vars(params)), can_calls);
+    let qvars = [params, bound].concat();
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: if qvars.is_empty() {
+            fact
+        } else {
+            BoogieExpr::forall(qvars, triggers, None, fact)
+        },
+        uses,
+    });
+}
+
+/// The name of a lifted symbol from its application.
+fn lifted_name(app: &BoogieExpr) -> &str {
+    match app {
+        BoogieExpr::App(name, _) | BoogieExpr::Var(name) => name,
+        _ => "",
+    }
+}
+
 /// Declares an otherwise unconstrained constant of the sort of `ty`.
 fn fresh_const(ctx: &mut LowerCtx<'_>, prefix: &str, ty: &Ty) -> BoogieExpr {
     let name = ctx.fresh_var(prefix);
@@ -1417,7 +1479,7 @@ fn lower_expr_ops<S: BuildHasher + Clone>(
         } => {
             let li = lower_expr(ctx, inner, env, fuel);
             let coerced = ctx.coerce_to_expected_sort(li, &inner.ty, target);
-            ctx.type_constraint(&coerced, target)
+            ctx.is_constraint(&coerced, target)
                 .unwrap_or(BoogieExpr::BoolLit(true))
         }
         TypedExprKind::DatatypeCtor {
@@ -1612,22 +1674,6 @@ pub(crate) fn lower_assert_expr<S: BuildHasher + Clone>(
     let assert_fuel = fuel.unwrap_or_else(two_fuel);
     let mut inlined = Vec::new();
     lower_assert_expr_inner(ctx, expr, env, &assert_fuel, Some(&mut inlined))
-}
-
-fn expr_contains_quantifier(expr: &TypedExpr) -> bool {
-    expr_any(expr, &mut |e| {
-        matches!(e.kind, TypedExprKind::Quantifier { .. })
-    })
-}
-
-fn expr_calls_recursive_fn(ctx: &LowerCtx<'_>, expr: &TypedExpr) -> bool {
-    expr_any(expr, &mut |e| {
-        matches!(
-            &e.kind,
-            TypedExprKind::FunctionCall { func, .. }
-                if ctx.functions_by_id.get(func).is_some_and(|g| g.is_recursive)
-        )
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1842,28 +1888,19 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
         TypedExprKind::FunctionCall {
             at_label: _,
             func,
-            owner_args,
-            type_args,
-            receiver,
-            args,
             prefix_k: None,
+            ..
         } if ctx.def_rec_scc.is_none() => {
             if let Some(inlined_list) = inlined
                 && inlined_list.len() < 2
                 && !inlined_list.contains(func)
             {
-                try_inline_quant_pred_assert(
-                    ctx,
-                    expr,
-                    env,
-                    assert_fuel,
-                    *func,
-                    owner_args,
-                    type_args,
-                    receiver.as_deref(),
-                    args,
-                    inlined_list,
-                )
+                match inline_predicate(ctx, expr, env, assert_fuel, inlined_list, false) {
+                    (orig, Some(can_call), Some(body)) => {
+                        BoogieExpr::or(orig, BoogieExpr::and(can_call, body))
+                    }
+                    (orig, ..) => orig,
+                }
             } else {
                 lower_expr(ctx, expr, env, Some(assert_fuel.clone()))
             }
@@ -1872,24 +1909,77 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
+/// Lowers `expr` for an assumption. As in Dafny, a call of a predicate gives also the conjuncts of its
+/// body, so that the solver has them without the definition axiom.
+pub(crate) fn lower_fact_expr<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    expr: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    fuel: Option<BoogieExpr>,
+) -> BoogieExpr {
+    let fuel = fuel.unwrap_or_else(two_fuel);
+    lower_fact_expr_inner(ctx, expr, env, &fuel, &mut Vec::new())
+}
+
+fn lower_fact_expr_inner<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    expr: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    fuel: &BoogieExpr,
+    inlined: &mut Vec<DefId>,
+) -> BoogieExpr {
+    match &expr.kind {
+        TypedExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            let l = lower_fact_expr_inner(ctx, left, env, fuel, inlined);
+            let r = lower_fact_expr_inner(ctx, right, env, fuel, inlined);
+            BoogieExpr::and(l, r)
+        }
+        TypedExprKind::FunctionCall {
+            func,
+            prefix_k: None,
+            ..
+        } if ctx.def_rec_scc.is_none() && inlined.len() < 2 && !inlined.contains(func) => {
+            match inline_predicate(ctx, expr, env, fuel, inlined, true) {
+                (orig, Some(_), Some(body)) => BoogieExpr::and(orig, body),
+                (orig, ..) => orig,
+            }
+        }
+        _ => lower_expr(ctx, expr, env, Some(fuel.clone())),
+    }
+}
+
+/// The call `expr`, its `#canCall`, and the body of the predicate for these arguments. The last two
+/// are `None` when the body is not available here.
+fn inline_predicate<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
     env: &HashMap<LocalId, BoogieExpr, S>,
     assert_fuel: &BoogieExpr,
-    func: DefId,
-    owner_args: &[Ty],
-    type_args: &[Ty],
-    receiver: Option<&TypedExpr>,
-    args: &[TypedExpr],
     inlined: &mut Vec<DefId>,
-) -> BoogieExpr {
+    is_fact: bool,
+) -> (BoogieExpr, Option<BoogieExpr>, Option<BoogieExpr>) {
     let orig = lower_expr(ctx, expr, env, Some(assert_fuel.clone()));
-    let Some(f) = ctx.functions_by_id.get(&func).copied().cloned() else {
-        return orig;
+    let TypedExprKind::FunctionCall {
+        func,
+        owner_args,
+        type_args,
+        receiver,
+        args,
+        ..
+    } = &expr.kind
+    else {
+        return (orig, None, None);
     };
-    if f.is_opaque
+    let func = *func;
+    let Some(f) = ctx.functions_by_id.get(&func).copied().cloned() else {
+        return (orig, None, None);
+    };
+    if ctx.contains_hide
+        || f.is_opaque
         || !matches!(f.return_ty, Ty::Bool)
         || matches!(
             f.kind,
@@ -1898,27 +1988,22 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
                 | FunctionKind::TwostateFunction
                 | FunctionKind::TwostatePredicate
         )
-        || !f.reads.is_empty()
-        || ctx.heap_funcs.contains(&f.id)
     {
-        return orig;
+        return (orig, None, None);
     }
     let Some(f_body) = &f.body else {
-        return orig;
+        return (orig, None, None);
     };
-    if !f.is_recursive && !expr_contains_quantifier(f_body) && !expr_calls_recursive_fn(ctx, f_body)
-    {
-        return orig;
-    }
+    let Some(can_call) = ctx.can_call.call_fact(&orig) else {
+        return (orig, None, None);
+    };
 
     let owner_tags = ctx.owner_tag_args(f.enclosing_datatype, f.is_static, owner_args);
-    let mut can_call_args = owner_tags.clone();
     let mut f_env = HashMap::new();
     let mut bound_tp_tags = Vec::with_capacity(f.type_params.len());
     for (i, tp) in f.type_params.iter().enumerate() {
         let ta = type_args.get(i).cloned().unwrap_or(Ty::Int);
         let tag = ctx.type_tag_expr(&ta);
-        can_call_args.push(tag.clone());
         bound_tp_tags.push((tp.id, tag, ta));
     }
 
@@ -1931,9 +2016,8 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
         } else if let Some(cur) = &ctx.cur_this {
             cur.clone()
         } else {
-            return orig;
+            return (orig, None, None);
         };
-        can_call_args.push(coerced_this.clone());
         f_env.insert(tp.id, coerced_this.clone());
         Some((coerced_this, ctx.sort_of_ty(&tp.ty)))
     } else {
@@ -1942,11 +2026,10 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
 
     for (i, p) in f.params.iter().enumerate() {
         let Some(a) = args.get(i) else {
-            return orig;
+            return (orig, None, None);
         };
         let la = lower_expr(ctx, a, env, Some(assert_fuel.clone()));
         let coerced = ctx.coerce_to_expected_sort(la, &a.ty, &p.ty);
-        can_call_args.push(coerced.clone());
         f_env.insert(p.id, coerced);
     }
 
@@ -1964,9 +2047,12 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
         ctx.cur_this_sort = Some(cts);
     }
 
-    let can_call = BoogieExpr::app(format!("{}#canCall", f.boogie_name), can_call_args);
     inlined.push(func);
-    let expanded = lower_assert_expr_inner(ctx, f_body, &f_env, assert_fuel, Some(inlined));
+    let expanded = if is_fact {
+        lower_fact_expr_inner(ctx, f_body, &f_env, assert_fuel, inlined)
+    } else {
+        lower_assert_expr_inner(ctx, f_body, &f_env, assert_fuel, Some(inlined))
+    };
     inlined.pop();
 
     ctx.active_type_param_tags = prev_tp_tags;
@@ -1974,7 +2060,7 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
     ctx.cur_this = prev_this;
     ctx.cur_this_sort = prev_this_sort;
 
-    BoogieExpr::or(orig, BoogieExpr::and(can_call, expanded))
+    (orig, Some(can_call), Some(expanded))
 }
 
 fn lower_unary_expr<S: BuildHasher + Clone>(
@@ -2049,16 +2135,17 @@ fn lower_arrow_meta<S: BuildHasher + Clone>(
     fuel: Option<&BoogieExpr>,
 ) -> BoogieExpr {
     let is_req = matches!(expr.kind, TypedExprKind::ArrowRequires { .. });
-    if is_req
-        && matches!(
-            callee.ty.unwrap_subset_base(),
-            Ty::Arrow {
-                kind: ArrowKind::Pure,
-                ..
-            }
-        )
-    {
-        return BoogieExpr::BoolLit(true);
+    // The type of the function gives the answer: a `->` has no precondition, and only a `~>` reads.
+    match ctx.own_type(callee).unwrap_subset_base() {
+        Ty::Arrow {
+            kind: ArrowKind::Pure,
+            ..
+        } if is_req => return BoogieExpr::BoolLit(true),
+        Ty::Arrow {
+            kind: ArrowKind::Pure | ArrowKind::Partial,
+            ..
+        } if !is_req => return BoogieExpr::app("Set#Empty", Vec::new()),
+        _ => {}
     }
     let lc = lower_expr(ctx, callee, env, fuel.cloned());
     let mut full_args = vec![lc];
@@ -2663,6 +2750,8 @@ fn ensure_handle_arity_decl(
 }
 
 fn ensure_apply_decl(ctx: &mut LowerCtx<'_>, arity: usize) -> String {
+    // `#canCall` of an application is `Requires`.
+    ensure_requires_decl(ctx, arity);
     ensure_handle_arity_decl(
         &mut ctx.apply_arities,
         &mut ctx.decls,
@@ -2687,6 +2776,10 @@ pub(super) fn ensure_partial_arrow_decls(ctx: &mut LowerCtx<'_>) {
     let used = ctx.partial_arrow_arities.get();
     for arity in (0..u32::BITS).filter(|a| used & (1 << a) != 0) {
         ensure_requires_decl(ctx, arity as usize);
+    }
+    let used = ctx.reading_arrow_arities.get();
+    for arity in (0..u32::BITS).filter(|a| used & (1 << a) != 0) {
+        ensure_reads_decl(ctx, arity as usize);
     }
 }
 
@@ -3458,6 +3551,44 @@ pub(crate) fn expr_any(expr: &TypedExpr, pred: &mut impl FnMut(&TypedExpr) -> bo
     }
 }
 
+/// One of the statements, or a statement in them, is a `hide` statement.
+pub(super) fn contains_hide(stmts: &[TypedStmt]) -> bool {
+    stmts
+        .iter()
+        .any(|stmt| has_hide_statement(stmt) || stmt_any_expr(stmt, &mut |e| is_expr_with_hide(e)))
+}
+
+pub(super) fn expr_contains_hide(expr: &TypedExpr) -> bool {
+    expr_any(expr, &mut |e| is_expr_with_hide(e))
+}
+
+fn is_expr_with_hide(expr: &TypedExpr) -> bool {
+    matches!(&expr.kind, TypedExprKind::StmtExpr { stmt, .. } if has_hide_statement(stmt))
+}
+
+fn has_hide_statement(stmt: &TypedStmt) -> bool {
+    let any = |stmts: &[TypedStmt]| stmts.iter().any(has_hide_statement);
+    match &stmt.kind {
+        TypedStmtKind::Hide { .. } => true,
+        TypedStmtKind::Block(body) | TypedStmtKind::Opaque { body, .. } => any(body),
+        TypedStmtKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => any(then_branch) || else_branch.as_deref().is_some_and(has_hide_statement),
+        TypedStmtKind::IfCase { cases } => cases.iter().any(|(_, body, _)| any(body)),
+        TypedStmtKind::Match { cases, .. } => cases.iter().any(|c| any(&c.body)),
+        TypedStmtKind::While { body, .. }
+        | TypedStmtKind::For { body, .. }
+        | TypedStmtKind::Forall { body, .. }
+        | TypedStmtKind::Assert { by_block: body, .. }
+        | TypedStmtKind::MethodCall { by_block: body, .. } => body.as_deref().is_some_and(any),
+        TypedStmtKind::Calc { lines, .. } => lines.iter().any(|l| l.hints.iter().any(|h| any(h))),
+        TypedStmtKind::Label { stmt, .. } => has_hide_statement(stmt),
+        _ => false,
+    }
+}
+
 fn stmt_any_expr(stmt: &TypedStmt, pred: &mut impl FnMut(&TypedExpr) -> bool) -> bool {
     match &stmt.kind {
         TypedStmtKind::Block(ss) | TypedStmtKind::Opaque { body: ss, .. } => {
@@ -3771,7 +3902,7 @@ fn emit_lambda_member_axioms<S: BuildHasher + Clone>(
     let apply_fn = ensure_apply_decl(ctx, params.len());
     let apply_call = BoogieExpr::app(&apply_fn, apply_args.clone());
     let lbody = lower_expr(ctx, body, &inner_env, canon_fuel.cloned());
-    let boxed_body = ctx.box_expr(lbody, &body.ty);
+    let boxed_body = ctx.box_expr(lbody.clone(), &body.ty);
     let mut apply_uses = base_uses.clone();
     apply_uses.push(apply_fn);
     ctx.decls.push(BoogieDecl::Axiom {
@@ -3802,6 +3933,16 @@ fn emit_lambda_member_axioms<S: BuildHasher + Clone>(
         .into_iter()
         .reduce(BoogieExpr::and)
         .unwrap_or(BoogieExpr::BoolLit(true));
+    let apply_call = BoogieExpr::app(ensure_apply_decl(ctx, params.len()), apply_args.clone());
+    emit_lifted_can_call(
+        ctx,
+        handle_fn,
+        cap_params,
+        qvars.get(cap_params.len()..).unwrap_or_default(),
+        vec![vec![apply_call], vec![req_call.clone()]],
+        &BoogieExpr::implies(req_expr.clone(), lbody),
+        base_uses.clone(),
+    );
     let mut req_uses = base_uses.clone();
     req_uses.push(req_fn);
     ctx.decls.push(BoogieDecl::Axiom {
@@ -4095,6 +4236,22 @@ fn emit_seq_gen_axioms(
     axiom_env.insert(param_id, BoogieExpr::var("idx_i"));
     let elem_val = lower_expr(ctx, body, axiom_env, canon_fuel);
     let boxed_val = ctx.box_expr(elem_val, &body.ty);
+    let index = BoogieExpr::var("idx_i");
+    emit_lifted_can_call(
+        ctx,
+        fn_name,
+        &qvars,
+        &[("idx_i".to_owned(), BoogieSort::Int)],
+        vec![vec![BoogieExpr::app(
+            "Seq#Index",
+            vec![app.clone(), index.clone()],
+        )]],
+        &BoogieExpr::implies(
+            index_in_range(index, BoogieExpr::var("n_len")),
+            boxed_val.clone(),
+        ),
+        uses.clone(),
+    );
     emit_seq_elem_axiom(ctx, app, qvars, boxed_val, uses);
 }
 
@@ -4677,6 +4834,26 @@ fn emit_map_comp_axioms(
 ) {
     let dom = BoogieExpr::app("Map#Domain", vec![coll_expr.clone()]);
     let elts = BoogieExpr::app("Map#Elements", vec![coll_expr.clone()]);
+    let binder = [("cx".to_owned(), BoogieSort::Box)];
+    let (key, key_vars) = boxed_key.map_or_else(
+        || (BoogieExpr::var("cx"), binder.as_slice()),
+        |key| (key.clone(), bx_vars),
+    );
+    let in_dom = BoogieExpr::Select(Box::new(dom.clone()), Box::new(key.clone()));
+    let element = BoogieExpr::Select(Box::new(elts.clone()), Box::new(key.clone()));
+    let entry = boxed_val.map_or_else(
+        || key.clone(),
+        |value| BoogieExpr::eq(key.clone(), value.clone()),
+    );
+    emit_lifted_can_call(
+        ctx,
+        lifted_name(coll_expr),
+        qvars,
+        key_vars,
+        vec![vec![in_dom], vec![element]],
+        &BoogieExpr::implies(cond.clone(), entry),
+        map_uses.clone(),
+    );
     if let Some(bk) = boxed_key {
         let ky = BoogieExpr::var("cy");
         let in_dom_y = BoogieExpr::Select(Box::new(dom.clone()), Box::new(ky.clone()));
@@ -4855,9 +5032,19 @@ fn emit_set_comp_axioms<S: BuildHasher + Clone>(
         });
         let mem_bt = BoogieExpr::Select(Box::new(coll_expr.clone()), Box::new(bt));
         let mut aq_x = qvars.to_vec();
-        aq_x.push(("cx".to_owned(), cx_sort));
+        let binder = ("cx".to_owned(), cx_sort);
+        aq_x.push(binder.clone());
         let mut fwd_trigs = vec![vec![mem_bt.clone()]];
         collect_comp_fn_triggers(&cond, "cx", &mut fwd_trigs);
+        emit_lifted_can_call(
+            ctx,
+            lifted_name(coll_expr),
+            qvars,
+            &[binder],
+            fwd_trigs.clone(),
+            &BoogieExpr::implies(cond.clone(), mem_bt.clone()),
+            set_uses.clone(),
+        );
         ctx.decls.push(BoogieDecl::Axiom {
             expr: BoogieExpr::forall(aq_x, fwd_trigs, None, BoogieExpr::implies(cond, mem_bt)),
             uses: set_uses,
@@ -4865,7 +5052,17 @@ fn emit_set_comp_axioms<S: BuildHasher + Clone>(
     } else {
         let mem = BoogieExpr::Select(Box::new(coll_expr.clone()), Box::new(BoogieExpr::var("cx")));
         let mut aq = qvars.to_vec();
-        aq.push(("cx".to_owned(), BoogieSort::Box));
+        let binder = ("cx".to_owned(), BoogieSort::Box);
+        aq.push(binder.clone());
+        emit_lifted_can_call(
+            ctx,
+            lifted_name(coll_expr),
+            qvars,
+            &[binder],
+            vec![vec![mem.clone()]],
+            &cond,
+            set_uses.clone(),
+        );
         ctx.decls.push(BoogieDecl::Axiom {
             expr: BoogieExpr::forall(
                 aq,
@@ -4923,6 +5120,15 @@ fn emit_multi_set_comp_axioms(
     } else {
         Vec::new()
     };
+    emit_lifted_can_call(
+        ctx,
+        lifted_name(coll_expr),
+        qvars,
+        bx_vars,
+        triggers.clone(),
+        &BoogieExpr::implies(cond.clone(), mem_bt.clone()),
+        set_uses.clone(),
+    );
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             aq_x,
@@ -5370,10 +5576,21 @@ fn emit_let_such_that_axiom<S: BuildHasher + Clone>(
     let ex_pred =
         build_exists_with_witness_candidates(ctx, vars, pred, cap_env, st_vars, ex_body, fuel);
     let imp = BoogieExpr::implies(ex_pred, sk_fact);
+    let triggers: Vec<Vec<BoogieExpr>> = sk_calls.iter().cloned().map(|c| vec![c]).collect();
+    for sk_call in sk_calls {
+        emit_lifted_can_call(
+            ctx,
+            lifted_name(sk_call),
+            &qvars,
+            &[],
+            triggers.clone(),
+            &imp,
+            ax_uses.clone(),
+        );
+    }
     let ax_expr = if qvars.is_empty() {
         imp
     } else {
-        let triggers: Vec<Vec<BoogieExpr>> = sk_calls.iter().cloned().map(|c| vec![c]).collect();
         BoogieExpr::forall(qvars, triggers, None, imp)
     };
     ctx.decls.push(BoogieDecl::Axiom {
@@ -7696,7 +7913,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                 all_bounds = BoogieExpr::and(all_bounds, bounds_d);
             }
             let val = lower_expr(ctx, expr, env, fuel.cloned());
-            if let Some(tc) = ctx.type_constraint(&val, elem) {
+            if let Some(tc) = ctx.is_constraint(&val, elem) {
                 out.push(WfItem::Assume(BoogieExpr::implies(
                     BoogieExpr::and(BoogieExpr::neq(lr, BoogieExpr::var("null")), all_bounds),
                     tc,
@@ -7821,7 +8038,7 @@ fn wf_destructor_expr<S: BuildHasher + Clone>(
     };
     if !dt.type_params.is_empty() {
         let val = lower_expr(ctx, expr, env, fuel.cloned());
-        if let Some(tc) = ctx.type_constraint(&val, &expr.ty) {
+        if let Some(tc) = ctx.is_constraint(&val, &expr.ty) {
             out.push(WfItem::Assume(match guard {
                 Some(c) => BoogieExpr::implies(c, tc),
                 None => tc,
@@ -7988,7 +8205,7 @@ fn wf_cast_expr<S: BuildHasher + Clone>(
     }
     if matches!(to, Ty::Subset { .. } | Ty::Newtype { .. }) {
         let casted = lower_expr(ctx, expr, env, fuel.cloned());
-        if let Some(tc) = ctx.type_constraint(&casted, to) {
+        if let Some(tc) = ctx.is_constraint(&casted, to) {
             out.push(WfItem::Assert(
                 sp,
                 format!("conversion might not satisfy '{to}'"),
@@ -8256,10 +8473,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
         out,
     );
     if !callee.requires.is_empty() {
-        let req = BoogieExpr::app(
-            format!("{}#requires", callee.boogie_name),
-            call_args.clone(),
-        );
+        let req = BoogieExpr::app(format!("{}#pre", callee.boogie_name), call_args.clone());
         out.push(WfItem::Assert(
             sp,
             "function precondition could not be proved".to_owned(),
@@ -8415,7 +8629,7 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
             wf_argument_type(ctx, a, &la, param_ty, &[], ARGUMENT_TYPE, out);
         }
     }
-    if let Ty::Arrow { kind, params, .. } = callee.ty.unwrap_subset_base()
+    if let Ty::Arrow { kind, params, .. } = ctx.own_type(callee).unwrap_subset_base()
         && !matches!(kind, ArrowKind::Pure)
     {
         let lc = lower_expr(ctx, callee, env, None);
@@ -8455,7 +8669,11 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
                     })
             })
         });
-        if matches!(kind, ArrowKind::Total) && current_fn.is_some() && !caller_covers_callee_reads {
+        if matches!(kind, ArrowKind::Total)
+            && current_fn.is_some()
+            && !ctx.skips_reads_checks
+            && !caller_covers_callee_reads
+        {
             let reads_fn = ensure_reads_decl(ctx, args.len());
             let reads_set = BoogieExpr::app(reads_fn, req_args);
             let o = BoogieExpr::var("$o");
@@ -8801,7 +9019,7 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
                 ));
             }
             let val = lower_expr(ctx, expr, env, fuel.cloned());
-            if let Some(tc) = ctx.type_constraint(&val, &expr.ty) {
+            if let Some(tc) = ctx.is_constraint(&val, &expr.ty) {
                 out.push(WfItem::Assume(BoogieExpr::implies(
                     BoogieExpr::neq(lr, BoogieExpr::var("null")),
                     tc,
@@ -8952,6 +9170,26 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
             wf_expr_inner(ctx, callee, env, current_fn, fuel, out);
             for a in args {
                 wf_expr_inner(ctx, a, env, current_fn, fuel, out);
+            }
+            // `f.reads(x)` of a `~>` has the precondition of `f(x)`.
+            if matches!(expr.kind, TypedExprKind::ArrowReads { .. })
+                && let Ty::Arrow {
+                    kind: ArrowKind::Total,
+                    params,
+                    ..
+                } = ctx.own_type(callee).unwrap_subset_base()
+            {
+                let mut call_args = vec![lower_expr(ctx, callee, env, None)];
+                for (a, ty) in args.iter().zip(params) {
+                    let arg = lower_expr(ctx, a, env, None);
+                    call_args.push(ctx.box_expr(arg, ty));
+                }
+                let requires = ensure_requires_decl(ctx, args.len());
+                out.push(WfItem::Assert(
+                    sp,
+                    "function precondition could not be proved".to_owned(),
+                    BoogieExpr::app(requires, call_args),
+                ));
             }
         }
         TypedExprKind::DatatypeUpdate {
@@ -9162,7 +9400,7 @@ fn wf_const_ref<S: BuildHasher + Clone>(
         return;
     }
     let val = lower_expr(ctx, expr, env, fuel.cloned());
-    if let Some(tc) = ctx.type_constraint(&val, &expr.ty) {
+    if let Some(tc) = ctx.is_constraint(&val, &expr.ty) {
         out.push(WfItem::Assume(match typed_receiver {
             Some(guard) => BoogieExpr::implies(guard, tc),
             None => tc,
