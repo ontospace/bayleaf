@@ -369,19 +369,19 @@ fn register_module(
     let child_mod = ctx.get_or_create_module(parent_mod, &segs);
     pending.module_spans.declare(m.span, child_mod);
     let has_prefix = segs.len() > 1;
-    if is_included {
-        // Another file has the errors of this module.
-    } else if let Some(first) = pending.declared_modules.get_mut(&child_mod) {
-        // Dafny adds a module with a prefix after the other modules.
-        let duplicate = if first.1 && !has_prefix {
-            std::mem::replace(first, (m.span, has_prefix)).0
-        } else {
-            m.span
-        };
-        let leaf = segs.last().map_or("module", String::as_str);
-        pending
-            .pre_validation_diags
-            .push((duplicate, format!("Duplicate module name: {leaf}")));
+    if let Some(first) = pending.declared_modules.get_mut(&child_mod) {
+        if !is_included {
+            // Dafny adds a module with a prefix after the other modules.
+            let duplicate = if first.1 && !has_prefix {
+                std::mem::replace(first, (m.span, has_prefix)).0
+            } else {
+                m.span
+            };
+            let leaf = segs.last().map_or("module", String::as_str);
+            pending
+                .pre_validation_diags
+                .push((duplicate, format!("Duplicate module name: {leaf}")));
+        }
     } else {
         let declared = (m.span, has_prefix);
         pending.declared_modules.insert(child_mod, declared);
