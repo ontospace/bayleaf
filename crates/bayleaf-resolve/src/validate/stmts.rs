@@ -189,6 +189,26 @@ fn check_resolved_stmts(
             }
         }
     }
+    for c in &ctx.program.classes {
+        if is_inc(pending, c.span) {
+            continue;
+        }
+        if let Some(stmts) = &c.iterator_body {
+            let bctx = BodyContext {
+                in_first_division: Cell::new(false),
+                pure_lambda_locals: collect_pure_lambda_locals(stmts, meta),
+            };
+            let mut validator = StmtHirValidator {
+                ctx,
+                meta,
+                bctx: &bctx,
+                diags,
+            };
+            for s in stmts {
+                validator.visit_stmt(s);
+            }
+        }
+    }
     for m in &ctx.program.methods {
         if m.is_included || is_inc(pending, m.span) {
             continue;

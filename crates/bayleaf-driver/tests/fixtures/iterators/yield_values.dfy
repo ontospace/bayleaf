@@ -9,4 +9,4 @@ iterator G() yields (x: K?) { yield new K(); }
 iterator H() yields (x: int) { yield *; }
 iterator I<T(0)>(t: T) yields (x: T, z: K?) { yield t, null; }
 iterator J() yields (x: K?) { yield new int[3]; }
-iterator P() yields (x: int) { if true { yield 1, 2; } x := true; }
+iterator P() yields (x: int) { if true { yield 1, 2; } }

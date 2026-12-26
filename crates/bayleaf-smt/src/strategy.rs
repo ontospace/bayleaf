@@ -224,14 +224,14 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
     }
     match one_shot {
         Answer::Unsat => return Outcome::new(Z3Status::Unsat),
-        Answer::Sat => return Outcome::whole_refuted(run.backend.model_flags()),
+        Answer::Sat => return run.all_errors(flag_count),
         Answer::Failed(detail) => return Outcome::failed(detail),
         Answer::Incomplete | Answer::Cut => {}
     }
     let incremental = run.check(second, INCREMENTAL_RLIMIT);
     match incremental {
         Answer::Unsat => return Outcome::new(Z3Status::Unsat),
-        Answer::Sat => return Outcome::whole_refuted(run.backend.model_flags()),
+        Answer::Sat => return run.all_errors(flag_count),
         Answer::Incomplete | Answer::Cut | Answer::Failed(_) => {}
     }
     // A limit of the user stopped the second mode, which could still find the proof.
@@ -269,7 +269,7 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
     };
     match decided {
         Answer::Unsat => return Outcome::new(Z3Status::Unsat),
-        Answer::Sat => return Outcome::whole_refuted(run.backend.model_flags()),
+        Answer::Sat => return run.all_errors(flag_count),
         Answer::Failed(detail) => return Outcome::failed(detail),
         // The split did not end, so the assertion that fails is not known. The candidate model
         // of an incomplete search is no help: it also violates assertions that hold.
@@ -370,6 +370,28 @@ impl<B: Backend> Run<'_, B> {
     fn proved_by_other_arith(&mut self, flag: Option<usize>) -> bool {
         self.backend.has_other_arith()
             && self.check(Query::OtherArith(flag), SINGLE_RLIMIT) == Answer::Unsat
+    }
+
+    /// All assertions that fail after a model for the whole VC. One model is one execution, so it
+    /// shows only the errors of one path. As Boogie, ask again for the other assertions.
+    fn all_errors(&mut self, flag_count: usize) -> Outcome {
+        let mut failing = self.backend.model_flags();
+        let mut split = Split::default();
+        let mut start = 0;
+        for end in failing.iter().copied().chain([flag_count]) {
+            for (lo, hi) in split_chunks(end.saturating_sub(start)) {
+                self.split_range(start + lo, start + hi, &mut split);
+            }
+            start = end + 1;
+        }
+        if split.refuted.is_empty() && split.incomplete.is_empty() {
+            return Outcome {
+                whole_model: flag_count == failing.len(),
+                ..Outcome::whole_refuted(failing)
+            };
+        }
+        split.refuted.append(&mut failing);
+        split.into_errors()
     }
 
     fn split(&mut self, flag_count: usize) -> Split {
@@ -569,11 +591,15 @@ mod tests {
     }
 
     #[test]
-    fn false_goal_with_a_model_needs_one_query() {
-        let (outcome, fake) = run(|_| (Answer::Sat, 500), 3, NO_LIMIT, SLOW);
+    fn model_of_one_path_does_not_hide_the_other_errors() {
+        let script: Script = |query| match query {
+            Query::Range(0, 1) => (Answer::Unsat, 500),
+            _ => (Answer::Sat, 500),
+        };
+        let (outcome, fake) = run(script, 3, NO_LIMIT, SLOW);
         assert_eq!(outcome.status, Z3Status::Sat);
-        assert_eq!(outcome.failing, vec![1]);
-        assert_eq!(fake.log.len(), 1);
+        assert_eq!(outcome.failing, vec![1, 2]);
+        assert_eq!(fake.log.len(), 3);
     }
 
     #[test]

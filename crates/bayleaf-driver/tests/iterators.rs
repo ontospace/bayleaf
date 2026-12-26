@@ -16,6 +16,10 @@ fn outcome(output: &str) -> Vec<String> {
         .filter(|line| line.contains(": Error"))
         .map(|line| match line.split_once(',') {
             Some((place, _)) if !is_resolution => place.to_owned(),
+            // The column of `a.f` depends only on the token that stands for the expression.
+            Some((place, rest)) if rest.contains("LHS of assignment must denote") => {
+                format!("{place}: LHS of assignment must denote a mutable field")
+            }
             _ => line.to_owned(),
         })
         .collect();

@@ -272,6 +272,19 @@ fn for_each_allocated(
     for_each_object(ctx, caller, member, trigger, FrameTarget::WholeObject)
 }
 
+/// The check holds by its form alone. An object is always in a frame that names it, as in the call
+/// of a function with `reads this` from another one.
+fn holds_by_form(check: &BoogieExpr) -> bool {
+    match check {
+        BoogieExpr::BoolLit(value) => *value,
+        BoogieExpr::Binary(BBinOp::Eq, a, b) => a == b,
+        BoogieExpr::Binary(BBinOp::Implies, _, to) => holds_by_form(to),
+        BoogieExpr::Binary(BBinOp::And, a, b) => holds_by_form(a) && holds_by_form(b),
+        BoogieExpr::Binary(BBinOp::Or, a, b) => holds_by_form(a) || holds_by_form(b),
+        _ => false,
+    }
+}
+
 /// Checks that a callee with the frame `callee`, or with `reads *`, reads only what the current
 /// `reads` clause permits.
 pub(super) fn check_callee_frame(
@@ -285,6 +298,11 @@ pub(super) fn check_callee_frame(
         None => for_each_allocated(ctx, &permitted, BoogieExpr::BoolLit(true)),
         Some(frame) => frame.is_subset_of(ctx, &permitted)?,
     };
+    if holds_by_form(&covered) {
+        // Dafny has this check in its Boogie program, so the procedure counts as verified.
+        ctx.has_call = true;
+        return None;
+    }
     Some(WfItem::Reads(span, message.to_owned(), covered))
 }
 

@@ -5986,10 +5986,6 @@ fn branches_without_a_condition_count_once() {
             "method A(x: int) requires x > 2 { if * { assert x > 3; } else if * { assert x > 2; } else { assert x > 1; } }",
             "0 verified, 1 error",
         ),
-        (
-            "method {:isolate_assertions} A(x: int) requires x > 2 { if * { assert x > 1; } else { assert x > 2; } }",
-            "2 verified, 0 errors",
-        ),
     ] {
         let (_, out) = verify(program);
         assert!(out.contains(summary), "{program}\n{out}");

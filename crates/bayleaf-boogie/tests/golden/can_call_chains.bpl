@@ -456,7 +456,6 @@ procedure {:verboseName "ReadsCell (well-formedness)"} CheckWellformed$$_module.
   assume (dtype(v_6) == 0);
   assume ((v_6 == null) || Unbox_Bool(read($Heap, v_6, alloc)));
   assert {:msg "target object might be null"} (v_6 != null);
-  assert {:msg "insufficient reads clause to read field"} (v_6 == v_6);
   res_5 := (LitInt(0) < Unbox_Int(read($Heap, v_6, _module.Cell.data)));
   assume (_module.__default.ReadsCell($Heap, v_6) == res_5);
 }
@@ -585,7 +584,6 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   assume ((v_83 == null) || Unbox_Bool(read($Heap, v_83, alloc)));
   assume (!((v_83 == null)) ==> ((v_83 == null) || Unbox_Bool(read($Heap, v_83, alloc))));
   assert {:msg "argument might not satisfy parameter type 'Cell'"} (!((v_83 == null)) ==> (v_83 != null));
-  assert {:msg "insufficient reads clause to invoke function"} (!((v_83 == null)) ==> (((v_83 != null) && Unbox_Bool(read($Heap, v_83, alloc))) ==> ((v_83 == v_82) || (v_83 == v_83))));
   assume (!((v_83 == null)) ==> _module.__default.ReadsCell#canCall($Heap, v_83));
   assert {:msg "target object might be null"} ((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) ==> (v_82 != null));
   assume (!((v_83 == null)) ==> _module.__default.ReadsCell#canCall($Heap, v_83));
@@ -603,7 +601,6 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   assume (!((v_83 == null)) ==> (_module.__default.ReadsCell#canCall($Heap, v_83) && (_module.__default.ReadsCell($Heap, v_83) ==> ((v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_82) && (_module.__default.ReadsCell($Heap, v_82) ==> _module.__default.P#canCall(Unbox_Int(read($Heap, v_82, _module.Cell.data)))))))));
   assert {:msg "target object might be null"} (((((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.ReadsCell($Heap, v_82)) && _module.__default.P(Unbox_Int(read($Heap, v_82, _module.Cell.data)))) ==> (v_83 != null));
   assume (!((v_83 == null)) ==> (_module.__default.ReadsCell#canCall($Heap, v_83) && (_module.__default.ReadsCell($Heap, v_83) ==> ((v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_82) && (_module.__default.ReadsCell($Heap, v_82) ==> _module.__default.P#canCall(Unbox_Int(read($Heap, v_82, _module.Cell.data)))))))));
-  assert {:msg "insufficient reads clause to read field"} (((((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.ReadsCell($Heap, v_82)) && _module.__default.P(Unbox_Int(read($Heap, v_82, _module.Cell.data)))) ==> ((v_83 == v_82) || (v_83 == v_83)));
   assume (!((v_83 == null)) ==> (_module.__default.ReadsCell#canCall($Heap, v_83) && (_module.__default.ReadsCell($Heap, v_83) ==> ((v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_82) && (_module.__default.ReadsCell($Heap, v_82) ==> (_module.__default.P#canCall(Unbox_Int(read($Heap, v_82, _module.Cell.data))) && (_module.__default.P(Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> _module.__default.P#canCall(Unbox_Int(read($Heap, v_83, _module.Cell.data)))))))))));
   res_40 := (((((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.ReadsCell($Heap, v_82)) && _module.__default.P(Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.P(Unbox_Int(read($Heap, v_83, _module.Cell.data))));
   assume (_module.__default.Heap($Heap, v_82, v_83, v_84) == res_40);
@@ -624,11 +621,9 @@ procedure {:verboseName "TwoState (well-formedness)"} CheckWellformed$$_module._
   assert {:msg "target object might not be allocated in the old state"} ((v_85 == null) || Unbox_Bool(read($Heap_old, v_85, alloc)));
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> ((v_85 == null) || Unbox_Bool(read($Heap, v_85, alloc))));
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> (v_85 != null));
-  assert {:msg "insufficient reads clause to invoke function"} ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> (((v_85 != null) && Unbox_Bool(read($Heap, v_85, alloc))) ==> (v_85 == v_85)));
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> _module.__default.ReadsCell#canCall($Heap, v_85));
   assert {:msg "target object might be null"} (((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && _module.__default.ReadsCell($Heap, v_85)) ==> (v_85 != null));
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> _module.__default.ReadsCell#canCall($Heap, v_85));
-  assert {:msg "insufficient reads clause to read field"} (((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && _module.__default.ReadsCell($Heap, v_85)) ==> (v_85 == v_85));
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_85) && (_module.__default.ReadsCell($Heap, v_85) ==> _module.__default.P#canCall(Unbox_Int(read($Heap, v_85, _module.Cell.data))))));
   assert {:msg "target object might be null"} ((((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && _module.__default.ReadsCell($Heap, v_85)) && _module.__default.P(Unbox_Int(read($Heap, v_85, _module.Cell.data)))) ==> (v_85 != null));
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_85) && (_module.__default.ReadsCell($Heap, v_85) ==> _module.__default.P#canCall(Unbox_Int(read($Heap, v_85, _module.Cell.data))))));

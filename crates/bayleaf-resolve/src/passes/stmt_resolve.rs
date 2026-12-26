@@ -2983,17 +2983,22 @@ fn resolve_yield_values(
         );
         tys.clear();
     }
-    let resolve = |(i, value): (usize, &Expr)| match value {
-        Expr::Wildcard(_) => resolve_expr(ctx, scope, value, None),
-        Expr::New { .. } => {
-            let resolved = resolve_expr(ctx, scope, value, None);
-            if let Some(want) = tys.get(i) {
-                super::expr_resolve::check_assignable_object(ctx, &resolved.ty, want, keyword);
+    // With one value, the error is at `yield`. With more, it is at the value.
+    let is_single = values.len() == 1;
+    let resolve = |(i, value): (usize, &Expr)| {
+        let at = if is_single { keyword } else { value.span() };
+        match value {
+            Expr::Wildcard(_) => resolve_expr(ctx, scope, value, None),
+            Expr::New { .. } => {
+                let resolved = resolve_expr(ctx, scope, value, None);
+                if let Some(want) = tys.get(i) {
+                    super::expr_resolve::check_assignable_object(ctx, &resolved.ty, want, at);
+                }
+                resolved
             }
-            resolved
-        }
-        _ => {
-            super::expr_resolve::resolve_assigned_expr(ctx, scope, value, tys.get(i), Some(keyword))
+            _ => {
+                super::expr_resolve::resolve_assigned_expr(ctx, scope, value, tys.get(i), Some(at))
+            }
         }
     };
     values.iter().enumerate().map(resolve).collect()

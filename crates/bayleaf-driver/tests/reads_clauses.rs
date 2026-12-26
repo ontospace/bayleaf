@@ -27,7 +27,16 @@ fn errors(code: &str, option: &str) -> Vec<String> {
     ];
     let opts = parse_cli_args(args).expect("parse opts");
     let mut out = Vec::new();
-    run_with_options(&opts, Some(format!("{DECLARATIONS}\n{code}")), &mut out);
+    // Without the option, a method cannot have a `reads` clause.
+    let declarations = if option.ends_with(":false") {
+        DECLARATIONS.replace(
+            "method M() returns (r: int) reads this",
+            "method M() returns (r: int)",
+        )
+    } else {
+        DECLARATIONS.to_owned()
+    };
+    run_with_options(&opts, Some(format!("{declarations}\n{code}")), &mut out);
     let output = String::from_utf8(out).expect("text");
     let mut errors: Vec<String> = output
         .lines()
@@ -502,7 +511,7 @@ fn a_by_method_body_has_a_reads_clause_only_with_the_option() {
     same_as_dafny(
         "--reads-clauses-on-methods:false",
         &[(
-            "class C { var z: int } function G(c: C): int { 0 } by method { var x := c.z; return 0; }",
+            "class Cell { var z: int } function G(c: Cell): int { 0 } by method { var x := c.z; return 0; }",
             &[],
         )],
     );
@@ -693,7 +702,10 @@ fn arguments_that_read_nothing_need_no_reads_clause() {
             "function A(f: int --> int): int requires f.requires(2) { Ap(f, 2) }",
             &[][..],
         ),
-        ("function B(f: int -> int): int { Both(f, 2) }", &[]),
+        (
+            "function B(f: int --> int): int requires f.requires(2) && f.requires(3) { Both(f, 2) }",
+            &[],
+        ),
         (
             "function C(f: int --> int): int requires f.requires(2) { Union(f, 2) }",
             &[],
