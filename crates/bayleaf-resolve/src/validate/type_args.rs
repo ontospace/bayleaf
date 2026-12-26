@@ -196,6 +196,7 @@ fn declarations<'a>(ctx: &'a ResolverCtx, pending: &'a PendingUnits) -> Vec<(usi
 /// Types with the positions of their first and last tokens.
 type WrittenArgs = Vec<(Span, Shape)>;
 
+#[allow(clippy::struct_excessive_bools)]
 struct TypeArgCheck<'a> {
     ctx: &'a ResolverCtx,
     pending: &'a PendingUnits,
@@ -357,8 +358,7 @@ impl<'a> TypeArgCheck<'a> {
                         constant.init.iter().for_each(|i| c.visit_expr(i));
                     });
                 };
-                if [&constant.ty]
-                    .into_iter()
+                if std::iter::once(&constant.ty)
                     .chain(constant.init.iter().map(|i| &i.ty))
                     .any(|ty| self.type_may_fail(ty))
                 {
