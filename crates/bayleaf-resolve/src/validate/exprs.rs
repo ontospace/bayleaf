@@ -206,8 +206,7 @@ impl HirVisitor for ExprValidator<'_> {
     }
 
     fn visit_pattern(&mut self, pat: &TypedPattern) {
-        check_pat_dup_vars(pat, &mut HashSet::new(), self.diags);
-        check_hir_pattern_inner(self.ctx, pat, self.diags);
+        check_ctor_pattern(self.ctx, pat, self.diags);
         walk_pattern(self, pat);
     }
 }
@@ -328,99 +327,28 @@ fn check_collection_elems_compat(elems: &[TypedExpr], diags: &mut Vec<(Span, Str
     }
 }
 
-fn check_pat_dup_vars<'a>(
-    pat: &'a TypedPattern,
-    seen: &mut HashSet<&'a str>,
-    diags: &mut Vec<(Span, String)>,
-) {
-    match pat {
-        TypedPattern::Var(v) => {
-            if !v.name.is_empty() && !v.name.starts_with('_') && !seen.insert(v.name.as_str()) {
-                diags.push((
-                    v.span,
-                    format!("Duplicate parameter name in pattern: {}", v.name),
-                ));
-            }
-        }
-        TypedPattern::Ctor { args, .. } => {
-            for a in args {
-                check_pat_dup_vars(a, seen, diags);
-            }
-        }
-        TypedPattern::Tuple { elems, .. } => {
-            for e in elems {
-                check_pat_dup_vars(e, seen, diags);
-            }
-        }
-        TypedPattern::Or { .. } | TypedPattern::Wildcard(..) | TypedPattern::Lit(_) => {}
-    }
-}
-
-fn pattern_var_spans(pat: &TypedPattern, found: &mut Vec<Span>) {
-    match pat {
-        TypedPattern::Var(var) => found.push(var.span),
-        TypedPattern::Ctor { args: parts, .. } | TypedPattern::Tuple { elems: parts, .. } => {
-            for part in parts {
-                pattern_var_spans(part, found);
-            }
-        }
-        TypedPattern::Or { left, right, .. } => {
-            pattern_var_spans(left, found);
-            pattern_var_spans(right, found);
-        }
-        TypedPattern::Wildcard(..) | TypedPattern::Lit(_) => {}
-    }
-}
-
-fn check_part(ctx: &ResolverCtx, pat: &TypedPattern, diags: &mut Vec<(Span, String)>) {
-    if let TypedPattern::Or { span, .. } = pat {
-        let message = "Disjunctive patterns are not allowed inside other patterns";
-        diags.push((*span, message.to_owned()));
-    }
-    check_hir_pattern_inner(ctx, pat, diags);
-}
-
-fn check_hir_pattern_inner(ctx: &ResolverCtx, pat: &TypedPattern, diags: &mut Vec<(Span, String)>) {
-    match pat {
-        TypedPattern::Or { left, right, .. } => {
-            let mut vars = Vec::new();
-            pattern_var_spans(pat, &mut vars);
-            let message = "Disjunctive patterns may not bind variables";
-            diags.extend(vars.into_iter().map(|at| (at, message.to_owned())));
-            check_hir_pattern_inner(ctx, left, diags);
-            check_hir_pattern_inner(ctx, right, diags);
-        }
-        TypedPattern::Ctor {
-            datatype,
-            ctor_idx,
-            args,
-            span,
-            ..
-        } => {
-            if args.is_empty()
-                && let Some(dt) = ctx.datatype(*datatype)
-                && let Some(ctor) = dt.ctors.get(*ctor_idx)
-                && !ctor.params.is_empty()
-            {
-                diags.push((
-                    *span,
-                    format!(
-                        "constructor '{}' expects {} arguments, found 0",
-                        ctor.name,
-                        ctor.params.len()
-                    ),
-                ));
-            }
-            for a in args {
-                check_part(ctx, a, diags);
-            }
-        }
-        TypedPattern::Tuple { elems, .. } => {
-            for e in elems {
-                check_part(ctx, e, diags);
-            }
-        }
-        _ => {}
+/// A constructor with parameters needs its arguments. The caller visits the parts of `pat`.
+fn check_ctor_pattern(ctx: &ResolverCtx, pat: &TypedPattern, diags: &mut Vec<(Span, String)>) {
+    if let TypedPattern::Ctor {
+        datatype,
+        ctor_idx,
+        args,
+        span,
+        ..
+    } = pat
+        && args.is_empty()
+        && let Some(dt) = ctx.datatype(*datatype)
+        && let Some(ctor) = dt.ctors.get(*ctor_idx)
+        && !ctor.params.is_empty()
+    {
+        diags.push((
+            *span,
+            format!(
+                "constructor '{}' expects {} arguments, found 0",
+                ctor.name,
+                ctor.params.len()
+            ),
+        ));
     }
 }
 

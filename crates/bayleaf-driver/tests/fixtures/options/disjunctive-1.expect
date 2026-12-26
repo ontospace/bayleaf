@@ -5,10 +5,9 @@ disjunctive.dfy(3,40): Error: Disjunctive patterns may not bind variables
 disjunctive.dfy(4,40): Error: Disjunctive patterns may not bind variables
 disjunctive.dfy(5,33): Error: Disjunctive patterns may not bind variables
 disjunctive.dfy(5,46): Error: Disjunctive patterns may not bind variables
-disjunctive.dfy(6,43): Error: Duplicate parameter name: n
 disjunctive.dfy(7,43): Error: Disjunctive patterns are not allowed inside other patterns
 disjunctive.dfy(7,45): Error: Disjunctive patterns may not bind variables
 disjunctive.dfy(7,52): Error: Disjunctive patterns may not bind variables
 disjunctive.dfy(8,27): Error: Duplicate local_variable name: b
-11 resolution/type errors detected in disjunctive.dfy
+10 resolution/type errors detected in disjunctive.dfy
 [exit 2]

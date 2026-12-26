@@ -133,6 +133,15 @@ pub struct CastTypes {
     pub is_test: bool,
 }
 
+/// Where a pattern is in the pattern of its `case`.
+#[derive(Clone, Copy, Default)]
+pub struct PatternPlace {
+    /// Whether it is inside another pattern.
+    pub is_part: bool,
+    /// Whether it is inside a disjunctive pattern.
+    pub is_alternative: bool,
+}
+
 /// Shared resolution state across all compilation units.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ResolverCtx {
@@ -165,6 +174,8 @@ pub struct ResolverCtx {
     pub clause_warnings: Vec<(Span, Diagnostic)>,
     /// The warnings about `{:induction}`.
     pub induction_warnings: Vec<Diagnostic>,
+    /// The place of the pattern that is resolved now.
+    pub pattern_place: PatternPlace,
     /// The statements of the form `assert!(..)`.
     pub negated_asserts: HashSet<Span>,
     /// The quantifiers of the form `exists x :: A ==> B`.
@@ -246,6 +257,7 @@ impl ResolverCtx {
             warn_shadowing: false,
             clause_warnings: Vec::new(),
             induction_warnings: Vec::new(),
+            pattern_place: PatternPlace::default(),
             negated_asserts: HashSet::new(),
             exists_implications: HashSet::new(),
             enforce_determinism: false,

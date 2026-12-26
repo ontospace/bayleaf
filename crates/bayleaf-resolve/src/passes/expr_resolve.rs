@@ -10,7 +10,8 @@ use crate::model::hir::{
     TypedPattern, VarDeclHir,
 };
 use crate::model::scope::{
-    CastTypes, DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
+    CastTypes, DeferredMemberCheck, LocalBinding, LocalScope, PatternPlace, ResolverCtx, TypeDef,
+    ValueDef,
 };
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::resolve_local_type_expr;
@@ -7617,6 +7618,10 @@ pub fn resolve_pattern(
     let raw_exp = ctx.unifier.resolve(expected_ty);
     let pat_is_ghost = matches!(raw_exp, Ty::Ghost(_));
     let exp = raw_exp.unwrap_ghost().clone();
+    let outer = ctx.pattern_place;
+    if !matches!(pat, Pattern::Typed { .. }) {
+        ctx.pattern_place.is_part = true;
+    }
     let resolved = match pat {
         Pattern::Wildcard(sp) => TypedPattern::Wildcard(exp, *sp),
         Pattern::Lit(e) => {
@@ -7632,8 +7637,18 @@ pub fn resolve_pattern(
             resolve_typed_pattern(ctx, scope, inner, ty, &exp, pat_is_ghost, *span)
         }
         Pattern::Or { left, right, span } => {
+            if outer.is_part {
+                let message = "Disjunctive patterns are not allowed inside other patterns";
+                ctx.error(*span, message.to_owned());
+            }
+            ctx.pattern_place = PatternPlace {
+                // `a | b | c` is one disjunctive pattern.
+                is_part: !matches!(**left, Pattern::Or { .. }),
+                is_alternative: true,
+            };
             let rl = resolve_pattern(ctx, scope, left, expected_ty);
-            // A name in both patterns is no duplicate; another check rejects the variables.
+            ctx.pattern_place.is_part = true;
+            // A name in both patterns is no duplicate; it is an error in each of them.
             let of_left = scope.frames.last_mut().map(std::mem::take);
             let rr = resolve_pattern(ctx, scope, right, expected_ty);
             if let (Some(frame), Some(names)) = (scope.frames.last_mut(), of_left) {
@@ -7657,6 +7672,7 @@ pub fn resolve_pattern(
             path, args, span, ..
         } => resolve_ctor_pattern(ctx, scope, path, args, &exp, pat_is_ghost, *span),
     };
+    ctx.pattern_place = outer;
     match &resolved {
         TypedPattern::Ctor { span, .. } => {
             ctx.program.ctor_patterns.insert(*span);
@@ -7837,6 +7853,10 @@ fn resolve_ident_pattern(
             ty,
             span: ident.span,
         });
+    }
+    if ctx.pattern_place.is_alternative {
+        let message = "Disjunctive patterns may not bind variables";
+        ctx.error(ident.span, message.to_owned());
     }
     let id = ctx.alloc_local();
     ctx.check_new_name(scope, "parameter", &ident.name, ident.span);
