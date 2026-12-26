@@ -967,3 +967,28 @@ method Main() {
         assert!(!code.contains("ghostEnd"), "{code}");
     }
 }
+
+#[test]
+fn test_filters_match_the_name_with_modules_and_type() {
+    let program = resolve_src(
+        "module M {
+           class C { static method {:test} Z() { print 1; } }
+           method {:test} Y() { print 2; }
+         }",
+    );
+    for (filter, runs_z, runs_y) in [
+        ("^M.C.Z$", true, false),
+        ("C.Z", true, false),
+        ("^M.Y$", false, true),
+        ("M.*", true, true),
+        ("^M.Z$", false, false),
+    ] {
+        let mut options = options(Target::Js, "tests");
+        options.test_mode = true;
+        options.test_filters = vec![filter.to_owned()];
+        let generated = compile_program(&program, &options).expect("the tests must compile");
+        let text: String = generated.files.into_iter().map(|(_, text)| text).collect();
+        assert_eq!(text.contains("M.C.Z: "), runs_z, "{filter}");
+        assert_eq!(text.contains("M.Y: "), runs_y, "{filter}");
+    }
+}

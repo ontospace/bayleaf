@@ -10,7 +10,8 @@ use crate::model::hir::{
     TypedPattern, VarDeclHir,
 };
 use crate::model::scope::{
-    CastTypes, DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
+    CastTypes, DeferredMemberCheck, LocalBinding, LocalScope, PatternPlace, ResolverCtx, TypeDef,
+    ValueDef,
 };
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::resolve_local_type_expr;
@@ -2960,10 +2961,17 @@ fn resolve_match_expr(
     }
     let mut r_cases = Vec::with_capacity(cases.len());
     let mut result_ty = expected.cloned();
+    let (errors, mut pattern_errors) = (ctx.diagnostics.len(), Vec::new());
     for case in cases {
         scope.push_frame();
+        let before = ctx.diagnostics.len();
         let pat = resolve_pattern(ctx, scope, &case.pattern, &scrut_ty);
+        let after = ctx.diagnostics.len();
+        pattern_errors.append(&mut ctx.pattern_errors);
         let body = resolve_expr(ctx, scope, &case.body, result_ty.as_ref());
+        if after > before {
+            ctx.drop_case_errors(after);
+        }
         if let Some(rt) = &result_ty {
             let _ = ctx.unifier.unify(rt, &body.ty);
         } else {
@@ -2976,6 +2984,7 @@ fn resolve_match_expr(
             span: case.span,
         });
     }
+    ctx.keep_pattern_errors(errors, pattern_errors);
     let ty = if let Some(t) = result_ty {
         ctx.unifier.resolve(&t)
     } else {
@@ -7621,6 +7630,10 @@ pub fn resolve_pattern(
     let raw_exp = ctx.unifier.resolve(expected_ty);
     let pat_is_ghost = matches!(raw_exp, Ty::Ghost(_));
     let exp = raw_exp.unwrap_ghost().clone();
+    let outer = ctx.pattern_place;
+    if !matches!(pat, Pattern::Typed { .. }) {
+        ctx.pattern_place.is_part = true;
+    }
     let resolved = match pat {
         Pattern::Wildcard(sp) => TypedPattern::Wildcard(exp, *sp),
         Pattern::Lit(e) => {
@@ -7636,8 +7649,26 @@ pub fn resolve_pattern(
             resolve_typed_pattern(ctx, scope, inner, ty, &exp, pat_is_ghost, *span)
         }
         Pattern::Or { left, right, span } => {
+            if outer.is_part {
+                let message = "Disjunctive patterns are not allowed inside other patterns";
+                ctx.error(*span, message.to_owned());
+            }
+            ctx.pattern_place = PatternPlace {
+                // `a | b | c` is one disjunctive pattern.
+                is_part: !matches!(**left, Pattern::Or { .. }),
+                is_alternative: true,
+            };
             let rl = resolve_pattern(ctx, scope, left, expected_ty);
+            ctx.pattern_place.is_part = true;
+            // A name in both patterns is no duplicate; it is an error in each of them.
+            // The type system refresh reports it.
+            let of_left = (!ctx.type_system_refresh)
+                .then(|| scope.frames.last_mut().map(std::mem::take))
+                .flatten();
             let rr = resolve_pattern(ctx, scope, right, expected_ty);
+            if let (Some(frame), Some(names)) = (scope.frames.last_mut(), of_left) {
+                frame.extend(names);
+            }
             TypedPattern::Or {
                 left: Box::new(rl),
                 right: Box::new(rr),
@@ -7656,6 +7687,7 @@ pub fn resolve_pattern(
             path, args, span, ..
         } => resolve_ctor_pattern(ctx, scope, path, args, &exp, pat_is_ghost, *span),
     };
+    ctx.pattern_place = outer;
     match &resolved {
         TypedPattern::Ctor { span, .. } => {
             ctx.program.ctor_patterns.insert(*span);
@@ -7702,14 +7734,14 @@ fn resolve_tuple_pattern(
         && !matches!(exp.unwrap_subset_base(), Ty::Proxy(_) | Ty::Error)
         && !ctx.included_files.contains(&span.file.source())
     {
-        ctx.error(span, "parentheses are not allowed around a pattern");
+        ctx.pattern_error(span, "parentheses are not allowed around a pattern");
     }
     if elems.len() > 1
         && let Ty::Tuple(ts) = exp.unwrap_subset_base()
         && ts.len() != elems.len()
         && !ctx.included_files.contains(&span.file.source())
     {
-        ctx.error(
+        ctx.pattern_error(
             span,
             format!(
                 "tuple pattern length mismatch (expected {}, got {})",
@@ -7825,7 +7857,7 @@ fn resolve_ident_pattern(
             },
         );
         if !valid_init && !ctx.included_files.contains(&ident.span.file.source()) {
-            ctx.error(
+            ctx.pattern_error(
                 ident.span,
                 format!("{} is not initialized as a constant literal", ident.name),
             );
@@ -7837,8 +7869,15 @@ fn resolve_ident_pattern(
             span: ident.span,
         });
     }
+    if ctx.pattern_place.is_alternative {
+        let message = "Disjunctive patterns may not bind variables";
+        ctx.error(ident.span, message.to_owned());
+    }
     let id = ctx.alloc_local();
+    let errors = ctx.diagnostics.len();
     ctx.check_new_name(scope, "parameter", &ident.name, ident.span);
+    let duplicate = ctx.diagnostics.iter().skip(errors).cloned();
+    ctx.pattern_errors.extend(duplicate);
     scope.insert(
         ident.name.clone(),
         LocalBinding {
@@ -7895,7 +7934,7 @@ fn resolve_ctor_pattern(
             span,
         };
     }
-    ctx.error(
+    ctx.pattern_error(
         span,
         format!("unresolved constructor pattern '{ctor_name}'"),
     );

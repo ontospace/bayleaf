@@ -7,17 +7,18 @@
 //! # Known differences to Dafny
 //!
 //! Dafny changes its Boogie program for each probe and uses the same program for the next one. This
-//! causes two wrong results, which do not come from a rule of Dafny:
+//! gives wrong results, which `apply_first_query` also gives:
 //!
 //! - The change for the first probe can stay in the program. All later probes of the same method
 //!   then fail, so Dafny reports dead blocks as reachable.
 //! - The block at the end of a loop body gets `assume false`. If it is not the first block that
 //!   is probed, Dafny reports the end of a live loop body as potentially unreachable.
+//! - With `--loop-unroll`, the change for the first probe always stays and later ones have no
+//!   effect, so all blocks of a method have the result of the first one.
 //!
-//! With `--loop-unroll`, the change for the first probe always stays and later ones have no effect,
-//! so Dafny gives all blocks of a method the verdict of the block that it probes first.
-//!
-//! This module gives the verdict of the solver in all these cases.
+//! Boogie also adds the results of its abstract interpretation to the program in the first query,
+//! where the first probed block counts as dead. If this block is in the last branch of a loop body,
+//! other blocks of the body can become dead in Dafny. This module does not do this.
 //!
 //! The states that a probe covers are those of the blocks that each execution passes before the
 //! probed block. Dafny takes them from the counterexample, which can also pass other blocks. This
@@ -101,7 +102,7 @@ fn check_inputs(
         );
         return Err(ExitValue::PreprocessingError);
     }
-    if opts.inputs.len() + usize::from(has_stdin) > 1 {
+    if opts.inputs.len() + opts.libraries.len() + usize::from(has_stdin) > 1 {
         let _ = writeln!(
             stdout,
             "*** Error: Only one .dfy file can be specified for testing"
@@ -199,7 +200,8 @@ fn find_dead_code(
         })
         .collect();
     let mut report = Report::default();
-    for ((_, blocks), is_reachable) in entries.iter().zip(solve(&boogie, &entries, opts)) {
+    for ((_, blocks), mut is_reachable) in entries.iter().zip(solve(&boogie, &entries, opts)) {
+        apply_first_query(blocks, &mut is_reachable, opts.loop_unroll.is_some());
         report.add(blocks, &is_reachable, opts.loop_unroll.is_some(), stdout);
     }
     let states = report.printed.iter().map(String::as_str);
@@ -607,6 +609,32 @@ fn reachable_blocks(blocks: &[Block], failing: &HashSet<usize>) -> Vec<bool> {
         }
     }
     reachable
+}
+
+/// Changes the results as Dafny does. It uses one Boogie program for all queries of a member, and
+/// Boogie changes this program in the first one, which is for the last block.
+fn apply_first_query(blocks: &[Block], is_reachable: &mut [bool], has_loop_copies: bool) {
+    let Some(first) = blocks.iter().rposition(|b| !b.states.is_empty()) else {
+        return;
+    };
+    let states = &blocks[first].states;
+    let has_twin = |i: usize| blocks[i].states.first() == states.first() && is_reachable[i];
+    let fails = (0..blocks.len()).any(has_twin);
+    // Boogie copies the program to unroll loops. Later changes have no effect on the copy.
+    if has_loop_copies {
+        is_reachable.fill(fails);
+        return;
+    }
+    // The first probe stays in the program, and fails in all later queries.
+    if fails && blocks[first].keeps_probe {
+        is_reachable.fill(true);
+        return;
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        if block.is_loop_end && i != first {
+            is_reachable[i] = false;
+        }
+    }
 }
 
 #[derive(Default)]

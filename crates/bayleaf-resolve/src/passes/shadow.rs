@@ -4,6 +4,7 @@
 //! functions before all methods. So the warnings are sorted after resolution.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use bayleaf_core::{Diagnostic, FileId, Span};
 use bayleaf_syntax::{
@@ -58,6 +59,8 @@ pub struct LateWarnings {
     pub precedence: Vec<(Span, Diagnostic)>,
     /// The number of errors that the first step for a module found.
     pub resolver_errors: usize,
+    /// The errors among them that are about the bodies and clauses of members.
+    pub body_errors: Range<usize>,
     /// The locations of the datatypes without a value.
     pub empty_datatypes: HashSet<Span>,
     /// The attribute that `{:timeLimitMultiplier}` replaces.
@@ -71,6 +74,9 @@ pub struct LateWarnings {
 
 /// Reports the type parameters of members that hide a type parameter of the enclosing type, and
 /// puts all warnings in the order of Dafny.
+///
+/// The result in `ctx.warnings` has also the errors, at
+/// their places between the warnings.
 #[allow(clippy::too_many_lines)]
 pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWarnings) {
     let mut order = Order {
@@ -220,7 +226,34 @@ pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWa
         _ => !failed.contains(module),
     });
     ranked.sort_by_key(|(key, _)| *key);
-    let warnings = ranked.into_iter().map(|(_, mut warning)| {
+    let mut errors: Vec<_> = (ctx.diagnostics.iter().enumerate())
+        .map(|(idx, error)| {
+            let phase = if idx < late.resolver_errors {
+                Phase::Resolver
+            } else {
+                Phase::Inference
+            };
+            let (module, phase, segment, rank, ..) = key(phase, error.span, order.rank_of(error));
+            ((module, phase, segment, rank), error)
+        })
+        .collect();
+    if let Some(bodies) = errors.get_mut(late.body_errors) {
+        bodies.sort_by_key(|(place, _)| *place);
+    }
+    // The errors keep their order. Each one comes after the warnings about earlier places.
+    let mut merged = Vec::with_capacity(ranked.len() + errors.len());
+    let mut warnings = ranked.into_iter().peekable();
+    for (place, error) in errors {
+        while let Some(warning) = warnings.next_if(|(key, warning)| {
+            let own = (key.0, key.1, key.2, key.3);
+            own < place || own == place && warning.span.start <= error.span.start
+        }) {
+            merged.push(warning.1);
+        }
+        merged.push(error.clone());
+    }
+    merged.extend(warnings.map(|(_, warning)| warning));
+    let warnings = merged.into_iter().map(|mut warning| {
         if late.matches.in_statements.contains(&warning.span) {
             warning.span.file = warning.span.file.source();
         }

@@ -17,6 +17,7 @@ use bayleaf_syntax::{BinOp, QuantKind, UnOp};
 
 use crate::common::{collect_def_refs, collect_expr_refs};
 use crate::outline::Outline;
+use crate::test_main::qualified_name;
 use crate::visit::for_each_child;
 
 /// The source files, and how the program shows their names.
@@ -133,10 +134,10 @@ impl<'a> CompiledProgram<'a> {
             .iter()
             .filter(|m| !m.is_ghost && m.body.is_some() && m.is_test)
             .filter(|m| {
-                test_filters.is_empty()
-                    || test_filters
-                        .iter()
-                        .any(|pattern| pattern.is_match(&m.full_name))
+                test_filters.is_empty() || {
+                    let name = qualified_name(program, m);
+                    test_filters.iter().any(|pattern| pattern.is_match(&name))
+                }
             })
             .collect();
         // Dafny compiles the default module last, and the members of a module before its types.

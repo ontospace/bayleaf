@@ -74,7 +74,9 @@ pub fn resolve_units(
     refresh_cached_export_views(&mut ctx);
     populate_export_member_sigs(&mut ctx, &pending);
     check_extends_and_overrides(&mut ctx, &pending, opts);
+    let signature_errors = ctx.diagnostics.len();
     resolve_all_bodies(&mut ctx, &pending, opts);
+    let body_errors = signature_errors..ctx.diagnostics.len();
     passes::pretype::solve_deferred_members(&mut ctx);
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
@@ -84,7 +86,8 @@ pub fn resolve_units(
     finalize_program_types(&mut ctx);
     passes::refine_modules::record_replaced_defs(&mut ctx, &pending);
     crate::validate::validate_program(&mut ctx, &pending, opts);
-    if ctx.diagnostics.is_empty() {
+    let is_resolved = ctx.diagnostics.is_empty();
+    if is_resolved {
         passes::refine_modules::check_replacements(&mut ctx, &pending);
     }
     ctx.program.next_def_id = ctx.next_def_id();
@@ -100,6 +103,7 @@ pub fn resolve_units(
         matches,
         precedence: passes::precedence::find_precedence_warnings(&ctx, units),
         resolver_errors,
+        body_errors,
         inference: found.inference,
         limit: match opts.resource_limit {
             None | Some(0) => "timeLimit",
@@ -111,6 +115,12 @@ pub fn resolve_units(
         constructors,
         linter: found.linter,
     };
+    // Dafny looks at the replacements after all modules, so these errors come after the warnings.
+    let replacement_errors = if is_resolved {
+        std::mem::take(&mut ctx.diagnostics)
+    } else {
+        Vec::new()
+    };
     passes::shadow::finish_warnings(&mut ctx, units, late);
     let modules = &ctx.program.refining_modules;
     let locate = |diagnostics: Vec<Diagnostic>| -> Vec<Diagnostic> {
@@ -118,9 +128,11 @@ pub fn resolve_units(
             .map(|d| d.with_refining_module(modules))
             .collect()
     };
-    let (warnings, errors) = (locate(ctx.warnings), locate(ctx.diagnostics));
-    if !errors.is_empty() {
-        return Err([warnings, errors].concat());
+    let has_errors = !is_resolved || !replacement_errors.is_empty();
+    ctx.warnings.extend(replacement_errors);
+    let warnings = locate(ctx.warnings);
+    if has_errors {
+        return Err(warnings);
     }
     ctx.program.warnings = warnings;
 
