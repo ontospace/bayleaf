@@ -78,6 +78,8 @@ pub struct LowerCtx<'a> {
     pub requires_arities: BTreeSet<usize>,
     /// The arities of the partial arrow types that have a constraint, one bit for each.
     partial_arrow_arities: std::cell::Cell<u32>,
+    /// The widths of the bit-vectors that are converted to a number.
+    nat_from_bv_widths: std::cell::RefCell<BTreeSet<u32>>,
     /// The same for `Reads`.
     reading_arrow_arities: std::cell::Cell<u32>,
     pub reads_arities: BTreeSet<usize>,
@@ -272,6 +274,15 @@ fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
     from > to || !accepts_arguments(src, dst)
 }
 
+/// `ty` has an arrow type inside, such as `map<int, int -> int>`.
+fn has_inner_arrow(ty: &Ty) -> bool {
+    let mut found = false;
+    ty.for_each_child(&mut |child| {
+        found = found || matches!(child, Ty::Arrow { .. }) || has_inner_arrow(child);
+    });
+    found
+}
+
 const fn is_partial_arrow(ty: &Ty) -> bool {
     matches!(ty, Ty::Arrow { kind, .. } if !matches!(kind, bayleaf_syntax::ArrowKind::Pure))
 }
@@ -341,6 +352,43 @@ fn element_type(ty: &Ty) -> Option<&Ty> {
         Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) | Ty::Seq(elem) => Some(elem),
         _ => None,
     }
+}
+
+/// Each element of a collection satisfies `fits`. The solver uses the class of an element only if the
+/// proof has the class of that element already. If not, each element would add a term for it.
+fn each_element(
+    var: &(String, BoogieSort),
+    term: &BoogieExpr,
+    range: &BoogieExpr,
+    fits: BoogieExpr,
+) -> BoogieExpr {
+    let fact = |trigger: Vec<BoogieExpr>, weight: Option<i32>, body: BoogieExpr| {
+        let body = BoogieExpr::implies(range.clone(), body);
+        BoogieExpr::forall(vec![var.clone()], vec![trigger], weight, body)
+    };
+    let class_of = |e: &BoogieExpr| match e {
+        BoogieExpr::Binary(BBinOp::Eq, class, _) if matches!(&**class, BoogieExpr::App(name, _) if name == "dtype") => {
+            Some((**class).clone())
+        }
+        _ => None,
+    };
+    match &fits {
+        BoogieExpr::Binary(BBinOp::And, non_null, class) => {
+            if let Some(trigger) = class_of(class) {
+                return BoogieExpr::and(
+                    fact(vec![term.clone()], None, (**non_null).clone()),
+                    fact(vec![term.clone(), trigger], Some(10), (**class).clone()),
+                );
+            }
+        }
+        BoogieExpr::Binary(BBinOp::Implies, _, class) => {
+            if let Some(trigger) = class_of(class) {
+                return fact(vec![term.clone(), trigger], Some(10), fits);
+            }
+        }
+        _ => {}
+    }
+    fact(vec![term.clone()], None, fits)
 }
 
 /// Substitution pairing each declared type parameter with its argument.
@@ -592,6 +640,7 @@ impl<'a> LowerCtx<'a> {
             apply_arities: (0..=6).collect(),
             requires_arities: BTreeSet::new(),
             partial_arrow_arities: std::cell::Cell::new(0),
+            nat_from_bv_widths: std::cell::RefCell::default(),
             reading_arrow_arities: std::cell::Cell::new(0),
             reads_arities: BTreeSet::new(),
             cur_reads_frames: None,
@@ -1569,7 +1618,10 @@ impl<'a> LowerCtx<'a> {
         let src = unwrap_ghost_ty(src_ty);
         let dst = unwrap_ghost_ty(dst_ty);
         let arrow = self.arrow_constraint(expr, src, dst);
-        if is_certain && !self.ty_has_refinement_constraint(dst) && same_plain_concrete_ty(src, dst)
+        if is_certain
+            && !self.ty_has_refinement_constraint(dst)
+            && same_plain_concrete_ty(src, dst)
+            && (src == dst || !has_inner_arrow(dst))
         {
             return arrow;
         }
@@ -1622,6 +1674,145 @@ impl<'a> LowerCtx<'a> {
         ))
     }
 
+    fn unprovable_type_constraint(&self, value: &BoogieExpr, ty: &Ty) -> BoogieExpr {
+        let tag = self.type_tag_expr(ty);
+        BoogieExpr::app("$IsType", vec![self.box_expr(value.clone(), ty), tag])
+    }
+
+    fn datatype_arg_constraint(
+        &self,
+        expr: &BoogieExpr,
+        own: &[Ty],
+        to: DefId,
+        args: &[Ty],
+        dst: &Ty,
+        depth: usize,
+    ) -> Option<BoogieExpr> {
+        let dt = self.datatypes_by_id.get(&to)?;
+        let own = type_param_mapping(&dt.type_params, own);
+        let mapping = type_param_mapping(&dt.type_params, args);
+        let mut parts = Vec::new();
+        for (ctor, field) in
+            (dt.ctors.iter()).flat_map(|ctor| ctor.params.iter().map(move |f| (ctor, f)))
+        {
+            let from = field.ty.substitute_params(&own);
+            let field_to = field.ty.substitute_params(&mapping);
+            if from == field_to {
+                continue;
+            }
+            let value = BoogieExpr::app(dt_destructor_name(dt, &field.name), vec![expr.clone()]);
+            let value = self.coerce_to_expected_sort(value, &field.ty, &field_to);
+            let is_recursive = matches!(&field_to, Ty::Datatype { id, .. } if *id == dt.id);
+            let part = if matches!(field_to, Ty::Arrow { .. }) {
+                self.function_field_constraint(&value, &from, &field_to)
+            } else if is_recursive || depth > 3 {
+                // The predicate for `dst` has the condition for the fields of its fields.
+                (!self.ty_has_refinement_constraint(dst))
+                    .then(|| self.unprovable_type_constraint(&value, &field_to))
+            } else {
+                self.type_argument_constraint(&value, &from, &field_to, depth + 1)
+            };
+            parts.extend(part.map(|part| {
+                let disc = format!("is#{}.{}", dt.boogie_name, ctor.name);
+                BoogieExpr::implies(BoogieExpr::app(disc, vec![expr.clone()]), part)
+            }));
+        }
+        parts.into_iter().reduce(BoogieExpr::and)
+    }
+
+    fn map_arg_constraint(
+        &self,
+        expr: &BoogieExpr,
+        kind: &str,
+        from: (&Ty, &Ty),
+        to: (&Ty, &Ty),
+        depth: usize,
+    ) -> Option<BoogieExpr> {
+        let name = format!("$key_{depth}");
+        let key = BoogieExpr::var(&name);
+        let select = |part: &str| {
+            let all = BoogieExpr::app(format!("{kind}#{part}"), vec![expr.clone()]);
+            BoogieExpr::Select(Box::new(all), Box::new(key.clone()))
+        };
+        let is_in = select("Domain");
+        let own_key = self.unbox_expr(key.clone(), to.0);
+        let own_value = self.unbox_expr(select("Elements"), to.1);
+        let parts = [
+            self.type_argument_constraint(&own_key, from.0, to.0, depth + 1),
+            self.type_argument_constraint(&own_value, from.1, to.1, depth + 1),
+        ];
+        let fits = parts.into_iter().flatten().reduce(BoogieExpr::and)?;
+        Some(BoogieExpr::forall(
+            vec![(name, BoogieSort::Box)],
+            vec![vec![is_in.clone()]],
+            None,
+            BoogieExpr::implies(is_in, fits),
+        ))
+    }
+
+    /// For an arrow whose return value is itself an arrow, checks that each applied result
+    /// satisfies the target arrow type (unless `is_wider_part` already proves it statically).
+    fn arrow_return_constraint(
+        &self,
+        expr: &BoogieExpr,
+        src: (&[Ty], &Ty),
+        dst: (&[Ty], &Ty),
+        depth: usize,
+    ) -> Option<BoogieExpr> {
+        let (params, ret) = src;
+        let (to_params, to_ret) = dst;
+        if params.len() != to_params.len() {
+            return None;
+        }
+        let fits_param = |from: &Ty, to: &Ty| {
+            !(matches!(to, Ty::Arrow { .. }) || has_inner_arrow(to)) || self.is_wider_part(from, to)
+        };
+        if !to_params
+            .iter()
+            .zip(params)
+            .all(|(to, from)| fits_param(to, from))
+        {
+            return None;
+        }
+        if !(matches!(to_ret, Ty::Arrow { .. }) || has_inner_arrow(to_ret))
+            || self.is_wider_part(ret, to_ret)
+        {
+            return None;
+        }
+        if !matches!((ret, to_ret), (Ty::Arrow { .. }, Ty::Arrow { .. })) || depth >= 4 {
+            return None;
+        }
+        let mut vars = Vec::new();
+        let mut args = vec![expr.clone()];
+        let mut guards = Vec::new();
+        for (index, ty) in to_params.iter().enumerate() {
+            let name = format!("$rarg_{depth}_{index}");
+            let arg = BoogieExpr::var(&name);
+            guards.extend(self.is_constraint(&arg, ty));
+            vars.push((name, self.sort_of_ty(ty)));
+            args.push(self.box_expr(arg, ty));
+        }
+        let applied = self.unbox_expr(
+            BoogieExpr::app(format!("Apply#{}", to_params.len()), args),
+            to_ret,
+        );
+        let arrow = self.arrow_constraint(&applied, ret, to_ret);
+        let nested = self.type_argument_constraint(&applied, ret, to_ret, depth + 1);
+        let body = [arrow, nested]
+            .into_iter()
+            .flatten()
+            .reduce(BoogieExpr::and)?;
+        let body = match guards.into_iter().reduce(BoogieExpr::and) {
+            Some(guard) => BoogieExpr::implies(guard, body),
+            None => body,
+        };
+        Some(if vars.is_empty() {
+            body
+        } else {
+            BoogieExpr::forall(vars, Vec::new(), None, body)
+        })
+    }
+
     /// The part of the obligation "`expr` of type `src` has the type `dst`" that comes from other type
     /// arguments of a datatype or an abstract type, where the declared variance does not allow them.
     /// As in Dafny, a value whose constructor has no such field has the type `dst` too.
@@ -1640,10 +1831,6 @@ impl<'a> LowerCtx<'a> {
         if !is_abstract_part && self.is_static_subtype(src, dst) {
             return None;
         }
-        let unprovable = |value: &BoogieExpr, ty: &Ty| {
-            let tag = self.type_tag_expr(ty);
-            BoogieExpr::app("$IsType", vec![self.box_expr(value.clone(), ty), tag])
-        };
         match (src, dst) {
             (
                 Ty::Opaque {
@@ -1652,7 +1839,7 @@ impl<'a> LowerCtx<'a> {
                     ..
                 },
                 Ty::Opaque { id: to, args, .. },
-            ) if from == to && own != args => Some(unprovable(expr, dst)),
+            ) if from == to && own != args => Some(self.unprovable_type_constraint(expr, dst)),
             (
                 Ty::Datatype {
                     id: from,
@@ -1660,38 +1847,46 @@ impl<'a> LowerCtx<'a> {
                     ..
                 },
                 Ty::Datatype { id: to, args, .. },
-            ) if from == to => {
-                let dt = self.datatypes_by_id.get(to)?;
-                let own = type_param_mapping(&dt.type_params, own);
-                let mapping = type_param_mapping(&dt.type_params, args);
-                let mut parts = Vec::new();
-                for (ctor, field) in
-                    (dt.ctors.iter()).flat_map(|ctor| ctor.params.iter().map(move |f| (ctor, f)))
-                {
-                    let from = field.ty.substitute_params(&own);
-                    let to = field.ty.substitute_params(&mapping);
-                    if from == to {
-                        continue;
-                    }
-                    let value =
-                        BoogieExpr::app(dt_destructor_name(dt, &field.name), vec![expr.clone()]);
-                    let value = self.coerce_to_expected_sort(value, &field.ty, &to);
-                    let is_recursive = matches!(&to, Ty::Datatype { id, .. } if *id == dt.id);
-                    let part = if matches!(to, Ty::Arrow { .. }) {
-                        self.function_field_constraint(&value, &from, &to)
-                    } else if is_recursive || depth > 3 {
-                        // The predicate for `dst` has the condition for the fields of its fields.
-                        (!self.ty_has_refinement_constraint(dst)).then(|| unprovable(&value, &to))
-                    } else {
-                        self.type_argument_constraint(&value, &from, &to, depth + 1)
-                    };
-                    parts.extend(part.map(|part| {
-                        let disc = format!("is#{}.{}", dt.boogie_name, ctor.name);
-                        BoogieExpr::implies(BoogieExpr::app(disc, vec![expr.clone()]), part)
-                    }));
-                }
-                parts.into_iter().reduce(BoogieExpr::and)
+            ) if from == to => self.datatype_arg_constraint(expr, own, *to, args, dst, depth),
+            (Ty::Arrow { .. }, Ty::Arrow { .. }) if depth > 0 => {
+                self.function_field_constraint(expr, src, dst)
             }
+            // The obligation for the function itself is in `arrow_constraint`.
+            (
+                Ty::Arrow { params, ret, .. },
+                Ty::Arrow {
+                    params: to_params,
+                    ret: to_ret,
+                    ..
+                },
+            ) => {
+                let fits = |from: &Ty, to: &Ty| {
+                    !(matches!(to, Ty::Arrow { .. }) || has_inner_arrow(to))
+                        || self.is_wider_part(from, to)
+                };
+                let is_wider = params.len() == to_params.len()
+                    && to_params
+                        .iter()
+                        .zip(params)
+                        .all(|(to, from)| fits(to, from))
+                    && fits(ret, to_ret);
+                if is_wider {
+                    return None;
+                }
+                self.arrow_return_constraint(expr, (params, ret), (to_params, to_ret), depth)
+                    .or_else(|| Some(self.unprovable_type_constraint(expr, dst)))
+            }
+            (Ty::Map(from_key, from), Ty::Map(to_key, to)) => {
+                self.map_arg_constraint(expr, "Map", (from_key, from), (to_key, to), depth)
+            }
+            (Ty::IMap(from_key, from), Ty::IMap(to_key, to)) => {
+                self.map_arg_constraint(expr, "IMap", (from_key, from), (to_key, to), depth)
+            }
+            // `arrow_constraint` has the obligation for these elements.
+            (
+                Ty::Seq(from) | Ty::Set(from) | Ty::ISet(from),
+                Ty::Seq(_) | Ty::Set(_) | Ty::ISet(_),
+            ) if depth == 0 && matches!(**from, Ty::Arrow { .. }) => None,
             (Ty::Tuple(from), Ty::Tuple(to)) if from.len() == to.len() => {
                 let size = to.len();
                 let parts = from
@@ -2069,6 +2264,7 @@ impl<'a> LowerCtx<'a> {
         if is_value_subtype(&own, dst_ty)
             && self.has_checked_type(e)
             && !narrows_arrow(&own, dst_ty)
+            && (*own == *dst_ty || !has_inner_arrow(dst_ty) || self.is_static_subtype(&own, dst_ty))
         {
             return None;
         }
@@ -2378,25 +2574,16 @@ impl<'a> LowerCtx<'a> {
                 .map(|elem_c| {
                     let idx_name = format!("$idx_{depth}");
                     let idx_v = BoogieExpr::var(&idx_name);
-                    BoogieExpr::forall(
-                        vec![(idx_name, BoogieSort::Int)],
-                        vec![vec![BoogieExpr::app(
-                            "Seq#Index",
-                            vec![expr.clone(), idx_v.clone()],
-                        )]],
-                        None,
-                        BoogieExpr::implies(
-                            BoogieExpr::and(
-                                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), idx_v.clone()),
-                                BoogieExpr::bin(
-                                    BBinOp::Lt,
-                                    idx_v,
-                                    BoogieExpr::app("Seq#Length", vec![expr.clone()]),
-                                ),
-                            ),
-                            elem_c,
+                    let index = BoogieExpr::app("Seq#Index", vec![expr.clone(), idx_v.clone()]);
+                    let range = BoogieExpr::and(
+                        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), idx_v.clone()),
+                        BoogieExpr::bin(
+                            BBinOp::Lt,
+                            idx_v,
+                            BoogieExpr::app("Seq#Length", vec![expr.clone()]),
                         ),
-                    )
+                    );
+                    each_element(&(idx_name, BoogieSort::Int), &index, &range, elem_c)
                 }),
             Ty::Datatype { id, args, .. } => self.datatypes_by_id.get(id).map(|dt| {
                 if !args.is_empty()
@@ -2476,12 +2663,7 @@ impl<'a> LowerCtx<'a> {
                 )
                 .map(|elem_c| {
                     let mem = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx_v));
-                    BoogieExpr::forall(
-                        vec![(bx_name, BoogieSort::Box)],
-                        vec![vec![mem.clone()]],
-                        None,
-                        BoogieExpr::implies(mem, elem_c),
-                    )
+                    each_element(&(bx_name, BoogieSort::Box), &mem, &mem, elem_c)
                 })
             }
             Ty::MultiSet(elem) if depth < 4 => {
@@ -2982,6 +3164,7 @@ pub fn length_limit_axiom(limit: u32) -> BoogieDecl {
 fn finish_translation(mut ctx: LowerCtx<'_>, opts: &DafnyOptions) -> BoogieProgram {
     decls::lower_all_declarations(&mut ctx);
     expr::ensure_partial_arrow_decls(&mut ctx);
+    expr::ensure_nat_from_bv_decls(&mut ctx);
     ctx.can_call.complete_type_axioms(&mut ctx.decls);
     ctx.can_call.complete_procs(&mut ctx.procs);
     for proc in &mut ctx.procs {

@@ -7490,15 +7490,7 @@ fn resolve_binary_operands(
                 hint.cloned()
             }
             // The constraint of the left element type does not hold for the right elements.
-            BinOp::Eq | BinOp::Neq
-                if matches!(
-                    right,
-                    Expr::SetDisplay { .. }
-                        | Expr::MultisetDisplay { .. }
-                        | Expr::SeqDisplay(..)
-                        | Expr::MapDisplay { .. }
-                ) =>
-            {
+            BinOp::Eq | BinOp::Neq if makes_collection(right) => {
                 Some(without_number_constraints(ctx, &rl_resolved))
             }
             _ => Some(rl.ty.clone()),
@@ -7606,9 +7598,71 @@ fn check_ordering_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty,
     }
 }
 
+/// The range compares the variable with a negative number, so the variable has the type `int` in Dafny.
+fn compares_with_negative(range: &Expr, variable: &str) -> bool {
+    let is_negative = |e: &Expr| matches!(e, Expr::Unary { op: UnOp::Neg, .. });
+    let is_variable = |e: &Expr| matches!(e, Expr::Ident(id) if id.name == variable);
+    let fits =
+        |a: &Expr, b: &Expr| is_negative(a) && is_variable(b) || is_variable(a) && is_negative(b);
+    match range {
+        Expr::Paren(range, _) => compares_with_negative(range, variable),
+        Expr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+            ..
+        } => compares_with_negative(left, variable) || compares_with_negative(right, variable),
+        Expr::Binary {
+            op: BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+            left,
+            right,
+            ..
+        } => fits(left, right),
+        Expr::ChainedRel { first, ops, .. } => {
+            let parts: Vec<&Expr> = std::iter::once(&**first)
+                .chain(ops.iter().map(|(_, e)| e))
+                .collect();
+            parts.windows(2).any(|pair| fits(pair[0], pair[1]))
+        }
+        _ => false,
+    }
+}
+
+/// The expression makes a collection, so it can have other elements than its target allows.
+pub(super) fn makes_collection(expr: &Expr) -> bool {
+    match expr {
+        Expr::SetDisplay { .. }
+        | Expr::MultisetDisplay { .. }
+        | Expr::SeqDisplay(..)
+        | Expr::MapDisplay { .. } => true,
+        Expr::SetComprehension {
+            binders,
+            range,
+            term,
+            ..
+        } => {
+            let variable = match term.as_deref() {
+                Some(Expr::Ident(id)) => Some(&id.name),
+                Some(_) => return true,
+                None => binders.first().map(|binder| &binder.name.name),
+            };
+            (variable.zip(range.as_ref()))
+                .is_some_and(|(v, range)| compares_with_negative(range, v))
+        }
+        Expr::Paren(expr, _) => makes_collection(expr),
+        Expr::Binary { left, right, .. } => makes_collection(left) || makes_collection(right),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => makes_collection(then_branch) || makes_collection(else_branch),
+        _ => false,
+    }
+}
+
 /// The type with `int` or `real` for each subset type of numbers. The type arguments of a class and
 /// of an array stay as they are: `G<nat>` and `G<int>` have no common values.
-fn without_number_constraints(ctx: &ResolverCtx, ty: &Ty) -> Ty {
+pub(super) fn without_number_constraints(ctx: &ResolverCtx, ty: &Ty) -> Ty {
     match ty.unwrap_subset_base() {
         Ty::Int | Ty::Nat => Ty::Int,
         Ty::Real => Ty::Real,
