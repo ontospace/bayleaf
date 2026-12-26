@@ -3634,7 +3634,7 @@ method CharBigBv(big: bv1024) returns (nr: NotSpace) {
     let out = String::from_utf8_lossy(&buf);
     assert_eq!(exit, ExitValue::VerificationError, "out={out}");
     assert!(
-        out.contains("result of conversion is not guaranteed to be of type 'char'"),
+        out.contains("bit-vector value to be converted might not fit in NotSpace"),
         "out={out}"
     );
     assert!(!out.contains("timed out"), "out={out}");
@@ -3703,7 +3703,7 @@ method Bad(x: int) returns (w: WithNat) {
     let out = String::from_utf8_lossy(&buf);
     assert_eq!(exit, ExitValue::VerificationError, "out={out}");
     assert!(
-        out.contains("value might not satisfy") || out.contains("lower bound"),
+        out.contains("value does not satisfy the subset constraints of 'nat'"),
         "out={out}"
     );
 
@@ -3719,7 +3719,7 @@ method Bad(x: int) returns (b: Boxed) {
     let out = String::from_utf8_lossy(&buf);
     assert_eq!(exit, ExitValue::VerificationError, "out={out}");
     assert!(
-        out.contains("might not satisfy") || out.contains("subset"),
+        out.contains("value does not satisfy the subset constraints of 'Pos'"),
         "out={out}"
     );
 }

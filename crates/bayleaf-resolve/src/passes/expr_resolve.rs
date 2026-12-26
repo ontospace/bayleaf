@@ -18,8 +18,9 @@ use crate::model::scope::{
 use crate::model::types::{DefId, LocalId, Ty, arrow_generality};
 use crate::passes::decl_resolve::resolve_local_type_expr;
 use crate::passes::local_types::{
-    check_inferred_operand, declare_open_var, has_kept_type, inferred_type, is_display_with_type,
-    is_reference, join_references, join_values, needs_downcast, resolve_call_args, variance_of,
+    check_inferred_operand, declare_open_var, fixed_type_arg, has_kept_type, inferred_type,
+    is_display_with_type, is_reference, join_display_elements, join_references, join_values,
+    keep_nulls, needs_downcast, resolve_call_args, variance_of,
 };
 use crate::passes::mismatch::{Callee, Target, report, report_value, resolve_value, retarget};
 use crate::passes::stmt_resolve::ty_has_proxy;
@@ -70,6 +71,7 @@ pub(crate) fn resolve_assigned_expr(
     assign_span: Option<Span>,
 ) -> TypedExpr {
     let mut resolved = resolve_expr_inner(ctx, scope, expr, expected);
+    keep_nulls(ctx, &mut resolved);
     let has_opaque = !ctx.modules[scope.mod_idx].opaque_subst.is_empty()
         || !ctx.modules[scope.mod_idx].param_opaque_subst.is_empty();
     if has_opaque {
@@ -83,7 +85,10 @@ pub(crate) fn resolve_assigned_expr(
         } else {
             exp
         };
-        if !ctx.unifier.unify(&resolved.ty, exp_subst) {
+        let is_unified = ctx.unifier.unify(&resolved.ty, exp_subst);
+        // A value of a class gives the type arguments of a parent trait.
+        infer_omitted_type_args(ctx, &resolved.ty, exp_subst, false);
+        if !is_unified {
             let got = resolve_failed_ty(&ctx.unifier, &resolved.ty);
             let want = resolve_failed_ty(&ctx.unifier, exp_subst);
             if !matches!(got, Ty::Error | Ty::Proxy(_))
@@ -1271,7 +1276,12 @@ fn infer_types_of_cast(ctx: &mut ResolverCtx, cast: &CastTypes) {
 
 /// Takes the parts of the type `to` that are not known from the type `from`, where one of the two
 /// is a parent of the other. `to` can be a child of `from` only with `from_parent`.
-fn infer_omitted_type_args(ctx: &mut ResolverCtx, from: &Ty, to: &Ty, from_parent: bool) {
+pub(super) fn infer_omitted_type_args(
+    ctx: &mut ResolverCtx,
+    from: &Ty,
+    to: &Ty,
+    from_parent: bool,
+) {
     let (from, to) = (ctx.unifier.resolve(from), ctx.unifier.resolve(to));
     let to = to.unwrap_subset_base();
     let mut proxies = HashSet::new();
@@ -1877,11 +1887,13 @@ fn resolve_seq_display_expr(
     let (out, final_elem) = resolve_display_elements(ctx, scope, elems, exp_elem.as_ref());
     let out_ty = newtype_over(resolved_exp.as_ref(), |b| matches!(b, Ty::Seq(_)))
         .unwrap_or_else(|| Ty::Seq(Box::new(final_elem)));
-    TypedExpr {
+    let mut display = TypedExpr {
         kind: TypedExprKind::SeqDisplay(out),
         ty: out_ty,
         span: sp,
-    }
+    };
+    join_display_elements(ctx, &mut display);
+    display
 }
 
 fn resolve_seq_comprehension_expr(
@@ -1952,14 +1964,16 @@ fn resolve_set_display_expr(
             Ty::Set(Box::new(final_elem))
         }
     });
-    TypedExpr {
+    let mut display = TypedExpr {
         kind: TypedExprKind::SetDisplay {
             is_iset,
             elems: out,
         },
         ty,
         span,
-    }
+    };
+    join_display_elements(ctx, &mut display);
+    display
 }
 
 fn resolve_multiset_display_expr(
@@ -1979,11 +1993,13 @@ fn resolve_multiset_display_expr(
     let (out, final_elem) = resolve_display_elements(ctx, scope, elems, exp_elem.as_ref());
     let ty = newtype_over(resolved_exp.as_ref(), |b| matches!(b, Ty::MultiSet(_)))
         .unwrap_or_else(|| Ty::MultiSet(Box::new(final_elem)));
-    TypedExpr {
+    let mut display = TypedExpr {
         kind: TypedExprKind::MultiSetDisplay(out),
         ty,
         span,
-    }
+    };
+    join_display_elements(ctx, &mut display);
+    display
 }
 
 fn resolve_map_display_expr(
@@ -2022,14 +2038,16 @@ fn resolve_map_display_expr(
             Ty::Map(Box::new(k_res), Box::new(v_res))
         }
     });
-    TypedExpr {
+    let mut display = TypedExpr {
         kind: TypedExprKind::MapDisplay {
             is_imap,
             entries: out,
         },
         ty,
         span,
-    }
+    };
+    join_display_elements(ctx, &mut display);
+    display
 }
 
 fn resolve_unary_expr(
@@ -4852,21 +4870,26 @@ fn resolve_memloc_locals_or_method(
             ctx.error(span, "expected field name after locals`");
             return Some(err_expr(span));
         };
-        let in_locals = scope.lookup(&fid.name).is_some_and(|b| {
-            !(scope.in_requires && scope.return_vars.iter().any(|r| r.id == b.id))
-        });
-        if !in_locals {
+        let local = scope
+            .lookup(&fid.name)
+            .filter(|b| !(scope.in_requires && scope.return_vars.iter().any(|r| r.id == b.id)));
+        let Some(local) = local else {
             ctx.error(
                 span,
                 format!("locals`{} is not defined in this scope", fid.name),
             );
             return Some(err_expr(span));
-        }
+        };
         return Some(TypedExpr {
             kind: TypedExprKind::MemLoc {
                 receiver: None,
                 field: Some(format!("locals`{}", fid.name)),
-                indices: Vec::new(),
+                // Methods can have variables of the same name.
+                indices: vec![TypedExpr {
+                    kind: TypedExprKind::Local(local.id, fid.name.clone()),
+                    ty: local.ty.clone(),
+                    span,
+                }],
             },
             ty: obj_field_ty(),
             span,
@@ -6042,6 +6065,10 @@ pub(crate) fn widen_type_args(
             out.push(cur);
             continue;
         }
+        if let Some(fixed) = fixed_type_arg(ctx, *tp, params, &arg_tys) {
+            out.push(fixed);
+            continue;
+        }
         let direct = |p: &Ty| matches!(p, Ty::TypeParam { id, .. } if id == tp);
         for ((p, a), a_ty) in params.iter().zip(args).zip(&arg_tys) {
             if !direct(p) {
@@ -7187,6 +7214,18 @@ fn resolve_binary_operands(
             {
                 hint.cloned()
             }
+            // The constraint of the left element type does not hold for the right elements.
+            BinOp::Eq | BinOp::Neq
+                if matches!(
+                    right,
+                    Expr::SetDisplay { .. }
+                        | Expr::MultisetDisplay { .. }
+                        | Expr::SeqDisplay(..)
+                        | Expr::MapDisplay { .. }
+                ) =>
+            {
+                Some(without_number_constraints(ctx, &rl_resolved))
+            }
             _ => Some(rl.ty.clone()),
         }
     };
@@ -7292,8 +7331,74 @@ fn check_ordering_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty,
     }
 }
 
+/// The type with `int` or `real` for each subset type of numbers. The type arguments of a class and
+/// of an array stay as they are: `G<nat>` and `G<int>` have no common values.
+fn without_number_constraints(ctx: &ResolverCtx, ty: &Ty) -> Ty {
+    match ty.unwrap_subset_base() {
+        Ty::Int | Ty::Nat => Ty::Int,
+        Ty::Real => Ty::Real,
+        Ty::Seq(_)
+        | Ty::Set(_)
+        | Ty::ISet(_)
+        | Ty::MultiSet(_)
+        | Ty::Map(..)
+        | Ty::IMap(..)
+        | Ty::Tuple(_) => ty.map_children(&mut |child| without_number_constraints(ctx, child)),
+        Ty::Datatype { id, args, name } => {
+            let params = ctx.datatype(*id).map_or(&[][..], |d| &d.type_params);
+            let args = args.iter().enumerate().map(|(i, arg)| {
+                let is_covariant = params.get(i).is_some_and(|param| {
+                    ctx.program.type_param_variances.get(&param.id)
+                        == Some(&bayleaf_syntax::TypeVariance::Covariant)
+                });
+                if is_covariant {
+                    without_number_constraints(ctx, arg)
+                } else {
+                    arg.clone()
+                }
+            });
+            Ty::Datatype {
+                id: *id,
+                args: args.collect(),
+                name: name.clone(),
+            }
+        }
+        _ => ty.clone(),
+    }
+}
+
+/// Gives each number of an unknown type in `open` the base type of its counterpart in `other`: the
+/// constraint of a subset type does not go from one operand of a comparison to the other.
+fn bind_numbers_to_base(ctx: &mut ResolverCtx, open: &Ty, other: &Ty) {
+    let open = ctx.unifier.resolve(open);
+    let other = ctx.unifier.resolve(other);
+    if let Ty::Proxy(id) = open {
+        let base = match other.unwrap_subset_base() {
+            Ty::Nat => &Ty::Int,
+            base => base,
+        };
+        if ctx.unifier.is_numeric_proxy(id) && *base != other {
+            ctx.unifier.unify(&open, base);
+        }
+        return;
+    }
+    let other = other.unwrap_subset_base();
+    if std::mem::discriminant(&open) != std::mem::discriminant(other) {
+        return;
+    }
+    let mut parts = Vec::new();
+    open.for_each_child(&mut |child| parts.push(child.clone()));
+    let mut others = Vec::new();
+    other.for_each_child(&mut |child| others.push(child.clone()));
+    for (open, other) in parts.iter().zip(&others) {
+        bind_numbers_to_base(ctx, open, other);
+    }
+}
+
 /// Checks that `lhs` can be tested for membership in a collection of `elem`.
 fn check_membership_elem(ctx: &mut ResolverCtx, lhs: &Ty, elem: &Ty, span: Span) {
+    bind_numbers_to_base(ctx, elem, lhs);
+    bind_numbers_to_base(ctx, lhs, elem);
     if !ctx.unifier.unify(lhs, elem) {
         let lt = ctx.unifier.resolve(lhs);
         let rt = ctx.unifier.resolve(elem);
@@ -7308,6 +7413,10 @@ fn check_membership_elem(ctx: &mut ResolverCtx, lhs: &Ty, elem: &Ty, span: Span)
 }
 
 fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty, span: Span) {
+    if matches!(op, BinOp::Eq | BinOp::Neq) {
+        bind_numbers_to_base(ctx, lhs, rhs);
+        bind_numbers_to_base(ctx, rhs, lhs);
+    }
     match op {
         BinOp::In | BinOp::NotIn => {
             let elem = collection_elem_ty(ctx, rhs);

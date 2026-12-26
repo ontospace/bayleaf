@@ -7,7 +7,9 @@ use crate::model::hir::{ResolvedProgram, TypedExpr, TypedExprKind};
 use crate::model::scope::{LocalScope, Mismatch, ResolverCtx};
 use crate::model::types::Ty;
 use crate::passes::expr_resolve::{is_assignable_subtype_opts, resolve_expr, resolve_failed_ty};
-use crate::passes::local_types::{Snapshot, check_value, needs_downcast, variance_of};
+use crate::passes::local_types::{
+    Snapshot, check_value, has_object_branch, is_reference, needs_downcast, variance_of,
+};
 
 /// What a value is for.
 #[derive(Debug, Clone)]
@@ -100,7 +102,21 @@ pub fn report_value(ctx: &mut ResolverCtx, value: &TypedExpr, got: &Ty, want: &T
         );
         return;
     }
-    report(ctx, value.span, literal.is_some(), got, want);
+    let got = shown_type(ctx, value, got.clone());
+    report(ctx, value.span, literal.is_some(), &got, want);
+}
+
+/// The type `got` of `value` in a message. In the old type system, the common type of two classes
+/// is `object?`.
+fn shown_type(ctx: &ResolverCtx, value: &TypedExpr, got: Ty) -> Ty {
+    let is_joined = matches!(
+        value.kind,
+        TypedExprKind::If { .. } | TypedExprKind::Match { .. }
+    );
+    if is_joined && !ctx.type_system_refresh && matches!(got, Ty::Object { .. }) {
+        return Ty::Object { nullable: true };
+    }
+    got
 }
 
 /// Reports an array or object of the type `got` where `want` was expected.
@@ -141,8 +157,13 @@ pub fn resolve_value(
             snapshot.restore(ctx);
             value = resolve_expr(ctx, scope, expr, None);
             if ctx.diagnostics.len() == start {
+                if is_reference(&ctx.unifier.resolve(&value.ty)) && has_object_branch(ctx, &value) {
+                    // The target decides the type, and the value gets a check at run time.
+                    return value;
+                }
                 let got = resolve_failed_ty(&ctx.unifier, &value.ty);
                 let want = resolve_failed_ty(&ctx.unifier, want);
+                let got = shown_type(ctx, &value, got);
                 report(ctx, value.span, false, &got, &want);
             }
             value.ty = Ty::Error;

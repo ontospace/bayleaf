@@ -18,7 +18,7 @@ use crate::lower::LowerCtx;
 use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, contains_hide, emit_wf_cmds,
     expr_contains_hide, fold_isolated_wf_items, lower_assert_expr, lower_expr, lower_fact_expr,
-    obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
+    lower_frame_expr, obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
@@ -247,11 +247,6 @@ fn assume_var_constraints(
     if let Some(rt) = ctx.box_roundtrip_assumption(var_expr, ty) {
         cmds.push(BoogieCmd::Assume(rt));
     }
-    if ctx.heap_in_scope
-        && let Some(da) = ctx.dtype_assumption(var_expr, ty)
-    {
-        cmds.push(BoogieCmd::Assume(da));
-    }
 }
 
 fn assume_var_and_alloc_constraints(
@@ -265,19 +260,6 @@ fn assume_var_and_alloc_constraints(
     assume_var_constraints(ctx, var_expr, ty, cmds);
     if uses_heap && let Some(ac) = ctx.alloc_constraint(var_expr, ty, heap) {
         cmds.push(BoogieCmd::Assume(ac));
-    }
-}
-
-fn frame_lowered_ty(expr: &TypedExpr) -> Ty {
-    match &expr.kind {
-        bayleaf_resolve::TypedExprKind::MemLoc {
-            receiver: Some(rec),
-            ..
-        } => rec.ty.clone(),
-        bayleaf_resolve::TypedExprKind::MemLoc { receiver: None, .. } => {
-            Ty::Object { nullable: false }
-        }
-        _ => expr.ty.clone(),
     }
 }
 
@@ -568,7 +550,7 @@ fn check_trait_override_reads<S: BuildHasher + Clone>(
     );
     let mut child_frames = Vec::with_capacity(f.reads.len());
     for r in &f.reads {
-        child_frames.push((lower_expr(ctx, r, env, None), frame_lowered_ty(r)));
+        child_frames.push(lower_frame_expr(ctx, r, env, None));
     }
     let (parent_frames, parent_req_conj) = in_parent_scope(
         ctx,
@@ -579,7 +561,7 @@ fn check_trait_override_reads<S: BuildHasher + Clone>(
         |ctx| {
             let mut frames = Vec::with_capacity(parent_f.reads.len());
             for r in &parent_f.reads {
-                frames.push((lower_expr(ctx, r, &parent_env, None), frame_lowered_ty(r)));
+                frames.push(lower_frame_expr(ctx, r, &parent_env, None));
             }
             let req = lower_conjunction(ctx, &parent_f.requires, &parent_env, None);
             (frames, req)
@@ -668,7 +650,7 @@ fn check_concurrent_fn<S: BuildHasher + Clone>(
         let frames: Vec<(BoogieExpr, Ty)> = f
             .reads
             .iter()
-            .map(|r| (lower_expr(ctx, r, env, None), frame_lowered_ty(r)))
+            .map(|r| lower_frame_expr(ctx, r, env, None))
             .collect();
         let o = BoogieExpr::var("$o");
         let not_in = BoogieExpr::not(obj_in_lowered_frames(ctx, &o, &frames));
@@ -1335,6 +1317,7 @@ fn check_ensures_for_each_result(
 
 #[allow(clippy::too_many_lines)]
 pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
+    ctx.fix_type_params(f.enclosing_datatype, &[]);
     ctx.has_call = false;
     // Set only while the postcondition is lowered.
     let own_call = ctx.can_call.self_call.take();
@@ -1424,15 +1407,6 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         {
             body.push(BoogieCmd::Assume(ac));
         }
-        if uses_heap
-            && ctx.is_ref_ty(&tp.ty)
-            && let Ty::Class { id, .. } = tp.ty.unwrap_newtype_and_subset_base()
-        {
-            body.push(BoogieCmd::Assume(BoogieExpr::eq(
-                BoogieExpr::app("dtype", vec![BoogieExpr::var(&v)]),
-                BoogieExpr::int(i64::from(id.0)),
-            )));
-        }
     }
     for p in &f.params {
         let v = format!("v_{}", p.id.0);
@@ -1506,7 +1480,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                             && matches!(receiver.ty.unwrap_subset_base(), Ty::Arrow { .. })
                 )
             })
-            .map(|r| (lower_expr(ctx, r, &env, None), frame_lowered_ty(r)))
+            .map(|r| lower_frame_expr(ctx, r, &env, None))
             .collect();
         ctx.cur_reads_frames = Some(frames);
     }
@@ -1663,7 +1637,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             let meta = ctx.alloc_assert(
                 fbody.span,
                 None,
-                format!("return value might not satisfy type '{}'", f.return_ty),
+                ctx.type_check_message(&ctx.own_type(fbody), &f.return_ty),
                 AssertMeta::TYPE_CHECK,
             );
             body.push(BoogieCmd::Assert(meta, tc));
@@ -1767,6 +1741,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     ctx.heap_in_scope = prev_heap_in_scope;
     ctx.in_ghost_wf = prev_in_ghost_wf;
     ctx.active_type_param_tags = prev_tp_tags;
+    ctx.release_type_params();
 }
 
 fn ensure_reveal_lbl_locals(cmds: &[BoogieCmd], locals: &mut Vec<(String, BoogieSort)>) {
@@ -1792,173 +1767,6 @@ fn ensure_reveal_lbl_locals(cmds: &[BoogieCmd], locals: &mut Vec<(String, Boogie
             }
             _ => {}
         }
-    }
-}
-
-fn ty_is_concrete(ty: &Ty) -> bool {
-    match ty {
-        Ty::Proxy(_) | Ty::Error => false,
-        Ty::Seq(inner)
-        | Ty::Set(inner)
-        | Ty::ISet(inner)
-        | Ty::MultiSet(inner)
-        | Ty::Ghost(inner) => ty_is_concrete(inner),
-        Ty::Array { elem, .. } => ty_is_concrete(elem),
-        Ty::Map(k, v) | Ty::IMap(k, v) => ty_is_concrete(k) && ty_is_concrete(v),
-        Ty::Tuple(es) => es.iter().all(ty_is_concrete),
-        Ty::Arrow { params, ret, .. } => params.iter().all(ty_is_concrete) && ty_is_concrete(ret),
-        Ty::Datatype { args, .. }
-        | Ty::Opaque { args, .. }
-        | Ty::Class { args, .. }
-        | Ty::Trait { args, .. } => args.iter().all(ty_is_concrete),
-        Ty::Subset { base, args, .. } => ty_is_concrete(base) && args.iter().all(ty_is_concrete),
-        Ty::Newtype { base, .. } => ty_is_concrete(base),
-        _ => true,
-    }
-}
-
-fn same_invariant_ty(a: &Ty, b: &Ty) -> bool {
-    match (a, b) {
-        (
-            Ty::Subset {
-                id: id1, args: a1, ..
-            },
-            Ty::Subset {
-                id: id2, args: a2, ..
-            },
-        )
-        | (
-            Ty::Datatype {
-                id: id1, args: a1, ..
-            },
-            Ty::Datatype {
-                id: id2, args: a2, ..
-            },
-        )
-        | (
-            Ty::Opaque {
-                id: id1, args: a1, ..
-            },
-            Ty::Opaque {
-                id: id2, args: a2, ..
-            },
-        ) => {
-            id1 == id2
-                && a1.len() == a2.len()
-                && a1.iter().zip(a2).all(|(x, y)| same_invariant_ty(x, y))
-        }
-        (Ty::Newtype { id: id1, .. }, Ty::Newtype { id: id2, .. }) => id1 == id2,
-        (
-            Ty::Class {
-                id: id1,
-                args: a1,
-                nullable: n1,
-                ..
-            },
-            Ty::Class {
-                id: id2,
-                args: a2,
-                nullable: n2,
-                ..
-            },
-        )
-        | (
-            Ty::Trait {
-                id: id1,
-                args: a1,
-                nullable: n1,
-                ..
-            },
-            Ty::Trait {
-                id: id2,
-                args: a2,
-                nullable: n2,
-                ..
-            },
-        ) => {
-            id1 == id2
-                && n1 == n2
-                && a1.len() == a2.len()
-                && a1.iter().zip(a2).all(|(x, y)| same_invariant_ty(x, y))
-        }
-        (
-            Ty::Array {
-                dims: d1,
-                elem: e1,
-                nullable: n1,
-            },
-            Ty::Array {
-                dims: d2,
-                elem: e2,
-                nullable: n2,
-            },
-        ) => d1 == d2 && n1 == n2 && same_invariant_ty(e1, e2),
-        (Ty::Seq(e1), Ty::Seq(e2))
-        | (Ty::Set(e1), Ty::Set(e2))
-        | (Ty::ISet(e1), Ty::ISet(e2))
-        | (Ty::MultiSet(e1), Ty::MultiSet(e2))
-        | (Ty::Ghost(e1), Ty::Ghost(e2)) => same_invariant_ty(e1, e2),
-        (Ty::Map(k1, v1), Ty::Map(k2, v2)) | (Ty::IMap(k1, v1), Ty::IMap(k2, v2)) => {
-            same_invariant_ty(k1, k2) && same_invariant_ty(v1, v2)
-        }
-        (Ty::Tuple(ts1), Ty::Tuple(ts2)) => {
-            ts1.len() == ts2.len() && ts1.iter().zip(ts2).all(|(x, y)| same_invariant_ty(x, y))
-        }
-        _ => a == b,
-    }
-}
-
-fn invariant_ref_mismatch(src: &Ty, dst: &Ty) -> bool {
-    match (src.unwrap_subset_base(), dst.unwrap_subset_base()) {
-        (Ty::Array { elem: se, .. }, Ty::Array { elem: de, .. }) => {
-            !same_invariant_ty(se, de) && ty_is_concrete(se) && ty_is_concrete(de)
-        }
-        (
-            Ty::Class {
-                id: sid,
-                args: sargs,
-                ..
-            },
-            Ty::Class {
-                id: did,
-                args: dargs,
-                ..
-            },
-        ) => {
-            sid == did
-                && sargs.len() == dargs.len()
-                && !sargs.is_empty()
-                && !sargs
-                    .iter()
-                    .zip(dargs)
-                    .all(|(x, y)| same_invariant_ty(x, y))
-                && sargs.iter().all(ty_is_concrete)
-                && dargs.iter().all(ty_is_concrete)
-        }
-        _ => false,
-    }
-}
-
-fn emit_invariant_ref_assert(
-    ctx: &mut LowerCtx<'_>,
-    val: &BoogieExpr,
-    src_ty: &Ty,
-    dst_ty: &Ty,
-    span: Span,
-    rel_span: Option<Span>,
-    out: &mut Vec<BoogieCmd>,
-) {
-    if invariant_ref_mismatch(src_ty, dst_ty) {
-        let meta = ctx.alloc_assert(
-            span,
-            rel_span,
-            format!("value might not satisfy type '{dst_ty}'"),
-            AssertMeta::TYPE_CHECK,
-        );
-        out.push(BoogieCmd::Assert(
-            meta,
-            BoogieExpr::eq(val.clone(), BoogieExpr::var("null")),
-        ));
     }
 }
 
@@ -2247,10 +2055,6 @@ const fn ctor_const_local(id: DefId) -> LocalId {
     LocalId(9_800_000 + id.0)
 }
 
-const fn is_ctor_const_local(id: LocalId) -> bool {
-    id.0 >= 9_800_000 && !id.is_tracker()
-}
-
 /// The body-less instance consts of the class of the constructor `m`, its own and inherited.
 fn ctor_consts(ctx: &LowerCtx<'_>, m: &MethodHir) -> Vec<CtorConst> {
     if !matches!(m.kind, bayleaf_syntax::MethodKind::Constructor) {
@@ -2306,7 +2110,6 @@ fn ctor_type_facts(ctx: &LowerCtx<'_>, m: &MethodHir) -> Vec<BoogieExpr> {
             let app = ctor_const_app(ctx, m, c);
             facts.extend(ctx.is_constraint(&app, &c.ty));
             facts.extend(LowerCtx::quant_binder_type_guard(&app, &c.ty));
-            facts.extend(ctx.dtype_assumption(&app, &c.ty));
         }
     }
     if matches!(m.kind, bayleaf_syntax::MethodKind::Constructor)
@@ -2524,7 +2327,7 @@ impl ProcBuilder<'_, '_> {
         let meta = self.ctx.alloc_assert(
             arg.span,
             Some(p.span),
-            format!("argument might not satisfy parameter type '{}'", c.ty),
+            (self.ctx).type_check_message(&self.ctx.own_type(arg), &c.ty),
             AssertMeta::TYPE_CHECK,
         );
         out.push(BoogieCmd::Assert(meta, c.constraint));
@@ -2687,10 +2490,16 @@ impl ProcBuilder<'_, '_> {
                 && self.ctx.ty_has_refinement_constraint(rty)
                 && let Some(tc) = self.ctx.type_constraint(&BoogieExpr::var(rname), rty)
             {
+                // Each assignment of a reference was checked, and the heap cannot change its type.
+                let tc = if self.ctx.mentions_reference(rty, 0) {
+                    BoogieExpr::BoolLit(true)
+                } else {
+                    tc
+                };
                 let meta = self.ctx.alloc_assert(
                     return_span,
                     None,
-                    format!("return value might not satisfy type '{rty}'"),
+                    self.ctx.type_check_message(rty, rty),
                     AssertMeta::TYPE_CHECK,
                 );
                 out.push(BoogieCmd::Assert(meta, tc));
@@ -2927,6 +2736,7 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
     else {
         return;
     };
+    ctx.fix_type_params(Some(cls.id), &mm.type_params);
     let prev_heap_in_scope = ctx.heap_in_scope;
     let prev_old_heap = ctx.old_heap.clone();
     let prev_cur_heap = ctx.cur_heap.clone();
@@ -2961,14 +2771,7 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
         env.insert(tp.id, tvar.clone());
         ctx.cur_this = Some(tvar.clone());
         ctx.cur_this_sort = Some(tsort);
-        pre_cmds.push(BoogieCmd::Assume(BoogieExpr::neq(
-            tvar.clone(),
-            BoogieExpr::var("null"),
-        )));
-        pre_cmds.push(BoogieCmd::Assume(BoogieExpr::eq(
-            BoogieExpr::app("dtype", vec![tvar.clone()]),
-            BoogieExpr::int(i64::from(cls.id.0)),
-        )));
+        assume_var_constraints(ctx, &tvar, &tp.ty, &mut pre_cmds);
         pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
             "Unbox_Bool",
             vec![BoogieExpr::app(
@@ -3086,10 +2889,13 @@ pub fn lower_iterator_body_proc(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
     ctx.cur_heap = prev_cur_heap;
     ctx.cur_this = prev_this;
     ctx.cur_this_sort = prev_this_sort;
+    ctx.release_type_params();
 }
 
 pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
+    ctx.fix_type_params(m.enclosing_datatype, &m.type_params);
     lower_method_procs(ctx, m);
+    ctx.release_type_params();
     ctx.caller = None;
     ctx.contains_hide = false;
 }
@@ -3243,15 +3049,6 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             {
                 pre_cmds.push(BoogieCmd::Assume(ac));
             }
-        }
-        if uses_heap
-            && ctx.is_ref_ty(&tp.ty)
-            && let Ty::Class { id, .. } = tp.ty.unwrap_newtype_and_subset_base()
-        {
-            pre_cmds.push(BoogieCmd::Assume(BoogieExpr::eq(
-                BoogieExpr::app("dtype", vec![t_var]),
-                BoogieExpr::int(i64::from(id.0)),
-            )));
         }
     }
     for p in &m.params {
@@ -3710,12 +3507,7 @@ pub(crate) fn obj_in_frame_expr<S: BuildHasher + Clone>(
     let prev_heap = std::mem::replace(&mut ctx.cur_heap, frame_heap);
     let lowered: Vec<(BoogieExpr, Ty)> = frame_exprs
         .iter()
-        .map(|me| {
-            (
-                lower_expr(ctx, me, frame_env, fuel.cloned()),
-                frame_lowered_ty(me),
-            )
-        })
+        .map(|me| lower_frame_expr(ctx, me, frame_env, fuel.cloned()))
         .collect();
     ctx.cur_heap = prev_heap;
     crate::lower::expr::obj_in_lowered_frames(ctx, obj, &lowered)
@@ -4011,24 +3803,20 @@ fn fresh_unallocated_ref(
     nw_e
 }
 
-fn assume_dtype_and_ref_tag(
+fn assume_dynamic_type(
     ctx: &LowerCtx<'_>,
     obj: &BoogieExpr,
     dtype: i64,
     ty: &Ty,
     out: &mut Vec<BoogieCmd>,
 ) {
-    out.push(BoogieCmd::Assume(BoogieExpr::eq(
-        BoogieExpr::app("dtype", vec![obj.clone()]),
-        BoogieExpr::int(dtype),
-    )));
-    if let Some(rtag) = ctx.ref_type_tag(ty) {
-        out.push(BoogieCmd::Assume(BoogieExpr::eq(
-            BoogieExpr::app("$RefTypeTag", vec![obj.clone()]),
-            BoogieExpr::int(rtag),
-        )));
-    }
-    out.extend(ctx.type_args_fact(obj, ty).map(BoogieCmd::Assume));
+    let fact = ctx.type_constraint(obj, ty).unwrap_or_else(|| {
+        BoogieExpr::eq(
+            BoogieExpr::app("dtype", vec![obj.clone()]),
+            BoogieExpr::int(dtype),
+        )
+    });
+    out.push(BoogieCmd::Assume(fact));
 }
 
 fn assign_heap(
@@ -4097,7 +3885,7 @@ fn lower_rhs_with_alloc(
         } => {
             let nw_e = fresh_unallocated_ref(pb, "nw", out);
             if let Some(cid) = class_id {
-                assume_dtype_and_ref_tag(pb.ctx, &nw_e, i64::from(cid.0), &rhs_expr.ty, out);
+                assume_dynamic_type(pb.ctx, &nw_e, i64::from(cid.0), &rhs_expr.ty, out);
             }
 
             if let Some(cid) = ctor_id
@@ -4131,6 +3919,10 @@ fn lower_rhs_with_alloc(
                 if !arg_binds.is_empty() {
                     out.push(BoogieCmd::Assign(arg_binds));
                 }
+                let owner_tags = (pb.ctx).callee_owner_tags(callee.enclosing_datatype, type_args);
+                let prev_tags = pb.ctx.active_type_param_tags.clone();
+                pb.ctx
+                    .bind_owner_tags(callee.enclosing_datatype, owner_tags);
                 let prev_this = pb.ctx.cur_this.replace(nw_e.clone());
                 let prev_this_sort = pb.ctx.cur_this_sort.replace(BoogieSort::Ref);
                 let prev_focal_preds = pb.ctx.focal_body_preds.take();
@@ -4152,10 +3944,6 @@ fn lower_rhs_with_alloc(
                 )));
                 out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
                 out.push(BoogieCmd::Assume(is_allocated(&pb.ctx.cur_heap, &nw_e)));
-                if let Some(cl_id) = class_id {
-                    let dtype = i64::from(cl_id.0);
-                    assume_dtype_and_ref_tag(pb.ctx, &nw_e, dtype, &rhs_expr.ty, out);
-                }
                 let o = BoogieExpr::var("$o");
                 let mut skip = BoogieExpr::eq(o.clone(), nw_e.clone());
                 if !callee.modifies.is_empty() {
@@ -4179,6 +3967,7 @@ fn lower_rhs_with_alloc(
                 pb.ctx.old_heap = prev_old;
                 pb.ctx.cur_this = prev_this;
                 pb.ctx.cur_this_sort = prev_this_sort;
+                pb.ctx.active_type_param_tags = prev_tags;
                 pb.ctx.focal_body_preds = prev_focal_preds;
             } else {
                 mark_allocated(pb.ctx, &nw_e, out);
@@ -4207,6 +3996,13 @@ fn lower_rhs_with_alloc(
                 ));
                 dim_exprs.push(ld);
             }
+            // The display alone gives the length of `new int[] [1, 2]`.
+            if let Some(TypedExprKind::SeqDisplay(elems)) = init.as_ref().map(|init| &init.kind)
+                && dims.is_empty()
+            {
+                let len = i64::try_from(elems.len()).unwrap_or(i64::MAX);
+                dim_exprs.push(BoogieExpr::int(len));
+            }
             if init.is_none()
                 && (pb.ctx.opts.enforce_determinism || !pb.ctx.is_auto_init_ty(elem_ty))
                 && !dim_exprs.is_empty()
@@ -4229,7 +4025,7 @@ fn lower_rhs_with_alloc(
             }
             let nw_e = fresh_unallocated_ref(pb, "nw_arr", out);
             let dtype = -i64::try_from(dim_exprs.len()).unwrap_or(1);
-            assume_dtype_and_ref_tag(pb.ctx, &nw_e, dtype, &rhs_expr.ty, out);
+            assume_dynamic_type(pb.ctx, &nw_e, dtype, &rhs_expr.ty, out);
             if dim_exprs.len() == 1 {
                 out.push(BoogieCmd::Assume(BoogieExpr::eq(
                     BoogieExpr::app("_System.array.Length", vec![nw_e.clone()]),
@@ -4249,7 +4045,14 @@ fn lower_rhs_with_alloc(
             if dim_exprs.len() == 1
                 && let Some(init_e) = init
             {
-                pb.emit_wf(init_e, out);
+                if let TypedExprKind::SeqDisplay(elems) = &init_e.kind {
+                    // Each element has a check for the element type of the array.
+                    for elem in elems {
+                        pb.emit_wf(elem, out);
+                    }
+                } else {
+                    pb.emit_wf(init_e, out);
+                }
                 let arr_len = dim_exprs[0].clone();
                 match &init_e.kind {
                     TypedExprKind::Lambda { params, body, .. } => {
@@ -4257,6 +4060,13 @@ fn lower_rhs_with_alloc(
                             let mut lam_env = pb.env.clone();
                             lam_env.insert(p.id, BoogieExpr::var("$i"));
                             let lbody = lower_expr(pb.ctx, body, &lam_env, fuel);
+                            let value =
+                                pb.ctx
+                                    .coerce_to_expected_sort(lbody.clone(), &body.ty, elem_ty);
+                            let fits = pb.ctx.value_constraint(&value, body, elem_ty);
+                            let own = pb.ctx.own_type(body).into_owned();
+                            let message = pb.ctx.type_check_message(&own, elem_ty);
+                            assert_array_elements(pb, init_e.span, message, &arr_len, fits, out);
                             let value = pb.ctx.box_expr(lbody, elem_ty);
                             out.push(assume_array_elements(
                                 &pb.ctx.cur_heap,
@@ -4276,15 +4086,18 @@ fn lower_rhs_with_alloc(
                             ),
                             "well-formedness",
                         );
-                        out.push(BoogieCmd::Assert(
-                            meta,
-                            BoogieExpr::eq(
-                                arr_len,
-                                BoogieExpr::int(i64::try_from(es.len()).unwrap_or(i64::MAX)),
-                            ),
-                        ));
+                        if !dims.is_empty() {
+                            out.push(BoogieCmd::Assert(
+                                meta,
+                                BoogieExpr::eq(
+                                    arr_len,
+                                    BoogieExpr::int(i64::try_from(es.len()).unwrap_or(i64::MAX)),
+                                ),
+                            ));
+                        }
                         for (k, el) in es.iter().enumerate() {
                             let le = lower_expr(pb.ctx, el, &pb.env, fuel.clone());
+                            assert_value_type(pb, el, &le, elem_ty, out);
                             out.push(BoogieCmd::Assume(BoogieExpr::eq(
                                 BoogieExpr::app(
                                     "read",
@@ -4312,6 +4125,12 @@ fn lower_rhs_with_alloc(
                                 BoogieExpr::app("Box_Int", vec![BoogieExpr::var("$i")]),
                             ],
                         );
+                        if let Ty::Arrow { ret, .. } = &init_e.ty {
+                            let value = pb.ctx.unbox_expr(app.clone(), elem_ty);
+                            let fits = pb.ctx.assert_type_constraint(&value, ret, elem_ty, true);
+                            let message = pb.ctx.type_check_message(ret, elem_ty);
+                            assert_array_elements(pb, init_e.span, message, &arr_len, fits, out);
+                        }
                         out.push(assume_array_elements(&pb.ctx.cur_heap, &nw_e, arr_len, app));
                     }
                 }
@@ -4790,28 +4609,22 @@ fn eval_parallel_rhs(
             rhs_vals.push(None);
             continue;
         };
-        let (target_ty, rel_span): (Ty, Option<Span>) = match l {
-            TypedAssignLhs::Local(id, _, lty, lsp) => {
-                (lty.clone(), (!is_ctor_const_local(*id)).then_some(*lsp))
-            }
-            TypedAssignLhs::Field { ty, .. } => (ty.clone(), None),
+        let target_ty = match l {
+            TypedAssignLhs::Local(_, _, ty, _) | TypedAssignLhs::Field { ty, .. } => ty.clone(),
             TypedAssignLhs::Index { ty, .. } => match &prepared[idx] {
-                PreparedLhs::Index { elem, .. } => (elem.clone(), None),
-                _ => (ty.clone(), None),
+                PreparedLhs::Index { elem, .. } => elem.clone(),
+                _ => ty.clone(),
             },
         };
         let le = lower_rhs_with_alloc(pb, e, fuel.cloned(), out);
         let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, &target_ty);
-        if !matches!(prepared[idx], PreparedLhs::Other) {
-            emit_invariant_ref_assert(pb.ctx, &coerced, &e.ty, &target_ty, e.span, rel_span, out);
-        }
         if !matches!(prepared[idx], PreparedLhs::Other)
             && let Some(tc) = pb.ctx.value_constraint(&coerced, e, &target_ty)
         {
             let meta = pb.ctx.alloc_assert(
                 e.span,
-                rel_span,
-                format!("value might not satisfy type '{target_ty}'"),
+                None,
+                (pb.ctx).type_check_message(&pb.ctx.own_type(e), &target_ty),
                 AssertMeta::TYPE_CHECK,
             );
             out.push(BoogieCmd::Assert(meta, tc));
@@ -4987,7 +4800,7 @@ fn havoc_lhs_locals(
 fn lower_var_decl_assign_init(
     pb: &mut ProcBuilder<'_, '_>,
     vars: &[VarDeclHir],
-    lhs_names: &[(String, Ty, Span)],
+    lhs_names: &[(String, Ty)],
     rhs_list: &[TypedAssignRhs],
     out: &mut Vec<BoogieCmd>,
 ) {
@@ -5000,14 +4813,14 @@ fn lower_var_decl_assign_init(
         pb.ctx.ensure_tuple_arity(lhs_names.len());
         let le = lower_rhs_with_alloc(pb, e, fuel, out);
         let tup_var = pb.bind_local("tup", BoogieSort::Datatype, le, out);
-        for (idx, (vname, vty, vsp)) in lhs_names.iter().enumerate() {
+        for (idx, (vname, vty)) in lhs_names.iter().enumerate() {
             let proj = tuple_proj(lhs_names.len(), idx, &tup_var);
             let unboxed = pb.ctx.unbox_expr(proj, vty);
             if let Some(tc) = pb.ctx.type_constraint(&unboxed, vty) {
                 let meta = pb.ctx.alloc_assert(
                     e.span,
-                    Some(*vsp),
-                    format!("value might not satisfy type '{vty}'"),
+                    None,
+                    pb.ctx.type_check_message(vty, vty),
                     AssertMeta::TYPE_CHECK,
                 );
                 out.push(BoogieCmd::Assert(meta, tc));
@@ -5017,27 +4830,18 @@ fn lower_var_decl_assign_init(
     } else {
         let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
         for (idx, r) in rhs_list.iter().enumerate() {
-            let Some((vname, vty, vsp)) = lhs_names.get(idx) else {
+            let Some((vname, vty)) = lhs_names.get(idx) else {
                 continue;
             };
             match r {
                 TypedAssignRhs::Expr(e) => {
                     let le = lower_rhs_with_alloc(pb, e, fuel.clone(), out);
                     let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, vty);
-                    emit_invariant_ref_assert(
-                        pb.ctx,
-                        &coerced,
-                        &e.ty,
-                        vty,
-                        e.span,
-                        Some(*vsp),
-                        out,
-                    );
                     if let Some(tc) = pb.ctx.value_constraint(&coerced, e, vty) {
                         let meta = pb.ctx.alloc_assert(
                             e.span,
-                            Some(*vsp),
-                            format!("value might not satisfy type '{vty}'"),
+                            None,
+                            (pb.ctx).type_check_message(&pb.ctx.own_type(e), vty),
                             AssertMeta::TYPE_CHECK,
                         );
                         out.push(BoogieCmd::Assert(meta, tc));
@@ -5059,21 +4863,19 @@ fn lower_var_decl_assign_init(
 fn lower_var_decl_such_that(
     pb: &mut ProcBuilder<'_, '_>,
     vars: &[VarDeclHir],
-    lhs_names: &[(String, Ty, Span)],
+    lhs_names: &[(String, Ty)],
     pred: &TypedExpr,
     has_assume: bool,
     sp: Span,
     out: &mut Vec<BoogieCmd>,
 ) {
     let trivial_auto_init = matches!(pred.kind, TypedExprKind::BoolLit(true))
-        && lhs_names
-            .iter()
-            .all(|(_, ty, _)| pb.ctx.is_auto_init_ty(ty));
+        && lhs_names.iter().all(|(_, ty)| pb.ctx.is_auto_init_ty(ty));
     let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
     let mut q_env = pb.env.clone();
     let mut qvars = Vec::with_capacity(vars.len());
     let mut var_tcs = Vec::new();
-    for (idx, (v, (_, vty, _))) in vars.iter().zip(lhs_names.iter()).enumerate() {
+    for (idx, (v, (_, vty))) in vars.iter().zip(lhs_names.iter()).enumerate() {
         let qname = pb.ctx.fresh_var(&format!("wst_stmt_{idx}"));
         let qv = BoogieExpr::var(&qname);
         if let Some(tc) = pb.ctx.type_constraint(&qv, vty) {
@@ -5105,7 +4907,7 @@ fn lower_var_decl_such_that(
         let typed: Vec<VarDeclHir> = vars
             .iter()
             .zip(lhs_names)
-            .map(|(v, (_, ty, _))| VarDeclHir {
+            .map(|(v, (_, ty))| VarDeclHir {
                 ty: ty.clone(),
                 ..v.clone()
             })
@@ -5122,9 +4924,9 @@ fn lower_var_decl_such_that(
         out.push(BoogieCmd::Assert(meta, ex_assert));
     }
     out.push(BoogieCmd::Havoc(
-        lhs_names.iter().map(|(n, _, _)| n.clone()).collect(),
+        lhs_names.iter().map(|(n, _)| n.clone()).collect(),
     ));
-    for (vname, vty, _) in lhs_names {
+    for (vname, vty) in lhs_names {
         assume_var_and_alloc_constraints(
             pb.ctx,
             uses_heap,
@@ -5152,11 +4954,17 @@ fn lower_var_decl_stmt(
     }
     let mut lhs_names = Vec::with_capacity(vars.len());
     for v in vars {
-        lhs_names.push((pb.register_local(v.id, &v.ty), v.ty.clone(), v.span));
+        lhs_names.push((pb.register_local(v.id, &v.ty), v.ty.clone()));
     }
     match init {
         Some(TypedVarInit::Assign(rhs_list)) => {
             lower_var_decl_assign_init(pb, vars, &lhs_names, rhs_list, out);
+            // Dafny also tracks a variable with an initial value if its type has no default.
+            for v in vars.iter().filter(|v| !v.name.starts_with('$')) {
+                if pb.ctx.lacks_default(pb.ctx.is_ghost_var(v), &v.ty) {
+                    (pb.env.entry(v.id.tracker())).or_insert(BoogieExpr::BoolLit(true));
+                }
+            }
         }
         Some(TypedVarInit::SuchThat {
             predicate: pred,
@@ -5165,7 +4973,7 @@ fn lower_var_decl_stmt(
             lower_var_decl_such_that(pb, vars, &lhs_names, pred, *has_assume, sp, out);
         }
         None => {
-            for ((vname, vty, _), v) in lhs_names.iter().zip(vars.iter()) {
+            for ((vname, vty), v) in lhs_names.iter().zip(vars.iter()) {
                 if v.is_assumption && matches!(v.ty.unwrap_subset_base(), Ty::Bool) {
                     out.push(BoogieCmd::Assign(vec![(
                         vname.clone(),
@@ -5226,15 +5034,19 @@ fn lower_assign_single_rhs_expr(
         out.push(BoogieCmd::Havoc(vec![tmp.clone()]));
         (BoogieExpr::var(tmp), sp, None)
     };
-    let tc_opt = match src_ty {
-        Some(sty) => pb.ctx.assert_type_constraint(&lv, &sty, ty),
+    let is_certain = match rhs_item {
+        Some(TypedAssignRhs::Expr(e)) => pb.ctx.has_checked_type(e),
+        _ => false,
+    };
+    let tc_opt = match &src_ty {
+        Some(sty) => pb.ctx.assert_type_constraint(&lv, sty, ty, is_certain),
         None => pb.ctx.is_constraint(&lv, ty),
     };
     if let Some(tc) = tc_opt {
         let meta = pb.ctx.alloc_assert(
             rspan,
             None,
-            format!("value might not satisfy type '{ty}'"),
+            (pb.ctx).type_check_message(src_ty.as_deref().unwrap_or(ty), ty),
             AssertMeta::TYPE_CHECK,
         );
         out.push(BoogieCmd::Assert(meta, tc));
@@ -5663,14 +5475,14 @@ fn find_implicit_k_in_expr(expr: &TypedExpr, out: &mut BTreeMap<u32, Ty>) {
 
 fn lower_assign_local_item(
     pb: &mut ProcBuilder<'_, '_>,
-    target: (String, &Ty, Option<Span>),
+    target: (String, &Ty),
     unpack: TupleUnpack<'_>,
     rhs_item: Option<&TypedAssignRhs>,
     pairs: &mut Vec<(String, BoogieExpr)>,
     havocs: &mut Vec<(String, Ty)>,
     out: &mut Vec<BoogieCmd>,
 ) {
-    let (vname, lty, lsp) = target;
+    let (vname, lty) = target;
     let fuel = Some(default_fuel());
     if let Some((tup_var, rhs_sp)) = unpack.tup {
         let proj = tuple_proj(unpack.lhs_len, unpack.idx, tup_var);
@@ -5678,8 +5490,8 @@ fn lower_assign_local_item(
         if let Some(tc) = pb.ctx.type_constraint(&unboxed, lty) {
             let meta = pb.ctx.alloc_assert(
                 *rhs_sp,
-                lsp,
-                format!("value might not satisfy type '{lty}'"),
+                None,
+                pb.ctx.type_check_message(lty, lty),
                 AssertMeta::TYPE_CHECK,
             );
             out.push(BoogieCmd::Assert(meta, tc));
@@ -5688,12 +5500,11 @@ fn lower_assign_local_item(
     } else if let Some(TypedAssignRhs::Expr(e)) = rhs_item {
         let le = lower_rhs_with_alloc(pb, e, fuel, out);
         let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, lty);
-        emit_invariant_ref_assert(pb.ctx, &coerced, &e.ty, lty, e.span, lsp, out);
         if let Some(tc) = pb.ctx.value_constraint(&coerced, e, lty) {
             let meta = pb.ctx.alloc_assert(
                 e.span,
-                lsp,
-                format!("value might not satisfy type '{lty}'"),
+                None,
+                (pb.ctx).type_check_message(&pb.ctx.own_type(e), lty),
                 AssertMeta::TYPE_CHECK,
             );
             out.push(BoogieCmd::Assert(meta, tc));
@@ -5780,11 +5591,11 @@ fn lower_assign_target_loop(
             idx,
             lhs_len: lhs.len(),
         };
-        if let TypedAssignLhs::Local(lid, _, lty, lsp) = l {
+        if let TypedAssignLhs::Local(lid, _, lty, _) = l {
             let vname = pb.register_local(*lid, lty);
             lower_assign_local_item(
                 pb,
-                (vname, lty, (!is_ctor_const_local(*lid)).then_some(*lsp)),
+                (vname, lty),
                 unpack,
                 rhs.get(idx),
                 &mut pairs,
@@ -6803,6 +6614,23 @@ fn check_recursive_call_decreases(
     }
 }
 
+/// The condition that `value`, a receiver of type `ty`, is a value of the type that declares the
+/// method. The static type gives the dynamic type, so only null is of interest.
+fn receiver_condition(
+    ctx: &LowerCtx<'_>,
+    value: &BoogieExpr,
+    ty: &Ty,
+    this_ty: &Ty,
+) -> Option<BoogieExpr> {
+    if ctx.is_ref_ty(ty) {
+        return Some(BoogieExpr::neq(value.clone(), BoogieExpr::var("null")));
+    }
+    if ctx.mentions_reference(this_ty, 0) {
+        return None;
+    }
+    ctx.type_constraint(value, this_ty)
+}
+
 fn bind_method_call_this_and_args(
     pb: &mut ProcBuilder<'_, '_>,
     callee: &MethodHir,
@@ -6823,7 +6651,7 @@ fn bind_method_call_this_and_args(
     if let Some(r) = site.receiver {
         let lr = lower_expr(pb.ctx, r, &pb.env, fuel.clone());
         if let Some(tp) = &callee.this_param {
-            if let Some(tc) = pb.ctx.type_constraint(&lr, &tp.ty) {
+            if let Some(tc) = receiver_condition(pb.ctx, &lr, &r.ty, &tp.ty) {
                 let meta = pb.ctx.alloc_assert(
                     r.span,
                     None,
@@ -7022,9 +6850,7 @@ fn bind_method_call_inputs(
             pb.emit_wf(a, out);
         }
     }
-    let owner_tags =
-        pb.ctx
-            .owner_tag_args(callee.enclosing_datatype, callee.is_static, site.owner_args);
+    let owner_tags = (pb.ctx).callee_owner_tags(callee.enclosing_datatype, site.owner_args);
     let (mut c_env, prev_this, prev_this_sort) =
         bind_method_call_this_and_args(pb, callee, site, out);
     let prev_tp_tags = pb.ctx.active_type_param_tags.clone();
@@ -7154,9 +6980,10 @@ fn assert_callee_modifies(
     out: &mut Vec<BoogieCmd>,
 ) {
     for me in &callee.modifies {
+        let (value, ty) = lower_frame_expr(pb.ctx, me, c_env, fuel.cloned());
         let item = FrameItem {
-            value: lower_expr(pb.ctx, me, c_env, fuel.cloned()),
-            ty: frame_lowered_ty(me),
+            value,
+            ty,
             field: frame_field(pb.ctx, callee.enclosing_datatype, me),
         };
         let callee_this = pb.ctx.cur_this.clone();
@@ -7292,16 +7119,15 @@ fn write_call_outs(
         let lv = pb
             .ctx
             .coerce_to_expected_sort(BoogieExpr::var(w.result), &w.result_ty, &w.lhs_ty);
-        if let Some(tc) = pb.ctx.assert_type_constraint(&lv, &w.result_ty, &w.lhs_ty) {
+        if let Some(tc) = (pb.ctx).assert_type_constraint(&lv, &w.result_ty, &w.lhs_ty, true) {
             let meta = pb.ctx.alloc_assert(
                 w.span,
                 None,
-                format!("value might not satisfy type '{}'", w.lhs_ty),
+                pb.ctx.type_check_message(&w.result_ty, &w.lhs_ty),
                 AssertMeta::TYPE_CHECK,
             );
             out.push(BoogieCmd::Assert(meta, tc));
         }
-        emit_invariant_ref_assert(pb.ctx, &lv, &w.result_ty, &w.lhs_ty, w.span, None, out);
         checked.push((lv, w.lhs));
     }
     for (lv, prep_lhs) in checked {
@@ -7662,6 +7488,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                                 .map_or_else(|| val_e.ty.clone(), |f| f.ty.clone());
                             let lv = lower_expr(pb.ctx, val_e, &pb.env, fuel.clone());
                             let coerced = pb.ctx.coerce_to_expected_sort(lv, &val_e.ty, &yty);
+                            check_returned_value(pb, val_e, &coerced, &yty, out);
                             let fname = format!("{}.{yname}", cls.boogie_name);
                             out.push(BoogieCmd::Assign(vec![(
                                 "$Heap".to_owned(),
@@ -7909,6 +7736,27 @@ fn rename_continue(cmds: &mut [BoogieCmd], from: &str, to: &str) {
     }
 }
 
+/// Checks that the operand `val` of a return statement has the type `rty` of the out-parameter.
+/// The return point checks a type without references.
+fn check_returned_value(
+    pb: &mut ProcBuilder<'_, '_>,
+    val: &TypedExpr,
+    coerced: &BoogieExpr,
+    rty: &Ty,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let own = pb.ctx.own_type(val);
+    if let Some(fits) = pb.ctx.value_constraint(coerced, val, rty) {
+        let meta = pb.ctx.alloc_assert(
+            val.span,
+            None,
+            pb.ctx.type_check_message(&own, rty),
+            AssertMeta::TYPE_CHECK,
+        );
+        out.push(BoogieCmd::Assert(meta, fits));
+    }
+}
+
 fn lower_stmt_jump_or_label(
     pb: &mut ProcBuilder<'_, '_>,
     stmt: &TypedStmt,
@@ -7924,20 +7772,7 @@ fn lower_stmt_jump_or_label(
                     if let Some((rname, rty)) = pb.return_vars.get(idx).cloned() {
                         let lowered = lower_rhs_with_alloc(pb, val, fuel.clone(), out);
                         let coerced = pb.ctx.coerce_to_expected_sort(lowered, &val.ty, &rty);
-                        emit_invariant_ref_assert(
-                            pb.ctx, &coerced, &val.ty, &rty, val.span, None, out,
-                        );
-                        // The return point checks only the constraints of the type itself.
-                        let own = pb.ctx.own_type(val);
-                        if let Some(fits) = pb.ctx.arrow_constraint(&coerced, &own, &rty) {
-                            let meta = pb.ctx.alloc_assert(
-                                val.span,
-                                None,
-                                format!("value might not satisfy type '{rty}'"),
-                                AssertMeta::TYPE_CHECK,
-                            );
-                            out.push(BoogieCmd::Assert(meta, fits));
-                        }
+                        check_returned_value(pb, val, &coerced, &rty, out);
                         pairs.push((rname, coerced));
                     }
                 }
@@ -9624,8 +9459,7 @@ fn lower_frame(
     let mut checks = Vec::with_capacity(frames.len());
     for item in frames {
         pb.emit_wf(item, out);
-        let value = lower_expr(pb.ctx, item, &pb.env, fuel.clone());
-        let ty = frame_lowered_ty(item);
+        let (value, ty) = lower_frame_expr(pb.ctx, item, &pb.env, fuel.clone());
         let sort = pb.ctx.sort_of_ty(&ty);
         let value = BoogieExpr::var(pb.bind_local("loop_frame", sort, value, out));
         let field = frame_field(pb.ctx, owner, item);
@@ -10414,4 +10248,50 @@ fn collect_modified_locals(loops: &LoopFrames, stmt: &TypedStmt, out: &mut BTree
         | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Yield(_) => {}
     }
+}
+
+/// The obligation that `value`, the lowered form of `e`, has the type `ty`.
+fn assert_value_type(
+    pb: &mut ProcBuilder<'_, '_>,
+    e: &TypedExpr,
+    value: &BoogieExpr,
+    ty: &Ty,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let value = pb.ctx.coerce_to_expected_sort(value.clone(), &e.ty, ty);
+    if let Some(constraint) = pb.ctx.value_constraint(&value, e, ty) {
+        let message = pb.ctx.type_check_message(&pb.ctx.own_type(e), ty);
+        let meta = pb
+            .ctx
+            .alloc_assert(e.span, None, message, AssertMeta::TYPE_CHECK);
+        out.push(BoogieCmd::Assert(meta, constraint));
+    }
+}
+
+/// The obligation that `fits` is true for the initial value of each array element `$i`.
+fn assert_array_elements(
+    pb: &mut ProcBuilder<'_, '_>,
+    span: Span,
+    message: String,
+    len: &BoogieExpr,
+    fits: Option<BoogieExpr>,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let Some(fits) = fits else {
+        return;
+    };
+    let index = BoogieExpr::var("$i");
+    let in_range = BoogieExpr::and(
+        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), index.clone()),
+        BoogieExpr::bin(BBinOp::Lt, index, len.clone()),
+    );
+    let meta = pb
+        .ctx
+        .alloc_assert(span, None, message, AssertMeta::TYPE_CHECK);
+    let body = BoogieExpr::implies(in_range, fits);
+    let index = vec![("$i".to_owned(), BoogieSort::Int)];
+    out.push(BoogieCmd::Assert(
+        meta,
+        BoogieExpr::forall(index, Vec::new(), None, body),
+    ));
 }
