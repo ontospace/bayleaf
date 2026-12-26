@@ -1,0 +1,5 @@
+exit 0
+Code at after_return.dfy(3,2):initialstate is reachable.
+Code at after_return.dfy(8,2) is reachable.
+Code at after_return.dfy(4,10) is reachable.
+Out of 3 basic blocks, 3 are reachable.

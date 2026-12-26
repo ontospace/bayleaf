@@ -10,8 +10,8 @@ use crate::model::hir::{
     VarDeclHir,
 };
 use crate::model::scope::ResolverCtx;
+use crate::model::visitor::{HirVisitor, walk_expr, walk_stmt};
 use crate::passes::warnings::keyword;
-use crate::validate::visitor::{HirVisitor, walk_expr, walk_stmt};
 
 #[derive(Default)]
 pub struct RedundantBranches {

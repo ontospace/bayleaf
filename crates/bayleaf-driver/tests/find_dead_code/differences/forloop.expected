@@ -1,0 +1,11 @@
+exit 0
+Code at forloop.dfy(18,11) is reachable.
+Code at forloop.dfy(5,10) is reachable.
+Code at forloop.dfy(19,2) is reachable.
+Code at forloop.dfy(4,2):initialstate is reachable.
+Code at forloop.dfy(6,4):aftersomeloopiterations is reachable.
+Code at forloop.dfy(16,13) is potentially unreachable.
+Code at forloop.dfy(12,16) is reachable.
+Code at forloop.dfy(13,13) is reachable.
+Code at forloop.dfy(10,15) is potentially unreachable.
+Out of 9 basic blocks, 7 are reachable.

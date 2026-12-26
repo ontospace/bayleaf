@@ -16,7 +16,7 @@ use crate::model::scope::{ResolverCtx, TypeDef};
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::{ModuleSpans, PendingUnits};
 
-use super::visitor::{HirVisitor, walk_expr, walk_stmt};
+use crate::model::visitor::{HirVisitor, walk_expr, walk_stmt};
 
 #[inline]
 pub(super) fn is_inc(pending: &PendingUnits, span: Span) -> bool {
@@ -978,6 +978,10 @@ fn collect_stmt_lambdas_with_reads(stmts: &[Stmt], out: &mut HashSet<Span>) {
             | Stmt::For { body: Some(b), .. }
             | Stmt::Forall { body: Some(b), .. }
             | Stmt::Opaque { body: b, .. } => collect_stmt_lambdas_with_reads(&b.stmts, out),
+            Stmt::ByProof { stmt, proof } => {
+                collect_stmt_lambdas_with_reads(std::slice::from_ref(stmt.as_ref()), out);
+                collect_stmt_lambdas_with_reads(&proof.stmts, out);
+            }
             Stmt::VarDecl {
                 init: Some(VarInit::Assign(rhs)),
                 ..

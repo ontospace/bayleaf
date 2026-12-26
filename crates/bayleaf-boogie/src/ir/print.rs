@@ -292,6 +292,13 @@ fn fmt_cmd(out: &mut String, cmd: &BoogieCmd, indent: usize) {
             );
         }
         BoogieCmd::ContinueTarget => {}
+        BoogieCmd::Capture(state) => {
+            let name = escape_boogie_str(&state.name);
+            let _ = writeln!(out, "{pad}assume {{:captureState \"{name}\"}} true;");
+        }
+        BoogieCmd::Inline(site) => {
+            let _ = writeln!(out, "{pad}// inlined call of {}", site.callee);
+        }
         BoogieCmd::Label(lbl, inner) => {
             let _ = writeln!(out, "{pad}{lbl}:");
             fmt_cmd(out, inner, indent);

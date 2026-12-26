@@ -648,6 +648,7 @@ impl<'u> Finalizer<'u> {
                 prefix_k,
                 args,
                 outs,
+                by_block,
                 ..
             } => {
                 self.tys(owner_args.iter_mut().chain(type_args));
@@ -655,6 +656,7 @@ impl<'u> Finalizer<'u> {
                 self.exprs(prefix_k.as_deref_mut());
                 self.exprs(args);
                 self.assign_lhs(outs);
+                self.stmts(by_block.iter_mut().flatten());
             }
             TypedStmtKind::ExprStmt(e)
             | TypedStmtKind::Assume { expr: e, .. }

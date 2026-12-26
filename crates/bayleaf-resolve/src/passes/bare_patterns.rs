@@ -7,7 +7,7 @@ use crate::model::hir::{
     SpecClauseHir, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind,
 };
 use crate::model::scope::ResolverCtx;
-use crate::validate::visitor::{HirVisitor, walk_expr, walk_stmt};
+use crate::model::visitor::{HirVisitor, walk_expr, walk_stmt};
 
 impl ResolverCtx {
     /// Remembers that `pat` has no parentheses that Dafny knows. A tuple pattern has none, because

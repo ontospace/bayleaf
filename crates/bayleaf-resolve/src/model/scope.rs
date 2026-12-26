@@ -184,6 +184,17 @@ pub struct ResolverCtx {
     /// How many of `diagnostics` come from declarations. The others come from bodies.
     pub declaration_error_count: usize,
     pub assume_such_that_spans: HashSet<Span>,
+    /// The token at which Dafny reports a call, for the span of each call statement and `new`.
+    pub call_tokens: HashMap<Span, Span>,
+    /// The `:- E;` of each expression `:- E; e`.
+    pub let_or_fail_spans: HashSet<Span>,
+    /// The `new;` that ends the first phase of each constructor.
+    pub new_phase_spans: HashSet<Span>,
+    /// The token at which Dafny reports the assignment to each target, for the span of the
+    /// statement: the `:=`, or the value when there are more targets.
+    pub assign_tokens: HashMap<Span, Vec<Span>>,
+    /// The token of the first `modifies` expression of each loop, for the span of the loop.
+    pub loop_frame_tokens: HashMap<Span, Span>,
     pub bind_or_return_info: HashMap<Span, (Ty, bool)>,
     datatype_idx: HashMap<DefId, usize>,
     class_idx: HashMap<DefId, usize>,
@@ -244,6 +255,11 @@ impl ResolverCtx {
             late_error_spans: HashSet::new(),
             declaration_error_count: 0,
             assume_such_that_spans: HashSet::new(),
+            call_tokens: HashMap::new(),
+            let_or_fail_spans: HashSet::new(),
+            new_phase_spans: HashSet::new(),
+            loop_frame_tokens: HashMap::new(),
+            assign_tokens: HashMap::new(),
             bind_or_return_info: HashMap::new(),
             datatype_idx: HashMap::new(),
             class_idx: HashMap::new(),

@@ -9,7 +9,7 @@ use crate::doo::{
     load_doo_path, load_project_config,
 };
 use crate::lexer::lex;
-use crate::model::ast::Program;
+use crate::model::ast::{Program, TopDecl};
 use crate::parser::{lint_precedence, parse};
 
 #[derive(Debug)]
@@ -92,7 +92,22 @@ impl<'a> Loader<'a> {
     }
 
     fn push_library(&mut self, path: &Path, source: &str) {
-        let (file_id, program) = self.parse_source(path, false, source);
+        let (file_id, mut program) = self.parse_source(path, false, source);
+        // Dafny does not check the indentation in the modules of a library.
+        let modules: Vec<Span> = (program.decls.iter())
+            .filter_map(|decl| match decl {
+                TopDecl::Module(module) => Some(module.span),
+                _ => None,
+            })
+            .collect();
+        (program.precedence_warnings).retain(|found| {
+            let at = found.warning.span.start;
+            !modules.iter().any(|m| m.start <= at && at < m.end)
+        });
+        if has_extension(path, "dfy") {
+            let folder = path.parent().unwrap_or_else(|| Path::new("."));
+            self.queue_includes(&program, folder);
+        }
         self.units.push(LoadedUnit {
             file_id,
             path: path.to_path_buf(),
@@ -126,6 +141,15 @@ impl<'a> Loader<'a> {
     fn load_doo_unit(&mut self, path: &Path, enforce_compat: bool) {
         let norm = normalize_path(path);
         if !self.visited_libs.insert(norm) {
+            return;
+        }
+        if has_extension(path, "dfy") {
+            let path = normalize_path(path);
+            if self.visited.insert(path.clone())
+                && let Ok(text) = read_source_text(&path)
+            {
+                self.push_library(&path, &text);
+            }
             return;
         }
         match load_doo_path(path) {

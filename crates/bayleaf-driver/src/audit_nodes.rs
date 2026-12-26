@@ -201,6 +201,7 @@ impl Builder<'_> {
             Stmt::Block(block) => return self.block(block),
             // A label is a part of its statement.
             Stmt::Label { stmt, .. } => return self.stmt(stmt),
+            Stmt::ByProof { stmt, proof } => return self.proved(self.stmt(stmt), Some(proof)),
             Stmt::VarDecl { init, .. } => match init {
                 Some(VarInit::Assign(rhs)) => return Node::new(vec![self.assign(&[], rhs)]),
                 Some(VarInit::SuchThat { pred, .. }) => vec![self.expr(pred)],
@@ -381,7 +382,6 @@ impl Builder<'_> {
                     kind,
                     expr,
                     msg,
-                    by_block,
                     op_span,
                     ..
                 } => {
@@ -390,7 +390,7 @@ impl Builder<'_> {
                     let finding = (*kind == ExpectKind::Assume)
                         .then(|| (self.assume_keyword(*op_span), &ASSUME_AXIOM));
                     let node = Node { finding, children };
-                    nodes.push(self.proved(node, by_block.as_ref()));
+                    nodes.push(node);
                 }
             }
         }

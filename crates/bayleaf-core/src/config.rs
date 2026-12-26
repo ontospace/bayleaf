@@ -147,6 +147,12 @@ pub struct DafnyOptions {
     pub worst_amount: usize,
     pub random_seed: Option<u64>,
     pub max_resource_count: Option<u64>,
+    /// `find-dead-code`: how often a loop head is visited. `None` uses the loop invariants.
+    pub loop_unroll: Option<usize>,
+    /// `find-dead-code`: the maximum length of a sequence.
+    pub length_limit: Option<u32>,
+    /// `find-dead-code`: the directory for the coverage report.
+    pub coverage_report: Option<PathBuf>,
     pub inputs: Vec<PathBuf>,
     /// The project file that gave some of the options and inputs.
     pub project_file: Option<PathBuf>,
@@ -227,6 +233,9 @@ impl Default for DafnyOptions {
             worst_amount: 10,
             random_seed: None,
             max_resource_count: None,
+            loop_unroll: None,
+            length_limit: None,
+            coverage_report: None,
             inputs: Vec::new(),
             project_file: None,
             has_project_warning: false,
@@ -430,6 +439,26 @@ impl DafnyOptions {
                 }
             }
             "random-seed" => opts.random_seed = Some(flag.int()?),
+            "loop-unroll" if opts.command == Command::FindDeadCode => {
+                let visits: i64 = flag.int()?;
+                opts.loop_unroll = usize::try_from(visits).ok();
+            }
+            "length-limit" if opts.command == Command::FindDeadCode => {
+                let limit: u32 = flag.uint()?;
+                opts.length_limit = (limit > 0).then_some(limit);
+            }
+            "expected-coverage-report" | "coverage-report"
+                if opts.command == Command::FindDeadCode =>
+            {
+                opts.coverage_report = Some(flag.path()?);
+            }
+            "print-bpl" if opts.command == Command::FindDeadCode => {
+                opts.bprint = Some(flag.path()?);
+            }
+            // The solver gets only the declarations that a query needs in any case.
+            "force-prune" if opts.command == Command::FindDeadCode => {
+                flag.boolean()?;
+            }
             "max-resource-count" => opts.max_resource_count = Some(flag.int()?),
             "manual-triggers" => opts.manual_triggers = flag.boolean()?,
             "auto-triggers" => {

@@ -10,7 +10,7 @@ use crate::passes::decl_resolve::PendingUnits;
 
 use super::casts::CastRules;
 use super::meta::{ValidationMeta, is_inc};
-use super::visitor::{HirVisitor, walk_expr, walk_pattern};
+use crate::model::visitor::{HirVisitor, walk_expr, walk_pattern};
 
 /// Gives the errors for `as` and `is`, which Dafny finds in an earlier stage than the other errors.
 pub(super) fn validate_expressions(

@@ -1,7 +1,10 @@
+use bayleaf_core::Span;
+
 use crate::model::hir::{
     TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
     TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
+use crate::model::types::LocalId;
 
 /// Exhaustive visitor over typed HIR expressions, statements, patterns, and L-values.
 pub trait HirVisitor {
@@ -322,6 +325,7 @@ pub fn walk_stmt<V: HirVisitor + ?Sized>(visitor: &mut V, stmt: &TypedStmt) {
             prefix_k,
             args,
             outs,
+            by_block,
             ..
         } => {
             if let Some(r) = receiver {
@@ -335,6 +339,9 @@ pub fn walk_stmt<V: HirVisitor + ?Sized>(visitor: &mut V, stmt: &TypedStmt) {
             }
             for o in outs {
                 visitor.visit_assign_lhs(o);
+            }
+            for s in by_block.iter().flatten() {
+                visitor.visit_stmt(s);
             }
         }
         TypedStmtKind::ExprStmt(e)
@@ -567,5 +574,33 @@ pub fn walk_decreases<V: HirVisitor + ?Sized>(visitor: &mut V, dec: &TypedDecrea
     match dec {
         TypedDecreases::Star(_) => {}
         TypedDecreases::Expr(e) => visitor.visit_expr(e),
+    }
+}
+
+/// The variables of `if x :| P { body }`, which resolution declares at the start of `body`.
+pub fn guard_vars(body: &[TypedStmt], guard: Span) -> impl Iterator<Item = LocalId> {
+    let vars = match body.first() {
+        Some(TypedStmt {
+            kind:
+                TypedStmtKind::VarDecl {
+                    vars,
+                    init: Some(TypedVarInit::SuchThat { .. }),
+                },
+            span,
+        }) if *span == guard => vars.as_slice(),
+        _ => &[],
+    };
+    vars.iter().map(|v| v.id)
+}
+
+pub struct PatternVars(pub Vec<(LocalId, String)>);
+
+impl HirVisitor for PatternVars {
+    fn visit_pattern(&mut self, pat: &TypedPattern) {
+        walk_pattern(self, pat);
+    }
+
+    fn visit_var_decl(&mut self, var: &VarDeclHir) {
+        self.0.push((var.id, var.name.clone()));
     }
 }

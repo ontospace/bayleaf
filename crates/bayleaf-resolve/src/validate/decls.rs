@@ -10,7 +10,7 @@ use crate::passes::decl_resolve::PendingUnits;
 
 use super::meta::{ValidationMeta, is_inc};
 use super::types::{supports_auto_init, supports_auto_init_in_mod, supports_nonempty};
-use super::visitor::{HirVisitor, walk_expr};
+use crate::model::visitor::{HirVisitor, walk_expr};
 
 pub(super) fn validate_declarations(
     ctx: &ResolverCtx,

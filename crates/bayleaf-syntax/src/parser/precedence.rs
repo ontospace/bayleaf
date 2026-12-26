@@ -278,6 +278,10 @@ impl Linter<'_> {
                 self.exprs(values, margin);
             }
             Stmt::Print { args, .. } => self.exprs(args, margin),
+            Stmt::ByProof { stmt, proof } => {
+                self.stmt(stmt, margin.as_deref_mut());
+                self.block(proof, margin);
+            }
             Stmt::Label { stmt, .. } => self.stmt(stmt, margin),
             Stmt::Modify { frames, body, .. } => {
                 self.frames(frames, margin.as_deref_mut());
@@ -410,6 +414,13 @@ impl Linter<'_> {
             }
             Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } => {
                 self.expr(callee, margin.as_deref_mut());
+                self.independent(args);
+            }
+            Expr::PrefixCall {
+                callee, k, args, ..
+            } => {
+                self.expr(callee, margin);
+                self.independent([&**k]);
                 self.independent(args);
             }
             Expr::Old { expr, .. } | Expr::Fresh { expr, .. } => self.expr(expr, None),

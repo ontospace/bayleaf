@@ -20,6 +20,7 @@ pub use model::ast::*;
 pub use model::respan::Respan;
 pub use model::token::{Token, TokenKind};
 pub use model::{ast, token};
+pub use parser::expr::error_token;
 pub use parser::{
     DEEP_NESTING_STACK_BYTES, allow_deep_nesting, expr_span, frame_span, lint_precedence, parse,
     type_to_string,

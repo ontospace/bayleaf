@@ -14,7 +14,7 @@ use crate::passes::decl_resolve::{PendingUnits, while_template};
 
 use super::determinism::check_determinism;
 use super::meta::{ValidationMeta, attr_is_true_flag, has_attr, is_inc};
-use super::visitor::{HirVisitor, walk_stmt};
+use crate::model::visitor::{HirVisitor, walk_stmt};
 
 /// Whether Dafny finds this error before it checks which fields and constants need a value.
 pub(super) fn precedes_initial_values(message: &str) -> bool {
@@ -666,6 +666,14 @@ fn check_ast_stmts_flow(
         match s {
             Stmt::Block(b) => {
                 check_ast_stmts_flow(&b.stmts, loop_depth, labels, diags);
+            }
+            Stmt::ByProof { stmt, proof } => {
+                let mut inner = FlowLabels {
+                    all: labels.all.clone(),
+                    ..FlowLabels::default()
+                };
+                check_ast_stmts_flow(&proof.stmts, 0, &mut inner, diags);
+                check_ast_stmts_flow(std::slice::from_ref(stmt), loop_depth, labels, diags);
             }
             Stmt::Break {
                 label: None,

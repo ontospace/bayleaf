@@ -148,6 +148,7 @@ PATH="$PWD/.cache/bayleaf-bin:$PATH" lsc check --backend=dafny path/to/file.ts
 
 - Drop-in CLI (`argv[0]` dispatch when symlinked as `dafny`), modern and legacy `/flag:val` options, exit codes `0..5`, UTF-16 diagnostic spans, and exact Dafny `4.11.0` diagnostics and related locations.
 - Full command surface: `verify`, `resolve`, `translate`, `build`, `run`, `test`, `format`, `audit`, `measure-complexity`, `server` (LSP), `doc`, `generate-tests`, `find-dead-code`, and `merge-coverage-reports`.
+- Known difference: `find-dead-code` gives the verdict of the solver where Dafny gives a wrong one. Dafny changes its Boogie program between two probes, so it can report dead code as reachable, and the end of a live loop body as potentially unreachable. The lines and the block count for such programs are therefore not the same as Dafny's.
 - Single-threaded, zero-filesystem WebAssembly build (`@ontoapp/bayleaf` / `bayleaf-wasm`) for Cloudflare Workers (`workerd`), browsers, Bun, and Node, with native binaries when supported.
 - Bundled Dafny `4.11.0` standard library `.doo` archives and statically linked in-process Z3 solver on native targets.
 - Code generation across all six Dafny targets: Rust (`rs`), JavaScript (`js`), Python (`py`), Go (`go`), C# (`cs`), and Java (`java`).

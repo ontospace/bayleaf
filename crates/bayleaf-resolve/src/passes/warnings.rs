@@ -14,8 +14,8 @@ use crate::model::hir::{
 };
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
+use crate::model::visitor::{HirVisitor, PatternVars, guard_vars, walk_expr, walk_stmt};
 use crate::passes::decl_resolve::attr_bool;
-use crate::validate::visitor::{HirVisitor, walk_expr, walk_stmt};
 
 /// Does the declaration have `{:name}`, or `@AtName`?
 fn has_attribute(attrs: &[Attribute], name: &str, at_name: &str) -> bool {
@@ -360,6 +360,7 @@ pub fn find_body_warnings(ctx: &ResolverCtx, units: &[LoadedUnit]) -> BodyWarnin
     let mut finder = Finder {
         ctx,
         null_operators: operators.map(|op| ((op.file, op.end), *op)).collect(),
+        fixed: HashSet::new(),
         mutable: HashSet::new(),
         found: BodyWarnings::default(),
     };
@@ -425,6 +426,8 @@ struct Finder<'a> {
     ctx: &'a ResolverCtx,
     /// The operators next to `null`, by file and end.
     null_operators: BTreeMap<(FileId, u32), Span>,
+    /// The variables of binding guards. The typed tree declares them as locals.
+    fixed: HashSet<LocalId>,
     /// The local variables and out-parameters. Bound variables and in-parameters never change.
     mutable: HashSet<LocalId>,
     found: BodyWarnings,
@@ -573,8 +576,27 @@ impl Finder<'_> {
 
 impl HirVisitor for Finder<'_> {
     fn visit_stmt(&mut self, stmt: &TypedStmt) {
-        if let TypedStmtKind::VarDecl { vars, .. } = &stmt.kind {
-            self.mutable.extend(vars.iter().map(|var| var.id));
+        match &stmt.kind {
+            TypedStmtKind::If { then_branch, .. } => {
+                self.fixed.extend(guard_vars(then_branch, stmt.span));
+            }
+            TypedStmtKind::IfCase { cases } => {
+                for (_, body, span) in cases {
+                    self.fixed.extend(guard_vars(body, *span));
+                }
+            }
+            TypedStmtKind::VarDecl { vars, .. } => {
+                let ids = vars.iter().map(|var| var.id);
+                (self.mutable).extend(ids.filter(|id| !self.fixed.contains(id)));
+            }
+            TypedStmtKind::Match { cases, .. } => {
+                let mut found = PatternVars(Vec::new());
+                for case in cases {
+                    found.visit_pattern(&case.pattern);
+                }
+                self.mutable.extend(found.0.into_iter().map(|(id, _)| id));
+            }
+            _ => {}
         }
         if let TypedStmtKind::Forall { body: None, .. } = &stmt.kind {
             let message = "this forall statement has no body";

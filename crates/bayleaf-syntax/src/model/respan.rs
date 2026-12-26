@@ -317,19 +317,27 @@ impl Respan for Stmt {
                 init.respan(copy);
                 span.respan(copy);
             }
-            Self::Assign { lhs, rhs, span } => {
+            Self::ByProof { stmt, proof } => {
+                stmt.respan(copy);
+                proof.respan(copy);
+            }
+            Self::Assign { lhs, op, rhs, span } => {
+                op.respan(copy);
                 lhs.respan(copy);
                 rhs.respan(copy);
                 span.respan(copy);
             }
             Self::AssignSuchThat {
                 lhs,
+                op,
                 attrs,
+                assume,
                 predicate,
                 op_span,
                 span,
-                ..
             } => {
+                op.respan(copy);
+                assume.respan(copy);
                 lhs.respan(copy);
                 attrs.respan(copy);
                 predicate.respan(copy);
@@ -518,11 +526,14 @@ impl Respan for VarInit {
                 x0.respan(copy);
             }
             Self::SuchThat {
+                op,
                 attrs,
+                assume,
                 pred,
                 op_span,
-                ..
             } => {
+                op.respan(copy);
+                assume.respan(copy);
                 attrs.respan(copy);
                 pred.respan(copy);
                 op_span.respan(copy);
@@ -559,7 +570,6 @@ impl Respan for AssignRhs {
                 attrs,
                 expr,
                 msg,
-                by_block,
                 op_span,
                 span,
                 ..
@@ -567,7 +577,6 @@ impl Respan for AssignRhs {
                 attrs.respan(copy);
                 expr.respan(copy);
                 msg.respan(copy);
-                by_block.respan(copy);
                 op_span.respan(copy);
                 span.respan(copy);
             }
@@ -767,14 +776,22 @@ impl Respan for Expr {
                 callee,
                 type_args,
                 args,
+                open,
                 span,
             } => {
+                open.respan(copy);
                 callee.respan(copy);
                 type_args.respan(copy);
                 args.respan(copy);
                 span.respan(copy);
             }
-            Self::Apply { callee, args, span } => {
+            Self::Apply {
+                callee,
+                args,
+                open,
+                span,
+            } => {
+                open.respan(copy);
                 callee.respan(copy);
                 args.respan(copy);
                 span.respan(copy);
@@ -968,8 +985,10 @@ impl Respan for Expr {
                 type_args,
                 k,
                 args,
+                open,
                 span,
             } => {
+                open.respan(copy);
                 callee.respan(copy);
                 type_args.respan(copy);
                 k.respan(copy);

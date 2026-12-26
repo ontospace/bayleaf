@@ -2836,7 +2836,7 @@ fn review_long_chains_are_accepted_and_very_long_ones_do_not_overflow() {
     };
     let check_chains = move || {
         for src in sources(1000) {
-            let (exit, out) = run(&["resolve", "--stdin"], &src);
+            let (exit, out) = run(&["resolve", "--allow-warnings", "--stdin"], &src);
             assert_eq!(exit, ExitValue::Success, "{src:.200}: {out:.500}");
         }
         for src in sources(100_000) {

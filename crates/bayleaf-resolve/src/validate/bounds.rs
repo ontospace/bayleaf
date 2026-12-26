@@ -20,7 +20,7 @@ use crate::passes::decl_resolve::PendingUnits;
 
 use super::meta::{ValidationMeta, is_inc};
 use super::types::{contains_no_references, is_enumerable_ty, is_finite_ty};
-use super::visitor::{HirVisitor, walk_expr};
+use crate::model::visitor::{HirVisitor, walk_expr};
 
 /// The bound variables that occur in an expression.
 type Vars = Vec<LocalId>;

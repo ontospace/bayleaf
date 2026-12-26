@@ -1,0 +1,12 @@
+exit 0
+Code at consts.dfy(13,11) is reachable.
+Code at consts.dfy(14,2) is reachable.
+Code at consts.dfy(8,2):initialstate is reachable.
+Code at consts.dfy(10,13) is reachable.
+Code at consts.dfy(11,23) is reachable.
+Code at consts.dfy(12,10) is reachable.
+Code at consts.dfy(12,20) is reachable.
+Code at consts.dfy(12,37) is potentially unreachable.
+Code at consts.dfy(12,46) is potentially unreachable.
+Code at consts.dfy(9,22) is potentially unreachable.
+Out of 10 basic blocks, 7 are reachable.

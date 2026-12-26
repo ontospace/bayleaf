@@ -7,6 +7,8 @@
 - Added the warnings of Dafny about redundant `match` branches, unusual indentation, and methods in failure types. All warnings are in the order of Dafny. These warnings give exit code `2` without `--allow-warnings`.
 - `audit`, `format`, `measure-complexity`, and `--log-format text|csv|trx` write the reports of Dafny. `--no-verify` shows that nothing was verified.
 - Included files are read in the order of Dafny, and programs with deep nesting no longer stop the program.
+- `find-dead-code` finds the same blocks as Dafny, writes its output and its coverage report, and accepts its options.
+- `--library` accepts a `.dfy` file.
 
 ## [0.5.0] - 2026-12-23
 

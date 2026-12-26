@@ -4,13 +4,13 @@ use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{
     AssignRhs, Attribute, BinOp, BlockStmt, BoundVar, CalcLine, DecreasesItem, ExpectKind, Expr,
     ForDir, FrameExpr, Ident, MatchCaseStmt, MethodKind, QuantKind, SpecClause, Stmt, TypeExpr,
-    TypeSynonymRhs, UnOp, VarInit, Witness, expr_span,
+    TypeSynonymRhs, UnOp, VarInit, Witness, error_token, expr_span,
 };
 
 use crate::model::hir::{
-    ResolvedProgram, SpecClauseHir, SpecKind, TypeParamHir, TypedAssignLhs, TypedAssignRhs,
-    TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt, TypedStmt,
-    TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
+    NEXT_STMT_PROOF, ResolvedProgram, SpecClauseHir, SpecKind, TypeParamHir, TypedAssignLhs,
+    TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt,
+    TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use crate::model::scope::{
     DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
@@ -1115,7 +1115,32 @@ fn params_except(params: &[VarDeclHir], skip: usize) -> Vec<VarDeclHir> {
         .collect()
 }
 
-fn is_lemma_kind(kind: MethodKind) -> bool {
+fn rhs_token(rhs: &AssignRhs) -> Span {
+    match rhs {
+        AssignRhs::Expr(e) | AssignRhs::BindOrReturn(e, _) | AssignRhs::Expect { expr: e, .. } => {
+            error_token(e)
+        }
+        AssignRhs::Havoc(span) | AssignRhs::New { span, .. } => *span,
+    }
+}
+
+/// Keeps the token of the first `modifies` expression of a loop.
+fn record_loop_frame(ctx: &mut ResolverCtx, specs: &[SpecClause], span: Span) {
+    let first = specs.iter().find_map(|spec| match spec {
+        SpecClause::Modifies { frames, .. } => frames.first(),
+        _ => None,
+    });
+    let token = match first {
+        Some(FrameExpr::Expr(e)) => error_token(e),
+        Some(FrameExpr::Backtick(field)) => field.span,
+        Some(FrameExpr::Star(span)) => *span,
+        None => return,
+    };
+    ctx.loop_frame_tokens.insert(span, token);
+}
+
+#[must_use]
+pub fn is_lemma_kind(kind: MethodKind) -> bool {
     matches!(
         kind,
         MethodKind::Lemma
@@ -2110,7 +2135,85 @@ pub fn resolve_block(
 }
 
 fn resolve_stmts(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmts: &[Stmt]) -> Vec<TypedStmt> {
-    stmts.iter().map(|s| resolve_stmt(ctx, scope, s)).collect()
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        if let Stmt::ByProof { stmt, proof } = stmt {
+            out.extend(resolve_with_proof(ctx, scope, stmt, proof));
+        } else {
+            out.push(resolve_stmt(ctx, scope, stmt));
+        }
+    }
+    out
+}
+
+/// Resolves the proof of a statement whose value is `call`. The proof of a recursive call may name
+/// the parameters of the call, as in ``M(x) by { assert M`x != locals`x; }``.
+fn resolve_call_proof(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    call: Option<&Expr>,
+    proof: &BlockStmt,
+) -> Vec<TypedStmt> {
+    let callee = call
+        .and_then(extract_method_call_parts)
+        .and_then(|(callee, ..)| match callee {
+            Expr::Ident(name) | Expr::Member { member: name, .. } => Some(name.name.as_str()),
+            _ => None,
+        });
+    let is_recursive = (scope.current_method_id)
+        .and_then(|id| ctx.method(id))
+        .is_some_and(|m| Some(m.name.as_str()) == callee);
+    let outer = scope.in_call_args;
+    scope.in_call_args = is_recursive;
+    let stmts = resolve_block(ctx, scope, proof);
+    scope.in_call_args = outer;
+    stmts
+}
+
+/// The proof is for the checks of `stmt` only: all of them, also those of an assignment of the
+/// results of a call. A statement that is only a call has a place for its proof.
+fn resolve_with_proof(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    stmt: &Stmt,
+    proof: &BlockStmt,
+) -> Vec<TypedStmt> {
+    let call = match stmt {
+        Stmt::Assign { rhs, .. }
+        | Stmt::VarDecl {
+            init: Some(VarInit::Assign(rhs)),
+            ..
+        } => match rhs.as_slice() {
+            [AssignRhs::Expr(e)] => Some(e),
+            _ => None,
+        },
+        _ => None,
+    };
+    let by_block = resolve_call_proof(ctx, scope, call, proof);
+    let mut stmt = resolve_stmt(ctx, scope, stmt);
+    if let TypedStmtKind::MethodCall {
+        by_block: place, ..
+    } = &mut stmt.kind
+    {
+        *place = Some(by_block);
+        return vec![stmt];
+    }
+    let kind = TypedStmtKind::Assert {
+        label: Some(NEXT_STMT_PROOF.to_owned()),
+        expr: TypedExpr {
+            kind: TypedExprKind::BoolLit(true),
+            ty: Ty::Bool,
+            span: proof.span,
+        },
+        by_block: Some(by_block),
+        is_split_here: false,
+        is_focus: false,
+    };
+    let proof = TypedStmt {
+        kind,
+        span: proof.span,
+    };
+    vec![proof, stmt]
 }
 
 fn apply_widened_local_tys_lhs(lhs: &mut [TypedAssignLhs], widened: &HashMap<LocalId, Ty>) {
@@ -2377,6 +2480,7 @@ fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<Loca
                 prefix_k,
                 args,
                 outs,
+                by_block,
                 ..
             } => {
                 if let Some(r) = receiver {
@@ -2389,6 +2493,9 @@ fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<Loca
                     apply_widened_local_tys_expr(a, widened);
                 }
                 apply_widened_local_tys_lhs(outs, widened);
+                if let Some(blk) = by_block {
+                    apply_widened_local_tys_stmts(blk, widened);
+                }
             }
             TypedStmtKind::ExprStmt(e)
             | TypedStmtKind::Assume { expr: e, .. }
@@ -2535,6 +2642,10 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             kind: TypedStmtKind::Block(resolve_block(ctx, scope, blk)),
             span: blk.span,
         },
+        Stmt::ByProof { stmt, proof } => TypedStmt {
+            kind: TypedStmtKind::Block(resolve_with_proof(ctx, scope, stmt, proof)),
+            span: stmt.span(),
+        },
         Stmt::VarDecl {
             attrs,
             is_ghost,
@@ -2542,7 +2653,15 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             init,
             span,
         } => resolve_var_decl_stmt(ctx, scope, attrs, *is_ghost, vars, init.as_ref(), *span),
-        Stmt::Assign { lhs, rhs, span } => resolve_assign_stmt(ctx, scope, lhs, rhs, *span),
+        Stmt::Assign { lhs, op, rhs, span } => {
+            let tokens = if lhs.len() > 1 {
+                rhs.iter().map(rhs_token).collect()
+            } else {
+                vec![*op]
+            };
+            ctx.assign_tokens.insert(*span, tokens);
+            resolve_assign_stmt(ctx, scope, lhs, rhs, *span)
+        }
         Stmt::AssignSuchThat {
             lhs,
             attrs,
@@ -2581,7 +2700,10 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             specs,
             body,
             span,
-        } => resolve_while_stmt(ctx, scope, cond.as_ref(), specs, body.as_ref(), *span),
+        } => {
+            record_loop_frame(ctx, specs, *span);
+            resolve_while_stmt(ctx, scope, cond.as_ref(), specs, body.as_ref(), *span)
+        }
         Stmt::For {
             var,
             start,
@@ -2590,15 +2712,18 @@ pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) 
             specs,
             body,
             span,
-        } => resolve_for_stmt(
-            ctx,
-            scope,
-            var,
-            (start.as_ref(), *dir, end.as_deref()),
-            specs,
-            body.as_ref(),
-            *span,
-        ),
+        } => {
+            record_loop_frame(ctx, specs, *span);
+            resolve_for_stmt(
+                ctx,
+                scope,
+                var,
+                (start.as_ref(), *dir, end.as_deref()),
+                specs,
+                body.as_ref(),
+                *span,
+            )
+        }
         Stmt::Match {
             scrutinee,
             cases,
@@ -2825,10 +2950,13 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
                 span: *span,
             }
         }
-        Stmt::New(span) => TypedStmt {
-            kind: TypedStmtKind::ConstructorDivider,
-            span: *span,
-        },
+        Stmt::New(span) => {
+            ctx.new_phase_spans.insert(*span);
+            TypedStmt {
+                kind: TypedStmtKind::ConstructorDivider,
+                span: *span,
+            }
+        }
         Stmt::Skeleton(span) => TypedStmt {
             kind: TypedStmtKind::Block(Vec::new()),
             span: *span,
@@ -3083,7 +3211,7 @@ fn resolve_var_decl_method_call(
                 },
                 span,
             },
-            call.into_stmt(outs, None, span),
+            call.into_stmt(ctx, outs, None, span),
         ]),
         span,
     })
@@ -3542,7 +3670,7 @@ fn resolve_assign_method_call(
             });
         }
     }
-    Some(call.into_stmt(outs, None, span))
+    Some(call.into_stmt(ctx, outs, None, span))
 }
 
 /// The type of a local variable that started as `null` and now gets a value of type `rhs_ty`.
@@ -3772,8 +3900,8 @@ fn resolve_call_or_expr_stmt(
     span: Span,
 ) -> TypedStmt {
     if let Some(call) = try_resolve_method_call(ctx, scope, expr) {
-        let r_by = by_block.map(|b| resolve_block(ctx, scope, b));
-        return call.into_stmt(Vec::new(), r_by, span);
+        let r_by = by_block.map(|b| resolve_call_proof(ctx, scope, Some(expr), b));
+        return call.into_stmt(ctx, Vec::new(), r_by, span);
     }
     if let Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } = expr
         && args.is_empty()
@@ -4075,6 +4203,14 @@ fn resolve_hide_or_reveal_stmt(
             }
             continue;
         }
+        // A label can be a number, and it comes before a function of the same name.
+        if is_reveal
+            && let Expr::Ident(Ident { name, .. }) | Expr::IntLit(name, _) = t
+            && scope.assert_labels.contains(name)
+        {
+            labels.push(name.clone());
+            continue;
+        }
         let (lookup, const_ref) = resolve_reveal(ctx, scope, t);
         match lookup {
             RevealLookup::Def(id) => {
@@ -4085,10 +4221,9 @@ fn resolve_hide_or_reveal_stmt(
             RevealLookup::Missing => {
                 if let Expr::Ident(id) = t {
                     if scope.assert_labels.contains(&id.name) {
-                        if is_reveal {
-                            labels.push(id.name.clone());
-                        }
-                    } else if id.name == "*" {
+                        continue;
+                    }
+                    if id.name == "*" {
                         if !is_reveal {
                             hide_all = true;
                         }
@@ -4682,6 +4817,7 @@ pub(crate) fn resolve_tmp_member(
         callee: Box::new(member_ast.clone()),
         type_args: Vec::new(),
         args: Vec::new(),
+        open: span,
         span,
     };
     let mut visited = HashSet::new();
@@ -5214,7 +5350,7 @@ fn build_bind_or_return_method_stmts(
         mc_outs.extend(hoisted_outs.iter().skip(start_idx).cloned());
     }
 
-    stmts.push(call.clone().into_stmt(mc_outs, None, span));
+    stmts.push(call.clone().into_stmt(ctx, mc_outs, None, span));
 
     push_bind_tmp_check(ctx, scope, &tmp, spec, &mut stmts);
     append_bind_method_assign_stmts(
@@ -5453,15 +5589,19 @@ struct ResolvedMethodCall {
     prefix_k: Option<TypedExpr>,
     args: Vec<TypedExpr>,
     returns: Vec<Ty>,
+    /// The `(` of the call.
+    open: Span,
 }
 
 impl ResolvedMethodCall {
     fn into_stmt(
         self,
+        ctx: &mut ResolverCtx,
         outs: Vec<TypedAssignLhs>,
         by_block: Option<Vec<TypedStmt>>,
         span: Span,
     ) -> TypedStmt {
+        ctx.call_tokens.entry(span).or_insert(self.open);
         TypedStmt {
             kind: TypedStmtKind::MethodCall {
                 method: self.method,
@@ -5829,6 +5969,11 @@ fn try_resolve_method_call(
     expr: &Expr,
 ) -> Option<ResolvedMethodCall> {
     let (callee, type_args, prefix_k, args) = extract_method_call_parts(expr)?;
+    let (Expr::Call { open, .. } | Expr::PrefixCall { open, .. } | Expr::Apply { open, .. }) =
+        *expr
+    else {
+        return None;
+    };
     let (m_id, receiver, target_mod, extra_type_args) = resolve_method_callee(ctx, scope, callee)?;
     let m = MethodSig::new(ctx.method(m_id)?);
     let rk = prefix_k.map(|k| resolve_expr(ctx, scope, k, Some(&Ty::Ordinal)));
@@ -5914,6 +6059,7 @@ fn try_resolve_method_call(
         prefix_k: rk,
         args: r_args,
         returns: sub_returns,
+        open,
     })
 }
 

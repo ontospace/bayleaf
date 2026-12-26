@@ -342,7 +342,6 @@ impl Parser<'_> {
                 kind,
                 expr,
                 msg: None,
-                by_block: None,
                 op_span,
                 span: start.merge(self.prev_span()),
             }
@@ -416,13 +415,14 @@ impl Parser<'_> {
             TokenKind::ColonBar | TokenKind::LBraceColon => {
                 attrs.extend(self.parse_attributes());
                 self.expect(&TokenKind::ColonBar);
-                let op_span = self.prev_span();
+                let op = self.prev_span();
                 let (assume, attrs, pred) = self.parse_such_that();
                 Some(VarInit::SuchThat {
+                    op,
                     attrs,
                     assume,
                     pred: Box::new(pred),
-                    op_span,
+                    op_span: op,
                 })
             }
             TokenKind::ColonMinus => {
@@ -436,19 +436,19 @@ impl Parser<'_> {
         });
         let proof = self.parse_by_or_semi("VarDeclStatement");
         if let Some(VarInit::Assign(rhs)) = &mut init {
-            attach_proof(rhs, proof);
             extend_op_span(rhs, self.prev_span());
         }
         if let Some(VarInit::SuchThat { op_span, .. }) = &mut init {
             *op_span = op_span.merge(self.prev_span());
         }
-        Stmt::VarDecl {
+        let stmt = Stmt::VarDecl {
             attrs,
             is_ghost,
             vars,
             init,
             span: start.merge(self.prev_span()),
-        }
+        };
+        with_proof(stmt, proof)
     }
 
     /// `var (a, b) := e;` or `var Ctor(a, b) := e;`
@@ -486,14 +486,15 @@ impl Parser<'_> {
         const PRODUCTION: &str = "AssignStatement";
         let start = self.la_span();
         if self.eat(&TokenKind::ColonMinus) {
-            let mut rhs = self.parse_elephant_rhs_list();
+            let rhs = self.parse_elephant_rhs_list();
             let proof = self.parse_by_or_semi(PRODUCTION);
-            attach_proof(&mut rhs, proof);
-            return Stmt::Assign {
+            let stmt = Stmt::Assign {
                 lhs: Vec::new(),
+                op: start,
                 rhs,
                 span: start.merge(self.prev_span()),
             };
+            return with_proof(stmt, proof);
         }
 
         let first = self.parse_lhs();
@@ -517,18 +518,21 @@ impl Parser<'_> {
             lhs.push(self.parse_lhs());
         }
         if self.eat(&TokenKind::ColonBar) {
-            let op_span = self.prev_span();
+            let op = self.prev_span();
             let (assume, attrs, predicate) = self.parse_such_that();
-            self.parse_by_or_semi(PRODUCTION);
-            return Stmt::AssignSuchThat {
+            let proof = self.parse_by_or_semi(PRODUCTION);
+            let stmt = Stmt::AssignSuchThat {
                 lhs,
+                op,
                 attrs,
                 assume,
                 predicate,
-                op_span,
+                op_span: op,
                 span: start.merge(self.prev_span()),
             };
+            return with_proof(stmt, proof);
         }
+        let op = self.la_span();
         let mut rhs = if self.eat(&TokenKind::ColonEq) {
             self.parse_rhs_list()
         } else if self.eat(&TokenKind::ColonMinus) {
@@ -538,13 +542,14 @@ impl Parser<'_> {
             Vec::new()
         };
         let proof = self.parse_by_or_semi(PRODUCTION);
-        attach_proof(&mut rhs, proof);
         extend_op_span(&mut rhs, self.prev_span());
-        Stmt::Assign {
+        let stmt = Stmt::Assign {
             lhs,
+            op,
             rhs,
             span: start.merge(self.prev_span()),
-        }
+        };
+        with_proof(stmt, proof)
     }
 
     fn finish_call_stmt(&mut self, expr: Expr, start: Span) -> Stmt {
@@ -1267,10 +1272,13 @@ const fn empty_stmt(span: Span) -> Stmt {
     })
 }
 
-/// Give the proof of an assignment to the `assert` that it proves.
-fn attach_proof(rhs: &mut [AssignRhs], proof: Option<BlockStmt>) {
-    if let Some(AssignRhs::Expect { by_block, .. }) = rhs.first_mut() {
-        *by_block = proof;
+fn with_proof(stmt: Stmt, proof: Option<BlockStmt>) -> Stmt {
+    match proof {
+        Some(proof) => Stmt::ByProof {
+            stmt: Box::new(stmt),
+            proof,
+        },
+        None => stmt,
     }
 }
 

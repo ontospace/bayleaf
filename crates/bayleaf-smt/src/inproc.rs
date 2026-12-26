@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::sync::{Once, OnceLock};
 use std::time::Instant;
 
+use bayleaf_vc::VerificationCondition;
 use z3::ast::Bool;
 use z3::{Config, Params, SatResult, Solver, StatisticsValue};
 
@@ -324,6 +325,67 @@ fn check_counted(solver: &Solver) -> (Answer, u64) {
         }
     };
     (answer, read_rlimit_count(solver).saturating_sub(before))
+}
+
+/// One solver that holds a condition without its goal, to ask about some of the checks at a time.
+pub(crate) struct ProbeSession<'a> {
+    solver: Solver,
+    parsed: ParsedSmt2<'a>,
+    flags: &'a [String],
+}
+
+impl<'a> ProbeSession<'a> {
+    pub(crate) fn new(vc: &'a VerificationCondition) -> Option<Self> {
+        let mut probes = Self {
+            solver: Solver::new(),
+            parsed: split_smt2_for_inproc(&vc.smt2),
+            flags: &vc.flag_names,
+        };
+        probes.load().then_some(probes)
+    }
+
+    fn load(&mut self) -> bool {
+        let Some(base) = strip_trailing_goal_assert(&self.parsed.body) else {
+            return false;
+        };
+        let mut params = build_solver_params(&self.parsed.options);
+        let limits = QueryLimits {
+            rlimit: u32::try_from(self.parsed.rlimit).unwrap_or(u32::MAX),
+            timeout_ms: u32::try_from(self.parsed.timeout_ms)
+                .ok()
+                .filter(|&ms| ms > 0),
+        };
+        set_limits(&mut params, limits);
+        self.solver = Solver::new();
+        if self.solver.set_params(&params).is_err() {
+            return false;
+        }
+        self.solver.push();
+        self.solver.load_smtlib2(base.as_bytes()).is_ok()
+    }
+
+    /// Ask whether one of the checks `asked` can fail, and which of all checks fail in the model.
+    pub(crate) fn check(&mut self, asked: &[usize]) -> Option<(Z3Status, Vec<usize>)> {
+        self.solver.push();
+        let asked: Vec<String> = asked.iter().map(|&i| self.flags[i].clone()).collect();
+        self.solver.assert(make_flag_or_expr(&asked));
+        let status = match check_counted(&self.solver).0 {
+            Answer::Unsat => Z3Status::Unsat,
+            // An incomplete answer has a model too, so take it as for one check.
+            Answer::Sat | Answer::Incomplete => Z3Status::Sat,
+            Answer::Cut => Z3Status::TimedOut,
+            Answer::Failed(_) => Z3Status::Unknown,
+        };
+        let failing = match status {
+            Z3Status::Sat | Z3Status::Unknown => eval_model_failing_flags(&self.solver, self.flags),
+            _ => Vec::new(),
+        };
+        let is_popped = self.solver.pop(1).is_ok();
+        if (status == Z3Status::TimedOut || !is_popped) && !self.load() {
+            return None;
+        }
+        Some((status, failing))
+    }
 }
 
 fn strip_trailing_goal_assert(body: &str) -> Option<&str> {

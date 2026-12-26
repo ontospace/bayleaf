@@ -621,6 +621,7 @@ fn visit_stmt_parts(stmt: &TypedStmt, f: &mut impl FnMut(StmtPart<'_>)) {
             prefix_k,
             args,
             outs,
+            by_block,
             ..
         } => {
             if let Some(k) = prefix_k {
@@ -634,6 +635,9 @@ fn visit_stmt_parts(stmt: &TypedStmt, f: &mut impl FnMut(StmtPart<'_>)) {
             }
             for o in outs {
                 visit_lhs_parts(o, f);
+            }
+            if let Some(blk) = by_block {
+                visit_stmts_parts(blk, f);
             }
         }
         TypedStmtKind::ExprStmt(e)
@@ -1909,6 +1913,7 @@ fn subst_local_stmt(stmt: &mut TypedStmt, target: LocalId, rep: &TypedExpr) -> b
             prefix_k,
             args,
             outs,
+            by_block,
             ..
         } => {
             if let Some(k) = prefix_k {
@@ -1922,6 +1927,9 @@ fn subst_local_stmt(stmt: &mut TypedStmt, target: LocalId, rep: &TypedExpr) -> b
             }
             for o in outs {
                 subst_local_assign_lhs(o, target, rep);
+            }
+            if let Some(blk) = by_block {
+                subst_local_stmts(blk, target, rep);
             }
             false
         }

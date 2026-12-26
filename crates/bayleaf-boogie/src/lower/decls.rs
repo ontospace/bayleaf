@@ -667,6 +667,7 @@ impl<'a> ReachBuilder<'a> {
                 receiver,
                 args,
                 outs,
+                by_block,
                 ..
             } => {
                 self.enqueue_def(*method);
@@ -678,6 +679,9 @@ impl<'a> ReachBuilder<'a> {
                 }
                 for o in outs {
                     self.visit_assign_lhs(o);
+                }
+                for s in by_block.iter().flatten() {
+                    self.visit_stmt(s);
                 }
             }
             TypedStmtKind::ExprStmt(e)
@@ -1658,6 +1662,7 @@ fn stmt_uses_heap(
             receiver,
             args,
             outs,
+            by_block,
             ..
         } => {
             heap_methods.contains(method)
@@ -1670,6 +1675,10 @@ fn stmt_uses_heap(
                 || outs
                     .iter()
                     .any(|o| assign_lhs_uses_heap(o, heap_funcs, heap_methods))
+                || by_block.as_ref().is_some_and(|b| {
+                    b.iter()
+                        .any(|s| stmt_uses_heap(s, heap_funcs, heap_methods))
+                })
         }
         TypedStmtKind::ExprStmt(e)
         | TypedStmtKind::Assume { expr: e, .. }
@@ -5409,11 +5418,15 @@ fn stmt_uses_any_local(stmt: &TypedStmt, set: &HashSet<LocalId>) -> bool {
             receiver,
             args,
             outs,
+            by_block,
             ..
         } => {
             opt_expr_uses_local(receiver.as_ref(), set)
                 || any_expr_uses_local(args, set)
                 || outs.iter().any(|o| assign_lhs_uses_any_local(o, set))
+                || by_block
+                    .as_deref()
+                    .is_some_and(|b| any_stmt_uses_local(b, set))
         }
         TypedStmtKind::ExprStmt(e)
         | TypedStmtKind::Assume { expr: e, .. }

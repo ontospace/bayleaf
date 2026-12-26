@@ -1,0 +1,4 @@
+exit 2
+suchthat.dfy(5,15): Error: assign-such-that statement forbidden by the --enforce-determinism option
+suchthat.dfy(9,13): Error: nondeterministic assignment forbidden by the --enforce-determinism option
+suchthat.dfy(11,4): Error: nondeterministic if statement forbidden by the --enforce-determinism option

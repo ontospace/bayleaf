@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use bayleaf_core::Span;
 use bayleaf_syntax::{
-    ArrowKind, BinOp, CompKind, Expr, FrameExpr, Ident, Pattern, QuantKind, TypeExpr, UnOp,
+    ArrowKind, BinOp, CompKind, Expr, FrameExpr, Ident, Pattern, QuantKind, Stmt, TypeExpr, UnOp,
 };
 
 use crate::model::hir::{
@@ -795,10 +795,11 @@ fn resolve_expr_inner(
             type_args,
             args,
             span,
+            ..
         } => resolve_call_expr(ctx, scope, callee, type_args, args, *span, expected),
-        Expr::Apply { callee, args, span } => {
-            resolve_apply_expr(ctx, scope, callee, args, *span, expected)
-        }
+        Expr::Apply {
+            callee, args, span, ..
+        } => resolve_apply_expr(ctx, scope, callee, args, *span, expected),
         Expr::If { .. }
         | Expr::Let { .. }
         | Expr::Match { .. }
@@ -1350,6 +1351,9 @@ fn resolve_spec_expr(
             }
         }
         Expr::StmtExpr { stmt, expr, span } => {
+            if matches!(stmt.as_ref(), Stmt::Assign { .. }) {
+                ctx.let_or_fail_spans.insert(stmt.span());
+            }
             // `:- E; F` in an expression gives its failure to the expression, not to the method.
             let method = scope.current_method_id;
             if matches!(**stmt, bayleaf_syntax::Stmt::Assign { .. }) {
@@ -1381,6 +1385,7 @@ fn resolve_spec_expr(
             k,
             args,
             span,
+            ..
         } => {
             let rk = resolve_prefix_bound(ctx, scope, k);
             let mut res = resolve_call_expr(ctx, scope, callee, type_args, args, *span, expected);
@@ -3274,8 +3279,8 @@ fn resolve_new_object_ty(
     scope: &LocalScope,
     ty: Option<&TypeExpr>,
     expected: Option<&Ty>,
-) -> (Ty, Option<String>) {
-    let mut stripped_ctor_name: Option<String> = None;
+) -> (Ty, Option<Ident>) {
+    let mut stripped_ctor_name: Option<Ident> = None;
     let mut out = match ty {
         Some(t) => {
             let mut resolved = if let TypeExpr::Named {
@@ -3290,7 +3295,7 @@ fn resolve_new_object_ty(
                 let attempt = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
                 ctx.report_unresolved_types = prev;
                 if matches!(attempt, Ty::Error) {
-                    stripped_ctor_name = path.last().map(|id| id.name.clone());
+                    stripped_ctor_name = path.last().cloned();
                     let stripped = TypeExpr::Named {
                         path: path[..path.len() - 1].to_vec(),
                         args: args.clone(),
@@ -3413,11 +3418,10 @@ fn resolve_new_object_expr(
     span: Span,
 ) -> TypedExpr {
     let (out, stripped_ctor_name) = resolve_new_object_ty(ctx, scope, ty, expected);
-    let wanted_ctor = ctor
-        .map(|c| c.name.as_str())
-        .or(stripped_ctor_name.as_deref());
+    let wanted_ctor = ctor.or(stripped_ctor_name.as_ref());
+    let wanted_name = wanted_ctor.map(|c| c.name.as_str());
     let (resolved_ctor_id, param_exps) =
-        find_new_object_ctor(ctx, &out, wanted_ctor, init.is_some());
+        find_new_object_ctor(ctx, &out, wanted_name, init.is_some());
     let mut resolved_args: Vec<TypedExpr> = Vec::new();
     if let Some(init_expr) = init {
         match init_expr {
@@ -3429,6 +3433,8 @@ fn resolve_new_object_expr(
             }
         }
     }
+    ctx.call_tokens
+        .insert(span, wanted_ctor.map_or(span, |name| name.span));
     let out_ty = ctx.unifier.resolve(&out);
     let (class_id, ctor_id, type_args) = match &out_ty {
         Ty::Class { id, args, .. } => (Some(*id), resolved_ctor_id, args.clone()),

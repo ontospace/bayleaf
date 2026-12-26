@@ -2,6 +2,7 @@ mod audit;
 mod audit_nodes;
 mod codegen;
 mod complexity;
+mod dead_code;
 mod dep_hash;
 mod experimental;
 mod format;
@@ -87,7 +88,7 @@ Commands:
   test <file>                Execute {:test} methods.
   doc <file>                 Generate documentation.
   generate-tests <file>      Generate unit tests from counterexamples.
-  find-dead-code <file>      Detect unreachable branches and assertions.
+  find-dead-code <file>      Find code that no execution of a {:testEntry} can reach.
   merge-coverage-reports     Merge multiple coverage report files.
 ";
 
@@ -154,7 +155,7 @@ pub fn run_with_options(
         }
         Command::Doc => experimental::run_doc(opts, stdin_override, stdout),
         Command::GenerateTests => experimental::run_generate_tests(opts, stdin_override, stdout),
-        Command::FindDeadCode => experimental::run_find_dead_code(opts, stdin_override, stdout),
+        Command::FindDeadCode => dead_code::run_find_dead_code(opts, stdin_override, stdout),
         Command::MergeCoverageReports => experimental::run_merge_coverage_reports(opts, stdout),
     }
 }
@@ -710,7 +711,9 @@ fn collect_proc_asserts(cmds: &[BoogieCmd], out: &mut Vec<AssertMeta>) {
             BoogieCmd::Label(_, inner) => {
                 collect_proc_asserts(std::slice::from_ref(inner.as_ref()), out);
             }
-            BoogieCmd::Assume(_)
+            BoogieCmd::Capture(_)
+            | BoogieCmd::Inline(_)
+            | BoogieCmd::Assume(_)
             | BoogieCmd::Assign(_)
             | BoogieCmd::Havoc(_)
             | BoogieCmd::Return

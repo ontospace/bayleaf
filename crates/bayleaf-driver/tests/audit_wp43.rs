@@ -188,3 +188,14 @@ fn bug_d_008_translate_writes_the_file_names_of_dafny() {
     }
     fs::remove_dir_all(&folder).unwrap();
 }
+
+#[test]
+fn a_library_can_be_a_source_file() {
+    check("library");
+}
+
+/// Dafny does not check the constructor if the target is an out-parameter of a ghost method.
+#[test]
+fn a_ghost_method_can_return_a_new_object() {
+    check("ghost");
+}

@@ -47,6 +47,22 @@ pub fn prepare_inputs(
             failed = true;
         }
     }
+    // Like Dafny, ignore a library with another extension.
+    opts.libraries
+        .retain(|path| has_extension(path, "dfy") || has_extension(path, "doo"));
+    for library in (opts.libraries.iter()).filter(|path| has_extension(path, "dfy")) {
+        let shown = print_path(library, &opts);
+        if !library.exists() {
+            let _ = writeln!(stdout, "CLI: Error: file {shown} not found");
+            failed = true;
+        } else if opts.command != Command::Resolve {
+            let _ = writeln!(
+                stdout,
+                "CLI: Warning: The file '{shown}' was passed to --library. Verification for that file might have used options incompatible with the current ones, or might have been skipped entirely. Use a .doo file to enable Dafny to check that compatible options were used"
+            );
+            opts.has_project_warning = true;
+        }
+    }
     if failed {
         return Err(ExitValue::PreprocessingError);
     }

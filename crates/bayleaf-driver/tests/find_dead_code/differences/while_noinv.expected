@@ -1,0 +1,10 @@
+exit 0
+Code at while_noinv.dfy(15,11) is reachable.
+Code at while_noinv.dfy(6,10) is reachable.
+Code at while_noinv.dfy(5,14) is reachable.
+Code at while_noinv.dfy(16,2) is reachable.
+Code at while_noinv.dfy(4,2):initialstate is reachable.
+Code at while_noinv.dfy(7,4):aftersomeloopiterations is reachable.
+Code at while_noinv.dfy(13,12) is potentially unreachable.
+Code at while_noinv.dfy(10,16) is reachable.
+Out of 8 basic blocks, 7 are reachable.

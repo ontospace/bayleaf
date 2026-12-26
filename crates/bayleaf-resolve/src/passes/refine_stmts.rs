@@ -57,6 +57,10 @@ pub fn for_each_part(stmt: &Stmt, f: &mut dyn FnMut(&Stmt)) {
         }
         Stmt::IfCase { cases, .. } => cases.iter().for_each(|(_, _, body, _)| all(body)),
         Stmt::Match { cases, .. } => cases.iter().for_each(|c| all(&c.body)),
+        Stmt::ByProof { stmt, proof } => {
+            all(std::slice::from_ref(stmt));
+            all(&proof.stmts);
+        }
         Stmt::Calc { lines, .. } => {
             let hints = lines.iter().flat_map(|l| &l.hints);
             hints.for_each(|hint| all(&hint.stmts));

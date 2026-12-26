@@ -1,0 +1,4 @@
+resolve library/u.dfy --library library/l.dfy
+l.dfy(10,6): Warning: unusual indentation in left-hand operand of ==> (which starts at line 9, column 7); do you perhaps need parentheses?
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

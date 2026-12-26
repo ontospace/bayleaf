@@ -1,0 +1,3 @@
+exit 2
+(0,-1): Error: Test generation returned 1 errors. Fix them to proceed:
+(0,-1): Error: Program is not wrapped in a module. Put your code inside "module M {}" or equivalent
