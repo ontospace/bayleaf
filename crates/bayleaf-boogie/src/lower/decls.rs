@@ -1161,6 +1161,7 @@ pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
     emit_tuples(ctx);
     emit_bv_box_decls(ctx);
     emit_extra_fields(ctx);
+    ctx.emit_trait_predicates();
     emit_ty_arg_fns(ctx);
     emit_type_ctor_decls(ctx);
     emit_ctor_this(ctx);
@@ -1197,12 +1198,11 @@ fn emit_ctor_this(ctx: &mut LowerCtx<'_>) {
     }
 }
 
-/// Declares the `$TyArgOf` functions in use and gives their values: from the class instantiation
-/// where it is known, and from the `extends` clause for the parameters of a trait.
+/// Declares the `$TyArgOf` functions of traits in use, and gives their values from the `extends`
+/// clause of each class.
 fn emit_ty_arg_fns(ctx: &mut LowerCtx<'_>) {
     let mut emitted = BTreeSet::new();
     loop {
-        // An axiom for a trait can use the function of a class.
         let mut fns = ctx.ty_arg_fns.borrow().clone();
         fns.retain(|name, _| !emitted.contains(name));
         if fns.is_empty() {
@@ -1234,31 +1234,21 @@ fn emit_ty_arg_fn(ctx: &mut LowerCtx<'_>, name: &str, owner: DefId, idx: usize) 
     let o = BoogieExpr::var("$o");
     let arg_of = BoogieExpr::app(name, vec![o.clone()]);
     let mut facts = Vec::new();
-    for (rtag, (class, args)) in ctx.ref_tag_classes.borrow().iter() {
-        if *class == owner
-            && let Some(arg) = args.get(idx)
-        {
-            facts.push(("$RefTypeTag", *rtag, ctx.type_tag_expr(arg)));
-        }
-    }
     let prev_this = ctx.cur_this.replace(o.clone());
     for class in &ctx.prog.program.classes {
-        if class.id == owner {
-            continue;
-        }
         if let Some(arg) = super::stmt::find_trait_type_args(ctx, class.id, owner)
             .and_then(|targs| targs.get(idx).cloned())
             && ctx.has_owner_tag(&arg)
         {
             let tag = ctx.owner_tag_expr(&arg);
-            facts.push(("dtype", i64::from(class.id.0), tag));
+            facts.push((class.id, tag));
         }
     }
     ctx.cur_this = prev_this;
-    for (type_fn, id, tag) in facts {
+    for (class, tag) in facts {
         let known = BoogieExpr::eq(
-            BoogieExpr::app(type_fn, vec![o.clone()]),
-            BoogieExpr::int(id),
+            BoogieExpr::app("dtype", vec![o.clone()]),
+            BoogieExpr::int(i64::from(class.0)),
         );
         ctx.decls.push(BoogieDecl::Axiom {
             expr: BoogieExpr::forall(
@@ -1273,15 +1263,61 @@ fn emit_ty_arg_fn(ctx: &mut LowerCtx<'_>, name: &str, owner: DefId, idx: usize) 
 }
 
 fn emit_type_ctor_decls(ctx: &mut LowerCtx<'_>) {
-    for (name, arity) in ctx.type_ctor_decls.take() {
-        let params = (0..arity)
+    let ctors = ctx.type_ctor_decls.take();
+    if ctors.is_empty() {
+        return;
+    }
+    for (name, params) in [("$TyCtor", 1), ("$TyArg", 2)] {
+        ctx.decls.push(BoogieDecl::Function {
+            name: name.to_owned(),
+            params: (0..params)
+                .map(|i| (format!("$a{i}"), BoogieSort::Int))
+                .collect(),
+            ret: BoogieSort::Int,
+            body: None,
+            uses: vec![name.to_owned()],
+        });
+    }
+    for (ctor_index, (name, arity)) in ctors.into_iter().enumerate() {
+        let params: Vec<(String, BoogieSort)> = (0..arity)
             .map(|i| (format!("$a{i}"), BoogieSort::Int))
             .collect();
         ctx.decls.push(BoogieDecl::Function {
             name: name.clone(),
-            params,
+            params: params.clone(),
             ret: BoogieSort::Int,
             body: None,
+            uses: vec![name.clone()],
+        });
+        if name.starts_with("$T_Op_") {
+            // An opaque type can be equal to any other type.
+            continue;
+        }
+        // The tag of a type without arguments is positive. The tag of a type with arguments is
+        // negative, and it determines the type constructor and the arguments.
+        let index = |i: usize| BoogieExpr::int(i64::try_from(i).unwrap_or(i64::MAX));
+        let tag = BoogieExpr::app(
+            &name,
+            params.iter().map(|(a, _)| BoogieExpr::var(a)).collect(),
+        );
+        let mut facts = BoogieExpr::and(
+            BoogieExpr::bin(BBinOp::Lt, tag.clone(), BoogieExpr::int(0)),
+            BoogieExpr::eq(
+                BoogieExpr::app("$TyCtor", vec![tag.clone()]),
+                index(ctor_index),
+            ),
+        );
+        for (i, (a, _)) in params.iter().enumerate() {
+            facts = BoogieExpr::and(
+                facts,
+                BoogieExpr::eq(
+                    BoogieExpr::app("$TyArg", vec![tag.clone(), index(i)]),
+                    BoogieExpr::var(a),
+                ),
+            );
+        }
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(params, vec![vec![tag]], None, facts),
             uses: vec![name],
         });
     }
@@ -1954,7 +1990,6 @@ impl LowerCtx<'_> {
         let is_allocated = read_alloc(h.clone(), obj.clone());
         let facts = [
             self.is_constraint(&value, ty),
-            self.dtype_assumption(&value, ty),
             self.alloc_constraint(&value, ty, &h)
                 .map(|a| BoogieExpr::implies(is_allocated.clone(), a)),
         ];
@@ -3738,12 +3773,7 @@ fn emit_const_wf_proc(
     wf_params.extend_from_slice(params);
     if let Some(oty) = owner_ty {
         let this = BoogieExpr::var("this");
-        for fact in [
-            ctx.type_constraint(&this, oty),
-            ctx.dtype_assumption(&this, oty),
-        ] {
-            cmds.extend(fact.map(BoogieCmd::Assume));
-        }
+        cmds.extend(ctx.type_constraint(&this, oty).map(BoogieCmd::Assume));
     }
     let mut wf_guards = Vec::new();
     // A const has no `reads` clause, so its value cannot depend on the heap.
@@ -3785,8 +3815,7 @@ fn const_receiver_guard(
             // A constructor assigns the const. Its type can be empty before the assignment.
             let is_assigned = (c.init.is_none() && ctx.lacks_default(c.is_ghost, value_ty))
                 .then(|| is_not_ctor_this(ctx, &this, owner_ty));
-            let is_typed = conjoin_opt(typed, ctx.dtype_assumption(&this, owner_ty));
-            conjoin_opt(is_typed, is_assigned)
+            typed.into_iter().chain(is_assigned).reduce(BoogieExpr::and)
         }
         // No predicate says that an object has a trait type. The guard is then too weak for a
         // value type that can be empty; `wf_const_ref` gives the fact at each use.
@@ -3890,10 +3919,6 @@ fn const_allocation_axiom(
     )
 }
 
-fn conjoin_opt(a: Option<BoogieExpr>, b: Option<BoogieExpr>) -> Option<BoogieExpr> {
-    a.into_iter().chain(b).reduce(BoogieExpr::and)
-}
-
 fn emit_consts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let prog = ctx.prog;
     for c in &prog.program.consts {
@@ -3934,9 +3959,6 @@ fn emit_const(ctx: &mut LowerCtx<'_>, c: &bayleaf_resolve::ConstHir) {
         for fact in [
             ctx.is_constraint(&c_app, &c.ty),
             LowerCtx::quant_binder_type_guard(&c_app, &c.ty),
-            owner_ty
-                .as_ref()
-                .and_then(|_| ctx.dtype_assumption(&c_app, &c.ty)),
         ]
         .into_iter()
         .flatten()

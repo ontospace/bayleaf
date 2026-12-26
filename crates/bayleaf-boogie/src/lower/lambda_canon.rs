@@ -8,7 +8,7 @@ use bayleaf_resolve::{
 };
 
 use crate::ir::ast::BoogieExpr;
-use crate::lower::{LowerCtx, canonical_ty_key};
+use crate::lower::{LowerCtx, UNKNOWN_TYPE, canonical_ty_key};
 
 /// Alpha-canonical structural key for lifted lambda handles.
 ///
@@ -497,6 +497,7 @@ impl CanonEncoder<'_> {
             Ty::TypeParam { id, .. } => {
                 if let Some(tag_expr) = self.ctx.active_type_param_tags.get(id)
                     && !matches!(tag_expr, BoogieExpr::IntLit(_))
+                    && !matches!(tag_expr, BoogieExpr::App(f, _) if f == UNKNOWN_TYPE)
                 {
                     let _ = write!(self.buf, "Ttag({tag_expr:?})");
                 } else {

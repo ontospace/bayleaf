@@ -1478,8 +1478,7 @@ fn lower_expr_ops<S: BuildHasher + Clone>(
         } => {
             let li = lower_expr(ctx, inner, env, fuel);
             let coerced = ctx.coerce_to_expected_sort(li, &inner.ty, target);
-            ctx.is_constraint(&coerced, target)
-                .unwrap_or(BoogieExpr::BoolLit(true))
+            ctx.type_test(&coerced, &inner.ty, target)
         }
         TypedExprKind::DatatypeCtor {
             datatype,
@@ -1697,11 +1696,6 @@ fn lower_assert_forall<S: BuildHasher + Clone>(
         }
         if let Some(ag) = LowerCtx::quant_binder_type_guard(&bv, &b.ty) {
             binder_constraints.push(ag);
-        }
-        if ctx.heap_in_scope
-            && let Some(da) = ctx.dtype_assumption(&bv, &b.ty)
-        {
-            binder_constraints.push(da);
         }
         if ctx.heap_in_scope
             && let Some(ac) = ctx.binder_alloc_constraint(&bv, &b.ty, &ctx.cur_heap)
@@ -1996,7 +1990,7 @@ fn inline_predicate<S: BuildHasher + Clone>(
         return (orig, None, None);
     };
 
-    let owner_tags = ctx.owner_tag_args(f.enclosing_datatype, f.is_static, owner_args);
+    let owner_tags = ctx.callee_owner_tags(f.enclosing_datatype, owner_args);
     let mut f_env = HashMap::new();
     let mut bound_tp_tags = Vec::with_capacity(f.type_params.len());
     for (i, tp) in f.type_params.iter().enumerate() {
@@ -3803,6 +3797,7 @@ fn expr_any_compound(expr: &TypedExpr, pred: &mut impl FnMut(&TypedExpr) -> bool
 fn expr_mentions_this(ctx: &LowerCtx<'_>, expr: &TypedExpr) -> bool {
     expr_any(expr, &mut |e| match &e.kind {
         TypedExprKind::This => true,
+        TypedExprKind::IsType { target, .. } => ctx.owner_tag_mentions_this(target),
         TypedExprKind::ConstRef(id, _, _, owner_args) => {
             ctx.consts_by_id.get(id).is_some_and(|c| {
                 !ctx.owner_tag_params(c.enclosing_type, c.is_static)
@@ -6706,11 +6701,11 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     for (p, a) in callee.params.iter().zip(args.iter()) {
         let la = lower_expr(ctx, a, env, None);
         if !p.is_default_argument(a) {
-            wf_argument_type(ctx, a, &la, &p.ty, &mapping, ARGUMENT_TYPE, out);
+            wf_argument_type(ctx, a, &la, &p.ty, &mapping, out);
         }
         c_env.insert(p.id, ctx.coerce_to_expected_sort(la, &a.ty, &p.ty));
     }
-    let owner_tags = ctx.owner_tag_args(callee.enclosing_datatype, callee.is_static, owner_args);
+    let owner_tags = ctx.callee_owner_tags(callee.enclosing_datatype, owner_args);
     if let Some((ct, cts)) = next_this {
         ctx.cur_this = Some(ct);
         ctx.cur_this_sort = Some(cts);
@@ -7746,7 +7741,7 @@ fn wf_let_tuple<S: BuildHasher + Clone>(
         if let Some(tc) = ctx.type_constraint(&unboxed, &v.ty) {
             out.push(WfItem::AssertType(
                 r0.span,
-                format!("value might not satisfy type '{}'", v.ty),
+                ctx.type_check_message(&v.ty, &v.ty),
                 BoogieExpr::Let(vec![(tup_name.clone(), lr.clone())], Box::new(tc)),
             ));
         }
@@ -7821,7 +7816,7 @@ fn wf_let_expr<S: BuildHasher + Clone>(
             if let Some(tc) = ctx.value_constraint(&coerced, r, &v.ty) {
                 out.push(WfItem::AssertType(
                     r.span,
-                    format!("value might not satisfy type '{}'", v.ty),
+                    ctx.type_check_message(&ctx.own_type(r), &v.ty),
                     tc,
                 ));
             }
@@ -8062,6 +8057,17 @@ fn wf_cast_expr<S: BuildHasher + Clone>(
     let sp = expr.span;
     wf_expr_inner(ctx, inner, env, current_fn, fuel, out);
     let li = lower_expr(ctx, inner, env, None);
+    if ctx.mentions_reference(&inner.ty, 0) || ctx.mentions_reference(to, 0) {
+        if !ctx.is_static_subtype(&inner.ty, to) {
+            let value = ctx.coerce_to_expected_sort(li, &inner.ty, to);
+            out.push(WfItem::AssertType(
+                sp,
+                ctx.type_check_message(&inner.ty, to),
+                ctx.type_test(&value, &inner.ty, to),
+            ));
+        }
+        return;
+    }
     let from_base = effective_cast_from_ty(inner, &li).unwrap_newtype_and_subset_base();
     match to.unwrap_newtype_and_subset_base() {
         target @ (Ty::Int | Ty::Nat) => {
@@ -8296,9 +8302,6 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
     call_args.push(coerced);
 }
 
-const ARGUMENT_TYPE: &str = "argument might not satisfy parameter type";
-const VALUE_TYPE: &str = "value might not satisfy type";
-
 /// Checks that the default value of a parameter has the type of the parameter.
 pub(super) fn wf_default_value_type(
     ctx: &LowerCtx<'_>,
@@ -8307,7 +8310,7 @@ pub(super) fn wf_default_value_type(
     param_ty: &Ty,
     out: &mut Vec<WfItem>,
 ) {
-    wf_argument_type(ctx, value, lowered, param_ty, &[], VALUE_TYPE, out);
+    wf_argument_type(ctx, value, lowered, param_ty, &[], out);
 }
 
 /// Checks that argument `a`, with the value `value`, has the type of its parameter in this call.
@@ -8317,14 +8320,14 @@ fn wf_argument_type(
     value: &BoogieExpr,
     param_ty: &Ty,
     type_args: &[(u32, Ty)],
-    message: &str,
     out: &mut Vec<WfItem>,
 ) {
     if let Some(c) = ctx.argument_constraint(value, a, param_ty, type_args) {
         out.push(if c.is_known {
             WfItem::Assume(c.constraint)
         } else {
-            WfItem::AssertType(a.span, format!("{message} '{}'", c.ty), c.constraint)
+            let message = ctx.type_check_message(&ctx.own_type(a), &c.ty);
+            WfItem::AssertType(a.span, message, c.constraint)
         });
     }
 }
@@ -8373,7 +8376,7 @@ fn wf_function_call_args<S: BuildHasher + Clone>(
         }
         let coerced = if let Some(p) = callee.params.get(i) {
             if !p.is_default_argument(a) {
-                wf_argument_type(ctx, a, &la, &p.ty, type_args, ARGUMENT_TYPE, out);
+                wf_argument_type(ctx, a, &la, &p.ty, type_args, out);
             }
             ctx.coerce_to_expected_sort(la, &a.ty, &p.ty)
         } else {
@@ -8601,7 +8604,7 @@ fn wf_datatype_update_values<S: BuildHasher + Clone>(
             .find(|p| p.name == *name);
         if let Some(field) = field {
             let lv = lower_expr(ctx, value, env, None);
-            wf_argument_type(ctx, value, &lv, &field.ty, &mapping, VALUE_TYPE, out);
+            wf_argument_type(ctx, value, &lv, &field.ty, &mapping, out);
         }
     }
 }
@@ -8625,7 +8628,7 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
     if let Ty::Arrow { params, .. } = callee.ty.unwrap_subset_base() {
         for (param_ty, a) in params.iter().zip(args) {
             let la = lower_expr(ctx, a, env, None);
-            wf_argument_type(ctx, a, &la, param_ty, &[], ARGUMENT_TYPE, out);
+            wf_argument_type(ctx, a, &la, param_ty, &[], out);
         }
     }
     if let Ty::Arrow { kind, params, .. } = ctx.own_type(callee).unwrap_subset_base()
@@ -9099,7 +9102,7 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
                         continue;
                     }
                     let lx = lower_expr(ctx, x, env, None);
-                    wf_argument_type(ctx, x, &lx, &field.ty, &mapping, VALUE_TYPE, out);
+                    wf_argument_type(ctx, x, &lx, &field.ty, &mapping, out);
                 }
             }
         }
@@ -9385,15 +9388,6 @@ fn wf_const_ref<S: BuildHasher + Clone>(
                 );
             }
             typed_receiver = Some(BoogieExpr::neq(obj, BoogieExpr::var("null")));
-        }
-        // `is` and `as` do not test the dynamic type (BUG-A-035), so the object can have another
-        // type. If the const has an empty type, the fact below would then be a contradiction.
-        if matches!(r.ty, Ty::Class { .. } | Ty::Trait { .. })
-            && !matches!(r.kind, TypedExprKind::This)
-            && !ty_contains_type_param(&c.ty)
-            && !ctx.is_known_nonempty_ty(&c.ty)
-        {
-            return;
         }
     } else if !ty_contains_type_param(&c.ty) {
         return;

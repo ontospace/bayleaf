@@ -3172,11 +3172,31 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         uses: vec!["dtype".to_owned()],
     });
     d.push(BoogieDecl::Function {
-        name: "$RefTypeTag".to_owned(),
-        params: vec![("r".to_owned(), BoogieSort::Ref)],
+        name: "$TypeArg".to_owned(),
+        params: vec![
+            ("r".to_owned(), BoogieSort::Ref),
+            ("i".to_owned(), BoogieSort::Int),
+        ],
         ret: BoogieSort::Int,
         body: None,
-        uses: vec!["$RefTypeTag".to_owned()],
+        uses: vec!["$TypeArg".to_owned()],
+    });
+    d.push(BoogieDecl::Function {
+        name: "$UnknownType".to_owned(),
+        params: vec![("t".to_owned(), BoogieSort::Int)],
+        ret: BoogieSort::Int,
+        body: None,
+        uses: vec!["$UnknownType".to_owned()],
+    });
+    d.push(BoogieDecl::Function {
+        name: "$IsType".to_owned(),
+        params: vec![
+            ("b".to_owned(), BoogieSort::Box),
+            ("t".to_owned(), BoogieSort::Int),
+        ],
+        ret: BoogieSort::Bool,
+        body: None,
+        uses: vec!["$IsType".to_owned()],
     });
 
     let vh = BoogieExpr::var("H");

@@ -3,6 +3,7 @@ pub mod can_call;
 pub mod coinduction;
 pub mod decls;
 pub mod expr;
+mod instance;
 mod intervals;
 pub mod lambda_canon;
 mod loop_measure;
@@ -23,6 +24,9 @@ use crate::ir::ast::{
     AssertMeta, BBinOp, BoogieDecl, BoogieExpr, BoogieProc, BoogieProgram, BoogieSort,
 };
 use crate::ir::prelude::{build_core_theory, preprocess_prelude};
+
+/// The tag of a type parameter or an abstract type, which can be equal to any other type.
+const UNKNOWN_TYPE: &str = "$UnknownType";
 
 pub type LambdaCaptureKey = lambda_canon::LambdaCanonKey;
 pub type SeqGenCaptureKey = (Span, Vec<LocalId>, bool, bool, bool);
@@ -113,8 +117,13 @@ pub struct LowerCtx<'a> {
     pub in_old_wf: bool,
     pub alloc_datatypes: HashSet<DefId>,
     pub type_tags: std::cell::RefCell<HashMap<String, i64>>,
-    pub concrete_ref_type_tags: std::cell::RefCell<BTreeMap<String, i64>>,
     pub type_ctor_decls: std::cell::RefCell<BTreeMap<String, usize>>,
+    /// Traits whose predicate occurs in the lowered program.
+    tested_traits: std::cell::RefCell<BTreeSet<DefId>>,
+    /// Set while a type test is lowered: a part that cannot be expressed is then unprovable.
+    strict_type_tests: std::cell::Cell<bool>,
+    /// Type parameters with one fixed value in the current procedure.
+    constant_type_params: HashSet<u32>,
     pub active_type_param_tags: HashMap<u32, BoogieExpr>,
     pub active_type_param_tys: HashMap<u32, Ty>,
     /// The procedures that assume a value for [`CTOR_THIS`]; it is null in all others.
@@ -126,10 +135,8 @@ pub struct LowerCtx<'a> {
     /// The `$TyArgOf` functions in use, with the declaring type and the position of the parameter.
     ty_arg_fns: std::cell::RefCell<BTreeMap<String, (DefId, usize)>>,
     /// A static function or const of a generic class or trait takes tag parameters. Only then the
-    /// type arguments of an object are of interest.
+    /// type arguments that an object has for a trait are of interest.
     has_owner_tags: bool,
-    /// The class instantiation that each `$RefTypeTag` value stands for.
-    ref_tag_classes: std::cell::RefCell<BTreeMap<i64, (DefId, Vec<Ty>)>>,
     pub no_ref_type_params: HashSet<u32>,
     pub no_ref_opaques: HashSet<DefId>,
     type_param_defaults: HashMap<u32, DefaultValue>,
@@ -660,8 +667,10 @@ impl<'a> LowerCtx<'a> {
             in_old_wf: false,
             alloc_datatypes: HashSet::new(),
             type_tags: std::cell::RefCell::new(HashMap::new()),
-            concrete_ref_type_tags: std::cell::RefCell::new(BTreeMap::new()),
             type_ctor_decls: std::cell::RefCell::new(BTreeMap::new()),
+            tested_traits: std::cell::RefCell::default(),
+            strict_type_tests: std::cell::Cell::new(false),
+            constant_type_params: HashSet::new(),
             active_type_param_tags: HashMap::new(),
             active_type_param_tys: HashMap::new(),
             ctor_this_procs: HashSet::new(),
@@ -669,7 +678,6 @@ impl<'a> LowerCtx<'a> {
             class_tags_from_this: std::cell::Cell::new(false),
             ty_arg_fns: std::cell::RefCell::new(BTreeMap::new()),
             has_owner_tags: has_static_member_of_generic_owner(&prog.program),
-            ref_tag_classes: std::cell::RefCell::new(BTreeMap::new()),
             no_ref_type_params,
             no_ref_opaques,
             type_param_defaults,
@@ -893,8 +901,21 @@ impl<'a> LowerCtx<'a> {
         tags
     }
 
+    /// The tags of all type arguments of the declaring type of a callee.
+    pub(super) fn callee_owner_tags(
+        &self,
+        owner: Option<DefId>,
+        owner_args: &[Ty],
+    ) -> Vec<BoogieExpr> {
+        let count = owner.map_or(0, |o| self.type_params_of(o).len());
+        if count != owner_args.len() {
+            return Vec::new();
+        }
+        owner_args.iter().map(|a| self.owner_tag_expr(a)).collect()
+    }
+
     /// Binds the tags of the callee's declaring type while its specification is lowered at a call.
-    /// `tags` comes from [`Self::owner_tag_args`]; it is empty when the receiver determines them.
+    /// `tags` comes from [`Self::callee_owner_tags`] or [`Self::owner_tag_args`].
     pub(super) fn bind_owner_tags(&mut self, owner: Option<DefId>, tags: Vec<BoogieExpr>) {
         let Some(owner) = owner else {
             return;
@@ -1058,30 +1079,42 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub fn type_tag_expr(&self, ty: &Ty) -> BoogieExpr {
-        let eff_ty = self.substitute_active_tys(ty);
-        if let Ty::TypeParam { id, .. } = &*eff_ty
-            && let Some(e) = self.active_type_param_tags.get(id)
-        {
-            return e.clone();
+        if let Ty::TypeParam { id, .. } = ty {
+            if let Some(e) = self.active_type_param_tags.get(id) {
+                return e.clone();
+            }
+            if self.class_tags_from_this.get()
+                && let Some(&(owner, idx)) = self.class_type_params.get(id)
+                && let Some(this) = self.cur_this.clone()
+            {
+                return self.ty_arg_of(owner, idx, this);
+            }
         }
-        if self.class_tags_from_this.get()
-            && let Ty::TypeParam { id, .. } = &*eff_ty
-            && let Some(&(owner, idx)) = self.class_type_params.get(id)
-            && let Some(this) = self.cur_this.clone()
-        {
-            return self.ty_arg_of(owner, idx, this);
+        if matches!(ty, Ty::Opaque { .. }) {
+            let under = self.resolve_opaque_underlying(ty);
+            if !matches!(under, Ty::Opaque { .. }) {
+                return self.type_tag_expr(under);
+            }
         }
-        if let Some(ctor_tag) = self.try_compound_type_tag(&eff_ty) {
+        if let Some(ctor_tag) = self.try_compound_type_tag(ty) {
             return ctor_tag;
         }
-        let key = canonical_ty_key(&eff_ty);
+        let key = canonical_ty_key(ty);
         let mut tags = self.type_tags.borrow_mut();
         let next = i64::try_from(tags.len() + 1).unwrap_or(1);
-        BoogieExpr::int(*tags.entry(key).or_insert(next))
+        let tag = BoogieExpr::int(*tags.entry(key).or_insert(next));
+        if matches!(ty, Ty::TypeParam { .. } | Ty::Opaque { .. }) {
+            BoogieExpr::app(UNKNOWN_TYPE, vec![tag])
+        } else {
+            tag
+        }
     }
 
     /// The tag of type argument `idx` of the object `obj`, as an instance of `owner`.
     fn ty_arg_of(&self, owner: DefId, idx: usize, obj: BoogieExpr) -> BoogieExpr {
+        if self.classes_by_id.contains_key(&owner) {
+            return instance::type_arg_of(obj, idx);
+        }
         let name = format!("$TyArgOf_{}_{idx}", owner.0);
         self.ty_arg_fns
             .borrow_mut()
@@ -1089,23 +1122,26 @@ impl<'a> LowerCtx<'a> {
         BoogieExpr::app(name, vec![obj])
     }
 
-    /// The part of `$Is(obj, ty)` of Dafny that says which type arguments `obj` has. A concrete
-    /// class instance has a `$RefTypeTag`, which already gives them.
+    /// The type arguments that `obj` has as an instance of the trait `ty`.
     pub(super) fn type_args_fact(&self, obj: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
         if !self.has_owner_tags {
             return None;
         }
-        let (owner, args) = match ty.unwrap_subset_base() {
-            Ty::Class { id, args, .. } if self.ref_type_tag(ty).is_none() => (*id, args),
-            Ty::Trait { id, args, .. } if self.trait_is_ref_trait(*id) => (*id, args),
-            _ => return None,
+        let Ty::Trait {
+            id: owner, args, ..
+        } = ty
+        else {
+            return None;
         };
+        if !self.trait_is_ref_trait(*owner) {
+            return None;
+        }
         args.iter()
             .enumerate()
             .filter(|(_, arg)| self.has_owner_tag(arg))
             .map(|(i, arg)| {
                 BoogieExpr::eq(
-                    self.ty_arg_of(owner, i, obj.clone()),
+                    self.ty_arg_of(*owner, i, obj.clone()),
                     self.owner_tag_expr(arg),
                 )
             })
@@ -1182,55 +1218,6 @@ impl<'a> LowerCtx<'a> {
                     .get(&aid)
                     .is_some_and(|a| has_obj(&a.extends))
             })
-    }
-
-    /// False if `ty` can be a type without values.
-    pub(super) fn is_known_nonempty_ty(&self, ty: &Ty) -> bool {
-        self.is_known_nonempty_ty_rec(ty, &mut HashSet::new())
-    }
-
-    fn is_known_nonempty_ty_rec(&self, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
-        use bayleaf_resolve::TypedWitness;
-        if self.is_auto_init_ty(ty) {
-            return true;
-        }
-        let (witness, base) = match ty {
-            Ty::Class { .. }
-            | Ty::Trait { .. }
-            | Ty::Array { .. }
-            | Ty::Object { .. }
-            | Ty::TypeParam { .. }
-            | Ty::Opaque { .. } => return true,
-            Ty::Tuple(es) => {
-                return es.iter().all(|e| self.is_known_nonempty_ty_rec(e, visited));
-            }
-            Ty::Arrow { ret, .. } => return self.is_known_nonempty_ty_rec(ret, visited),
-            Ty::Datatype { id, args, .. } => {
-                let Some(dt) = self.datatypes_by_id.get(id) else {
-                    return false;
-                };
-                if !visited.insert(*id) {
-                    return dt.is_codatatype;
-                }
-                let mapping = type_param_mapping(&dt.type_params, args);
-                let found = dt.ctors.iter().any(|c| {
-                    c.params.iter().all(|p| {
-                        let pty = p.ty.substitute_params(&mapping);
-                        self.is_known_nonempty_ty_rec(&pty, visited)
-                    })
-                });
-                visited.remove(id);
-                return found;
-            }
-            Ty::Subset { id, base, .. } => (self.subsets_by_id.get(id).map(|s| &s.witness), base),
-            Ty::Newtype { id, base, .. } => (self.newtypes_by_id.get(id).map(|n| &n.witness), base),
-            _ => return false,
-        };
-        match witness {
-            Some(TypedWitness::Star) => false,
-            Some(TypedWitness::Expr(_) | TypedWitness::Ghost(_)) => true,
-            Some(TypedWitness::Default) | None => self.is_known_nonempty_ty_rec(base, visited),
-        }
     }
 
     pub(super) fn is_ghost_var(&self, v: &bayleaf_resolve::VarDeclHir) -> bool {
@@ -1610,6 +1597,16 @@ impl<'a> LowerCtx<'a> {
         if !self.ty_has_refinement_constraint(dst) && same_plain_concrete_ty(src, dst) {
             return arrow;
         }
+        if self.mentions_reference(dst, 0) {
+            if !self.is_static_subtype(src, dst) {
+                return Some(self.type_test(expr, src, dst));
+            }
+            // The resolver can infer a type argument that is too narrow, such as `nat`. A dynamic
+            // type has no such defect.
+            if !self.mentions_subset(dst, 0) {
+                return arrow;
+            }
+        }
         let parts = [self.is_constraint(expr, dst_ty), arrow];
         parts.into_iter().flatten().reduce(BoogieExpr::and)
     }
@@ -1801,6 +1798,10 @@ impl<'a> LowerCtx<'a> {
             }
             // Only the part that does not depend on type arguments: it is cheap to prove, and
             // the proofs after the call use it as a fact.
+            if self.mentions_reference(param_ty, 0) {
+                // The facts about the argument itself give its dynamic type.
+                return None;
+            }
             let value = self.coerce_to_expected_sort(value.clone(), &own, param_ty);
             let constraint = self.assert_type_constraint(&value, &own, param_ty)?;
             return Some(ArgumentConstraint {
@@ -2147,35 +2148,22 @@ impl<'a> LowerCtx<'a> {
                         }
                     })
             }
-            Ty::Class {
-                nullable: false, ..
+            Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. } => {
+                self.reference_type_constraint(expr, ty)
             }
-            | Ty::Array {
-                nullable: false, ..
-            }
-            | Ty::Object { nullable: false } => Some(BoogieExpr::bin(
-                BBinOp::Neq,
-                expr.clone(),
-                BoogieExpr::var("null"),
-            )),
-            Ty::Trait {
-                id,
-                nullable: false,
-                ..
-            } if self.trait_is_ref_trait(*id) => Some(BoogieExpr::bin(
-                BBinOp::Neq,
-                expr.clone(),
-                BoogieExpr::var("null"),
-            )),
+            Ty::TypeParam { .. } => self.type_param_constraint(expr, ty, depth),
             Ty::Opaque { .. } if depth < 8 => {
                 let under = self.resolve_opaque_underlying(ty);
                 if matches!(under, Ty::Opaque { .. }) {
-                    None
+                    self.inexpressible(expr, ty)
                 } else {
                     self.type_constraint_at(expr, under, depth + 1, is_where)
                 }
             }
-            _ => None,
+            Ty::Bool | Ty::Int | Ty::Real | Ty::Char | Ty::Ordinal | Ty::Field | Ty::BitVec(_) => {
+                None
+            }
+            _ => self.inexpressible(expr, ty),
         }
     }
 
@@ -2232,167 +2220,6 @@ impl<'a> LowerCtx<'a> {
             | Ty::BitVec(_)
             | Ty::Object { .. } => true,
         }
-    }
-
-    fn norm_ref_ty_key(&self, ty: &Ty, depth: usize) -> String {
-        if depth > 16 {
-            return canonical_ty_key(ty);
-        }
-        match ty {
-            Ty::Opaque { .. } => {
-                let under = self.resolve_opaque_underlying(ty);
-                if matches!(under, Ty::Opaque { .. }) {
-                    canonical_ty_key(ty)
-                } else {
-                    self.norm_ref_ty_key(under, depth + 1)
-                }
-            }
-            Ty::Seq(inner) => format!("Seq({})", self.norm_ref_ty_key(inner, depth + 1)),
-            Ty::Set(inner) => format!("Set({})", self.norm_ref_ty_key(inner, depth + 1)),
-            Ty::ISet(inner) => format!("ISet({})", self.norm_ref_ty_key(inner, depth + 1)),
-            Ty::MultiSet(inner) => format!("MSet({})", self.norm_ref_ty_key(inner, depth + 1)),
-            Ty::Ghost(inner) => format!("Ghost({})", self.norm_ref_ty_key(inner, depth + 1)),
-            Ty::Map(k, v) => format!(
-                "Map({},{})",
-                self.norm_ref_ty_key(k, depth + 1),
-                self.norm_ref_ty_key(v, depth + 1)
-            ),
-            Ty::IMap(k, v) => format!(
-                "IMap({},{})",
-                self.norm_ref_ty_key(k, depth + 1),
-                self.norm_ref_ty_key(v, depth + 1)
-            ),
-            Ty::Array { dims, elem, .. } => {
-                format!("Arr({dims},{})", self.norm_ref_ty_key(elem, depth + 1))
-            }
-            Ty::Tuple(es) => format!("Tup({})", self.norm_ref_ty_list(es, depth + 1)),
-            Ty::Class { id, args, .. } => {
-                format!("Cls({},{})", id.0, self.norm_ref_ty_list(args, depth + 1))
-            }
-            Ty::Trait { id, args, .. } => {
-                format!("Tr({},{})", id.0, self.norm_ref_ty_list(args, depth + 1))
-            }
-            Ty::Object { .. } => "Obj".to_owned(),
-            Ty::Datatype { id, args, .. } => {
-                format!("Dt({},{})", id.0, self.norm_ref_ty_list(args, depth + 1))
-            }
-            Ty::Subset { id, base, args, .. } => format!(
-                "Sub({},{},{})",
-                id.0,
-                self.norm_ref_ty_key(base, depth + 1),
-                self.norm_ref_ty_list(args, depth + 1)
-            ),
-            Ty::Newtype { id, base, .. } => {
-                format!("Nt({},{})", id.0, self.norm_ref_ty_key(base, depth + 1))
-            }
-            Ty::Arrow { kind, params, ret } => format!(
-                "Arrow({kind:?},{}->{})",
-                self.norm_ref_ty_list(params, depth + 1),
-                self.norm_ref_ty_key(ret, depth + 1)
-            ),
-            _ => canonical_ty_key(ty),
-        }
-    }
-
-    fn norm_ref_ty_list(&self, tys: &[Ty], depth: usize) -> String {
-        tys.iter()
-            .map(|t| self.norm_ref_ty_key(t, depth))
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-
-    #[must_use]
-    pub fn ref_type_tag(&self, ty: &Ty) -> Option<i64> {
-        let key = match ty.unwrap_subset_base() {
-            Ty::Array { dims, elem, .. } if self.ty_is_concrete_runtime_rec(elem, 0) => {
-                format!("Arr:{dims}:{}", self.norm_ref_ty_key(elem, 0))
-            }
-            Ty::Class { id, args, .. }
-                if !args.is_empty()
-                    && args.iter().all(|a| self.ty_is_concrete_runtime_rec(a, 0)) =>
-            {
-                format!("Cls:{}:{}", id.0, self.norm_ref_ty_list(args, 0))
-            }
-            _ => return None,
-        };
-        let class_inst = match ty.unwrap_subset_base() {
-            Ty::Class { id, args, .. } => Some((*id, args.clone())),
-            _ => None,
-        };
-        let mut map = self.concrete_ref_type_tags.borrow_mut();
-        if let Some(&tag) = map.get(&key) {
-            return Some(tag);
-        }
-        let next = i64::try_from(map.len() + 1).unwrap_or(1);
-        let tag = if key.starts_with("Arr:") {
-            -(1_000_000 + next)
-        } else {
-            1_000_000 + next
-        };
-        map.insert(key, tag);
-        if let Some(inst) = class_inst {
-            self.ref_tag_classes.borrow_mut().insert(tag, inst);
-        }
-        Some(tag)
-    }
-
-    fn dtype_assumption_at(&self, expr: &BoogieExpr, ty: &Ty, depth: usize) -> Option<BoogieExpr> {
-        let base_ty = ty.unwrap_subset_base();
-        let (dtype, nullable) = match base_ty {
-            Ty::Set(elem) | Ty::ISet(elem) if depth < 3 => {
-                let bx_name = format!("$bx_d_{depth}");
-                let bx_v = BoogieExpr::var(&bx_name);
-                let elem_e = self.unbox_expr(bx_v.clone(), elem);
-                let da = self.dtype_assumption_at(&elem_e, elem, depth + 1)?;
-                let mem = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx_v));
-                let triggers = if self.ref_type_tag(elem).is_some() {
-                    vec![vec![mem.clone()]]
-                } else {
-                    vec![vec![mem.clone(), BoogieExpr::app("dtype", vec![elem_e])]]
-                };
-                return Some(BoogieExpr::forall(
-                    vec![(bx_name, BoogieSort::Box)],
-                    triggers,
-                    Some(10),
-                    BoogieExpr::implies(mem, da),
-                ));
-            }
-            Ty::Class { id, nullable, .. } => (Some(i64::from(id.0)), *nullable),
-            Ty::Array { dims, nullable, .. } => {
-                (Some(-i64::try_from(*dims).unwrap_or(1)), *nullable)
-            }
-            Ty::Trait { nullable, .. } => (None, *nullable),
-            _ => return None,
-        };
-        let dtype = dtype.map(|dtype| {
-            BoogieExpr::eq(
-                BoogieExpr::app("dtype", vec![expr.clone()]),
-                BoogieExpr::int(dtype),
-            )
-        });
-        let tag = self.ref_type_tag(base_ty).map(|rtag| {
-            BoogieExpr::eq(
-                BoogieExpr::app("$RefTypeTag", vec![expr.clone()]),
-                BoogieExpr::int(rtag),
-            )
-        });
-        let eq = [dtype, tag, self.type_args_fact(expr, base_ty)]
-            .into_iter()
-            .flatten()
-            .reduce(BoogieExpr::and)?;
-        if nullable {
-            Some(BoogieExpr::implies(
-                BoogieExpr::neq(expr.clone(), BoogieExpr::var("null")),
-                eq,
-            ))
-        } else {
-            Some(eq)
-        }
-    }
-
-    #[must_use]
-    pub fn dtype_assumption(&self, expr: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
-        self.dtype_assumption_at(expr, ty, 0)
     }
 
     #[must_use]
