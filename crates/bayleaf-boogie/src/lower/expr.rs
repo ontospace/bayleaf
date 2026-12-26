@@ -9,7 +9,7 @@ use bayleaf_resolve::{
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, FunctionKind, QuantKind, UnOp};
 
 use crate::ir::ast::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
-use crate::lower::goals::{precondition_parts, split_goal};
+use crate::lower::goals::{Goal, precondition_parts, push_goal, split_goal};
 use crate::lower::loop_measure::{MeasureStep, measure_at_most, measure_decreases};
 use crate::lower::{LowerCtx, type_param_mapping};
 
@@ -6611,34 +6611,37 @@ pub enum WfItem {
     AssertType(Span, String, BoogieExpr),
     /// A check that stays when the code comes from a refined module.
     Forced(Span, String, BoogieExpr),
-    /// A check of one part of a proposition. `nested` has the positions of the part.
-    Part {
-        at: Span,
-        nested: Vec<Span>,
-        message: &'static str,
-        goal: BoogieExpr,
-    },
+    /// A check of a proposition, which Dafny makes for each part. The last field tells if the
+    /// proposition is a fact of its own after the checks of its parts.
+    Goal(Goal, &'static str, bool),
     Assume(BoogieExpr),
 }
 
 impl WfItem {
-    pub(super) fn map_expr(self, f: impl FnOnce(BoogieExpr) -> BoogieExpr) -> Self {
+    pub(super) fn map_expr(self, f: impl Fn(BoogieExpr) -> BoogieExpr) -> Self {
         match self {
             Self::Assert(sp, msg, g) => Self::Assert(sp, msg, f(g)),
             Self::AssertType(sp, msg, g) => Self::AssertType(sp, msg, f(g)),
             Self::Forced(sp, msg, g) => Self::Forced(sp, msg, f(g)),
-            Self::Part {
-                at,
-                nested,
-                message,
-                goal,
-            } => Self::Part {
-                at,
-                nested,
-                message,
-                goal: f(goal),
-            },
+            Self::Goal(mut goal, msg, is_fact) => {
+                goal.whole = f(goal.whole);
+                for part in &mut goal.parts {
+                    part.cond = f(std::mem::replace(&mut part.cond, BoogieExpr::BoolLit(true)));
+                }
+                Self::Goal(goal, msg, is_fact)
+            }
             Self::Assume(g) => Self::Assume(f(g)),
+        }
+    }
+
+    /// The condition that is checked or assumed.
+    pub(super) fn into_condition(self) -> BoogieExpr {
+        match self {
+            Self::Assert(_, _, g)
+            | Self::AssertType(_, _, g)
+            | Self::Forced(_, _, g)
+            | Self::Goal(Goal { whole: g, .. }, ..)
+            | Self::Assume(g) => g,
         }
     }
 }
@@ -6660,15 +6663,17 @@ pub fn emit_wf_cmds(
                 let meta = ctx.alloc_assert(sp, None, msg, crate::ir::ast::AssertMeta::TYPE_CHECK);
                 out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
             }
-            WfItem::Part {
-                at,
-                nested,
-                message,
-                goal,
-            } => {
-                let mut meta = ctx.alloc_assert(at, None, message, "well-formedness");
-                meta.nested = nested;
-                out.push(crate::ir::ast::BoogieCmd::Assert(meta, goal));
+            WfItem::Goal(goal, message, is_fact) => {
+                let mut parts = Vec::with_capacity(goal.parts.len() + 1);
+                for part in goal.parts {
+                    let mut meta = ctx.alloc_assert(part.at, None, message, "well-formedness");
+                    meta.nested = part.nested;
+                    parts.push(crate::ir::ast::BoogieCmd::Assert(meta, part.cond));
+                }
+                if is_fact && parts.len() > 1 {
+                    parts.push(crate::ir::ast::BoogieCmd::Assume(goal.whole.clone()));
+                }
+                push_goal(goal.whole, parts, out);
             }
             WfItem::Assume(g) => out.push(crate::ir::ast::BoogieCmd::Assume(g)),
         }
@@ -7023,17 +7028,7 @@ fn wf_expr_assumed<S: BuildHasher + Clone>(
 ) {
     let mut obs = Vec::new();
     wf_expr_inner(ctx, expr, env, current_fn, fuel, &mut obs);
-    for item in obs {
-        match item {
-            WfItem::Assert(_, _, g)
-            | WfItem::AssertType(_, _, g)
-            | WfItem::Forced(_, _, g)
-            | WfItem::Part { goal: g, .. }
-            | WfItem::Assume(g) => {
-                out.push(WfItem::Assume(g));
-            }
-        }
-    }
+    out.extend((obs.into_iter()).map(|item| WfItem::Assume(item.into_condition())));
 }
 
 /// Like `wf_stmt_in_expr` for each statement, with the proof that a marker holds for the next one.
@@ -7078,11 +7073,7 @@ fn wf_stmts_in_expr<S: BuildHasher + Clone>(
             {
                 None
             }
-            WfItem::Assert(_, _, cond)
-            | WfItem::Forced(_, _, cond)
-            | WfItem::AssertType(_, _, cond)
-            | WfItem::Part { goal: cond, .. }
-            | WfItem::Assume(cond) => Some(WfItem::Assume(cond)),
+            item => Some(WfItem::Assume(item.into_condition())),
         }));
     }
 }
@@ -7109,12 +7100,14 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
             wf_expr_inner(ctx, e, env, current_fn, fuel, out);
             let assert_lc = lower_assert_expr(ctx, e, env, None);
             let assume_lc = lower_expr(ctx, e, env, None);
-            let goal = split_goal(ctx, e, assert_lc);
-            for part in goal.parts {
-                let at = if goal.is_split { part.at } else { stmt.span };
-                let message = "assertion might not hold".to_owned();
-                out.push(WfItem::Assert(at, message, part.cond));
+            let mut goal = split_goal(ctx, e, assert_lc);
+            for part in &mut goal.parts {
+                if !goal.is_split {
+                    part.at = stmt.span;
+                }
+                part.nested.clear();
             }
+            out.push(WfItem::Goal(goal, "assertion might not hold", false));
             out.push(WfItem::Assume(assume_lc));
         }
         TypedStmtKind::AssumeWf { expr: e } => {
@@ -8371,7 +8364,11 @@ fn wf_argument_type(
         out.push(if c.is_known {
             WfItem::Assume(c.constraint)
         } else {
-            WfItem::AssertType(a.span, format!("{message} '{}'", c.ty), c.constraint)
+            WfItem::AssertType(
+                a.value_span(),
+                format!("{message} '{}'", c.ty),
+                c.constraint,
+            )
         });
     }
 }
@@ -8522,21 +8519,18 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
     );
     if !callee.requires.is_empty() {
         let whole = BoogieExpr::app(format!("{}#pre", callee.boogie_name), call_args.clone());
-        let parts = precondition_parts(ctx, callee, owner_args, type_args, &call_args);
-        let is_split = parts.len() > 1;
-        for part in parts {
-            let mut nested = part.nested;
-            nested.insert(0, part.at);
-            out.push(WfItem::Part {
-                at: sp,
-                nested,
-                message: "function precondition could not be proved",
-                goal: if is_split { part.cond } else { whole.clone() },
-            });
+        let mut parts = precondition_parts(ctx, callee, owner_args, type_args, &call_args);
+        for part in &mut parts {
+            part.nested.insert(0, part.at);
+            part.at = sp;
         }
-        if is_split {
-            out.push(WfItem::Assume(whole));
-        }
+        let goal = Goal {
+            whole,
+            is_split: parts.len() > 1,
+            parts,
+        };
+        let message = "function precondition could not be proved";
+        out.push(WfItem::Goal(goal, message, true));
     }
     wf_check_callee_decreases(ctx, expr, callee, was_co, env, out);
     if !mapping.is_empty() && ty_contains_type_param(&callee.return_ty) {

@@ -527,6 +527,7 @@ mod tests {
             bool_defs: Vec::new(),
             goal_formula: goal,
             assertions: Vec::new(),
+            parts: None,
             time_limit: None,
             resource_limit: None,
         }

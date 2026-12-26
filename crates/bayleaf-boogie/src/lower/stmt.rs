@@ -12,7 +12,7 @@ use bayleaf_syntax::BinOp;
 
 use crate::ir::ast::{
     AssertMeta, BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort, CALL_PRECONDITION,
-    CapturedState, InlineSite, TRACKER_PREFIX,
+    CapturedState, Check, InlineSite, TRACKER_PREFIX,
 };
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
@@ -20,7 +20,7 @@ use crate::lower::expr::{
     expr_contains_hide, fold_isolated_wf_items, lower_assert_expr, lower_expr, lower_fact_expr,
     obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
 };
-use crate::lower::goals::{GoalError, GoalPart, body_results, split_goal};
+use crate::lower::goals::{Goal, GoalError, GoalPart, body_results, push_goal, split_goal};
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
     measure_of_call, measure_of_override, sequence_rank_fact, with_rank_fact,
@@ -1662,6 +1662,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         }
 
         if let Some(tc) = ctx.value_constraint(&BoogieExpr::var(&ret_var), fbody, &f.return_ty) {
+            let mut parts = Vec::with_capacity(results.len());
             for result in &results {
                 let meta = ctx.alloc_assert(
                     result.at,
@@ -1670,8 +1671,9 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                     AssertMeta::TYPE_CHECK,
                 );
                 let check = result.when_reached(tc.clone());
-                body.push(BoogieCmd::Assert(meta, check));
+                parts.push(BoogieCmd::Assert(meta, check));
             }
+            push_goal(tc, parts, &mut body);
         }
 
         let self_var_id = f
@@ -1714,6 +1716,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             let e_assume = lower_expr(ctx, &replaced, &ens_env, ls_lz.clone());
             if !ens.span.is_copy() {
                 let goal = split_goal(ctx, &ens.expr, e_assert);
+                let mut parts = Vec::with_capacity(results.len() * goal.parts.len());
                 for result in &results {
                     let error = GoalError {
                         at: Some(result.at),
@@ -1725,9 +1728,10 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                             cond: result.when_reached(part.cond.clone()),
                             ..part.clone()
                         };
-                        part.emit(ctx, &error, &mut body, |meta| meta.is_forced = true);
+                        part.emit(ctx, &error, &mut parts, |meta| meta.is_forced = true);
                     }
                 }
+                push_goal(goal.whole, parts, &mut body);
             }
             body.push(BoogieCmd::Assume(e_assume));
         }
@@ -2421,7 +2425,7 @@ struct ProcBuilder<'a, 'b> {
     local_tys: HashMap<LocalId, Ty>,
     env: HashMap<LocalId, BoogieExpr>,
     method: &'a MethodHir,
-    ensures_list: Vec<(GoalPart, Option<TypedExpr>)>,
+    ensures_list: Vec<(Goal, Option<TypedExpr>)>,
     return_vars: Vec<(String, Ty)>,
     tracked_defass: BTreeMap<LocalId, DefassTracker>,
     /// The trackers of the out-parameters that must have a value at each return point.
@@ -2655,11 +2659,13 @@ impl ProcBuilder<'_, '_> {
         }
         self.assume_ctor_consts(out);
         let ensures_items = self.ensures_list.clone();
-        for (part, ind_quant) in ensures_items {
-            let ens_span = part.at;
+        for (goal, ind_quant) in ensures_items {
+            let Some(ens_span) = goal.parts.first().map(|part| part.at) else {
+                continue;
+            };
             // The refined module proves its postconditions, except for a `return` that is new here.
             if ens_span.is_copy() && (is_end || return_span.is_copy()) {
-                out.push(BoogieCmd::Assume(part.cond));
+                out.push(BoogieCmd::Assume(goal.whole));
                 continue;
             }
             let start = out.len();
@@ -2699,7 +2705,7 @@ impl ProcBuilder<'_, '_> {
                     message: "a postcondition could not be proved on this return path",
                     kind: "postcondition violation",
                 };
-                part.emit(self.ctx, &error, out, |_| {});
+                goal.emit(self.ctx, &error, out, |_| {});
             }
             for cmd in out.iter_mut().skip(start) {
                 cmd.force_checks();
@@ -3490,8 +3496,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                 }
                 _ => None,
             };
-            let parts = split_goal(ctx, &ens.expr, lowered).parts;
-            ensures_list.extend(parts.into_iter().map(|part| (part, ind_quant.clone())));
+            ensures_list.push((split_goal(ctx, &ens.expr, lowered), ind_quant));
         }
     }
 
@@ -3703,17 +3708,12 @@ fn method_wf_proc(
 
 /// The fact of an item that another procedure checks.
 fn assume_wf_item(item: &WfItem) -> BoogieCmd {
-    let (WfItem::Assert(_, _, fact)
-    | WfItem::AssertType(_, _, fact)
-    | WfItem::Forced(_, _, fact)
-    | WfItem::Part { goal: fact, .. }
-    | WfItem::Assume(fact)) = item;
-    BoogieCmd::Assume(fact.clone())
+    BoogieCmd::Assume(item.clone().into_condition())
 }
 
 pub(crate) fn cmd_has_assert(cmd: &BoogieCmd) -> bool {
     match cmd {
-        BoogieCmd::Assert(..) | BoogieCmd::Capture(_) => true,
+        BoogieCmd::Assert(..) | BoogieCmd::Goal { .. } | BoogieCmd::Capture(_) => true,
         BoogieCmd::Block(cs) => cs.iter().any(cmd_has_assert),
         BoogieCmd::If {
             then_cmds,
@@ -4946,18 +4946,15 @@ fn emit_quantified_such_that_wf(
     let mut folded_pred = Vec::new();
     fold_isolated_wf_items(pred_obs, &mut folded_pred);
     for item in folded_pred {
-        let vars_q = qvars.to_vec();
-        let tg = type_guard.cloned();
         let wrapped = item.map_expr(|g| {
-            let body_g = if let Some(t) = tg {
-                BoogieExpr::implies(t, g)
-            } else {
-                g
+            let body_g = match type_guard {
+                Some(t) => BoogieExpr::implies(t.clone(), g),
+                None => g,
             };
-            if vars_q.is_empty() {
+            if qvars.is_empty() {
                 body_g
             } else {
-                BoogieExpr::forall(vars_q, Vec::new(), None, body_g)
+                BoogieExpr::forall(qvars.to_vec(), Vec::new(), None, body_g)
             }
         });
         emit_wf_cmds(pb.ctx, vec![wrapped], out);
@@ -9020,16 +9017,10 @@ fn lower_with_proof(
     out.extend(cmds);
 }
 
-enum Check {
-    Keep,
-    Assume,
-    Remove,
-}
-
 /// Unlike `cmd_has_assert`, this does not count the states for `find-dead-code`.
 fn has_assert(cmd: &BoogieCmd) -> bool {
     match cmd {
-        BoogieCmd::Assert(..) => true,
+        BoogieCmd::Assert(..) | BoogieCmd::Goal { .. } => true,
         BoogieCmd::If {
             then_cmds,
             else_cmds,
@@ -9049,6 +9040,12 @@ fn replace_checks(cmds: &mut Vec<BoogieCmd>, action: &impl Fn(&AssertMeta) -> Ch
 
 /// Whether `cmd` stays.
 fn replace_check(cmd: &mut BoogieCmd, action: &impl Fn(&AssertMeta) -> Check) -> bool {
+    if let BoogieCmd::Goal { .. } = cmd {
+        if cmd.checks().all(|meta| action(meta) == Check::Remove) {
+            return false;
+        }
+        cmd.replace_goal(action);
+    }
     match cmd {
         BoogieCmd::Assert(meta, cond) => match action(meta) {
             Check::Keep => {}
@@ -9286,7 +9283,7 @@ fn mark_first_assert_split_here(cmds: &mut [BoogieCmd]) -> bool {
                 meta.is_split_here = true;
                 return true;
             }
-            BoogieCmd::Block(inner) => {
+            BoogieCmd::Block(inner) | BoogieCmd::Goal { parts: inner, .. } => {
                 if mark_first_assert_split_here(inner) {
                     return true;
                 }
@@ -9884,7 +9881,8 @@ fn invariants_with_calls_guard(
     entry_checks: &[BoogieCmd],
 ) -> Option<BoogieExpr> {
     let has_call = entry_checks.iter().any(|cmd| {
-        matches!(cmd, BoogieCmd::Assert(_, expr) if pb.ctx.can_call.assumption(expr).is_some())
+        matches!(cmd, BoogieCmd::Assert(_, expr) | BoogieCmd::Goal { whole: expr, .. }
+            if pb.ctx.can_call.assumption(expr).is_some())
     });
     has_call.then(|| {
         let name = pb.ctx.fresh_var("$w$loop");

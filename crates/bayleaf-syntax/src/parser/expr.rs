@@ -515,7 +515,7 @@ impl Parser<'_> {
         self.reported_tokens.record_like(text, expr_span(expr));
     }
 
-    /// Reports `(x)` at its parenthesis, for an invariant or a line of a calculation.
+    /// Reports `(x)` at its parenthesis, for an invariant, a line of a calculation or a frame.
     pub(super) fn report_at_parenthesis(&mut self, expr: &Expr) {
         if let Expr::Paren(_, span) = expr {
             self.reported_tokens.record_start(*span);

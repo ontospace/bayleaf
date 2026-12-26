@@ -715,7 +715,9 @@ fn collect_proc_asserts(cmds: &[BoogieCmd], out: &mut Vec<AssertMeta>) {
                 collect_proc_asserts(then_cmds, out);
                 collect_proc_asserts(else_cmds, out);
             }
-            BoogieCmd::Block(inner) | BoogieCmd::LoopScope { body: inner, .. } => {
+            BoogieCmd::Block(inner)
+            | BoogieCmd::LoopScope { body: inner, .. }
+            | BoogieCmd::Goal { parts: inner, .. } => {
                 collect_proc_asserts(inner, out);
             }
             BoogieCmd::Label(_, inner) => {

@@ -224,6 +224,7 @@ mod tests {
                 smt2_delta: String::new(),
                 assertions: Vec::new(),
                 flag_names: vec!["bayleaf_fail_0".to_owned(); flag_count],
+                parts: bayleaf_vc::VcParts::default(),
             };
             let slots = [OnceLock::new()];
             cancel_during(|started| {

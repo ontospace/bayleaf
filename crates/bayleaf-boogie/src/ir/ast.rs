@@ -263,11 +263,26 @@ pub enum BoogieCmd {
         label: Option<String>,
         body: Vec<Self>,
     },
+    /// A check of `whole`. Dafny makes the checks in `parts` for it, and these are the checks that
+    /// it counts and reports. `parts` has only `Assert` and `Assume`, and `whole` is equivalent to
+    /// the conjunction of its checks. One proof of `whole` is faster than one for each part.
+    Goal {
+        whole: BoogieExpr,
+        parts: Vec<Self>,
+    },
     Return,
     Break(Option<String>),
     Continue(Option<String>),
     ContinueTarget,
     Label(String, Box<Self>),
+}
+
+/// What happens to a check of the refined module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Check {
+    Keep,
+    Assume,
+    Remove,
 }
 
 impl BoogieCmd {
@@ -284,7 +299,9 @@ impl BoogieCmd {
                     cmd.visit_mut(visit);
                 }
             }
-            Self::Block(cmds) | Self::LoopScope { body: cmds, .. } => {
+            Self::Block(cmds)
+            | Self::LoopScope { body: cmds, .. }
+            | Self::Goal { parts: cmds, .. } => {
                 for cmd in cmds {
                     cmd.visit_mut(visit);
                 }
@@ -303,12 +320,53 @@ impl BoogieCmd {
         }
     }
 
+    /// Replaces each `Goal` by its parts.
+    pub fn split_goals(&mut self) {
+        self.visit_mut(&mut |cmd| cmd.replace_goal(&|_| Check::Remove));
+    }
+
+    /// The checks of a `Goal`, or the check of an `Assert`.
+    pub fn checks(&self) -> impl Iterator<Item = &AssertMeta> {
+        let cmds = match self {
+            Self::Goal { parts, .. } => parts.as_slice(),
+            cmd => std::slice::from_ref(cmd),
+        };
+        cmds.iter().filter_map(|cmd| match cmd {
+            Self::Assert(meta, _) => Some(meta),
+            _ => None,
+        })
+    }
+
+    /// Prepares a `Goal` for `action` on each check: if not all checks stay, it becomes the
+    /// assumption of the whole or a block with its parts.
+    pub(crate) fn replace_goal(&mut self, action: &impl Fn(&AssertMeta) -> Check) {
+        let all = |goal: &Self, expected| goal.checks().all(|meta| action(meta) == expected);
+        if !matches!(self, Self::Goal { .. }) || all(self, Check::Keep) {
+            return;
+        }
+        let is_assumed = all(self, Check::Assume);
+        if let Self::Goal { whole, parts } = self {
+            *self = if is_assumed {
+                Self::Assume(std::mem::replace(whole, BoogieExpr::BoolLit(true)))
+            } else {
+                Self::Block(std::mem::take(parts))
+            };
+        }
+    }
+
     /// Assumes the conditions of inherited code. The verification of the refined module proves them.
     pub fn assume_inherited(&mut self) {
+        let is_inherited = |meta: &AssertMeta| meta.span.is_copy() && !meta.is_forced;
         self.visit_mut(&mut |cmd| {
+            cmd.replace_goal(&|meta| {
+                if is_inherited(meta) {
+                    Check::Assume
+                } else {
+                    Check::Keep
+                }
+            });
             if let Self::Assert(meta, condition) = cmd
-                && meta.span.is_copy()
-                && !meta.is_forced
+                && is_inherited(meta)
             {
                 let condition = std::mem::replace(condition, BoogieExpr::BoolLit(true));
                 *cmd = Self::Assume(condition);
@@ -391,6 +449,7 @@ impl BoogieProc {
         fn in_cmds(cmds: &[BoogieCmd]) -> bool {
             cmds.iter().any(|cmd| match cmd {
                 BoogieCmd::Assert(_, e) => is_tracker(e),
+                BoogieCmd::Goal { parts, .. } => in_cmds(parts),
                 BoogieCmd::Block(body) | BoogieCmd::LoopScope { body, .. } => in_cmds(body),
                 BoogieCmd::If {
                     then_cmds,

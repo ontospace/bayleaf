@@ -358,6 +358,19 @@ impl TypedExpr {
     pub fn is_default_argument(&self, call: Span) -> bool {
         self.span.file != call.file || self.span.start < call.start || call.end < self.span.end
     }
+
+    /// The position of an error about the value of an argument or result of a function. Dafny
+    /// reports a constructor with arguments at its name, and other calls at the parenthesis.
+    #[must_use]
+    pub fn value_span(&self) -> Span {
+        let span = self.span;
+        match &self.kind {
+            TypedExprKind::DatatypeCtor { args, .. } if !args.is_empty() => {
+                Span::new(span.file, span.start, span.end.min(span.start + 1))
+            }
+            _ => span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

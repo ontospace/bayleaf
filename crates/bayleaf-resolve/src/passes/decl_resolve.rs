@@ -1876,7 +1876,8 @@ fn collect_active_export_indices(
         }
         if active_indices.is_empty()
             && !exports.is_empty()
-            && let Some(sp) = import.map(|import| import.span)
+            && let Some(sp) =
+                import.map(|import| import.target.first().map_or(import.span, |name| name.span))
             && !ctx.included_files.contains(&sp.file.source())
         {
             ctx.error(

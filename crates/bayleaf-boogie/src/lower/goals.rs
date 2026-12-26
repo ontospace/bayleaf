@@ -13,7 +13,7 @@ use crate::lower::expr::{expr_any, lower_assert_expr};
 
 /// One part of a proposition.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct GoalPart {
+pub struct GoalPart {
     pub at: Span,
     /// The parts of predicate bodies that `at` calls, from the outer to the inner.
     pub nested: Vec<Span>,
@@ -21,7 +21,9 @@ pub(super) struct GoalPart {
 }
 
 /// A proposition as its parts. Their conjunction is the proposition.
-pub(super) struct Goal {
+#[derive(Debug, Clone)]
+pub struct Goal {
+    pub whole: BoogieExpr,
     pub parts: Vec<GoalPart>,
     /// Dafny proves something else than the whole expression, and so it reports the part and not
     /// the statement.
@@ -29,7 +31,7 @@ pub(super) struct Goal {
 }
 
 /// What an error about a part says and where it is.
-pub(super) struct GoalError<'a> {
+pub struct GoalError<'a> {
     /// The position of the error. If this is `None`, the error is at the part.
     pub at: Option<Span>,
     pub message: &'a str,
@@ -39,8 +41,31 @@ pub(super) struct GoalError<'a> {
 /// Splits `check`, which is `expr` as `lower_assert_expr` translates it.
 pub(super) fn split_goal(ctx: &LowerCtx<'_>, expr: &TypedExpr, check: BoogieExpr) -> Goal {
     let mut parts = Vec::new();
+    let whole = check.clone();
     let is_split = Splitter { ctx }.split(expr, check, true, &|cond| cond, &mut parts);
-    Goal { parts, is_split }
+    Goal {
+        whole,
+        parts,
+        is_split,
+    }
+}
+
+/// Adds the check of `whole`, for which Dafny makes the checks in `parts`.
+pub(super) fn push_goal(whole: BoogieExpr, mut parts: Vec<BoogieCmd>, out: &mut Vec<BoogieCmd>) {
+    match parts.as_mut_slice() {
+        [BoogieCmd::Assert(_, cond)] => *cond = whole,
+        [_, rest @ ..]
+            if !rest
+                .iter()
+                .flat_map(BoogieCmd::checks)
+                .any(|m| m.is_split_here) =>
+        {
+            out.push(BoogieCmd::Goal { whole, parts });
+            return;
+        }
+        _ => {}
+    }
+    out.append(&mut parts);
 }
 
 impl Goal {
@@ -52,9 +77,11 @@ impl Goal {
         out: &mut Vec<BoogieCmd>,
         mut change: impl FnMut(&mut AssertMeta),
     ) {
+        let mut parts = Vec::with_capacity(self.parts.len());
         for part in self.parts {
-            part.emit(ctx, error, out, &mut change);
+            part.emit(ctx, error, &mut parts, &mut change);
         }
+        push_goal(self.whole, parts, out);
     }
 }
 
@@ -436,7 +463,7 @@ fn collect_results(
             collect_results(inner, lowered, path, out);
         }
         _ => out.push(BodyResult {
-            at: expr.span,
+            at: expr.value_span(),
             path: path.clone(),
         }),
     }

@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod cancel;
+pub mod checks;
 pub mod cleanup;
 pub mod inproc;
 pub mod pool;
@@ -76,6 +77,7 @@ mod tests {
                 is_forced: false,
             }],
             flag_names: vec!["bayleaf_fail_0".to_owned()],
+            parts: bayleaf_vc::VcParts::default(),
         };
         let invalid_vc = VerificationCondition {
             name: "invalid".to_owned(),
@@ -100,6 +102,7 @@ mod tests {
                 is_forced: false,
             }],
             flag_names: vec!["bayleaf_fail_0".to_owned()],
+            parts: bayleaf_vc::VcParts::default(),
         };
         let rep = solve_vcs_detailed(&[valid_vc, invalid_vc], &opts);
         assert_eq!(rep.verdict, SolverVerdict::Sat);

@@ -4,6 +4,8 @@ use bayleaf_boogie::{AssertMeta, BoogieCmd, BoogieExpr};
 pub enum FlatCmd {
     Assume(BoogieExpr),
     Assert(AssertMeta, BoogieExpr),
+    /// A condition and the checks (`Assert` and `Assume`) that Dafny makes for it.
+    Goal(BoogieExpr, Vec<Self>),
     Assign(Vec<(String, BoogieExpr)>),
     Havoc(Vec<String>),
 }
@@ -32,6 +34,15 @@ struct ScopeTarget {
     continue_bb: Option<usize>,
     broke: bool,
     continued: bool,
+}
+
+fn flat_parts(parts: &[BoogieCmd]) -> Vec<FlatCmd> {
+    let flat = |cmd: &BoogieCmd| match cmd {
+        BoogieCmd::Assert(meta, e) => Some(FlatCmd::Assert(meta.clone(), e.clone())),
+        BoogieCmd::Assume(e) => Some(FlatCmd::Assume(e.clone())),
+        _ => None,
+    };
+    parts.iter().filter_map(flat).collect()
 }
 
 #[must_use]
@@ -180,9 +191,13 @@ impl CfgBuilder {
     fn lower_cmd(&mut self, cmd: &BoogieCmd, cur: usize) -> Option<usize> {
         match cmd {
             BoogieCmd::Assert(meta, e) => {
-                self.blocks[cur]
-                    .cmds
-                    .push(FlatCmd::Assert(meta.clone(), e.clone()));
+                let assertion = FlatCmd::Assert(meta.clone(), e.clone());
+                self.blocks[cur].cmds.push(assertion);
+                Some(cur)
+            }
+            BoogieCmd::Goal { whole, parts } => {
+                let cmds = &mut self.blocks[cur].cmds;
+                cmds.push(FlatCmd::Goal(whole.clone(), flat_parts(parts)));
                 Some(cur)
             }
             BoogieCmd::Assume(e) => {

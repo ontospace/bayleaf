@@ -22,7 +22,9 @@ fn errors_with(program: &str, general_traits: GeneralTraits) -> Vec<(String, Str
     };
     (diagnostics.into_iter())
         .map(|error| {
-            let rest = program.get(error.span.start as usize..).unwrap_or_default();
+            let rest = program
+                .get(sources.reported(error.span).start as usize..)
+                .unwrap_or_default();
             let word = rest.split([' ', ')', ',', ';']).next().unwrap_or_default();
             (word.to_owned(), error.message)
         })

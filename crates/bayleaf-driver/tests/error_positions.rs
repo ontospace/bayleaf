@@ -64,6 +64,11 @@ fn errors_of_propositions_in_parentheses() {
 }
 
 #[test]
+fn errors_of_constructor_values_and_parts_of_propositions() {
+    same_as_dafny("constructors");
+}
+
+#[test]
 fn errors_of_traits_iterators_and_function_bodies() {
     same_as_dafny("declarations");
 }
@@ -75,7 +80,9 @@ fn errors_of_the_resolver() {
         "resolver_attributes",
         "resolver_calls",
         "resolver_duplicates",
+        "resolver_equality",
         "resolver_exports",
+        "resolver_frames",
         "resolver_late",
         "resolver_modules",
         "resolver_names",
@@ -140,4 +147,16 @@ method M() {
 }";
     let output = verify(program, &["--allow-warnings"]);
     assert!(output.contains("with 1 verified, 0 errors"), "{output}");
+}
+
+/// The solver gets one question for the whole condition. The log has the checks of Dafny.
+#[test]
+fn the_log_has_each_part_of_a_proved_condition() {
+    let program = "method M(x: int)
+  requires x > 5
+{
+  assert x > 0 && x > 1 && x > 2;
+}";
+    let output = verify(program, &["--log-format", "text"]);
+    assert_eq!(output.matches("(4,").count(), 3, "{output}");
 }

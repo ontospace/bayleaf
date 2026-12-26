@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::{Once, OnceLock};
 use std::time::Instant;
 
@@ -8,6 +9,7 @@ use z3::ast::Bool;
 use z3::{Config, Params, SatResult, Solver, StatisticsValue};
 
 use crate::cancel::{interruptible, is_cancelled};
+use crate::checks::Checks;
 use crate::strategy::{
     self, Answer, Backend, Outcome, Query, QueryLimits, UserLimits, WHOLE_RLIMIT,
 };
@@ -491,12 +493,22 @@ impl InProcZ3Worker {
 
     /// Evaluate a single verification condition in the current context.
     ///
-    /// The context must be new. When Z3 already built a solver in it, some proofs that are
-    /// immediate in a new context (and in a Z3 process) do not end.
+    /// As [`Self::eval_checks`], for a VC with one check for each flag.
     pub fn eval_vc(
         &mut self,
         smt2: &str,
         flag_names: &[String],
+        extract_counterexample: bool,
+    ) -> Z3EvalOutput {
+        self.eval_checks(smt2, &Checks::new(flag_names), extract_counterexample)
+    }
+
+    /// The context must be new. When Z3 already built a solver in it, some proofs that are
+    /// immediate in a new context (and in a Z3 process) do not end.
+    pub fn eval_checks(
+        &mut self,
+        smt2: &str,
+        checks: &Checks<'_>,
         extract_counterexample: bool,
     ) -> Z3EvalOutput {
         let parsed = split_smt2_for_inproc(smt2);
@@ -507,19 +519,20 @@ impl InProcZ3Worker {
         let mut vc = InProcVc {
             base: strip_trailing_goal_assert(&parsed.body),
             parsed: &parsed,
-            flag_names,
+            checks,
+            parts: None,
             started: Instant::now(),
             solver: Solver::new(),
-            base_loaded: false,
+            loaded: None,
         };
-        let outcome = strategy::solve(&mut vc, flag_names.len(), user);
+        let outcome = strategy::solve(&mut vc, checks.flag_names().len(), user);
         let resource_count = read_rlimit_count(&vc.solver);
         let counterexample = (outcome.status == Z3Status::Sat && extract_counterexample)
             .then(|| vc.counterexample(&outcome))
             .flatten();
         Z3EvalOutput {
             status: outcome.status,
-            failing_flags: outcome.failing,
+            failing_flags: checks.positions(&outcome.failing),
             resource_count,
             error_detail: outcome.detail,
             counterexample,
@@ -533,39 +546,63 @@ struct InProcVc<'a> {
     parsed: &'a ParsedSmt2<'a>,
     /// The body without the final goal assertion.
     base: Option<&'a str>,
-    flag_names: &'a [String],
+    checks: &'a Checks<'a>,
+    /// The VC with the parts of its assertions and without a goal, after the first use.
+    parts: Option<String>,
     started: Instant,
     solver: Solver,
-    /// `solver` is incremental and holds exactly the VC without its goal.
-    base_loaded: bool,
+    /// `solver` is incremental and holds exactly this text.
+    loaded: Option<Text>,
 }
 
-impl<'a> InProcVc<'a> {
-    /// Load the VC, with or without its goal, into a new solver.
-    fn load(
-        &mut self,
-        with_goal: bool,
-        incremental: bool,
-        limits: QueryLimits,
-    ) -> Result<(), String> {
-        self.base_loaded = false;
+/// What a solver starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Text {
+    Whole,
+    /// The VC without its goal.
+    Base,
+    /// `Base` with a flag for each part of an assertion.
+    Parts,
+}
+
+impl InProcVc<'_> {
+    /// Load the VC into a new solver.
+    fn load(&mut self, text: Text, incremental: bool, limits: QueryLimits) -> Result<(), String> {
+        self.loaded = None;
         self.solver = Solver::new();
         self.set_limits(limits)?;
         if incremental {
             self.solver.push();
         }
-        let body = if with_goal {
-            self.parsed.body.as_ref()
-        } else {
-            self.base()?
-        };
+        self.make_parts(text);
         self.solver
-            .load_smtlib2(body.as_bytes())
+            .load_smtlib2(self.text(text)?.as_bytes())
             .map_err(|err| format!("(error \"{err}\")"))
     }
 
-    fn base(&self) -> Result<&'a str, String> {
-        self.base.ok_or_else(|| "missing goal assertion".to_owned())
+    fn make_parts(&mut self, text: Text) {
+        if text == Text::Parts && self.parts.is_none() {
+            let script = self.checks.parts_script();
+            self.parts = script.map(|text| split_smt2_for_inproc(&text).body.into_owned());
+        }
+    }
+
+    fn text(&self, text: Text) -> Result<&str, String> {
+        match text {
+            Text::Whole => Some(self.parsed.body.as_ref()),
+            Text::Base => self.base,
+            Text::Parts => self.parts.as_deref(),
+        }
+        .ok_or_else(|| "missing goal assertion".to_owned())
+    }
+
+    /// The text that defines the flag of the assertion or part `idx`.
+    fn text_with(&self, idx: usize) -> Text {
+        if self.checks.is_part(idx) {
+            Text::Parts
+        } else {
+            Text::Base
+        }
     }
 
     fn set_limits(&self, limits: QueryLimits) -> Result<(), String> {
@@ -577,44 +614,44 @@ impl<'a> InProcVc<'a> {
     }
 
     fn try_check(&mut self, query: Query, limits: QueryLimits) -> Result<(Answer, u64), String> {
-        let flag_names = self.flag_names;
+        let checks = self.checks;
         match query {
-            Query::Whole => self.load(true, false, limits)?,
-            Query::WholeIncremental => self.load(true, true, limits)?,
+            Query::Whole => self.load(Text::Whole, false, limits)?,
+            Query::WholeIncremental => self.load(Text::Whole, true, limits)?,
             Query::WholeAfterLoad => {
-                self.load(false, true, limits)?;
+                self.load(Text::Base, true, limits)?;
                 self.solver.push();
-                self.solver.assert(make_flag_or_expr(flag_names));
+                self.solver.assert(make_flag_or_expr(checks.flag_names()));
             }
             Query::Single(idx) => {
-                self.load(false, false, limits)?;
+                self.load(self.text_with(idx), false, limits)?;
                 self.solver
-                    .assert(make_flag_or_expr(&flag_names[idx..=idx]));
+                    .assert(make_flag_or_expr(checks.flags(idx, idx + 1)));
             }
             Query::Range(lo, hi) => {
-                if self.base_loaded {
+                let text = self.text_with(lo);
+                if self.loaded == Some(text) {
                     self.set_limits(limits)?;
                 } else {
-                    self.load(false, true, limits)?;
+                    self.load(text, true, limits)?;
                 }
                 self.solver.push();
-                self.solver.assert(make_flag_or_expr(&flag_names[lo..hi]));
+                self.solver.assert(make_flag_or_expr(checks.flags(lo, hi)));
                 let checked = check_counted(&self.solver);
                 // A cut search can leave a large state behind, so start again after one.
-                self.base_loaded = self.solver.pop(1).is_ok() && checked.0 != Answer::Cut;
+                let is_clean = self.solver.pop(1).is_ok() && checked.0 != Answer::Cut;
+                self.loaded = is_clean.then_some(text);
                 return Ok(checked);
             }
             Query::OtherArith(flag) => {
-                let body = if flag.is_some() {
-                    self.base()?
-                } else {
-                    self.parsed.body.as_ref()
-                };
+                let text = flag.map_or(Text::Whole, |idx| self.text_with(idx));
+                self.make_parts(text);
+                let body = self.text(text)?;
                 let rlimit = limits.rlimit.to_string();
                 let mut options = self.parsed.options.clone();
                 options.push(("rlimit", rlimit.as_str()));
                 let cap_ms = limits.timeout_ms.map_or(0, u64::from);
-                let flag_name = flag.map(|idx| flag_names[idx].as_str());
+                let flag_name = flag.map(|idx| checks.flags(idx, idx + 1)[0].as_str());
                 let proved = check_smt2_with_arith_solver_6(body, &options, cap_ms, flag_name);
                 // That context is gone, so its resource use is not known.
                 return Ok(if proved {
@@ -628,17 +665,19 @@ impl<'a> InProcVc<'a> {
     }
 
     fn counterexample(&mut self, outcome: &Outcome) -> Option<String> {
-        if (outcome.whole_model || self.flag_names.len() <= 1)
+        let is_one_check = self.checks.flag_names().len() <= 1 && self.checks.parts(0).is_empty();
+        if (outcome.whole_model || is_one_check)
             && let Some(ce) = extract_model_counterexample(&self.solver)
         {
             return Some(ce);
         }
-        let flag = self.flag_names.get(*outcome.failing.first()?)?;
+        let first = *outcome.failing.first()?;
+        let flag = self.checks.flags(first, first + 1).first()?;
         let limits = QueryLimits {
             rlimit: u32::try_from(WHOLE_RLIMIT).unwrap_or(u32::MAX),
             timeout_ms: None,
         };
-        self.load(false, true, limits).ok()?;
+        self.load(self.text_with(first), true, limits).ok()?;
         self.solver.push();
         self.solver.assert(Bool::new_const(flag.as_str()));
         let _ = checked(&self.solver);
@@ -653,7 +692,11 @@ impl Backend for InProcVc<'_> {
     }
 
     fn model_flags(&mut self) -> Vec<usize> {
-        eval_model_failing_flags(&self.solver, self.flag_names)
+        eval_model_failing_flags(&self.solver, self.checks.flag_names())
+    }
+
+    fn parts(&self, idx: usize) -> Range<usize> {
+        self.checks.parts(idx)
     }
 
     fn has_other_arith(&self) -> bool {

@@ -1611,8 +1611,13 @@ fn objects_of_frame(ctx: &ResolverCtx, receiver: &Ty) -> Ty {
 
 fn resolve_frame_expr(ctx: &mut ResolverCtx, scope: &mut LocalScope, e: &Expr) -> TypedExpr {
     let mut resolved = resolve_expr(ctx, scope, e, None);
-    if let Expr::Paren(inner, span) = e
-        && matches!(**inner, Expr::Lambda { .. })
+    // For these two, the position in the text comes from the end of the expression.
+    let is_plain = !matches!(
+        resolved.kind,
+        TypedExprKind::FunctionCall { .. } | TypedExprKind::FieldRead { .. }
+    );
+    if let Expr::Paren(_, span) = e
+        && is_plain
     {
         resolved.span = *span;
     }

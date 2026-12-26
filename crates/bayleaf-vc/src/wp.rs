@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use bayleaf_boogie::{AssertMeta, BoogieExpr, BoogieSort};
 
@@ -9,6 +11,8 @@ pub struct VcPlan {
     pub bool_defs: Vec<(String, BoogieExpr)>,
     pub dsa_vars: Vec<(String, BoogieSort)>,
     pub assertions: Vec<(AssertMeta, String)>,
+    /// The same condition with one flag for each check of the assertions that have more than one.
+    pub parts: Option<Box<PartsPlan>>,
     pub goal_formula: BoogieExpr,
     pub resource_limit: Option<u64>,
     pub time_limit: Option<u64>,
@@ -49,12 +53,66 @@ fn contains_quant(e: &BoogieExpr, exists_only: bool) -> bool {
     }
 }
 
-#[must_use]
-#[allow(clippy::too_many_lines)]
-pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPlan> {
+/// The checks that Dafny makes for the assertions of a [`VcPlan`].
+#[derive(Debug, Clone)]
+pub struct PartsPlan {
+    /// The checks of all assertions with more than one check, in order, with their flags.
+    pub checks: Vec<(AssertMeta, String)>,
+    /// For each assertion of the outer plan, its checks in `checks`; empty for one check.
+    pub ranges: Vec<Range<usize>>,
+    dsa: Arc<DsaResult>,
+    plan: OnceLock<VcPlan>,
+}
+
+impl PartsPlan {
+    fn new(dsa: Arc<DsaResult>, group: &[Goal]) -> Self {
+        let mut checks = Vec::new();
+        let mut ranges = Vec::with_capacity(group.len());
+        for goal in group {
+            let start = checks.len();
+            if goal.checks.len() > 1 {
+                let with_flag =
+                    |meta: &AssertMeta| (meta.clone(), format!("bayleaf_fail_{}", meta.id));
+                checks.extend(goal.checks.iter().map(with_flag));
+            }
+            ranges.push(start..checks.len());
+        }
+        Self {
+            checks,
+            ranges,
+            dsa,
+            plan: OnceLock::new(),
+        }
+    }
+
+    /// The plan that defines the flags of the checks. Most conditions have a proof and do not need
+    /// it, so it is made only now.
+    pub fn plan(&self) -> &VcPlan {
+        self.plan.get_or_init(|| {
+            let bool_defs = definitions(&self.dsa, true).bool_defs;
+            plan_of_flags(&bool_defs, &self.dsa.vars, self.checks.clone())
+        })
+    }
+}
+
+/// An assertion of a condition with the checks that Dafny makes for it.
+struct Goal {
+    checks: Vec<AssertMeta>,
+    flag: String,
+}
+
+/// The definitions of a condition: whether each point can be reached, and whether each assertion
+/// fails.
+struct Definitions {
+    bool_defs: Vec<(String, BoogieExpr)>,
+    goals: Vec<Goal>,
+}
+
+/// If `split_goals`, each check of a goal is an assertion.
+fn definitions(dsa: &DsaResult, split_goals: bool) -> Definitions {
     let mut bool_defs: Vec<(String, BoogieExpr)> = Vec::new();
     let mut block_exit_reach: Vec<Option<String>> = vec![None; dsa.blocks.len()];
-    let mut assertions: Vec<(AssertMeta, String)> = Vec::new();
+    let mut goals: Vec<Goal> = Vec::new();
     let mut step_counter = 0_usize;
 
     for &bb_id in &dsa.topo_order {
@@ -85,22 +143,37 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
         let mut cur_reach = format!("bb_in_{bb_id}");
         bool_defs.push((cur_reach.clone(), reach_in));
 
-        for cmd in &blk.cmds {
-            let assumed = match cmd {
-                DsaCmd::Assume(e) => e,
-                DsaCmd::Assert(meta, e) => {
-                    let fail_flag = format!("bayleaf_fail_{}", meta.id);
-                    bool_defs.push((
-                        fail_flag.clone(),
-                        BoogieExpr::and(BoogieExpr::var(&cur_reach), BoogieExpr::not(e.clone())),
-                    ));
-                    assertions.push((meta.clone(), fail_flag));
-                    if meta.kind == "well-formedness" && contains_quant(e, false) {
-                        continue;
-                    }
-                    e
+        let cmds = blk.cmds.iter().flat_map(|cmd| match cmd {
+            DsaCmd::Goal(_, parts) if split_goals => parts.as_slice(),
+            cmd => std::slice::from_ref(cmd),
+        });
+        for cmd in cmds {
+            let (checks, assumed) = match cmd {
+                DsaCmd::Assume(e) => (Vec::new(), e),
+                DsaCmd::Assert(meta, e) => (vec![meta.clone()], e),
+                DsaCmd::Goal(whole, parts) => {
+                    let check = |part: &DsaCmd| match part {
+                        DsaCmd::Assert(meta, _) => Some(meta.clone()),
+                        _ => None,
+                    };
+                    (parts.iter().filter_map(check).collect(), whole)
                 }
             };
+            if let Some(first) = checks.first() {
+                let flag = format!("bayleaf_fail_{}", first.id);
+                let is_wf = first.kind == "well-formedness";
+                bool_defs.push((
+                    flag.clone(),
+                    BoogieExpr::and(
+                        BoogieExpr::var(&cur_reach),
+                        BoogieExpr::not(assumed.clone()),
+                    ),
+                ));
+                goals.push(Goal { checks, flag });
+                if is_wf && contains_quant(assumed, false) {
+                    continue;
+                }
+            }
             let next_r = format!("step_{step_counter}");
             step_counter += 1;
             bool_defs.push((
@@ -112,42 +185,57 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
         block_exit_reach[bb_id] = Some(cur_reach);
     }
 
-    if assertions.is_empty() {
-        return Vec::new();
+    Definitions { bool_defs, goals }
+}
+
+/// The plans for the solver. If `isolate_assertions`, each check of Dafny has its own plan.
+#[must_use]
+pub fn generate_vc_plans(dsa: &Arc<DsaResult>, isolate_assertions: bool) -> Vec<VcPlan> {
+    let Definitions {
+        bool_defs,
+        mut goals,
+    } = definitions(dsa, isolate_assertions);
+    if goals.iter().flat_map(|g| &g.checks).any(|m| m.is_focus) {
+        goals.retain(|g| g.checks.iter().any(|m| m.is_focus));
     }
 
-    if assertions.iter().any(|(m, _)| m.is_focus) {
-        assertions.retain(|(m, _)| m.is_focus);
-    }
-
-    if isolate_assertions {
-        assertions
-            .into_iter()
-            .map(|(meta, flag)| {
-                let goal = BoogieExpr::var(&flag);
-                build_sliced_plan(&bool_defs, &dsa.vars, vec![(meta, flag)], goal)
-            })
-            .collect()
-    } else {
-        let mut groups: Vec<Vec<(AssertMeta, String)>> = Vec::new();
-        for item in assertions {
-            match groups.last_mut() {
-                Some(last) if !item.0.is_split_here => last.push(item),
-                _ => groups.push(vec![item]),
-            }
+    let mut groups: Vec<Vec<Goal>> = Vec::new();
+    for goal in goals {
+        let starts_group = isolate_assertions || goal.checks.iter().any(|m| m.is_split_here);
+        match groups.last_mut() {
+            Some(last) if !starts_group => last.push(goal),
+            _ => groups.push(vec![goal]),
         }
-        groups
-            .into_iter()
-            .map(|group| {
-                let goal = group
-                    .iter()
-                    .map(|(_, flag)| BoogieExpr::var(flag))
-                    .reduce(BoogieExpr::or)
-                    .unwrap_or(BoogieExpr::BoolLit(false));
-                build_sliced_plan(&bool_defs, &dsa.vars, group, goal)
-            })
-            .collect()
     }
+    groups
+        .into_iter()
+        .map(|group| {
+            let parts = (group.iter().any(|goal| goal.checks.len() > 1))
+                .then(|| Box::new(PartsPlan::new(Arc::clone(dsa), &group)));
+            let first_checks = group
+                .into_iter()
+                .filter_map(|goal| Some((goal.checks.into_iter().next()?, goal.flag)))
+                .collect();
+            VcPlan {
+                parts,
+                ..plan_of_flags(&bool_defs, &dsa.vars, first_checks)
+            }
+        })
+        .collect()
+}
+
+/// The plan that asks if one of `assertions` can fail.
+fn plan_of_flags(
+    bool_defs: &[(String, BoogieExpr)],
+    vars: &[(String, BoogieSort)],
+    assertions: Vec<(AssertMeta, String)>,
+) -> VcPlan {
+    let goal = assertions
+        .iter()
+        .map(|(_, flag)| BoogieExpr::var(flag))
+        .reduce(BoogieExpr::or)
+        .unwrap_or(BoogieExpr::BoolLit(false));
+    build_sliced_plan(bool_defs, vars, assertions, goal)
 }
 
 fn build_sliced_plan(
@@ -196,6 +284,7 @@ fn build_sliced_plan(
         bool_defs,
         dsa_vars,
         assertions,
+        parts: None,
         goal_formula,
         resource_limit: None,
         time_limit: None,

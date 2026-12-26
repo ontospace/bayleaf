@@ -5,6 +5,8 @@ pub mod smt2;
 pub mod wp;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 pub use bayleaf_boogie::AssertMeta;
 use bayleaf_boogie::{BoogieCmd, BoogieDecl, BoogieProc, BoogieProgram};
@@ -21,6 +23,17 @@ use crate::smt2::{
 use crate::wp::generate_vc_plans;
 pub use crate::wp::{VcPlan, plan_has_exists};
 
+/// The assertions of a condition that stand for more than one check of Dafny. They are asked for
+/// alone only when the assertion has no proof.
+#[derive(Debug, Clone, Default)]
+pub struct VcParts {
+    /// For each flag of the condition, its parts in `flag_names`. Empty if there are no parts.
+    pub ranges: Vec<Range<usize>>,
+    pub flag_names: Vec<String>,
+    /// The script that defines `flag_names`. Empty if it is not made yet.
+    pub smt2: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct VerificationCondition {
     pub name: String,
@@ -32,8 +45,35 @@ pub struct VerificationCondition {
     pub smt2: String,
     pub uses_shared: bool,
     pub smt2_delta: String,
+    /// All checks that Dafny makes.
     pub assertions: Vec<AssertMeta>,
+    /// The flags in `smt2`: one for each check, except for an assertion with parts, which has one.
     pub flag_names: Vec<String>,
+    pub parts: VcParts,
+}
+
+/// All checks of `plan`, the flags of its assertions, and their parts.
+fn checks_of_plan(plan: &VcPlan) -> (Vec<AssertMeta>, Vec<String>, VcParts) {
+    let (firsts, flag_names): (Vec<_>, Vec<_>) = plan.assertions.iter().cloned().unzip();
+    let Some(parts) = &plan.parts else {
+        return (firsts, flag_names, VcParts::default());
+    };
+    let mut assertions = Vec::new();
+    for (first, range) in firsts.into_iter().zip(&parts.ranges) {
+        if range.is_empty() {
+            assertions.push(first);
+        } else {
+            let checks = parts.checks[range.clone()].iter();
+            assertions.extend(checks.map(|(meta, _)| meta.clone()));
+        }
+    }
+    let part_flags = parts.checks.iter().map(|(_, flag)| flag.clone());
+    let parts = VcParts {
+        ranges: parts.ranges.clone(),
+        flag_names: part_flags.collect(),
+        smt2: String::new(),
+    };
+    (assertions, flag_names, parts)
 }
 
 /// Lower one procedure to its VC plans; `smt2` is left empty for the caller to materialize.
@@ -45,7 +85,7 @@ fn lower_proc_plans<'a>(
 ) -> Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)> {
     let cfg = build_cfg(&proc_decl.body);
     let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
-    generate_vc_plans(&dsa, split_every_assert)
+    generate_vc_plans(&Arc::new(dsa), split_every_assert)
         .into_iter()
         .enumerate()
         .map(|(idx, mut plan)| {
@@ -57,8 +97,7 @@ fn lower_proc_plans<'a>(
             } else {
                 format!("{}#split{idx}", proc_decl.name)
             };
-            let (assertions, flag_names): (Vec<_>, Vec<_>) =
-                plan.assertions.iter().cloned().unzip();
+            let (assertions, flag_names, parts) = checks_of_plan(&plan);
             let vc = VerificationCondition {
                 name: vc_name,
                 verbose_name: proc_decl.verbose_name.clone(),
@@ -71,6 +110,7 @@ fn lower_proc_plans<'a>(
                 smt2_delta: String::new(),
                 assertions,
                 flag_names,
+                parts,
             };
             (vc, plan, pruned)
         })
@@ -89,6 +129,10 @@ fn lower_proc_to_vcs<'a>(
         .into_iter()
         .map(|(mut vc, plan, pruned)| {
             vc.smt2 = emit_smt2_cached(&plan, &pruned, decl_cache, opts);
+            if let Some(parts) = &plan.parts {
+                let pruned = prune_decls_with_index(&boogie.decls, trigger_index, parts.plan());
+                vc.parts.smt2 = emit_smt2_cached(parts.plan(), &pruned, decl_cache, opts);
+            }
             vc
         })
         .collect()
@@ -178,6 +222,8 @@ pub struct PreparedVerification<'a> {
     eligible_shared: Vec<bool>,
     plans: Vec<(VcPlan, PrunedDecls<'a>)>,
     decl_cache: DeclSmtCache<'a>,
+    /// Made only for the first condition that needs its parts.
+    trigger_index: OnceLock<TriggerIndex<'a>>,
 }
 
 impl<'a> PreparedVerification<'a> {
@@ -199,6 +245,7 @@ impl<'a> PreparedVerification<'a> {
             eligible_shared: Vec::new(),
             plans,
             decl_cache,
+            trigger_index: OnceLock::new(),
         }
     }
 
@@ -236,6 +283,24 @@ impl<'a> PreparedVerification<'a> {
     #[must_use]
     pub fn plan_and_pruned(&self, vc_idx: usize) -> Option<(&VcPlan, &PrunedDecls<'a>)> {
         self.plans.get(vc_idx).map(|(p, pr)| (p, pr))
+    }
+
+    /// The plan with the parts of one VC, and its declarations.
+    #[must_use]
+    pub fn parts_and_pruned(&self, vc_idx: usize) -> Option<(&VcPlan, PrunedDecls<'a>)> {
+        let parts = self.plans.get(vc_idx)?.0.parts.as_ref()?.plan();
+        let index = self
+            .trigger_index
+            .get_or_init(|| TriggerIndex::build(self.boogie_decls));
+        let pruned = prune_decls_with_index(self.boogie_decls, index, parts);
+        Some((parts, pruned))
+    }
+
+    /// The script that defines the parts of one VC.
+    #[must_use]
+    pub fn parts_smt2(&self, vc_idx: usize, opts: &DafnyOptions) -> Option<String> {
+        let (plan, pruned) = self.parts_and_pruned(vc_idx)?;
+        Some(emit_smt2_cached(plan, &pruned, &self.decl_cache, opts))
     }
 
     /// The standalone SMT-LIB2 script of one VC.
@@ -313,11 +378,13 @@ impl<'a> PreparedVerification<'a> {
 
     /// Materialize individual SMT-LIB2 for `vc_idx` if it was deferred during batching.
     pub fn materialize_vc_smt2(&mut self, vc_idx: usize, opts: &DafnyOptions) {
+        let parts_smt2 = self.parts_smt2(vc_idx, opts);
         if let Some(vc) = self.vcs.get_mut(vc_idx)
             && vc.smt2.is_empty()
             && let Some((plan, pruned)) = self.plans.get(vc_idx)
         {
             vc.smt2 = emit_smt2_cached(plan, pruned, &self.decl_cache, opts);
+            vc.parts.smt2 = parts_smt2.unwrap_or_default();
         }
     }
 
@@ -512,6 +579,10 @@ pub fn prepare_vcs_for_session<'a>(
 ) -> Option<PreparedVerification<'a>> {
     let split_every_assert = split_every_assert(opts);
     let mut procs = std::mem::take(&mut boogie.procs);
+    // The session asks one question for each condition, so it needs a flag for each check.
+    for cmd in procs.iter_mut().flat_map(|p| &mut p.body) {
+        cmd.split_goals();
+    }
     procs.retain(|p| {
         proc_matches_filters(p, opts, sources) && proc_has_member_prefix(p, member_prefixes)
     });
@@ -831,6 +902,7 @@ fn batch_plans<'a>(
         eligible_shared,
         plans,
         decl_cache,
+        trigger_index: OnceLock::new(),
     }
 }
 
@@ -902,6 +974,7 @@ pub fn generate_vcs_for_procs(
 pub fn proc_has_split_or_focus(body: &[BoogieCmd]) -> bool {
     body.iter().any(|cmd| match cmd {
         BoogieCmd::Assert(meta, _) => meta.is_split_here || meta.is_focus,
+        BoogieCmd::Goal { .. } => cmd.checks().any(|m| m.is_split_here || m.is_focus),
         BoogieCmd::If {
             then_cmds,
             else_cmds,

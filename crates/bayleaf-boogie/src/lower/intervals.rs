@@ -253,7 +253,7 @@ impl<'a> Graph<'a> {
                 cur
             }
             BoogieCmd::Capture(_) | BoogieCmd::Inline(_) => cur,
-            BoogieCmd::Block(cmds) => self.seq(cmds, cur),
+            BoogieCmd::Block(cmds) | BoogieCmd::Goal { parts: cmds, .. } => self.seq(cmds, cur),
             BoogieCmd::If {
                 cond,
                 then_cmds,
@@ -1031,7 +1031,9 @@ impl Thresholds {
                     self.cmds(then_cmds, opaque);
                     self.cmds(else_cmds, opaque);
                 }
-                BoogieCmd::Block(body) => self.cmds(body, opaque),
+                BoogieCmd::Block(body) | BoogieCmd::Goal { parts: body, .. } => {
+                    self.cmds(body, opaque);
+                }
                 BoogieCmd::LoopScope { body, .. } => {
                     self.cmds(body, opaque);
                     let guard = split_loop_body(body).and_then(|parts| parts.guard);

@@ -451,7 +451,9 @@ impl CanCallSymbols {
             let mut parts = Vec::new();
             match &cmd {
                 BoogieCmd::Assume(expr) if self.plain_facts.contains(expr) => {}
-                BoogieCmd::Assert(_, expr) | BoogieCmd::Assume(expr) => {
+                BoogieCmd::Assert(_, expr)
+                | BoogieCmd::Goal { whole: expr, .. }
+                | BoogieCmd::Assume(expr) => {
                     self.collect(expr, &mut parts);
                 }
                 BoogieCmd::Assign(assigns) => {
@@ -467,6 +469,10 @@ impl CanCallSymbols {
             out.extend(parts.into_iter().map(BoogieCmd::Assume));
             out.push(match cmd {
                 BoogieCmd::Assert(meta, goal) => BoogieCmd::Assert(meta, self.guarded_goal(goal)),
+                BoogieCmd::Goal { whole, parts } => BoogieCmd::Goal {
+                    whole: self.guarded_goal(whole),
+                    parts: self.assume_in(parts),
+                },
                 BoogieCmd::If {
                     cond,
                     then_cmds,
