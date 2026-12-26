@@ -223,7 +223,7 @@ pub(super) struct ArgumentConstraint {
     pub(super) is_known: bool,
 }
 
-const fn arrow_freedom(kind: &bayleaf_syntax::ArrowKind) -> u8 {
+const fn arrow_freedom(kind: bayleaf_syntax::ArrowKind) -> u8 {
     match kind {
         bayleaf_syntax::ArrowKind::Pure => 0,
         bayleaf_syntax::ArrowKind::Partial => 1,
@@ -234,7 +234,7 @@ const fn arrow_freedom(kind: &bayleaf_syntax::ArrowKind) -> u8 {
 /// `src` is an arrow type that allows more preconditions or more `reads` than the arrow type `dst`.
 fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
     let freedom = |ty: &Ty| match unwrap_ghost_ty(ty) {
-        Ty::Arrow { kind, .. } => Some(arrow_freedom(kind)),
+        Ty::Arrow { kind, .. } => Some(arrow_freedom(*kind)),
         _ => None,
     };
     if let (Some(src), Some(dst)) = (element_type(src), element_type(dst)) {
@@ -1721,7 +1721,7 @@ impl<'a> LowerCtx<'a> {
             && let Some(widest) = elems
                 .iter()
                 .filter_map(|x| self.own_arrow_kind(x))
-                .max_by_key(arrow_freedom)
+                .max_by_key(|kind| arrow_freedom(*kind))
             && let Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) = ty.to_mut()
             && let Ty::Arrow { kind, .. } = elem.as_mut()
         {
@@ -1741,7 +1741,7 @@ impl<'a> LowerCtx<'a> {
             (false, false) => ArrowKind::Pure,
         };
         let widest = |kinds: &mut dyn Iterator<Item = Option<ArrowKind>>| {
-            kinds.flatten().max_by_key(arrow_freedom)
+            kinds.flatten().max_by_key(|kind| arrow_freedom(*kind))
         };
         match &e.kind {
             TypedExprKind::Lambda {
@@ -1761,7 +1761,7 @@ impl<'a> LowerCtx<'a> {
                 Some(if is_value {
                     of_clauses(f.reads_star || !f.reads.is_empty(), !f.requires.is_empty())
                 } else {
-                    kind.clone()
+                    *kind
                 })
             }
             TypedExprKind::If {
@@ -1779,7 +1779,7 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. } => {
                 self.own_arrow_kind(body)
             }
-            _ => Some(kind.clone()),
+            _ => Some(*kind),
         }
     }
 

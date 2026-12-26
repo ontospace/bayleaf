@@ -62,7 +62,7 @@ impl CanCallSymbols {
     /// Adds to each axiom about the type of a value the `#canCall` facts of the constraints in it,
     /// as the axiom of `$Is` in Dafny does.
     pub fn complete_type_axioms(&self, decls: &mut [BoogieDecl]) {
-        let is_constraint = |name: &String| name.ends_with(".pred");
+        let is_constraint = |name: &String| is_constraint_name(name);
         let symbols = (self.symbols.iter())
             .filter(|(name, _)| is_constraint(name))
             .map(|(name, symbol)| (name.clone(), symbol.clone()))
@@ -348,7 +348,7 @@ impl CanCallSymbols {
     ) {
         if let BoogieExpr::App(name, args) = expr
             && (self.symbols.contains_key(name) || name.starts_with("Apply#"))
-            && !name.ends_with(".pred")
+            && !is_constraint_name(name)
             && args.iter().all(is_trigger_term)
             && !inner
                 .iter()
@@ -547,6 +547,11 @@ fn push_new(out: &mut Vec<BoogieExpr>, part: BoogieExpr) {
     if !out.contains(&part) {
         out.push(part);
     }
+}
+
+/// The name of the constraint of a subset type or newtype, as `define_constraint` makes it.
+fn is_constraint_name(name: &str) -> bool {
+    name.strip_suffix(".pred").is_some()
 }
 
 /// Triggers cannot have logical or arithmetic operators.

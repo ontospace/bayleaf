@@ -1314,10 +1314,10 @@ fn check_ensures_for_each_result(
     f: &FunctionHir,
     env: &HashMap<LocalId, BoogieExpr>,
     (measure, types): (&[BoogieExpr], &[Ty]),
-    result: BoogieExpr,
+    result: &BoogieExpr,
     out: &mut Vec<BoogieCmd>,
 ) {
-    assume_var_constraints(ctx, &result, &f.return_ty, out);
+    assume_var_constraints(ctx, result, &f.return_ty, out);
     let mut env = env.clone();
     for ens in &f.ensures {
         let (clause, result_id) = ensures_of_result(f, &ens.expr);
@@ -1604,7 +1604,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             f,
             &env,
             (&dec_exprs, &dec_tys),
-            BoogieExpr::var(&ret_var),
+            &BoogieExpr::var(&ret_var),
             &mut ensures_wf,
         );
         ctx.can_call.self_call = None;
@@ -1728,7 +1728,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             f,
             &env,
             (&dec_exprs, &dec_tys),
-            BoogieExpr::var(ret_var),
+            &BoogieExpr::var(ret_var),
             &mut body,
         );
         ctx.can_call.self_call = None;
