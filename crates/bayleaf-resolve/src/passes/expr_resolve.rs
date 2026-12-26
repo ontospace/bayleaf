@@ -2957,10 +2957,17 @@ fn resolve_match_expr(
     }
     let mut r_cases = Vec::with_capacity(cases.len());
     let mut result_ty = expected.cloned();
+    let (errors, mut pattern_errors) = (ctx.diagnostics.len(), Vec::new());
     for case in cases {
         scope.push_frame();
+        let before = ctx.diagnostics.len();
         let pat = resolve_pattern(ctx, scope, &case.pattern, &scrut_ty);
+        let after = ctx.diagnostics.len();
+        pattern_errors.append(&mut ctx.pattern_errors);
         let body = resolve_expr(ctx, scope, &case.body, result_ty.as_ref());
+        if after > before {
+            ctx.drop_case_errors(after);
+        }
         if let Some(rt) = &result_ty {
             let _ = ctx.unifier.unify(rt, &body.ty);
         } else {
@@ -2973,6 +2980,7 @@ fn resolve_match_expr(
             span: case.span,
         });
     }
+    ctx.keep_pattern_errors(errors, pattern_errors);
     let ty = if let Some(t) = result_ty {
         ctx.unifier.resolve(&t)
     } else {
@@ -7649,7 +7657,10 @@ pub fn resolve_pattern(
             let rl = resolve_pattern(ctx, scope, left, expected_ty);
             ctx.pattern_place.is_part = true;
             // A name in both patterns is no duplicate; it is an error in each of them.
-            let of_left = scope.frames.last_mut().map(std::mem::take);
+            // The type system refresh reports it.
+            let of_left = (!ctx.type_system_refresh)
+                .then(|| scope.frames.last_mut().map(std::mem::take))
+                .flatten();
             let rr = resolve_pattern(ctx, scope, right, expected_ty);
             if let (Some(frame), Some(names)) = (scope.frames.last_mut(), of_left) {
                 frame.extend(names);
@@ -7719,14 +7730,14 @@ fn resolve_tuple_pattern(
         && !matches!(exp.unwrap_subset_base(), Ty::Proxy(_) | Ty::Error)
         && !ctx.included_files.contains(&span.file.source())
     {
-        ctx.error(span, "parentheses are not allowed around a pattern");
+        ctx.pattern_error(span, "parentheses are not allowed around a pattern");
     }
     if elems.len() > 1
         && let Ty::Tuple(ts) = exp.unwrap_subset_base()
         && ts.len() != elems.len()
         && !ctx.included_files.contains(&span.file.source())
     {
-        ctx.error(
+        ctx.pattern_error(
             span,
             format!(
                 "tuple pattern length mismatch (expected {}, got {})",
@@ -7842,7 +7853,7 @@ fn resolve_ident_pattern(
             },
         );
         if !valid_init && !ctx.included_files.contains(&ident.span.file.source()) {
-            ctx.error(
+            ctx.pattern_error(
                 ident.span,
                 format!("{} is not initialized as a constant literal", ident.name),
             );
@@ -7859,7 +7870,10 @@ fn resolve_ident_pattern(
         ctx.error(ident.span, message.to_owned());
     }
     let id = ctx.alloc_local();
+    let errors = ctx.diagnostics.len();
     ctx.check_new_name(scope, "parameter", &ident.name, ident.span);
+    let duplicate = ctx.diagnostics.iter().skip(errors).cloned();
+    ctx.pattern_errors.extend(duplicate);
     scope.insert(
         ident.name.clone(),
         LocalBinding {
@@ -7916,7 +7930,7 @@ fn resolve_ctor_pattern(
             span,
         };
     }
-    ctx.error(
+    ctx.pattern_error(
         span,
         format!("unresolved constructor pattern '{ctor_name}'"),
     );

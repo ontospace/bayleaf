@@ -176,6 +176,8 @@ pub struct ResolverCtx {
     pub induction_warnings: Vec<Diagnostic>,
     /// The place of the pattern that is resolved now.
     pub pattern_place: PatternPlace,
+    /// The errors that Dafny finds in all patterns of a `match` before it resolves the cases.
+    pub pattern_errors: Vec<Diagnostic>,
     /// The statements of the form `assert!(..)`.
     pub negated_asserts: HashSet<Span>,
     /// The quantifiers of the form `exists x :: A ==> B`.
@@ -258,6 +260,7 @@ impl ResolverCtx {
             clause_warnings: Vec::new(),
             induction_warnings: Vec::new(),
             pattern_place: PatternPlace::default(),
+            pattern_errors: Vec::new(),
             negated_asserts: HashSet::new(),
             exists_implications: HashSet::new(),
             enforce_determinism: false,
@@ -377,6 +380,30 @@ impl ResolverCtx {
 
     pub fn error(&mut self, span: Span, msg: impl Into<String>) {
         self.diagnostics.push(Diagnostic::error(span, msg));
+    }
+
+    /// Reports an error that Dafny finds before it resolves the cases of a `match`.
+    pub fn pattern_error(&mut self, span: Span, msg: impl Into<String>) {
+        let error = Diagnostic::error(span, msg);
+        self.pattern_errors.push(error.clone());
+        self.diagnostics.push(error);
+    }
+
+    /// Dafny does not resolve the cases of a `match` with `found` errors in its patterns. So this
+    /// drops the other errors after the first `start` errors. The type system refresh has one pass.
+    pub fn keep_pattern_errors(&mut self, start: usize, found: Vec<Diagnostic>) {
+        if !self.type_system_refresh && !found.is_empty() {
+            self.diagnostics.truncate(start);
+            self.diagnostics.extend(found);
+        }
+    }
+
+    /// Dafny does not resolve the body of a case with an error in its pattern. So this drops the
+    /// errors after the first `start` errors. The type system refresh resolves the body.
+    pub fn drop_case_errors(&mut self, start: usize) {
+        if !self.type_system_refresh {
+            self.diagnostics.truncate(start);
+        }
     }
 
     /// Reports an error that does not stop the later stages of Dafny.
