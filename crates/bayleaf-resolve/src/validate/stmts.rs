@@ -5,8 +5,8 @@ use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{ArrowKind, Expr, MethodKind, SpecClause, Stmt};
 
 use crate::model::hir::{
-    TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedStmt,
-    TypedStmtKind, TypedVarInit,
+    ClassHir, FieldHir, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind,
+    TypedStmt, TypedStmtKind, TypedVarInit,
 };
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
@@ -434,8 +434,8 @@ fn is_mutable_member_on_ty(
     match base {
         Ty::Class { id, .. } => {
             if let Some(c) = ctx.class_decl(*id) {
-                if c.fields.iter().any(|f| f.name == member) {
-                    return true;
+                if let Some(field) = c.fields.iter().find(|f| f.name == member) {
+                    return !(c.is_iterator && is_fixed_iterator_field(c, field));
                 }
                 if allow_const && has_unset_const_named(ctx, &c.consts, member) {
                     return true;
@@ -484,6 +484,15 @@ fn is_mutable_member_on_ty(
         }
         _ => true,
     }
+}
+
+/// Only an iterator itself changes the history of a yield parameter, and nothing changes its
+/// parameters, frames and measures.
+fn is_fixed_iterator_field(iterator: &ClassHir, field: &FieldHir) -> bool {
+    let is_history_of = |y: &FieldHir| {
+        y.span == field.span && field.name.strip_suffix('s') == Some(y.name.as_str())
+    };
+    iterator.immutable_fields.contains(&field.name) || iterator.fields.iter().any(is_history_of)
 }
 
 fn has_const_named(ctx: &ResolverCtx, consts: &[DefId], name: &str) -> bool {

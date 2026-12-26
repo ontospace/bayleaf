@@ -8861,35 +8861,6 @@ fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
     }
 }
 
-fn mark_first_assert_split_here(cmds: &mut [BoogieCmd]) -> bool {
-    for cmd in cmds {
-        match cmd {
-            BoogieCmd::Assert(meta, _) => {
-                meta.is_split_here = true;
-                return true;
-            }
-            BoogieCmd::Block(inner) => {
-                if mark_first_assert_split_here(inner) {
-                    return true;
-                }
-            }
-            BoogieCmd::If {
-                then_cmds,
-                else_cmds,
-                ..
-            } => {
-                if mark_first_assert_split_here(then_cmds)
-                    || mark_first_assert_split_here(else_cmds)
-                {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 fn lower_if_stmt(
     pb: &mut ProcBuilder<'_, '_>,
     cond: Option<&TypedExpr>,
@@ -8909,10 +8880,6 @@ fn lower_if_stmt(
     let mut e_cmds = Vec::new();
     if let Some(el) = else_branch {
         lower_stmt(pb, el, &mut e_cmds);
-    }
-    if lcond.is_none() && !t_cmds.is_empty() && !e_cmds.is_empty() {
-        mark_first_assert_split_here(&mut t_cmds);
-        mark_first_assert_split_here(&mut e_cmds);
     }
     out.push(BoogieCmd::If {
         cond: lcond,
