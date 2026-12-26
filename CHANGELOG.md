@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Wrapped bit-vector-to-integer conversions in Dafny's `nat_from_bvN` helper with its range axiom, and avoided eager `dtype` instantiations for collection elements and redundant field refinement checks. This fixes the `SchorrWaite-stages` verification timeout regression from PR #36 and speeds up `comp/rust/newtypes`.
+- Checked nested arrow types inside collections and maps, and matched Dafny's default collection-element type inference on array assignments.
 - Fixed false proofs: a function could use its own postcondition before its termination check, for example in a lambda expression or in `seq(3, i => F(i))`. As in Dafny, facts about a call are now known only where the call is well-formed.
 - Fixed false proofs: a cast, an assignment, an argument or a result that goes from a parent type to a child type now needs a proof of the dynamic type, and a type test is no longer true for each object. The same check exists for type arguments, elements of displays and arrays, `return` of a value outside of a subset type, and casts between numbers. Programs without such a proof no longer verify, as in Dafny.
 - A function with a precondition or a `reads` clause is not a value of type `A -> B`, and `requires` and `reads` of a function value are ghost. The constraint of a subset type or newtype must be well-formed.

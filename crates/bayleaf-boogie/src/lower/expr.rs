@@ -570,6 +570,62 @@ fn ordinal_offset(o: BoogieExpr) -> BoogieExpr {
     BoogieExpr::app("ORD#Offset", vec![o])
 }
 
+/// The number that the bit-vector `value` of width `w` represents. As in Dafny, an axiom gives its
+/// range and its value: the solver finds the range of its own function only bit by bit.
+fn nat_from_bv(ctx: &LowerCtx<'_>, value: BoogieExpr, w: u32) -> BoogieExpr {
+    ctx.nat_from_bv_widths.borrow_mut().insert(w);
+    BoogieExpr::app(format!("nat_from_bv{w}"), vec![value])
+}
+
+/// Declares the functions that [`nat_from_bv`] used.
+pub(super) fn ensure_nat_from_bv_decls(ctx: &mut LowerCtx<'_>) {
+    let widths = ctx.nat_from_bv_widths.take();
+    for w in widths {
+        let name = format!("nat_from_bv{w}");
+        let var = BoogieExpr::var("b");
+        let number = BoogieExpr::app(name.clone(), vec![var.clone()]);
+        let is_natural = BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), number.clone());
+        let limit = BoogieExpr::IntLit(power_of_two(w));
+        let is_small = BoogieExpr::bin(BBinOp::Lt, number.clone(), limit);
+        let is_value = BoogieExpr::eq(number.clone(), BoogieExpr::BvToInt(Box::new(var)));
+        ctx.decls.push(BoogieDecl::Function {
+            name: name.clone(),
+            params: vec![("b".to_owned(), BoogieSort::BitVec(w))],
+            ret: BoogieSort::Int,
+            body: None,
+            uses: vec![name.clone()],
+        });
+        ctx.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("b".to_owned(), BoogieSort::BitVec(w))],
+                vec![vec![number]],
+                None,
+                BoogieExpr::and(BoogieExpr::and(is_natural, is_small), is_value),
+            ),
+            uses: vec![name],
+        });
+    }
+}
+
+/// The decimal digits of 2 to the power of `exponent`.
+fn power_of_two(exponent: u32) -> String {
+    let mut digits = vec![1_u8];
+    for _ in 0..exponent {
+        let mut carry = 0;
+        for digit in &mut digits {
+            let double = *digit * 2 + carry;
+            *digit = double % 10;
+            carry = double / 10;
+        }
+        if carry > 0 {
+            digits.push(carry);
+        }
+    }
+    (digits.iter().rev())
+        .map(|digit| char::from(b'0' + digit))
+        .collect()
+}
+
 fn lower_cast_expr(ctx: &LowerCtx<'_>, li: BoogieExpr, from_ty: &Ty, to_ty: &Ty) -> BoogieExpr {
     match (
         from_ty.unwrap_newtype_and_subset_base(),
@@ -584,18 +640,18 @@ fn lower_cast_expr(ctx: &LowerCtx<'_>, li: BoogieExpr, from_ty: &Ty, to_ty: &Ty)
         ),
         (Ty::Int | Ty::Nat | Ty::BitVec(0), Ty::Char) => BoogieExpr::app("char#FromInt", vec![li]),
         (Ty::BitVec(0), Ty::Int | Ty::Nat) => li,
-        (Ty::BitVec(_), Ty::Int | Ty::Nat) => BoogieExpr::BvToInt(Box::new(li)),
-        (Ty::BitVec(_), Ty::Real) => {
-            BoogieExpr::app("Real#FromInt", vec![BoogieExpr::BvToInt(Box::new(li))])
+        (Ty::BitVec(w), Ty::Int | Ty::Nat) => nat_from_bv(ctx, li, *w),
+        (Ty::BitVec(w), Ty::Real) => {
+            BoogieExpr::app("Real#FromInt", vec![nat_from_bv(ctx, li, *w)])
         }
         (Ty::Real, Ty::BitVec(w)) => {
             coerce_bv_width(BoogieExpr::app("Real#Floor", vec![li]), &Ty::Int, *w)
         }
         (Ty::BitVec(w), Ty::Char) => {
             let int_e = if *w > 32 {
-                BoogieExpr::BvToInt(Box::new(coerce_bv_width(li, from_ty, 32)))
+                nat_from_bv(ctx, coerce_bv_width(li, from_ty, 32), 32)
             } else {
-                BoogieExpr::BvToInt(Box::new(li))
+                nat_from_bv(ctx, li, *w)
             };
             BoogieExpr::app("char#FromInt", vec![int_e])
         }
@@ -610,8 +666,8 @@ fn lower_cast_expr(ctx: &LowerCtx<'_>, li: BoogieExpr, from_ty: &Ty, to_ty: &Ty)
         (Ty::Int | Ty::Nat | Ty::BitVec(0), Ty::Ordinal) => {
             BoogieExpr::app("ORD#FromNat", vec![li])
         }
-        (Ty::BitVec(_), Ty::Ordinal) => {
-            BoogieExpr::app("ORD#FromNat", vec![BoogieExpr::BvToInt(Box::new(li))])
+        (Ty::BitVec(w), Ty::Ordinal) => {
+            BoogieExpr::app("ORD#FromNat", vec![nat_from_bv(ctx, li, *w)])
         }
         (Ty::Char, Ty::Ordinal) => {
             BoogieExpr::app("ORD#FromNat", vec![BoogieExpr::app("char#ToInt", vec![li])])
@@ -8314,10 +8370,7 @@ fn wf_numeric_conversion(
 /// Whether the bit-vector `li` of width `w` is the code of a character.
 fn bv_is_char(ctx: &LowerCtx<'_>, li: &BoogieExpr, w: u32) -> BoogieExpr {
     if w <= 32 {
-        return BoogieExpr::app(
-            "char#IsChar",
-            vec![BoogieExpr::BvToInt(Box::new(li.clone()))],
-        );
+        return BoogieExpr::app("char#IsChar", vec![nat_from_bv(ctx, li.clone(), w)]);
     }
     let lit = |n: &str| BoogieExpr::BvLit(n.to_owned(), w);
     let le = |a: BoogieExpr, b: BoogieExpr| BoogieExpr::bin(BBinOp::BvULe, a, b);
@@ -9302,7 +9355,7 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
                 _ => None,
             });
             // Dafny has only the axiom of the field. The solver finds a refinement sooner here.
-            if !ctx.ty_has_refinement_constraint(&expr.ty)
+            if (!ctx.ty_has_refinement_constraint(&expr.ty) || !ctx.mentions_subset(&expr.ty, 0))
                 && declared_in.is_some_and(|id| ctx.field_axiom_gives_type(id, field))
             {
                 return;

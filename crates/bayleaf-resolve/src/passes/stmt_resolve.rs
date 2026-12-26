@@ -23,8 +23,9 @@ use crate::passes::decl_resolve::{
 use crate::passes::expr_resolve::check_index_type;
 use crate::passes::expr_resolve::{
     conjoin_binder_ranges, fill_default_arg_slots, infer_omitted_type_args, is_assignable_subtype,
-    join_types, resolve_bound_vars, resolve_bound_vars_with_domains, resolve_expr,
-    resolve_failed_ty, resolve_frame, resolve_new_expr, resolve_pattern, try_extract_module_path,
+    join_types, makes_collection, resolve_bound_vars, resolve_bound_vars_with_domains,
+    resolve_expr, resolve_failed_ty, resolve_frame, resolve_new_expr, resolve_pattern,
+    try_extract_module_path, without_number_constraints,
 };
 use crate::passes::local_types::{
     check_method_results, declare_open_var, inferred_type, is_display_with_type, is_reference,
@@ -4135,6 +4136,56 @@ fn is_typed_constructor(
             .is_some_and(|first| first.is_known)
 }
 
+fn wider_collection_hint(
+    ctx: &ResolverCtx,
+    lhs: Option<&TypedAssignLhs>,
+    rhs: &AssignRhs,
+) -> Option<Ty> {
+    match (lhs, rhs) {
+        (Some(TypedAssignLhs::Index { indices, ty, .. }), AssignRhs::Expr(e))
+            if indices.len() == 1 && !ctx.type_system_refresh && makes_collection(e) =>
+        {
+            Some(without_number_constraints(ctx, &ctx.unifier.resolve(ty)))
+        }
+        _ => None,
+    }
+}
+
+fn is_same_element_array_local(
+    ctx: &ResolverCtx,
+    scope: &LocalScope,
+    lhs_ty: Option<&Ty>,
+    rhs: &AssignRhs,
+) -> bool {
+    if ctx.type_system_refresh {
+        return false;
+    }
+    let (AssignRhs::Expr(Expr::Ident(rid)), Some(lhs_ty)) = (rhs, lhs_ty) else {
+        return false;
+    };
+    let Ty::Array {
+        dims: d1, elem: e1, ..
+    } = ctx.unifier.resolve(lhs_ty)
+    else {
+        return false;
+    };
+    let Some(rb) = scope.lookup(&rid.name) else {
+        return false;
+    };
+    if !scope.unannotated_locals.contains(&rb.id) {
+        return false;
+    }
+    let Ty::Array {
+        dims: d2, elem: e2, ..
+    } = ctx.unifier.resolve(&rb.ty)
+    else {
+        return false;
+    };
+    d1 == d2
+        && is_assignable_subtype(&ctx.program, &e2, &e1)
+        && is_assignable_subtype(&ctx.program, &e1, &e2)
+}
+
 fn resolve_assign_exprs(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -4167,25 +4218,21 @@ fn resolve_assign_exprs(
             }
         }
         let exp = r_lhs.get(idx).map(TypedAssignLhs::ty);
-        if !ctx.type_system_refresh
-            && let AssignRhs::Expr(e @ Expr::Ident(rid)) = r
-            && let Some(lhs_ty) = exp
-            && let Ty::Array {
-                dims: d1, elem: e1, ..
-            } = ctx.unifier.resolve(lhs_ty)
-            && let Some(rb) = scope.lookup(&rid.name)
-            && scope.unannotated_locals.contains(&rb.id)
-            && let Ty::Array {
-                dims: d2, elem: e2, ..
-            } = ctx.unifier.resolve(&rb.ty)
-            && d1 == d2
-            && is_assignable_subtype(&ctx.program, &e2, &e1)
-            && is_assignable_subtype(&ctx.program, &e1, &e2)
+        if is_same_element_array_local(ctx, scope, exp, r)
+            && let AssignRhs::Expr(e) = r
         {
             r_rhs.push(TypedAssignRhs::Expr(resolve_expr(ctx, scope, e, None)));
             continue;
         }
-        r_rhs.push(resolve_assign_rhs(ctx, scope, r, exp, op));
+        // As in Dafny, the element type of an array does not decide the type of a new collection.
+        let wider = wider_collection_hint(ctx, r_lhs.get(idx), r);
+        r_rhs.push(resolve_assign_rhs(
+            ctx,
+            scope,
+            r,
+            wider.as_ref().or(exp),
+            op,
+        ));
     }
     for (l, r) in r_lhs.iter_mut().zip(&r_rhs) {
         widen_arrow_local(ctx, scope, l, r);
