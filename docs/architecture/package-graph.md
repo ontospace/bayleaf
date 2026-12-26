@@ -149,7 +149,7 @@ flowchart TD
 | `crates/bayleaf-vc` | L5 `vc` | 6 | 4446 | 6 | 2 | `bayleaf-boogie`, `bayleaf-core` |
 | `crates/bayleaf-boogie` | L4 `boogie` | 18 | 41459 | 7 | 4 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax` |
 | `crates/bayleaf-rewrite` | L3 `rewrite` | 4 | 8686 | 5 | 3 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
-| `crates/bayleaf-resolve` | L2 `resolve` | 56 | 54046 | 8 | 2 | `bayleaf-core`, `bayleaf-syntax` |
+| `crates/bayleaf-resolve` | L2 `resolve` | 56 | 54076 | 8 | 2 | `bayleaf-core`, `bayleaf-syntax` |
 | `crates/bayleaf-syntax` | L1 `syntax` | 18 | 12599 | 9 | 1 | `bayleaf-core` |
 | `crates/bayleaf-core` | L0 `core` | 11 | 4296 | 13 | 0 | — |
 

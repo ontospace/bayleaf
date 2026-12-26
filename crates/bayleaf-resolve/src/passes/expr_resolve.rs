@@ -3681,37 +3681,61 @@ struct NewObjectCtor {
 }
 
 fn find_new_object_ctor(
-    ctx: &ResolverCtx,
+    ctx: &mut ResolverCtx,
+    scope: &LocalScope,
     out: &Ty,
     wanted_ctor: Option<&str>,
+    ctor_type_args: &[TypeExpr],
     has_init: bool,
 ) -> Option<NewObjectCtor> {
     let Ty::Class { id, args, .. } = out else {
         return None;
     };
-    let cl = ctx.class_decl(*id)?;
-    let mapping = type_param_mapping(&cl.type_params, args);
-    let wanted = has_init.then(|| wanted_ctor.unwrap_or("constructor"))?;
-    let mut methods = cl.methods.iter().filter_map(|id| ctx.method(*id));
-    let found = methods.find(|m| {
-        let is_constructor = m.kind == bayleaf_syntax::MethodKind::Constructor;
-        let can_init = wanted_ctor.is_some() && !m.is_static && m.returns.is_empty();
-        m.name == wanted && (is_constructor || can_init)
-    });
-    found.map(|m| {
+    let (ctor_id, description, is_method, params, mut mapping, ctor_type_params) = {
+        let cl = ctx.class_decl(*id)?;
+        let mapping = type_param_mapping(&cl.type_params, args);
+        let wanted = has_init.then(|| wanted_ctor.unwrap_or("constructor"))?;
+        let mut methods = cl.methods.iter().filter_map(|id| ctx.method(*id));
+        let m = methods.find(|m| {
+            let is_constructor = m.kind == bayleaf_syntax::MethodKind::Constructor;
+            let can_init = wanted_ctor.is_some() && !m.is_static && m.returns.is_empty();
+            m.name == wanted && (is_constructor || can_init)
+        })?;
         let is_method = m.kind != bayleaf_syntax::MethodKind::Constructor;
         let description = match (is_method, m.name.as_str()) {
             (true, name) => format!("method '{name}'"),
             (false, "constructor") => "constructor '_ctor'".to_owned(),
             (false, name) => format!("constructor '{name}'"),
         };
-        NewObjectCtor {
-            id: m.id,
+        (
+            m.id,
             description,
             is_method,
-            params: m.params.clone(),
+            m.params.clone(),
             mapping,
-        }
+            m.type_params.clone(),
+        )
+    };
+    if !ctor_type_params.is_empty() {
+        let resolved_ctor_targs: Vec<Ty> = if ctor_type_args.len() == ctor_type_params.len() {
+            ctor_type_args
+                .iter()
+                .map(|ta| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, ta))
+                .collect()
+        } else {
+            ctor_type_params
+                .iter()
+                .map(|_| ctx.unifier.fresh_proxy())
+                .collect()
+        };
+        mapping.extend(type_param_mapping(&ctor_type_params, &resolved_ctor_targs));
+    }
+    Some(NewObjectCtor {
+        id: ctor_id,
+        description,
+        is_method,
+        params,
+        mapping,
     })
 }
 
@@ -4015,11 +4039,17 @@ fn resolve_new_object_expr(
     span: Span,
     assign_span: Span,
 ) -> TypedExpr {
-    let (out, stripped_ctor_name, _ctor_type_args) =
-        resolve_new_object_ty(ctx, scope, ty, expected);
+    let (out, stripped_ctor_name, ctor_type_args) = resolve_new_object_ty(ctx, scope, ty, expected);
     let wanted_ctor = ctor.or(stripped_ctor_name.as_ref());
     let wanted_name = wanted_ctor.map(|c| c.name.as_str());
-    let callee = find_new_object_ctor(ctx, &out, wanted_name, init.is_some());
+    let callee = find_new_object_ctor(
+        ctx,
+        scope,
+        &out,
+        wanted_name,
+        &ctor_type_args,
+        init.is_some(),
+    );
     if let Some(ty) = ty {
         let new = NewObject {
             ty,
