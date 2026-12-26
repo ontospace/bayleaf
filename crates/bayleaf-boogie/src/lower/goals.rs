@@ -51,7 +51,12 @@ pub(super) fn split_goal(ctx: &LowerCtx<'_>, expr: &TypedExpr, check: BoogieExpr
 }
 
 /// Adds the check of `whole`, for which Dafny makes the checks in `parts`.
-pub(super) fn push_goal(whole: BoogieExpr, mut parts: Vec<BoogieCmd>, out: &mut Vec<BoogieCmd>) {
+pub(super) fn push_goal(
+    ctx: &mut LowerCtx<'_>,
+    whole: BoogieExpr,
+    mut parts: Vec<BoogieCmd>,
+    out: &mut Vec<BoogieCmd>,
+) {
     match parts.as_mut_slice() {
         [BoogieCmd::Assert(_, cond)] => *cond = whole,
         [_, rest @ ..]
@@ -60,6 +65,7 @@ pub(super) fn push_goal(whole: BoogieExpr, mut parts: Vec<BoogieCmd>, out: &mut 
                 .flat_map(BoogieCmd::checks)
                 .any(|m| m.is_split_here) =>
         {
+            ctx.renumber_parts(&mut parts);
             out.push(BoogieCmd::Goal { whole, parts });
             return;
         }
@@ -81,7 +87,7 @@ impl Goal {
         for part in self.parts {
             part.emit(ctx, error, &mut parts, &mut change);
         }
-        push_goal(self.whole, parts, out);
+        push_goal(ctx, self.whole, parts, out);
     }
 }
 
@@ -340,7 +346,7 @@ pub(super) fn precondition_parts(
         let value = match arg {
             BoogieExpr::Var(_) | BoogieExpr::IntLit(_) | BoogieExpr::BoolLit(_) => arg.clone(),
             _ => {
-                let name = ctx.fresh_var("pre_arg");
+                let name = ctx.fresh_part_var("pre_arg");
                 binds.push((name.clone(), arg.clone()));
                 BoogieExpr::Var(name)
             }

@@ -1673,7 +1673,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                 let check = result.when_reached(tc.clone());
                 parts.push(BoogieCmd::Assert(meta, check));
             }
-            push_goal(tc, parts, &mut body);
+            push_goal(ctx, tc, parts, &mut body);
         }
 
         let self_var_id = f
@@ -1731,7 +1731,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                         part.emit(ctx, &error, &mut parts, |meta| meta.is_forced = true);
                     }
                 }
-                push_goal(goal.whole, parts, &mut body);
+                push_goal(ctx, goal.whole, parts, &mut body);
             }
             body.push(BoogieCmd::Assume(e_assume));
         }

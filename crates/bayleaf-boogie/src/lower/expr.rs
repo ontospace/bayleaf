@@ -6673,7 +6673,7 @@ pub fn emit_wf_cmds(
                 if is_fact && parts.len() > 1 {
                     parts.push(crate::ir::ast::BoogieCmd::Assume(goal.whole.clone()));
                 }
-                push_goal(goal.whole, parts, out);
+                push_goal(ctx, goal.whole, parts, out);
             }
             WfItem::Assume(g) => out.push(crate::ir::ast::BoogieCmd::Assume(g)),
         }
