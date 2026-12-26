@@ -109,7 +109,7 @@ impl HirVisitor for TerminationCheck<'_> {
             } => {
                 let at = decreases.first().map(|first| match first {
                     TypedDecreases::Star(span) => *span,
-                    TypedDecreases::Expr(e) => e.origin(),
+                    TypedDecreases::Expr(e) => e.span,
                 });
                 self.diags
                     .extend(at.map(|span| (span, EXPLICIT.to_owned())));

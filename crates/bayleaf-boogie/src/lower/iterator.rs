@@ -13,8 +13,9 @@ use super::{
     collect_proc_hides_stmt, contains_hide, declare_implicit_k_locals, default_fuel,
     default_values, emit_auto_reveal_assumptions, emit_heap_frame_preservation,
     emit_hide_entry_assumptions, ensure_reveal_lbl_locals, is_allocated, lower_assert_expr,
-    lower_expr, lower_stmt, obj_in_frame_expr,
+    lower_expr, lower_stmt, obj_in_frame_expr, split_goal,
 };
+use crate::lower::goals::GoalError;
 use bayleaf_syntax::{BinOp, MethodKind};
 
 const OLD_ITER_HEAP: &str = "$_OldIterHeap";
@@ -259,13 +260,12 @@ pub(super) fn lower_yield(
         for ens in &it.yield_ensures {
             let fuel = Some(default_fuel());
             let cond = lower_assert_expr(pb.ctx, &ens.expr, &pb.env, fuel.clone());
-            let meta = pb.ctx.alloc_assert(
-                span,
-                Some(ens.span),
-                "possible violation of yield-ensures condition",
-                "yield-ensures violation",
-            );
-            out.push(BoogieCmd::Assert(meta, cond));
+            let error = GoalError {
+                at: Some(span),
+                message: "possible violation of yield-ensures condition",
+                kind: "yield-ensures violation",
+            };
+            split_goal(pb.ctx, &ens.expr, cond).emit(pb.ctx, &error, out, |_| {});
             let known = lower_expr(pb.ctx, &ens.expr, &pb.env, fuel);
             out.push(BoogieCmd::Assume(known));
         }
@@ -832,7 +832,8 @@ fn lower_body(
     }
     for ens in &pb.method.ensures {
         let cond = lower_assert_expr(pb.ctx, &ens.expr, &pb.env, Some(default_fuel()));
-        pb.ensures_list.push((ens.span, cond, None));
+        pb.ensures_list
+            .push((split_goal(pb.ctx, &ens.expr, cond), None));
     }
     pb.emit_postconditions(it.body_span, true, &mut body);
     ensure_reveal_lbl_locals(&body, &mut pb.locals);

@@ -11,6 +11,7 @@ use bayleaf_vc::VerificationCondition;
 
 use crate::cache::{CachedVcVerdict, DeclHashCache, UnsatCache};
 use crate::cancel::{current_token, is_cancelled, with_inherited_token};
+use crate::checks::Checks;
 use crate::inproc::{
     InProcZ3Worker, inproc_z3_version, with_batch_z3_context, with_dafny_z3_context,
 };
@@ -286,14 +287,16 @@ pub(crate) fn run_vc_worker(
             let _ = slots[vc_idx].set(res);
             continue;
         }
+        let parts_smt2 = || (!vc.parts.smt2.is_empty()).then(|| vc.parts.smt2.clone());
+        let checks = Checks::with_parts(&vc.flag_names, &vc.parts, &parts_smt2);
         let eval = ext_path.map_or_else(
             || {
                 // Fresh context per VC keeps Z3 search deterministic regardless of
                 // worker scheduling and avoids re-running non-Unsat VCs twice.
                 Ok(with_dafny_z3_context(|| {
-                    InProcZ3Worker::new().eval_vc(
+                    InProcZ3Worker::new().eval_checks(
                         &vc.smt2,
-                        &vc.flag_names,
+                        &checks,
                         opts.extract_counterexample,
                     )
                 }))
@@ -303,9 +306,9 @@ pub(crate) fn run_vc_worker(
                     .take()
                     .map_or_else(|| Z3Worker::spawn(z3_path, opts.strict_fresh_solver), Ok)
                     .map(|warm| {
-                        worker.insert(warm).eval_vc(
+                        worker.insert(warm).eval_checks(
                             &vc.smt2,
-                            &vc.flag_names,
+                            &checks,
                             opts.extract_counterexample,
                         )
                     })
@@ -661,10 +664,32 @@ pub fn solve_vcs_cached_with(
                 continue;
             }
             let cache_key = cache_ctx.key_for(prepared, vc_idx);
+            // A failed check is stored by its number, so the key must also have the parts.
+            let sat_key = || {
+                let base = cache_key?;
+                let decl_hashes = cache_ctx.decl_hashes.as_ref()?;
+                let Some((parts, pruned)) = prepared.parts_and_pruned(vc_idx) else {
+                    return Some(base.to_owned());
+                };
+                let parts_key = cache_ctx
+                    .cache
+                    .structural_key_for(parts, &pruned, decl_hashes);
+                Some(cache_ctx.cache.key_for(&format!("{base} {parts_key}")))
+            };
             if let Some(k) = cache_key {
-                if !already_looked_up
-                    && let Some(cached) = cache_ctx.cache.lookup_cached(k, cache_ctx.allow_sat)
-                {
+                let has_parts = plan.parts.is_some();
+                let cached = (!already_looked_up)
+                    .then(|| {
+                        cache_ctx
+                            .cache
+                            .lookup_cached(k, cache_ctx.allow_sat && !has_parts)
+                            .or_else(|| {
+                                let key = (cache_ctx.allow_sat && has_parts).then(sat_key)??;
+                                cache_ctx.cache.lookup_cached(&key, true)
+                            })
+                    })
+                    .flatten();
+                if let Some(cached) = cached {
                     hit_cnt.fetch_add(1, Ordering::Relaxed);
                     let res = VcSolveResult::from_cached(vc_idx, cached, elapsed_micros(started));
                     let _ = slots[local_idx].set(res);
@@ -672,14 +697,16 @@ pub fn solve_vcs_cached_with(
                 }
                 miss_cnt.fetch_add(1, Ordering::Relaxed);
             }
-            let flag_names = &prepared.vcs[vc_idx].flag_names;
+            let vc = &prepared.vcs[vc_idx];
+            let parts_smt2 = || prepared.parts_smt2(vc_idx, opts);
+            let checks = Checks::with_parts(&vc.flag_names, &vc.parts, &parts_smt2);
             let Some(smt2) = prepared.vc_smt2(vc_idx, opts) else {
                 fb_cnt.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
             let extract_ce = opts.extract_counterexample;
             let eval = with_dafny_z3_context(|| {
-                InProcZ3Worker::new().eval_vc(&smt2, flag_names, extract_ce)
+                InProcZ3Worker::new().eval_checks(&smt2, &checks, extract_ce)
             });
             ok_cnt.fetch_add(1, Ordering::Relaxed);
             if let Some(k) = cache_key
@@ -689,9 +716,10 @@ pub fn solve_vcs_cached_with(
                 if eval.status == Z3Status::Unsat {
                     cache_ctx.cache.store_unsat(k, eval.resource_count);
                 } else if eval.status == Z3Status::Sat && cache_ctx.allow_sat && !eval.uncertain {
+                    let key = sat_key().unwrap_or_else(|| k.to_owned());
                     cache_ctx
                         .cache
-                        .store_sat(k, &eval.failing_flags, eval.resource_count);
+                        .store_sat(&key, &eval.failing_flags, eval.resource_count);
                 }
             }
             let res = VcSolveResult::from_eval(vc_idx, eval, elapsed_micros(started));

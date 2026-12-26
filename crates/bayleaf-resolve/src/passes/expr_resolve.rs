@@ -1638,8 +1638,13 @@ fn objects_of_frame(ctx: &ResolverCtx, receiver: &Ty) -> Ty {
 
 fn resolve_frame_expr(ctx: &mut ResolverCtx, scope: &mut LocalScope, e: &Expr) -> TypedExpr {
     let mut resolved = resolve_expr(ctx, scope, e, None);
-    if let Expr::Paren(inner, span) = e
-        && matches!(**inner, Expr::Lambda { .. })
+    // For these two, the position in the text comes from the end of the expression.
+    let is_plain = !matches!(
+        resolved.kind,
+        TypedExprKind::FunctionCall { .. } | TypedExprKind::FieldRead { .. }
+    );
+    if let Expr::Paren(_, span) = e
+        && is_plain
     {
         resolved.span = *span;
     }
@@ -3184,6 +3189,7 @@ pub(crate) fn build_destruct_bindings(
                     by_block: None,
                     is_split_here: false,
                     is_focus: false,
+                    is_calc_step: false,
                 },
                 span: bv.span,
             });
@@ -4726,6 +4732,8 @@ struct MemberLookupSpec<'a> {
     member_name: &'a str,
     type_args: &'a [TypeExpr],
     span: Span,
+    /// The name of the type that has the member.
+    owner_span: Span,
     expected: Option<&'a Ty>,
 }
 
@@ -4836,7 +4844,8 @@ fn resolve_typedef_member(
     if let Some(cid) = lookup_const_in_typedef(ctx, tdef, spec.member_name)
         && let Some(c) = ctx.const_decl(cid).cloned()
     {
-        let (ty, owner_args) = resolve_typedef_const_ty(ctx, tdef, &c, spec.receiver_ta, spec.span);
+        let (ty, owner_args) =
+            resolve_typedef_const_ty(ctx, tdef, &c, spec.receiver_ta, spec.owner_span);
         return Some(TypedExpr {
             kind: TypedExprKind::ConstRef(cid, c.name, None, owner_args),
             ty,
@@ -5163,6 +5172,10 @@ fn resolve_member_expr(
                 member_name,
                 type_args,
                 span,
+                owner_span: match receiver {
+                    Expr::Member { member, .. } => member.span,
+                    _ => receiver.span(),
+                },
                 expected,
             };
             if let Some(tdef) = ctx.lookup_type_def(scope.mod_idx, &mod_path)
@@ -5758,8 +5771,31 @@ pub fn lookup_field_owner_on_ty(ctx: &ResolverCtx, rec_ty: &Ty, name: &str) -> O
     }
 }
 
-#[allow(clippy::too_many_lines)]
+/// Dafny reports the errors about a function value in a call at that value.
+fn report_at_callee(call: &mut TypedExpr, callee: Span) {
+    if let TypedExprKind::Apply { callee: value, .. } = &mut call.kind
+        && value.span == call.span
+    {
+        value.span = callee;
+    }
+}
+
 fn resolve_call_expr(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    callee: &Expr,
+    type_args: &[TypeExpr],
+    args: &[Expr],
+    span: Span,
+    expected: Option<&Ty>,
+) -> TypedExpr {
+    let mut call = resolve_any_call(ctx, scope, callee, type_args, args, span, expected);
+    report_at_callee(&mut call, bayleaf_syntax::expr_span(callee));
+    call
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_any_call(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     callee: &Expr,
@@ -6092,7 +6128,7 @@ fn resolve_member_call_expr(
                 target_mod,
                 &mod_path,
                 &member.name,
-                member.span,
+                callee_span,
             ) {
                 return err_expr(spec.span);
             }
@@ -6250,7 +6286,7 @@ fn resolve_member_call_on_resolved_rec(
     }
     if !matches!(rec_ty, Ty::Error) {
         ctx.error(
-            spec.span,
+            callee_span,
             format!("unresolved method/function '{}' on '{rec_ty}'", member.name),
         );
     }

@@ -273,7 +273,9 @@ fn fmt_cmd(out: &mut String, cmd: &BoogieCmd, indent: usize) {
             }
             let _ = writeln!(out, "{pad}}}");
         }
-        BoogieCmd::Block(cmds) | BoogieCmd::LoopScope { body: cmds, .. } => {
+        BoogieCmd::Block(cmds)
+        | BoogieCmd::LoopScope { body: cmds, .. }
+        | BoogieCmd::Goal { parts: cmds, .. } => {
             for c in cmds {
                 fmt_cmd(out, c, indent);
             }

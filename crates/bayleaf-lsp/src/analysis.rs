@@ -5,14 +5,14 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use bayleaf_boogie::translate_to_boogie;
-use bayleaf_core::{DafnyOptions, Diagnostic, Severity, SourceMap};
+use bayleaf_core::{DafnyOptions, Diagnostic, ReportedTokens, Severity, SourceMap};
 use bayleaf_resolve::{ResolvedProgram, resolve_units};
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{
     CancelToken, Z3Status, can_use_ast_path, solve_prepared_vcs, solve_vcs_detailed,
 };
 use bayleaf_syntax::{
-    LoadedUnit, has_errors, lex, lint_precedence, load_program_with_includes, parse,
+    LoadedUnit, has_errors, lex, lint_precedence, load_program_with_includes, parse_file,
     read_source_text,
 };
 use bayleaf_vc::{generate_vcs, prepare_vcs_for_ast_subset};
@@ -74,6 +74,7 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 struct IncludedFile {
     path: PathBuf,
     text: String,
+    reported_tokens: ReportedTokens,
     /// `false` for a library that is built into the binary.
     on_disk: bool,
     stamp: Option<FileStamp>,
@@ -125,6 +126,7 @@ impl IncludeSet {
                     stamp: on_disk.then(|| file_stamp(&f.path)).flatten(),
                     path: f.path.clone(),
                     text: f.text.clone(),
+                    reported_tokens: f.reported_tokens.clone(),
                     on_disk,
                 }
             })
@@ -169,7 +171,8 @@ impl IncludeSet {
     /// Register the files again, which gives them the file ids that the parsed units refer to.
     fn add_files_to(&self, sources: &mut SourceMap) {
         for file in &self.files {
-            sources.add_file(&file.path, false, file.text.clone());
+            let id = sources.add_file(&file.path, false, file.text.clone());
+            sources.set_reported_tokens(id, file.reported_tokens.clone());
         }
     }
 
@@ -228,7 +231,7 @@ pub fn run_front_end(
     let mut sources = SourceMap::new();
     let file_id = sources.add_file(&doc_path, is_stdin, text.to_owned());
     let (tokens, mut diags) = lex(file_id, text, opts.unicode_char);
-    let (mut program, parse_diags) = parse(&tokens, opts);
+    let (mut program, parse_diags) = parse_file(&mut sources, file_id, &tokens, opts);
     lint_precedence(&mut program, &tokens, &sources, file_id);
     diags.extend(parse_diags);
     let is_rejected = has_errors(&diags);

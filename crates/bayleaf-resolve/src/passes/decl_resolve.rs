@@ -50,7 +50,8 @@ pub struct PendingUnits {
     /// Each module with `replaces`, in the order of the program.
     pub replacing: Vec<Replacing>,
     pub included_files: HashSet<FileId>,
-    pub declared_modules: HashSet<usize>,
+    /// The declaration of each module, and whether its name has a prefix, as `M` in `module M.N`.
+    pub declared_modules: HashMap<usize, (Span, bool)>,
     pub module_spans: ModuleSpans,
     pub inherited_imports: HashSet<(usize, Span)>,
     /// The abstract types that refining modules replace.
@@ -367,12 +368,23 @@ fn register_module(
     let segs: Vec<String> = m.name.iter().map(|i| i.name.clone()).collect();
     let child_mod = ctx.get_or_create_module(parent_mod, &segs);
     pending.module_spans.declare(m.span, child_mod);
-    if !pending.declared_modules.insert(child_mod) && !is_included {
-        let leaf = segs.last().map_or("module", String::as_str);
-        pending.pre_validation_diags.push((
-            m.name.last().map_or(m.span, |name| name.span),
-            format!("Duplicate module name: {leaf}"),
-        ));
+    let has_prefix = segs.len() > 1;
+    if let Some(first) = pending.declared_modules.get_mut(&child_mod) {
+        if !is_included {
+            // Dafny adds a module with a prefix after the other modules.
+            let duplicate = if first.1 && !has_prefix {
+                std::mem::replace(first, (m.span, has_prefix)).0
+            } else {
+                m.span
+            };
+            let leaf = segs.last().map_or("module", String::as_str);
+            pending
+                .pre_validation_diags
+                .push((duplicate, format!("Duplicate module name: {leaf}")));
+        }
+    } else {
+        let declared = (m.span, has_prefix);
+        pending.declared_modules.insert(child_mod, declared);
     }
     if m.is_abstract {
         ctx.modules[child_mod].is_abstract = true;
@@ -1890,7 +1902,8 @@ fn collect_active_export_indices(
         }
         if active_indices.is_empty()
             && !exports.is_empty()
-            && let Some(sp) = import.map(|import| import.span)
+            && let Some(sp) =
+                import.map(|import| import.target.first().map_or(import.span, |name| name.span))
             && !ctx.included_files.contains(&sp.file.source())
         {
             ctx.error(
@@ -3069,14 +3082,17 @@ fn validate_method_decl_header(
         ctx.error(m.span, ":print attribute is not allowed on ghost methods");
     }
     for sp in &m.specs {
-        if let bayleaf_syntax::SpecClause::Reads { span, .. } = sp {
-            if is_lemma {
-                ctx.error(*span, "lemmas are not allowed to have reads clauses");
-            } else if !opts.reads_clauses_on_methods && !is_included {
-                ctx.error(
-                    *span,
-                    "reads clauses on methods are forbidden without the command-line flag `--reads-clauses-on-methods`",
-                );
+        if let bayleaf_syntax::SpecClause::Reads { frames, .. } = sp {
+            for frame in frames {
+                let span = bayleaf_syntax::frame_span(frame);
+                if is_lemma {
+                    ctx.error(span, "lemmas are not allowed to have reads clauses");
+                } else if !opts.reads_clauses_on_methods && !is_included {
+                    ctx.error(
+                        span,
+                        "reads clauses on methods are forbidden without the command-line flag `--reads-clauses-on-methods`",
+                    );
+                }
             }
         }
     }

@@ -2192,14 +2192,14 @@ pub fn resolve_specs(
                     }
                 }
             }
-            SpecClause::Invariant { expr, span, .. } => {
+            SpecClause::Invariant { expr, .. } => {
                 let re = resolve_expr(ctx, scope, expr, Some(&Ty::Bool));
                 ensures.push(SpecClauseHir {
                     kind: SpecKind::Invariant,
                     is_free: false,
                     label: None,
                     expr: re,
-                    span: *span,
+                    span: expr.span(),
                 });
             }
             SpecClause::Reads { .. } | SpecClause::Modifies { .. } => {}
@@ -2413,6 +2413,7 @@ fn resolve_with_proof(
         by_block: Some(by_block),
         is_split_here: false,
         is_focus: false,
+        is_calc_step: false,
     };
     let proof = TypedStmt {
         kind,
@@ -4903,6 +4904,7 @@ fn resolve_assert_stmt(
             by_block: r_by,
             is_split_here,
             is_focus,
+            is_calc_step: false,
         },
         span,
     }
@@ -5005,6 +5007,7 @@ fn resolve_calc_stmt(
             .map(|k| crate::passes::expr_resolve::resolve_prefix_bound(ctx, scope, k));
         r_lines.push(TypedCalcLine {
             expr: re,
+            span: line.expr.span(),
             op: line_op,
             op_k: line_op_k,
             hints: Vec::new(),
@@ -5706,6 +5709,7 @@ fn append_bind_check_stmts(
                 by_block: None,
                 is_split_here: false,
                 is_focus: false,
+                is_calc_step: false,
             },
             ExpectKind::Assume => TypedStmtKind::Assume {
                 expr: ok_expr,

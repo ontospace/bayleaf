@@ -122,6 +122,7 @@ fn render_location(
         let _ = writeln!(out, "{label}: {message}");
         return;
     };
+    let span = sources.reported(span);
     let start_lc = file.line_col(span.start);
     let end_lc = file.line_col(span.end.max(span.start));
     let path = file.display_path(use_basename);

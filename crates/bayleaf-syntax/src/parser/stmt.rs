@@ -446,6 +446,9 @@ impl Parser<'_> {
             *op_span = op_span.merge(self.prev_span());
         }
         let span = start.merge(self.prev_span());
+        if let Some(VarInit::SuchThat { op, .. }) = &init {
+            self.reported_tokens.record(span, *op);
+        }
         self.assign_ops.insert(span, op);
         let stmt = Stmt::VarDecl {
             attrs,
@@ -527,6 +530,8 @@ impl Parser<'_> {
             let op = self.prev_span();
             let (assume, attrs, predicate) = self.parse_such_that();
             let proof = self.parse_by_or_semi(PRODUCTION);
+            let span = start.merge(self.prev_span());
+            self.reported_tokens.record(span, op);
             let stmt = Stmt::AssignSuchThat {
                 lhs,
                 op,
@@ -550,6 +555,7 @@ impl Parser<'_> {
         let proof = self.parse_by_or_semi(PRODUCTION);
         extend_op_span(&mut rhs, self.prev_span());
         let span = start.merge(self.prev_span());
+        self.reported_tokens.record(span, op);
         self.assign_ops.insert(span, op);
         let stmt = Stmt::Assign { lhs, op, rhs, span };
         with_proof(stmt, proof)
@@ -993,6 +999,7 @@ impl Parser<'_> {
             if !hints.is_empty() {
                 dangling = None;
             }
+            self.report_at_parenthesis(&expr);
             lines.push(CalcLine {
                 expr,
                 op: line_op,

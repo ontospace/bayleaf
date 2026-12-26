@@ -3,6 +3,7 @@ pub mod can_call;
 pub mod coinduction;
 pub mod decls;
 pub mod expr;
+mod goals;
 mod instance;
 mod intervals;
 pub mod lambda_canon;
@@ -23,7 +24,7 @@ use bayleaf_resolve::{
 use bayleaf_rewrite::RewrittenProgram;
 
 use crate::ir::ast::{
-    AssertMeta, BBinOp, BoogieDecl, BoogieExpr, BoogieProc, BoogieProgram, BoogieSort,
+    AssertMeta, BBinOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieProgram, BoogieSort,
 };
 use crate::ir::prelude::{build_core_theory, preprocess_prelude};
 
@@ -43,6 +44,9 @@ pub enum SeqLitKey {
     Str(Vec<u32>),
     NullaryCtor(String),
 }
+
+/// The first number for the checks of parts, after those of all other checks.
+const PART_IDS: usize = 1 << 30;
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct LowerCtx<'a> {
@@ -154,6 +158,9 @@ pub struct LowerCtx<'a> {
     pub reachability: Option<ReachabilityLowering>,
     pub has_extreme_predicates: bool,
     next_assert_id: usize,
+    /// Numbers the names for the parts of conditions. A name can change the time of a proof, so the
+    /// other names must not depend on the parts.
+    next_part_id: usize,
     next_tmp_id: usize,
 }
 
@@ -701,6 +708,7 @@ impl<'a> LowerCtx<'a> {
             reachability: None,
             has_extreme_predicates,
             next_assert_id: 0,
+            next_part_id: 0,
             next_tmp_id: 0,
         }
     }
@@ -727,12 +735,19 @@ impl<'a> LowerCtx<'a> {
         let id = self.next_assert_id;
         self.next_assert_id += 1;
         let message = message.into();
+        // Dafny shows a second location only for a condition of a specification.
+        let has_related = !matches!(
+            kind,
+            AssertMeta::TYPE_CHECK | "modifies violation" | "well-formedness"
+        );
+        let related = related.filter(|_| has_related);
         let related_message = related.map(|_| default_related_message(kind, &message).to_owned());
         AssertMeta {
             id,
             span,
             related,
             related_message,
+            nested: Vec::new(),
             message,
             kind,
             is_split_here,
@@ -740,6 +755,34 @@ impl<'a> LowerCtx<'a> {
             is_focus,
             is_forced: false,
         }
+    }
+
+    /// Gives the checks in `parts`, which were allocated last, numbers outside the usual range. The
+    /// first keeps its number, because it stands for the whole condition.
+    fn renumber_parts(&mut self, parts: &mut [BoogieCmd]) {
+        let mut checks = parts.iter_mut().filter_map(|part| match part {
+            BoogieCmd::Assert(meta, _) => Some(meta),
+            _ => None,
+        });
+        let Some(first) = checks.next() else {
+            return;
+        };
+        self.next_assert_id = first.id + 1;
+        for meta in checks {
+            meta.id = PART_IDS + self.next_part_id;
+            self.next_part_id += 1;
+        }
+    }
+
+    /// A name for a value that only the parts of a condition use.
+    fn fresh_part_var(&mut self, prefix: &str) -> String {
+        self.next_part_id += 1;
+        format!("{prefix}_{}", self.next_part_id)
+    }
+
+    /// Where Dafny reports the call that is the whole statement, or the whole `new`, at `span`.
+    pub fn call_token(&self, span: Span) -> Span {
+        (self.prog.program.call_tokens.get(&span).copied()).unwrap_or(span)
     }
 
     /// Whether the inherited call at `at` calls a method of the refining module. That module can

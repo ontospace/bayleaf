@@ -1096,5 +1096,8 @@ procedure {:verboseName "M (correctness)"} Impl$$_module.__default.M(v_92: Seq, 
   assume (((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) || _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1))))) || (LitInt(0) < Set#Card(Comp_36(v_93))));
   assert {:msg "out-parameter 'r', which is subject to definite-assignment rules, might be uninitialized at this return point"} $defass_ret_95;
   assume (v_95 ==> ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))))));
-  assert {:msg "a postcondition could not be proved on this return path"} (v_95 ==> (((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2)))) || (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))) && (LitInt(3) < Unbox_Int(Seq#Index(v_92, LitInt(2))))))));
+  assert {:msg "a postcondition could not be proved on this return path"} (v_95 ==> (v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))));
+  assert {:msg "a postcondition could not be proved on this return path"} (v_95 ==> (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)));
+  assume (v_95 ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))));
+  assert {:msg "a postcondition could not be proved on this return path"} (v_95 ==> (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2)))) || (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))) && (LitInt(3) < Unbox_Int(Seq#Index(v_92, LitInt(2)))))));
 }

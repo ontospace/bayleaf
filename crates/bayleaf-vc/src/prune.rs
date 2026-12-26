@@ -478,6 +478,7 @@ mod tests {
             bool_defs: Vec::new(),
             goal_formula: BoogieExpr::app(sym, vec![BoogieExpr::int(0)]),
             assertions: Vec::new(),
+            parts: None,
             time_limit: None,
             resource_limit: None,
         }

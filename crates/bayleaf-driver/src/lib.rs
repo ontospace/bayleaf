@@ -9,6 +9,7 @@ mod format;
 mod inc_cache;
 mod inputs;
 mod pipeline;
+mod report_order;
 mod task_names;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -539,7 +540,7 @@ pub(crate) fn verify_boogie_collecting_logs(
 
     let to_log_span = |sp: Span| -> Option<LogSpan> {
         sources.get(sp.file).map(|f| {
-            let lc = f.line_col(sp.start);
+            let lc = f.line_col(sources.reported(sp).start);
             LogSpan {
                 file: f.display_path(opts.use_basename_for_filename),
                 line: lc.line as usize,
@@ -556,7 +557,7 @@ pub(crate) fn verify_boogie_collecting_logs(
             .push(vc_idx);
     }
 
-    for proc_decl in &boogie.procs {
+    for proc_decl in report_order::in_text_order(&boogie.procs, &rewritten.program, sources) {
         let member_name = task_names::dafny_member_name(&rewritten.program, &proc_decl.name);
         if let Some(&cached_rlim) = tier2_hits.get(&proc_decl.name) {
             verified_count += 1;
@@ -600,13 +601,15 @@ pub(crate) fn verify_boogie_collecting_logs(
                 .map(|a| format_assert_desc(a, sources))
                 .collect();
 
-            let failing: Vec<usize> = if res.status != Z3Status::Sat {
+            let mut failing: Vec<usize> = if res.status != Z3Status::Sat {
                 Vec::new()
             } else if res.failing_assertions.is_empty() {
                 (0..vc.assertions.len().min(1)).collect()
             } else {
                 res.failing_assertions.clone()
             };
+            report_order::sort_failures(&mut failing, &vc.assertions, sources);
+            report_order::one_return_path(&mut failing, &vc.assertions, sources);
 
             let outcome = match res.status {
                 Z3Status::Unsat => LogMemberOutcome::Correct,
@@ -627,6 +630,9 @@ pub(crate) fn verify_boogie_collecting_logs(
                                 .as_deref()
                                 .unwrap_or("this proposition could not be proved");
                             diag = diag.with_related(rel, rel_msg);
+                        }
+                        for part in &meta.nested {
+                            diag = diag.with_related(*part, NESTED_PART);
                         }
                         let modules = &rewritten.program.refining_modules;
                         let diag = diag.with_refining_module(modules);
@@ -722,11 +728,14 @@ pub(crate) fn verify_boogie_collecting_logs(
     (exit, summary, log_members)
 }
 
+/// What Dafny says at the part of a predicate body that does not hold.
+const NESTED_PART: &str = "this proposition could not be proved";
+
 fn format_assert_desc(a: &AssertMeta, sources: &SourceMap) -> String {
     sources.get(a.span.file).map_or_else(
         || a.message.clone(),
         |f| {
-            let lc = f.line_col(a.span.start);
+            let lc = f.line_col(sources.reported(a.span).start);
             format!(
                 "{}({},{}): {}",
                 f.basename(),
@@ -750,7 +759,9 @@ fn collect_proc_asserts(cmds: &[BoogieCmd], out: &mut Vec<AssertMeta>) {
                 collect_proc_asserts(then_cmds, out);
                 collect_proc_asserts(else_cmds, out);
             }
-            BoogieCmd::Block(inner) | BoogieCmd::LoopScope { body: inner, .. } => {
+            BoogieCmd::Block(inner)
+            | BoogieCmd::LoopScope { body: inner, .. }
+            | BoogieCmd::Goal { parts: inner, .. } => {
                 collect_proc_asserts(inner, out);
             }
             BoogieCmd::Label(_, inner) => {

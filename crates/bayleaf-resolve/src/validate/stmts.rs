@@ -63,12 +63,18 @@ impl HirVisitor for StmtHirValidator<'_> {
     fn visit_stmt(&mut self, stmt: &TypedStmt) {
         match &stmt.kind {
             TypedStmtKind::Assign { lhs, rhs } => {
+                let start = self.diags.len();
                 for (idx, l) in lhs.iter().enumerate() {
                     let rhs_expr = rhs.get(idx).and_then(|r| match r {
                         TypedAssignRhs::Expr(e) => Some(e),
                         TypedAssignRhs::Havoc(_) => None,
                     });
                     check_assign_lhs(self.ctx, self.meta, self.bctx, l, rhs_expr, self.diags);
+                }
+                for (at, message) in &mut self.diags[start..] {
+                    if message.starts_with("To prevent the creation of non-terminating") {
+                        *at = stmt.span;
+                    }
                 }
             }
             TypedStmtKind::AssignSuchThat { lhs, .. } => {
@@ -79,6 +85,8 @@ impl HirVisitor for StmtHirValidator<'_> {
             TypedStmtKind::MethodCall {
                 method, args, outs, ..
             } => {
+                let at = self.ctx.call_tokens.get(&stmt.span);
+                let at = at.copied().unwrap_or(stmt.span);
                 if let Some(&(min, max)) = self.meta.method_arity.get(method)
                     && (args.len() < min || args.len() > max)
                 {
@@ -87,7 +95,7 @@ impl HirVisitor for StmtHirValidator<'_> {
                         .method(*method)
                         .map_or("method", |m| m.name.as_str());
                     self.diags.push((
-                        stmt.span,
+                        at,
                         format!(
                             "wrong number of arguments (method '{name}' expects between {min} and {max}, got {})",
                             args.len()
@@ -98,7 +106,7 @@ impl HirVisitor for StmtHirValidator<'_> {
                     && outs.len() > m.returns.len()
                 {
                     self.diags.push((
-                        stmt.span,
+                        at,
                         format!(
                             "too many out-arguments for method '{}' (expected at most {}, got {})",
                             m.name,
@@ -733,13 +741,11 @@ fn check_ast_stmts_flow(
                 }
             }
             Stmt::Break {
-                label: Some(lbl),
-                span,
-                ..
+                label: Some(lbl), ..
             } => {
                 if !labels.breakable.contains(&lbl.name) {
                     diags.push((
-                        *span,
+                        lbl.span,
                         format!("break label is undefined or not in scope: {}", lbl.name),
                     ));
                 }
@@ -764,18 +770,16 @@ fn check_ast_stmts_flow(
                 }
             }
             Stmt::Continue {
-                label: Some(lbl),
-                span,
-                ..
+                label: Some(lbl), ..
             } => {
                 if !labels.breakable.contains(&lbl.name) {
                     diags.push((
-                        *span,
+                        lbl.span,
                         format!("continue label is undefined or not in scope: {}", lbl.name),
                     ));
                 } else if !labels.loops.contains(&lbl.name) {
                     diags.push((
-                        *span,
+                        lbl.span,
                         format!("continue label must designate a loop: {}", lbl.name),
                     ));
                 }
@@ -808,17 +812,14 @@ fn check_ast_stmts_flow(
                 }
             }
             Stmt::Assert {
-                label,
-                by_block,
-                span,
-                ..
+                label, by_block, ..
             } => {
                 if let Some(lbl) = label {
                     if labels.all.insert(lbl.name.clone()) {
                         local_assert_labels.push(lbl.name.clone());
                     } else {
                         diags.push((
-                            *span,
+                            lbl.span,
                             format!("assert label shadows a dominating label: {}", lbl.name),
                         ));
                     }
@@ -888,10 +889,7 @@ fn check_ast_expr_assert_labels(
         } => {
             let mut added_lbl = None;
             if let Stmt::Assert {
-                label,
-                by_block,
-                span,
-                ..
+                label, by_block, ..
             } = stmt.as_ref()
             {
                 if let Some(lbl) = label {
@@ -899,7 +897,7 @@ fn check_ast_expr_assert_labels(
                         added_lbl = Some(lbl.name.clone());
                     } else {
                         diags.push((
-                            *span,
+                            lbl.span,
                             format!("assert label shadows a dominating label: {}", lbl.name),
                         ));
                     }

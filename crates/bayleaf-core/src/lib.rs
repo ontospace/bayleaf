@@ -29,4 +29,4 @@ pub use log_format::{
 };
 pub use log_trx::{TestRunInfo, format_trx_log};
 pub use options::{ProjectValue, is_dafny_option};
-pub use span::{FileId, LineCol, SourceFile, SourceMap, Span};
+pub use span::{FileId, LineCol, ReportedTokens, SourceFile, SourceMap, Span};

@@ -289,7 +289,7 @@ pub fn format_location(span: Span, sources: &SourceMap, use_basename: bool) -> S
     sources.get(span.file).map_or_else(
         || "<unknown>".to_owned(),
         |f| {
-            let lc = f.line_col(span.start);
+            let lc = f.line_col(sources.reported(span).start);
             let path = f.display_path(use_basename);
             format!("{path}({},{})", lc.line, lc.col_zero_based)
         },

@@ -239,6 +239,7 @@ pub struct SpecClauseHir {
     pub is_free: bool,
     pub label: Option<String>,
     pub expr: TypedExpr,
+    /// The clause. For an invariant: the expression, with the parentheses around it.
     pub span: Span,
 }
 
@@ -382,23 +383,17 @@ impl TypedExpr {
         }
     }
 
-    /// The position that Dafny gives to this expression: a binary expression has the position of
-    /// its operator.
-    ///
-    /// The operator is not in the HIR. It is found if at most one space is on each side of it;
-    /// if not, the position is the start of the expression.
+    /// The position of an error about the value of an argument or result of a function. Dafny
+    /// reports a constructor with arguments at its name, and other calls at the parenthesis.
     #[must_use]
-    pub fn origin(&self) -> Span {
-        if let TypedExprKind::Binary { left, right, .. } = &self.kind {
-            let offset = match right.span.start.checked_sub(left.span.end) {
-                Some(1) => 0,
-                Some(3) => 1,
-                _ => return self.span,
-            };
-            let start = left.span.end + offset;
-            return Span::new(self.span.file, start, start + 1);
+    pub fn value_span(&self) -> Span {
+        let span = self.span;
+        match &self.kind {
+            TypedExprKind::DatatypeCtor { args, .. } if !args.is_empty() => {
+                Span::new(span.file, span.start, span.end.min(span.start + 1))
+            }
+            _ => span,
         }
-        self.span
     }
 }
 
@@ -928,6 +923,8 @@ pub enum TypedAssignRhs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedCalcLine {
     pub expr: TypedExpr,
+    /// The text of the line, with the parentheses around the expression.
+    pub span: Span,
     pub op: Option<BinOp>,
     pub op_k: Option<TypedExpr>,
     pub hints: Vec<Vec<TypedStmt>>,
@@ -1008,6 +1005,8 @@ pub enum TypedStmtKind {
         by_block: Option<Vec<TypedStmt>>,
         is_split_here: bool,
         is_focus: bool,
+        /// A step of a `calc`. Dafny reports all its parts at the statement.
+        is_calc_step: bool,
     },
     Assume {
         expr: TypedExpr,
@@ -1106,6 +1105,8 @@ pub struct ResolvedProgram {
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
     /// The names of the modules in the order in which Dafny resolves them.
     pub module_order: Vec<Span>,
+    /// The whole text of each module declaration.
+    pub module_spans: Vec<Span>,
     /// The names of the functions and methods with a parameter of a subset type.
     pub subset_inputs: std::collections::HashSet<Span>,
     /// The names of the functions and methods with a result of a subset type.
@@ -1144,6 +1145,8 @@ pub struct ResolvedProgram {
     pub bodyless_loops: std::collections::HashMap<Span, LoopFrame>,
     /// The calls in compiled code of functions with a `by method` body.
     pub by_method_calls: std::collections::HashSet<Span>,
+    /// The token at which Dafny reports a call, for the span of each call statement and `new`.
+    pub call_tokens: std::collections::HashMap<Span, Span>,
     /// The components with more than one node have the numbers below this one.
     pub mutual_scc_count: usize,
     /// The components with a node that is not a function. A call in them is not co-recursive.

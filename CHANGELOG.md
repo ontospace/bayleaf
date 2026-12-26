@@ -18,6 +18,7 @@
 - `--enforce-determinism` applies the rules of Dafny, and gives exit code `1` together with `--relax-definite-assignment`.
 - Added the warnings of Dafny about redundant `match` branches, unusual indentation, and methods in failure types. All warnings are in the order of Dafny. These warnings give exit code `2` without `--allow-warnings`.
 - `audit`, `format`, `measure-complexity`, and `--log-format text|csv|trx` write the reports of Dafny. `--no-verify` shows that nothing was verified.
+- Errors, warnings, and related locations have the line and the column of Dafny: at the operator of `1 / x`, the parenthesis of a call, the name of a member or of a declaration, and the part of a condition that fails. They are also in the order of Dafny.
 - Included files are read in the order of Dafny, and programs with deep nesting no longer stop the program.
 - `find-dead-code` finds the same blocks as Dafny, writes its output and its coverage report, and accepts its options.
 - `--library` accepts a `.dfy` file, a folder, and a list with commas. `run`, `build`, `translate`, and `test` stop after the warning about such a file, unless `--allow-warnings` is given.

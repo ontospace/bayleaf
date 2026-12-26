@@ -75,6 +75,9 @@ pub fn resolve_units(
     }
 
     ctx.program.module_order = passes::module_dependencies::order_modules(&ctx, units)?;
+    for unit in units {
+        collect_module_spans(&unit.program.decls, &mut ctx.program.module_spans);
+    }
     passes::refine_modules::resolve_refinements(&mut ctx, &mut pending, units, opts);
     resolve_all_imports_and_exports(&mut ctx, &mut pending);
     resolve_type_synonyms_and_subsets(&mut ctx, &pending);
@@ -154,6 +157,7 @@ pub fn resolve_units(
         return Err(warnings);
     }
     ctx.program.warnings = warnings;
+    ctx.program.call_tokens = std::mem::take(&mut ctx.call_tokens);
 
     Ok(ctx.program)
 }
@@ -787,6 +791,15 @@ impl<'u> Finalizer<'u> {
             | TypedStmtKind::Hide { .. }
             | TypedStmtKind::Break { .. }
             | TypedStmtKind::Continue { .. } => {}
+        }
+    }
+}
+
+fn collect_module_spans(decls: &[bayleaf_syntax::TopDecl], out: &mut Vec<bayleaf_core::Span>) {
+    for decl in decls {
+        if let bayleaf_syntax::TopDecl::Module(module) = decl {
+            out.push(module.span);
+            collect_module_spans(&module.decls, out);
         }
     }
 }

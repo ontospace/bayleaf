@@ -9,6 +9,8 @@ use crate::cfg::{BasicBlock, FlatCmd, Terminator};
 pub enum DsaCmd {
     Assume(BoogieExpr),
     Assert(AssertMeta, BoogieExpr),
+    /// A condition and the checks (`Assert` and `Assume`) that Dafny makes for it.
+    Goal(BoogieExpr, Vec<Self>),
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +84,8 @@ pub fn passify_cfg(
     }
     // The incarnations that are the literal `true`.
     let mut known_true: HashSet<String> = HashSet::new();
+    let mut has_check = false;
+    let mut left_out: Vec<(usize, usize, DsaCmd)> = Vec::new();
     let mut dsa_blocks: Vec<DsaBlock> = (0..n)
         .map(|id| DsaBlock {
             id,
@@ -155,10 +159,32 @@ pub fn passify_cfg(
                 }
                 FlatCmd::Assert(meta, e) => {
                     let check = subst_vars(e, &cur_map);
-                    if !follows_from_literals(&check, &known_true) {
-                        dsa_blocks[bb_id]
-                            .cmds
-                            .push(DsaCmd::Assert(meta.clone(), check));
+                    let is_known = follows_from_literals(&check, &known_true);
+                    let cmds = &mut dsa_blocks[bb_id].cmds;
+                    let assertion = DsaCmd::Assert(meta.clone(), check);
+                    if is_known {
+                        left_out.push((bb_id, cmds.len(), assertion));
+                    } else {
+                        has_check = true;
+                        cmds.push(assertion);
+                    }
+                }
+                FlatCmd::Goal(whole, parts) => {
+                    let whole = subst_vars(whole, &cur_map);
+                    let mut parts = passify_parts(parts, &cur_map);
+                    let is_open = |part: &DsaCmd| match part {
+                        DsaCmd::Assert(_, check) => !follows_from_literals(check, &known_true),
+                        _ => false,
+                    };
+                    let is_known =
+                        follows_from_literals(&whole, &known_true) || !parts.iter().any(is_open);
+                    let cmds = &mut dsa_blocks[bb_id].cmds;
+                    if is_known {
+                        left_out.push((bb_id, cmds.len(), DsaCmd::Goal(whole, parts)));
+                    } else {
+                        has_check = true;
+                        parts.retain(|part| matches!(part, DsaCmd::Assume(_)) || is_open(part));
+                        cmds.push(DsaCmd::Goal(whole, parts));
                     }
                 }
                 FlatCmd::Assign(pairs) => {
@@ -201,11 +227,27 @@ pub fn passify_cfg(
         }
     }
 
+    // Dafny also counts and lists a procedure that has only such checks.
+    if !has_check {
+        for (bb_id, at, assertion) in left_out.into_iter().rev() {
+            dsa_blocks[bb_id].cmds.insert(at, assertion);
+        }
+    }
+
     DsaResult {
         topo_order: topo,
         blocks: dsa_blocks,
         vars: declared_vars,
     }
+}
+
+fn passify_parts(parts: &[FlatCmd], incarnations: &HashMap<String, String>) -> Vec<DsaCmd> {
+    let passify = |part: &FlatCmd| match part {
+        FlatCmd::Assert(meta, e) => Some(DsaCmd::Assert(meta.clone(), subst_vars(e, incarnations))),
+        FlatCmd::Assume(e) => Some(DsaCmd::Assume(subst_vars(e, incarnations))),
+        _ => None,
+    };
+    parts.iter().filter_map(passify).collect()
 }
 
 /// Boogie replaces a variable by the literal that was assigned to it, and makes no proof
@@ -496,6 +538,12 @@ mod tests {
                         dsa_blocks[bb_id]
                             .cmds
                             .push(DsaCmd::Assert(meta.clone(), subst_vars(e, &cur_map)));
+                    }
+                    FlatCmd::Goal(whole, parts) => {
+                        let parts = passify_parts(parts, &cur_map);
+                        dsa_blocks[bb_id]
+                            .cmds
+                            .push(DsaCmd::Goal(subst_vars(whole, &cur_map), parts));
                     }
                     FlatCmd::Assign(pairs) => {
                         let evaluated: Vec<(String, BoogieExpr)> = pairs

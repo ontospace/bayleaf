@@ -133,6 +133,7 @@ impl Prober<'_> {
             span: Span::dummy(),
             related: None,
             related_message: None,
+            nested: Vec::new(),
             message: String::new(),
             kind: "reachability",
             is_split_here: false,
@@ -274,6 +275,9 @@ impl Prober<'_> {
                 Some(block)
             }
             BoogieCmd::Inline(site) => self.inline(site, cur, out),
+            BoogieCmd::Goal { parts, .. } => parts
+                .iter()
+                .try_fold(cur, |cur, part| self.cmd(part, cur, out)),
             // Dafny removes the checks of the program itself, but not those of a call that it does
             // not inline.
             BoogieCmd::Assert(meta, cond) => {
@@ -590,6 +594,10 @@ impl Renaming<'_> {
         match cmd {
             BoogieCmd::Assert(meta, e) => BoogieCmd::Assert(meta.clone(), self.expr(e)),
             BoogieCmd::Assume(e) => BoogieCmd::Assume(self.expr(e)),
+            BoogieCmd::Goal { whole, parts } => BoogieCmd::Goal {
+                whole: self.expr(whole),
+                parts: parts.iter().map(|part| self.cmd(part, exit)).collect(),
+            },
             BoogieCmd::Assign(pairs) => BoogieCmd::Assign(
                 pairs
                     .iter()

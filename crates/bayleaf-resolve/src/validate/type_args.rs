@@ -1675,10 +1675,9 @@ impl<'a> TypeArgCheck<'a> {
             || expr.span.end.saturating_sub(length),
             |arg| arg.span.start.saturating_sub(length.saturating_add(1)),
         );
-        Span {
-            start: start.max(expr.span.start),
-            ..expr.span
-        }
+        let start = start.max(expr.span.start);
+        let end = start.saturating_add(length).min(expr.span.end);
+        Span::new(expr.span.file, start, end)
     }
 
     fn for_receiver(

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{LazyLock, Mutex};
@@ -8,6 +9,7 @@ use std::time::Instant;
 
 use bayleaf_core::DafnyOptions;
 
+use crate::checks::Checks;
 use crate::strategy::{
     self, Answer, Backend, Outcome, Query, QueryLimits, UserLimits, WHOLE_RLIMIT,
 };
@@ -128,10 +130,20 @@ impl Z3Worker {
         })
     }
 
+    /// As [`Self::eval_checks`], for a VC with one check for each flag.
     pub fn eval_vc(
         &mut self,
         smt2: &str,
         flag_names: &[String],
+        extract_counterexample: bool,
+    ) -> Z3EvalOutput {
+        self.eval_checks(smt2, &Checks::new(flag_names), extract_counterexample)
+    }
+
+    pub fn eval_checks(
+        &mut self,
+        smt2: &str,
+        checks: &Checks<'_>,
         extract_counterexample: bool,
     ) -> Z3EvalOutput {
         let user = UserLimits {
@@ -144,11 +156,13 @@ impl Z3Worker {
                 .map_or(smt2, |(body, _)| body),
             base: smt2.rsplit_once("\n(assert ").map(|(base, _)| base),
             worker: self,
-            flag_names,
+            checks,
+            parts: None,
+            excluded: String::new(),
             started: Instant::now(),
-            base_loaded: false,
+            loaded: None,
         };
-        let outcome = strategy::solve(&mut vc, flag_names.len(), user);
+        let outcome = strategy::solve(&mut vc, checks.flag_names().len(), user);
         let resource_count = vc.worker.query_rlimit_count();
         let counterexample = (outcome.status == Z3Status::Sat && extract_counterexample)
             .then(|| vc.counterexample(&outcome))
@@ -159,7 +173,7 @@ impl Z3Worker {
         }
         Z3EvalOutput {
             status: outcome.status,
-            failing_flags: outcome.failing,
+            failing_flags: checks.positions(&outcome.failing),
             resource_count,
             error_detail: outcome.detail,
             counterexample,
@@ -274,18 +288,20 @@ struct PipeVc<'a> {
     body: &'a str,
     /// The script without the goal assertion.
     base: Option<&'a str>,
-    flag_names: &'a [String],
+    checks: &'a Checks<'a>,
+    /// The script with the parts of the assertions, after the first use.
+    parts: Option<String>,
+    /// The assumptions for the next `Query::Again`.
+    excluded: String,
     started: Instant,
-    /// The solver is incremental and holds exactly `base`.
-    base_loaded: bool,
+    /// The solver is incremental and holds exactly `base`, or `parts` if this is `true`.
+    loaded: Option<bool>,
 }
 
 impl PipeVc<'_> {
     fn goal(&self, lo: usize, hi: usize) -> String {
-        let parts: Vec<String> = self.flag_names[lo..hi]
-            .iter()
-            .map(|flag| bayleaf_vc::smt2::smt_sym(flag))
-            .collect();
+        let flags = self.checks.flags(lo, hi).iter();
+        let parts: Vec<String> = flags.map(|flag| bayleaf_vc::smt2::smt_sym(flag)).collect();
         if parts.len() == 1 {
             format!("(assert {})\n", parts[0])
         } else {
@@ -293,11 +309,25 @@ impl PipeVc<'_> {
         }
     }
 
+    /// Loads the script that defines the flag of the assertion or part `idx`.
+    fn load_for(&mut self, idx: usize) -> Result<(), String> {
+        self.loaded = None;
+        let script = if self.checks.is_part(idx) {
+            if self.parts.is_none() {
+                self.parts = self.checks.parts_script();
+            }
+            self.parts.as_deref()
+        } else {
+            self.base
+        };
+        self.worker
+            .load(script.ok_or_else(|| "missing goal assertion".to_owned())?)
+    }
+
     fn try_check(&mut self, query: Query, limits: QueryLimits) -> Result<(Answer, u64), String> {
-        let base = self.base.ok_or_else(|| "missing goal assertion".to_owned());
         let goal = match query {
             Query::Whole | Query::WholeIncremental => {
-                self.base_loaded = false;
+                self.loaded = None;
                 self.worker.load(self.body)?;
                 if query == Query::Whole {
                     ""
@@ -306,19 +336,25 @@ impl PipeVc<'_> {
                 }
                 .to_owned()
             }
+            Query::Again => std::mem::take(&mut self.excluded),
+            Query::AllParts => {
+                let first = self.checks.flag_names().len();
+                self.load_for(first)?;
+                let end = first + self.checks.all_part_flags().len();
+                format!("(push 1)\n{}", self.goal(first, end))
+            }
             Query::WholeAfterLoad => {
-                self.base_loaded = false;
-                self.worker.load(base?)?;
-                format!("(push 1)\n{}", self.goal(0, self.flag_names.len()))
+                self.load_for(0)?;
+                let count = self.checks.flag_names().len();
+                format!("(push 1)\n{}", self.goal(0, count))
             }
             Query::Single(idx) => {
-                self.base_loaded = false;
-                self.worker.load(base?)?;
+                self.load_for(idx)?;
                 self.goal(idx, idx + 1)
             }
             Query::Range(lo, hi) => {
-                if !self.base_loaded {
-                    self.worker.load(base?)?;
+                if self.loaded != Some(self.checks.is_part(lo)) {
+                    self.load_for(lo)?;
                 }
                 format!("(push 1)\n{}", self.goal(lo, hi))
             }
@@ -348,17 +384,19 @@ impl PipeVc<'_> {
             }
         };
         let used = self.worker.query_rlimit_count().saturating_sub(before);
-        if matches!(query, Query::Range(..)) {
+        if let Query::Range(lo, _) = query {
             // A cut search can leave a large state behind, so start again after one.
-            self.base_loaded = self.worker.pop() && answer != Answer::Cut;
+            let is_clean = self.worker.pop() && answer != Answer::Cut;
+            self.loaded = is_clean.then_some(self.checks.is_part(lo));
         }
         Ok((answer, used))
     }
 
     fn counterexample(&mut self, outcome: &Outcome) -> Option<String> {
         if !outcome.whole_model {
-            let goal = self.goal(*outcome.failing.first()?, outcome.failing.first()? + 1);
-            self.worker.load(self.base?).ok()?;
+            let first = *outcome.failing.first()?;
+            let goal = self.goal(first, first + 1);
+            self.load_for(first).ok()?;
             let query =
                 format!("(set-option :rlimit {WHOLE_RLIMIT})\n(push 1)\n{goal}(check-sat)\n");
             self.worker.send_and_read(&query, "__BAYLEAF_SUBMOD__")?;
@@ -376,12 +414,22 @@ impl Backend for PipeVc<'_> {
             .unwrap_or_else(|detail| (Answer::Failed(detail), 0))
     }
 
-    fn model_flags(&mut self) -> Vec<usize> {
-        if self.flag_names.is_empty() {
+    fn exclude(&mut self, failed: &[usize]) {
+        for idx in failed {
+            let flag = bayleaf_vc::smt2::smt_sym(&self.checks.flags(*idx, idx + 1)[0]);
+            let _ = std::fmt::Write::write_fmt(
+                &mut self.excluded,
+                format_args!("(assert (not {flag}))\n"),
+            );
+        }
+    }
+
+    fn model_flags(&mut self, asked: Range<usize>) -> Vec<usize> {
+        let flag_names = self.checks.flags(asked.start, asked.end);
+        if flag_names.is_empty() {
             return Vec::new();
         }
-        let symbols: Vec<String> = self
-            .flag_names
+        let symbols: Vec<String> = flag_names
             .iter()
             .map(|flag| bayleaf_vc::smt2::smt_sym(flag))
             .collect();
@@ -389,8 +437,13 @@ impl Backend for PipeVc<'_> {
         self.worker
             .send_and_read(&query, "__BAYLEAF_VALS__")
             .map_or_else(Vec::new, |values| {
-                parse_failing_flags(&values.join(" "), self.flag_names)
+                let failing = parse_failing_flags(&values.join(" "), flag_names);
+                failing.into_iter().map(|idx| asked.start + idx).collect()
             })
+    }
+
+    fn parts(&self, idx: usize) -> Range<usize> {
+        self.checks.parts(idx)
     }
 
     fn has_other_arith(&self) -> bool {

@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use bayleaf_core::{DafnyOptions, ExitValue, Severity, SourceMap};
-use bayleaf_syntax::{TokenKind, format_dafny_source, lex, parse, read_source_text};
+use bayleaf_syntax::{TokenKind, format_dafny_source, lex, parse_file, read_source_text};
 
 use crate::inputs::print_path;
 use crate::pipeline::{read_stdin_if_requested, validate_options, write_diagnostic};
@@ -122,7 +122,7 @@ impl FormatRun<'_> {
         let mut sources = SourceMap::new();
         let file_id = sources.add_file(path, is_stdin, text.to_owned());
         let (tokens, mut diags) = lex(file_id, text, opts.unicode_char);
-        diags.extend(parse(&tokens, opts).1);
+        diags.extend(parse_file(&mut sources, file_id, &tokens, opts).1);
         for diag in &diags {
             write_diagnostic(diag, &sources, opts, stdout);
         }

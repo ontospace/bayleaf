@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Interned identifier for a loaded source file.
 ///
@@ -89,6 +91,77 @@ pub struct LineCol {
     pub col_one_based: u32,
 }
 
+/// The token that stands for a piece of text in a message, for each piece where this is not the
+/// start of the text: the operator of `a + b`, the parenthesis of `f(x)`, the name in `a.b`.
+///
+/// The parser of a file fills this. The entries are indexed at the first message, so that a program
+/// without messages does not pay for it.
+#[derive(Default, Clone)]
+pub struct ReportedTokens {
+    /// The piece of text, and then its token.
+    entries: Vec<[u32; 4]>,
+    index: OnceLock<HashMap<(u32, u32), (u32, u32)>>,
+}
+
+impl std::fmt::Debug for ReportedTokens {
+    /// The index is left out: it repeats the entries, in an order that changes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(&self.entries).finish()
+    }
+}
+
+impl PartialEq for ReportedTokens {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for ReportedTokens {}
+
+impl ReportedTokens {
+    /// Reports `text` at `token`. The last token for a piece of text counts.
+    pub fn record(&mut self, text: Span, token: Span) {
+        if token.start != text.start {
+            self.index.take();
+            self.entries
+                .push([text.start, text.end, token.start, token.end]);
+        }
+    }
+
+    /// Reports `text` at its start, also if it has another token.
+    pub fn record_start(&mut self, text: Span) {
+        self.index.take();
+        self.entries
+            .push([text.start, text.end, text.start, text.end]);
+    }
+
+    /// Reports `text` at the token for `part`, the piece of text that the parser just read.
+    pub fn record_like(&mut self, text: Span, part: Span) {
+        // The entries of `part` and of the pieces in it are the last ones.
+        let token = (self.entries.iter().rev())
+            .take_while(|[start, ..]| *start >= part.start)
+            .find(|[start, end, ..]| (*start, *end) == (part.start, part.end))
+            .map_or(part, |&[_, _, start, end]| Span::new(part.file, start, end));
+        self.record(text, token);
+    }
+
+    /// The token for `text`, or `text` itself if a message about it is at its start.
+    #[must_use]
+    pub fn get(&self, text: Span) -> Span {
+        if self.entries.is_empty() {
+            return text;
+        }
+        let index = self.index.get_or_init(|| {
+            (self.entries.iter())
+                .map(|&[start, end, token, token_end]| ((start, end), (token, token_end)))
+                .collect()
+        });
+        index
+            .get(&(text.start, text.end))
+            .map_or(text, |&(start, end)| Span::new(text.file, start, end))
+    }
+}
+
 /// Loaded source file with precomputed line-start byte offsets.
 #[derive(Debug, Clone)]
 pub struct SourceFile {
@@ -97,6 +170,7 @@ pub struct SourceFile {
     pub is_stdin: bool,
     pub text: String,
     line_starts: Vec<u32>,
+    pub reported_tokens: ReportedTokens,
 }
 
 impl SourceFile {
@@ -117,6 +191,7 @@ impl SourceFile {
             is_stdin,
             text,
             line_starts,
+            reported_tokens: ReportedTokens::default(),
         }
     }
 
@@ -223,6 +298,23 @@ impl SourceMap {
             .and_then(|idx| self.files.get(idx))
     }
 
+    /// Keeps the tokens that the parser found in the file `id`.
+    pub fn set_reported_tokens(&mut self, id: FileId, tokens: ReportedTokens) {
+        let file = usize::try_from(id.source().0)
+            .ok()
+            .and_then(|idx| self.files.get_mut(idx));
+        if let Some(file) = file {
+            file.reported_tokens = tokens;
+        }
+    }
+
+    /// Where a message about the text at `span` is, as Dafny decides it.
+    #[must_use]
+    pub fn reported(&self, span: Span) -> Span {
+        self.get(span.file)
+            .map_or(span, |file| file.reported_tokens.get(span))
+    }
+
     #[must_use]
     pub fn files(&self) -> &[SourceFile] {
         &self.files
@@ -232,6 +324,30 @@ impl SourceMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_is_at_the_token_that_the_parser_recorded() {
+        let mut map = SourceMap::new();
+        let id = map.add_file("a.dfy", true, "f(a + b) * c".to_owned());
+        let at = |start, end| Span::new(id, start, end);
+        let mut tokens = ReportedTokens::default();
+        tokens.record(at(2, 7), at(4, 5));
+        // The token of a longer text is that of its part, also after a message was made.
+        assert_eq!(tokens.get(at(2, 7)), at(4, 5));
+        tokens.record_like(at(1, 8), at(2, 7));
+        tokens.record(at(0, 12), at(9, 10));
+        assert_eq!(tokens.get(at(1, 8)), at(4, 5));
+        tokens.record_start(at(0, 12));
+        assert_eq!(tokens.get(at(0, 12)), at(0, 12));
+        tokens.record(at(0, 12), at(9, 10));
+        // A part without a token of its own stands for itself.
+        tokens.record_like(at(8, 12), at(11, 12));
+        assert_eq!(tokens.get(at(8, 12)), at(11, 12));
+
+        map.set_reported_tokens(id, tokens);
+        assert_eq!(map.reported(at(0, 12)), at(9, 10));
+        assert_eq!(map.reported(at(11, 12)), at(11, 12));
+    }
 
     #[test]
     fn utf16_emoji_column_matches_dafny() {

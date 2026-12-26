@@ -1,4 +1,4 @@
-use bayleaf_core::{Diagnostic, Span};
+use bayleaf_core::{Diagnostic, ReportedTokens, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ident {
@@ -33,6 +33,8 @@ pub struct Program {
     pub null_operators: Vec<Span>,
     /// The warnings about unusual indentation. `lint_precedence` finds them.
     pub precedence_warnings: Vec<PrecedenceWarning>,
+    /// Where the messages about the expressions are. `parse_file` moves this to the source file.
+    pub reported_tokens: ReportedTokens,
     pub span: Span,
 }
 

@@ -20,6 +20,7 @@ fn mk_plan(
             .map(|(n, e)| (n.to_owned(), e))
             .collect(),
         assertions: Vec::new(),
+        parts: None,
         goal_formula,
         resource_limit: None,
         time_limit: None,
