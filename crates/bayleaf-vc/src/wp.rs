@@ -56,6 +56,8 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
     let mut block_exit_reach: Vec<Option<String>> = vec![None; dsa.blocks.len()];
     let mut assertions: Vec<(AssertMeta, String)> = Vec::new();
     let mut step_counter = 0_usize;
+    // Checks that hold by their form are in the logs, but they need no query of their own.
+    let mut has_open_check = false;
 
     for &bb_id in &dsa.topo_order {
         let blk = &dsa.blocks[bb_id];
@@ -90,6 +92,7 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
                 DsaCmd::Assume(e) => e,
                 DsaCmd::Assert(meta, e) => {
                     let fail_flag = format!("bayleaf_fail_{}", meta.id);
+                    has_open_check |= *e != BoogieExpr::BoolLit(true);
                     bool_defs.push((
                         fail_flag.clone(),
                         BoogieExpr::and(BoogieExpr::var(&cur_reach), BoogieExpr::not(e.clone())),
@@ -114,7 +117,7 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
         block_exit_reach[bb_id] = Some(cur_reach);
     }
 
-    if assertions.is_empty() {
+    if !has_open_check {
         return Vec::new();
     }
 

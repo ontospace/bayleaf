@@ -24,7 +24,7 @@ mod types;
 mod underspecified;
 mod written_types;
 
-use bayleaf_core::{DafnyOptions, Span};
+use bayleaf_core::{DafnyOptions, Severity, Span};
 pub use skipped_modules::skip_dependent_modules;
 
 use std::collections::HashSet;
@@ -67,10 +67,22 @@ fn add_yield_type_errors(
                     "type of yield-parameter must support auto-initialization (got '{}')",
                     field.ty
                 );
-                errors.push((param.span, message));
+                errors.push((
+                    param.name.as_ref().map_or(param.span, |name| name.span),
+                    message,
+                ));
             }
         }
     }
+    // Dafny does not check the bodies of a module after an error in a signature.
+    let failed: HashSet<usize> = (errors.iter())
+        .map(|(span, _)| pending.module_spans.module_at(*span))
+        .collect();
+    let bodies = ctx.diagnostics.split_off(ctx.declaration_error_count);
+    ctx.diagnostics.extend((bodies.into_iter()).filter(|error| {
+        error.severity != Severity::Error
+            || !failed.contains(&pending.module_spans.module_at(error.span))
+    }));
     for (span, message) in errors {
         let count = ctx.diagnostics.len();
         ctx.error(span, message);

@@ -815,3 +815,98 @@ method K(f: C ~> int) { }";
         );
     }
 }
+
+/// The object and the arguments are checked also if the function does not read the heap.
+#[test]
+fn a_call_without_a_heap_has_the_checks_of_its_values() {
+    const CLASS: &str = "class O { constructor () { } ghost predicate Q() { true } static ghost predicate P(c: O) { true } static ghost predicate R(s: seq<O>) { true } }";
+    for (code, expected) in [
+        (
+            "method B() { label L: var c := new O(); ghost var z := old@L(O.P(c)); }",
+            vec![
+                "argument could not be proved to be allocated in the state in which the function is invoked",
+            ],
+        ),
+        (
+            "method B() { var c := new O(); ghost var z := old(O.P(c)); }",
+            vec![
+                "argument could not be proved to be allocated in the state in which the function is invoked",
+            ],
+        ),
+        (
+            "method B() { var c := new O(); ghost var z := old(c.Q()); }",
+            vec![
+                "receiver argument could not be proved to be allocated in the state in which the function is invoked",
+            ],
+        ),
+        (
+            "method B(c: O) { ghost var z := old(O.P(c)) && old(c.Q()); }",
+            vec![],
+        ),
+        (
+            "method B() { var c := new O(); ghost var z := old(O.R([c])); }",
+            vec![
+                "argument could not be proved to be allocated in the state in which the function is invoked",
+            ],
+        ),
+        (
+            "method B(c: O?) { ghost var z := c.Q(); }",
+            vec!["target object might be null"],
+        ),
+        (
+            "method B(c: O?) { ghost var z := old(c.Q()); }",
+            vec!["target object might be null"],
+        ),
+        (
+            "method B() { var c := new O(); ghost var z := O.P(c) && c.Q(); }",
+            vec![],
+        ),
+    ] {
+        let program = format!("{CLASS}\n{code}");
+        assert_eq!(
+            errors(&program, "--reads-clauses-on-methods:false"),
+            expected,
+            "{code}"
+        );
+    }
+}
+
+/// A check that always holds needs no query, but its procedure counts and is in the log.
+#[test]
+fn checks_that_always_hold_count() {
+    for (program, names) in [
+        (
+            "class C { var v: int function V(): int reads this { v } function T(): int reads this { V() } }",
+            vec!["C.V", "C.T"],
+        ),
+        (
+            "class C { var v: int function V(): int reads this { v } function F(): int reads * { V() } }",
+            vec!["C.V", "C.F"],
+        ),
+        (
+            "class C { var v: int function F(): int reads * { v } }",
+            vec!["C.F"],
+        ),
+        (
+            "class C { var v: int function V(): int reads this { v } function G(): int reads this { V() } function H(c: C): int reads c, this { c.V() } }",
+            vec!["C.V", "C.G", "C.H"],
+        ),
+    ] {
+        let opts = parse_cli_args(["verify", "--no-cache", "--stdin", "--log-format", "text"])
+            .expect("parse opts");
+        let mut out = Vec::new();
+        run_with_options(&opts, Some(program.to_owned()), &mut out);
+        let output = String::from_utf8(out).expect("text");
+        let logged: Vec<&str> = (output.lines())
+            .filter_map(|line| {
+                line.strip_prefix("Results for ")?
+                    .strip_suffix(" (well-formedness)")
+            })
+            .collect();
+        assert_eq!(logged, names, "{program}\n{output}");
+        assert!(
+            output.contains(&format!("{} verified, 0 errors", names.len())),
+            "{program}\n{output}"
+        );
+    }
+}

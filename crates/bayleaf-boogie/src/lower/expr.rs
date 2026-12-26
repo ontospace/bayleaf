@@ -9,6 +9,7 @@ use bayleaf_resolve::{
 };
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, FunctionKind, QuantKind, UnOp};
 
+use super::reads::holds_by_form;
 use crate::ir::ast::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
 use crate::lower::loop_measure::{MeasureStep, measure_at_most, measure_decreases};
 use crate::lower::reads::ReadsFrame;
@@ -5394,7 +5395,7 @@ fn wf_lambda<S: BuildHasher + Clone>(
     }
     let prev_frames = ctx.cur_reads_frames.clone();
     if reads_star {
-        ctx.cur_reads_frames = None;
+        ctx.cur_reads_frames = Some(Rc::new(ReadsFrame::all()));
     } else {
         let frame = ReadsFrame::new(ctx, reads, None, &q_env, fuel);
         ctx.cur_reads_frames = Some(Rc::new(frame));
@@ -6663,7 +6664,14 @@ pub fn emit_wf_cmds(
     items: Vec<WfItem>,
     out: &mut Vec<crate::ir::ast::BoogieCmd>,
 ) {
-    for item in items {
+    for mut item in items {
+        if let WfItem::Reads(_, _, check) | WfItem::ReadsOnly(_, _, check) = &mut item
+            && holds_by_form(check)
+        {
+            // It needs no proof, but it counts, and it is in the log.
+            *check = BoogieExpr::BoolLit(true);
+            ctx.has_call = true;
+        }
         let is_forced = matches!(item, WfItem::Forced(..));
         match item {
             WfItem::Assert(sp, msg, g) | WfItem::Forced(sp, msg, g) => {
@@ -8319,7 +8327,9 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
     out: &mut Vec<WfItem>,
 ) {
     let lr = lower_expr(ctx, receiver, env, None);
-    if uses_heap && ctx.is_ref_ty(&receiver.ty) {
+    // In `old`, Dafny checks the values also for a function that does not read the heap.
+    let checks_old = ctx.in_old_wf && ctx.heap_in_scope;
+    if ctx.is_ref_ty(&receiver.ty) {
         if callee.this_param.as_ref().is_some_and(|tp| {
             ctx.is_ref_ty(&tp.ty)
                 && matches!(
@@ -8339,7 +8349,7 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
             if !matches!(receiver.kind, TypedExprKind::This) {
                 wf_non_null_assert(receiver.span, lr.clone(), out);
             }
-            if ctx.in_old_wf {
+            if uses_heap && ctx.in_old_wf {
                 wf_ref_allocated_assert(
                     ctx,
                     receiver.span,
@@ -8349,14 +8359,16 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
                 );
             }
         }
-        wf_call_ref_allocated(
-            ctx,
-            receiver.span,
-            "receiver argument could not be proved to be allocated in the state in which the function is invoked",
-            &lr,
-            out,
-        );
-        if ctx.heap_in_scope && crate::lower::decls::is_twostate_fn(callee) {
+        if uses_heap || checks_old {
+            wf_call_ref_allocated(
+                ctx,
+                receiver.span,
+                "receiver argument could not be proved to be allocated in the state in which the function is invoked",
+                &lr,
+                out,
+            );
+        }
+        if uses_heap && ctx.heap_in_scope && crate::lower::decls::is_twostate_fn(callee) {
             let old_h = ctx.old_heap.clone();
             let old_alloc = lower_allocated_val(ctx, lr.clone(), &receiver.ty, &old_h);
             out.push(WfItem::Assert(
@@ -8420,14 +8432,16 @@ fn wf_function_call_args<S: BuildHasher + Clone>(
 ) {
     for (i, a) in args.iter().enumerate() {
         let la = lower_expr(ctx, a, env, None);
-        if uses_heap && ctx.is_ref_ty(&a.ty) {
-            wf_call_ref_allocated(
-                ctx,
-                a.span,
-                "argument could not be proved to be allocated in the state in which the function is invoked",
-                &la,
-                out,
-            );
+        let message = "argument could not be proved to be allocated in the state in which the function is invoked";
+        let checks_old = ctx.in_old_wf && ctx.heap_in_scope;
+        if ctx.is_ref_ty(&a.ty) {
+            if uses_heap || checks_old {
+                wf_call_ref_allocated(ctx, a.span, message, &la, out);
+            }
+        } else if checks_old && !ctx.is_no_references_ty(&a.ty) {
+            let heap = ctx.cur_heap.clone();
+            let is_allocated = lower_allocated_val(ctx, la.clone(), &a.ty, &heap);
+            out.push(WfItem::Assert(a.span, message.to_owned(), is_allocated));
         }
         if uses_heap
             && ctx.heap_in_scope

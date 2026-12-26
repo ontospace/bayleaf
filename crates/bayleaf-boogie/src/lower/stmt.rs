@@ -1504,10 +1504,12 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         &env,
     )
     .map(std::rc::Rc::new);
-    if !f.reads_star {
-        let frame = ReadsFrame::new(ctx, &f.reads, f.enclosing_datatype, &env, None);
-        ctx.cur_reads_frames = Some(Rc::new(frame));
-    }
+    let reads_frame = if f.reads_star {
+        ReadsFrame::all()
+    } else {
+        ReadsFrame::new(ctx, &f.reads, f.enclosing_datatype, &env, None)
+    };
+    ctx.cur_reads_frames = Some(Rc::new(reads_frame));
     if ctx.auto_reveal_opacity {
         let mut seeds = HashSet::new();
         for (value, _) in default_values(&f.params) {

@@ -3069,10 +3069,83 @@ impl<'a> NewParts<'a> {
             assign_span: *assign_span,
         })
     }
+
+    fn of_rhs(rhs: &'a AssignRhs) -> Option<Self> {
+        let AssignRhs::New {
+            ty,
+            ctor,
+            dims,
+            init,
+            span,
+            assign_span,
+            ..
+        } = rhs
+        else {
+            return None;
+        };
+        Some(Self {
+            ty: ty.as_ref(),
+            ctor: ctor.as_ref(),
+            dims,
+            init: init.as_ref(),
+            span: *span,
+            assign_span: *assign_span,
+        })
+    }
 }
 
-/// Whether the target is an element of an array with one dimension. Dafny accepts each reference
-/// there, and the verifier compares the types.
+const EFFECT_IN_ASSIGNMENT: &str =
+    "an update statement is allowed an effectful RHS only if there is just one RHS";
+const EFFECT_IN_RETURN: &str = "cannot have effectful parameter in multi-return statement.";
+
+/// Reports a constructor call in a list of values. Dafny then does not compare the types.
+fn has_effect_in_list<'a>(
+    ctx: &mut ResolverCtx,
+    values: impl ExactSizeIterator<Item = Option<NewParts<'a>>>,
+    message: &str,
+) -> bool {
+    if values.len() < 2 {
+        return false;
+    }
+    let calls_constructor = |new: &NewParts<'_>| {
+        new.dims.is_empty()
+            && new
+                .init
+                .is_some_and(|init| !matches!(init, Expr::SeqDisplay(..)))
+    };
+    let Some(first) = values.flatten().find(calls_constructor) else {
+        return false;
+    };
+    ctx.error(first.span, message.to_owned());
+    true
+}
+
+/// Whether the verifier compares the types of an array element and its value, and not the resolver.
+fn is_element_checked_later(ctx: &ResolverCtx, got: &Ty, want: &Ty) -> bool {
+    let (got, want) = (ctx.unifier.resolve(got), ctx.unifier.resolve(want));
+    if !is_reference(&got) || !is_reference(&want) {
+        return false;
+    }
+    let needs_check = needs_downcast(&ctx.program, &got, &want);
+    match (got.unwrap_subset_base(), want.unwrap_subset_base()) {
+        (Ty::Class { id: a, args: x, .. }, Ty::Class { id: b, args: y, .. }) if a == b => x == y,
+        (
+            Ty::Array {
+                dims: a, elem: x, ..
+            },
+            Ty::Array {
+                dims: b, elem: y, ..
+            },
+        ) if a == b => x == y,
+        (_, Ty::Trait { .. }) if ctx.type_system_refresh => !needs_check,
+        (Ty::Trait { id, .. }, want) if ctx.type_system_refresh => {
+            crate::passes::pretype::implements_trait(&ctx.program, want, *id)
+        }
+        _ => true,
+    }
+}
+
+/// Whether the target is an element of an array with one dimension.
 fn is_array_element(ctx: &ResolverCtx, target: Option<&TypedAssignLhs>) -> bool {
     matches!(
         target,
@@ -3093,8 +3166,7 @@ fn resolve_new_value(
     is_element: bool,
 ) -> TypedExpr {
     let start = ctx.diagnostics.len();
-    let accepts_all =
-        is_element && expected.is_some_and(|ty| is_reference(&ctx.unifier.resolve(ty)));
+    // The text for an array has the type that `new` names, so compare the types only here.
     let is_typed_array = new.ty.is_some() && !new.dims.is_empty();
     let value = resolve_new_expr(
         ctx,
@@ -3103,13 +3175,13 @@ fn resolve_new_value(
         new.ctor,
         new.dims,
         new.init,
-        expected.filter(|_| !(accepts_all && is_typed_array)),
+        expected.filter(|_| !is_typed_array),
         new.span,
         new.assign_span,
     );
     if let Some(expected) = expected
-        && !accepts_all
         && ctx.diagnostics.len() == start
+        && !(is_element && is_element_checked_later(ctx, &value.ty, expected))
     {
         check_value(ctx, scope, &value, expected);
         if ctx.diagnostics.len() == start {
@@ -3117,6 +3189,31 @@ fn resolve_new_value(
         }
     }
     retarget(ctx, scope, start, &value, &Target::New { op });
+    value
+}
+
+/// Resolves a value for an element of an array with one dimension.
+fn resolve_element_value(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    expr: &Expr,
+    expected: Option<&Ty>,
+    op: Option<Span>,
+) -> TypedExpr {
+    let start = ctx.diagnostics.len();
+    let value = resolve_value(ctx, scope, expr, expected, &Target::Element);
+    let is_type_error = ctx.diagnostics.len() == start + 1
+        && (ctx.mismatches.last())
+            .is_some_and(|last| last.diagnostic == start && last.span == value.span);
+    if is_type_error
+        && let Some(want) = expected
+        && let Some(got) = ctx.mismatches.last().map(|last| last.got.clone())
+        && is_element_checked_later(ctx, &got, want)
+    {
+        ctx.mismatches.pop();
+        ctx.diagnostics.truncate(start);
+    }
+    retarget(ctx, scope, start, &value, &Target::Assignment { op });
     value
 }
 
@@ -3152,6 +3249,9 @@ fn resolve_yield_values(
                 "number of yield parameters does not match declaration (found {found}, expected {expected})"
             ),
         );
+        tys.clear();
+    }
+    if has_effect_in_list(ctx, values.iter().map(NewParts::of_expr), EFFECT_IN_RETURN) {
         tys.clear();
     }
     // With one value, the error is at `yield`. With more, it is at the value.
@@ -3244,7 +3344,10 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
             resolve_return_havoc(ctx, scope, values, *span)
         }
         Stmt::Return { values, span } => {
-            let ret_tys: Vec<Ty> = scope.return_vars.iter().map(|r| r.ty.clone()).collect();
+            let mut ret_tys: Vec<Ty> = scope.return_vars.iter().map(|r| r.ty.clone()).collect();
+            if has_effect_in_list(ctx, values.iter().map(NewParts::of_expr), EFFECT_IN_RETURN) {
+                ret_tys.clear();
+            }
             let stmt = (values.len() == 1 || ctx.type_system_refresh).then_some(*span);
             let target = Target::Return { stmt };
             let r_vals = values
@@ -3654,11 +3757,13 @@ fn resolve_var_decl_rhs_list(
     let mut is_bind0 = false;
     if let Some(VarInit::Assign(rhs_list)) = init {
         let op = assign_op(ctx, span, rhs_list.len());
+        let news = rhs_list.iter().map(NewParts::of_rhs);
+        let has_effect = has_effect_in_list(ctx, news, EFFECT_IN_ASSIGNMENT);
         for (idx, r) in rhs_list.iter().enumerate() {
             if idx == 0 {
                 is_bind0 = matches!(r, AssignRhs::BindOrReturn(..) | AssignRhs::Expect { .. });
             }
-            let exp = pre_exps.get(idx).and_then(Option::as_ref);
+            let exp = (pre_exps.get(idx).and_then(Option::as_ref)).filter(|_| !has_effect);
             pre_rhs.push(resolve_assign_rhs(ctx, scope, r, exp, op, false));
         }
         if let Some(rhs0) = rhs_list.first()
@@ -4334,6 +4439,8 @@ fn resolve_assign_exprs(
         .collect();
     let mut r_rhs = Vec::with_capacity(rhs.len());
     let op = assign_op(ctx, span, rhs.len());
+    let has_effect =
+        has_effect_in_list(ctx, rhs.iter().map(NewParts::of_rhs), EFFECT_IN_ASSIGNMENT);
     for (idx, r) in rhs.iter().enumerate() {
         if let Some(resolved) =
             try_resolve_unannotated_local_rhs(ctx, scope, r_lhs.get_mut(idx), r, op)
@@ -4352,7 +4459,7 @@ fn resolve_assign_exprs(
                 *lhs_ty = sup;
             }
         }
-        let exp = r_lhs.get(idx).map(TypedAssignLhs::ty);
+        let exp = (r_lhs.get(idx).map(TypedAssignLhs::ty)).filter(|_| !has_effect);
         if !ctx.type_system_refresh
             && let AssignRhs::Expr(e @ Expr::Ident(rid)) = r
             && let Some(lhs_ty) = exp
@@ -5079,32 +5186,20 @@ fn resolve_assign_rhs(
     op: Option<Span>,
     is_element: bool,
 ) -> TypedAssignRhs {
+    if let Some(new) = NewParts::of_rhs(rhs) {
+        let value = resolve_new_value(ctx, scope, &new, expected, op, is_element);
+        return TypedAssignRhs::Expr(value);
+    }
     match rhs {
         AssignRhs::Expr(e) => {
+            if is_element {
+                return TypedAssignRhs::Expr(resolve_element_value(ctx, scope, e, expected, op));
+            }
             let target = Target::Assignment { op };
             TypedAssignRhs::Expr(resolve_value(ctx, scope, e, expected, &target))
         }
         AssignRhs::Havoc(sp) => TypedAssignRhs::Havoc(*sp),
-        AssignRhs::New {
-            ty,
-            ctor,
-            dims,
-            init,
-            span,
-            assign_span,
-            ..
-        } => {
-            let new = NewParts {
-                ty: ty.as_ref(),
-                ctor: ctor.as_ref(),
-                dims,
-                init: init.as_ref(),
-                span: *span,
-                assign_span: *assign_span,
-            };
-            let value = resolve_new_value(ctx, scope, &new, expected, op, is_element);
-            TypedAssignRhs::Expr(value)
-        }
+        AssignRhs::New { span, .. } => TypedAssignRhs::Havoc(*span),
         AssignRhs::Expect { expr, msg, .. } => {
             let re = resolve_failure_rhs(ctx, scope, expr, expected);
             if let Some(m) = msg {

@@ -23,6 +23,8 @@ pub struct ReadsFrame {
     functions: Vec<FunctionFrame>,
     /// Objects that are newer than this heap are always in the frame.
     entry_heap: Option<BoogieExpr>,
+    /// The frame of `reads *`.
+    includes_all: bool,
 }
 
 /// A function in a frame: all that it reads for an argument (`f.reads`), or all its results.
@@ -136,6 +138,14 @@ fn function_of_reads(frame: &TypedExpr) -> Option<&TypedExpr> {
 }
 
 impl ReadsFrame {
+    /// The frame of `reads *`. As in Dafny, there are checks, which always hold.
+    pub(super) fn all() -> Self {
+        Self {
+            includes_all: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn new<S: BuildHasher + Clone>(
         ctx: &mut LowerCtx<'_>,
         reads: &[TypedExpr],
@@ -165,8 +175,11 @@ impl ReadsFrame {
         env: &HashMap<LocalId, BoogieExpr, S>,
     ) -> Option<Rc<Self>> {
         let is_checked = ctx.opts.reads_clauses_on_methods && ctx.heap_in_scope;
-        if !is_checked || method.reads_star || !method.has_explicit_reads {
+        if !is_checked || !method.has_explicit_reads {
             return None;
+        }
+        if method.reads_star {
+            return Some(Rc::new(Self::all()));
         }
         let entry_heap = ctx.old_heap.clone();
         let heap = std::mem::replace(&mut ctx.cur_heap, entry_heap.clone());
@@ -182,6 +195,9 @@ impl ReadsFrame {
         obj: &BoogieExpr,
         target: FrameTarget<'_>,
     ) -> BoogieExpr {
+        if self.includes_all {
+            return BoogieExpr::BoolLit(true);
+        }
         let mut included = obj_in_items(ctx, obj, &self.items, target);
         for function in &self.functions {
             included = BoogieExpr::or(included, function.includes(ctx, obj));
@@ -274,13 +290,19 @@ fn for_each_allocated(
 
 /// The check holds by its form alone. An object is always in a frame that names it, as in the call
 /// of a function with `reads this` from another one.
-fn holds_by_form(check: &BoogieExpr) -> bool {
+pub(super) fn holds_by_form(check: &BoogieExpr) -> bool {
     match check {
         BoogieExpr::BoolLit(value) => *value,
         BoogieExpr::Binary(BBinOp::Eq, a, b) => a == b,
         BoogieExpr::Binary(BBinOp::Implies, _, to) => holds_by_form(to),
         BoogieExpr::Binary(BBinOp::And, a, b) => holds_by_form(a) && holds_by_form(b),
         BoogieExpr::Binary(BBinOp::Or, a, b) => holds_by_form(a) || holds_by_form(b),
+        BoogieExpr::Quant {
+            is_forall: true,
+            body,
+            ..
+        }
+        | BoogieExpr::Let(_, body) => holds_by_form(body),
         _ => false,
     }
 }
@@ -298,11 +320,6 @@ pub(super) fn check_callee_frame(
         None => for_each_allocated(ctx, &permitted, BoogieExpr::BoolLit(true)),
         Some(frame) => frame.is_subset_of(ctx, &permitted)?,
     };
-    if holds_by_form(&covered) {
-        // Dafny has this check in its Boogie program, so the procedure counts as verified.
-        ctx.has_call = true;
-        return None;
-    }
     Some(WfItem::Reads(span, message.to_owned(), covered))
 }
 
