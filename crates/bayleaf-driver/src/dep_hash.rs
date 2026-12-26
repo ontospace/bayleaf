@@ -1352,6 +1352,7 @@ fn compute_ambient(
         ctx.seq(&c.iterator_yields, |ctx, y| ctx.h.update_str(y));
         ctx.hash_specs(&c.yield_ensures);
         ctx.seq(&c.iterator_reads, HashCtx::hash_expr);
+        ctx.seq(&c.iterator_modifies, HashCtx::hash_expr);
         ctx.seq(&c.iterator_decreases, HashCtx::hash_expr);
     }
 

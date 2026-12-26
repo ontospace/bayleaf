@@ -12,7 +12,7 @@ use crate::ir::ast::{
 use crate::lower::expr::{
     LoweredOperand, combine_binary, emit_wf_cmds, lower_expr, lower_observed, wf_expr,
 };
-use crate::lower::stmt::{emit_proc_wf, lower_iterator_body_proc, lower_method_impl};
+use crate::lower::stmt::{emit_proc_wf, lower_iterator, lower_method_impl};
 use crate::lower::{
     LowerCtx, conjunction, heap_monotonic_axiom, read_alloc, ref_is_alloc_expr, type_param_mapping,
 };
@@ -5830,8 +5830,8 @@ fn emit_methods(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         }
     }
     for cls in &prog.program.classes {
-        if reachable.classes.contains(&cls.id) && cls.is_iterator && cls.iterator_body.is_some() {
-            lower_iterator_body_proc(ctx, cls);
+        if reachable.classes.contains(&cls.id) && cls.is_iterator {
+            lower_iterator(ctx, cls);
         }
     }
 }

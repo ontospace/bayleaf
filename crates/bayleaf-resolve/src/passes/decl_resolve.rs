@@ -346,7 +346,7 @@ pub(crate) fn register_top_decls(
                 );
             }
             TopDecl::Iterator(it) => {
-                register_iterator(ctx, it, mod_idx, file_id, is_included, pending);
+                register_iterator(ctx, it, mod_idx, file_id, is_included, opts, pending);
             }
         }
     }
@@ -676,6 +676,7 @@ fn register_class(
         iterator_yields: Vec::new(),
         yield_ensures: Vec::new(),
         iterator_reads: Vec::new(),
+        iterator_modifies: Vec::new(),
         iterator_decreases: Vec::new(),
         span: c.span,
     });
@@ -1011,6 +1012,7 @@ fn register_iterator(
     mod_idx: usize,
     file_id: FileId,
     is_included: bool,
+    opts: &DafnyOptions,
     pending: &mut PendingUnits,
 ) {
     let class_id = ctx.alloc_def();
@@ -1045,6 +1047,7 @@ fn register_iterator(
         iterator_yields: Vec::new(),
         yield_ensures: Vec::new(),
         iterator_reads: Vec::new(),
+        iterator_modifies: Vec::new(),
         iterator_decreases: Vec::new(),
         span: it.span,
     });
@@ -1058,14 +1061,22 @@ fn register_iterator(
         it.span,
     ));
 
-    ctx.push_method(build_iterator_ctor_method(
-        ctor_id,
-        class_id,
-        &mod_path,
-        &it.name.name,
-        file_id,
-        it.span,
-    ));
+    // The verification settings of the iterator are the ones of its constructor.
+    ctx.push_method(MethodHir {
+        full_name: format!("{}._ctor", it.name.name),
+        verify_disabled: attr_bool(&it.attrs, "verify") == Some(false),
+        is_included,
+        resource_limit: extract_resource_limit(&it.attrs, opts),
+        time_limit: extract_time_limit(&it.attrs, opts),
+        ..build_iterator_ctor_method(
+            ctor_id,
+            class_id,
+            &mod_path,
+            &it.name.name,
+            file_id,
+            it.span,
+        )
+    });
 
     let move_next = build_iterator_move_next_method(
         ctx,
@@ -3341,15 +3352,6 @@ fn populate_iterator_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                     is_ghost: p.is_ghost,
                     span: n.span,
                 });
-                let hist_name = format!("{}s", n.name);
-                if !fields.iter().any(|f| f.name == hist_name) {
-                    fields.push(FieldHir {
-                        name: hist_name,
-                        ty: Ty::Seq(Box::new(ty.clone())),
-                        is_ghost: true,
-                        span: n.span,
-                    });
-                }
                 ctor_params.push(VarDeclHir {
                     id: ctx.alloc_local(),
                     name: n.name.clone(),
@@ -3379,14 +3381,6 @@ fn populate_iterator_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 if !fields.iter().any(|f| f.name == hist_name) {
                     fields.push(FieldHir {
                         name: hist_name,
-                        ty: Ty::Seq(Box::new(ty.clone())),
-                        is_ghost: true,
-                        span: n.span,
-                    });
-                }
-                if !fields.iter().any(|f| f.name == "ys") {
-                    fields.push(FieldHir {
-                        name: "ys".to_owned(),
                         ty: Ty::Seq(Box::new(ty)),
                         is_ghost: true,
                         span: n.span,
@@ -3402,6 +3396,7 @@ fn populate_iterator_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 span: it.decl.span,
             });
         }
+        immutable_fields.extend(["_reads", "_modifies"].map(str::to_owned));
         if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
             ch.fields = fields;
             ch.immutable_fields = immutable_fields;

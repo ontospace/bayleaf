@@ -160,7 +160,9 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
         fin.tys(c.fields.iter_mut().map(|f| &mut f.ty));
         fin.stmts(c.iterator_body.iter_mut().flatten());
         fin.exprs(c.yield_ensures.iter_mut().map(|s| &mut s.expr));
-        fin.exprs(c.iterator_reads.iter_mut().chain(&mut c.iterator_decreases));
+        fin.exprs(&mut c.iterator_reads);
+        fin.exprs(&mut c.iterator_modifies);
+        fin.exprs(&mut c.iterator_decreases);
     }
     for t in &mut ctx.program.traits {
         fin.tys(&mut t.extends);

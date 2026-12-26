@@ -531,7 +531,10 @@ fn ty_size(ty: &Ty) -> usize {
 }
 
 /// The traits whose values are references. In legacy mode, these are all traits.
-fn reference_traits(traits: &[TraitHir], general_traits: GeneralTraits) -> HashSet<DefId> {
+pub(crate) fn reference_traits(
+    traits: &[TraitHir],
+    general_traits: GeneralTraits,
+) -> HashSet<DefId> {
     if general_traits == GeneralTraits::Legacy {
         return traits.iter().map(|t| t.id).collect();
     }

@@ -68,7 +68,9 @@ pub struct ClassHir {
     pub iterator_body: Option<Vec<TypedStmt>>,
     pub iterator_yields: Vec<String>,
     pub yield_ensures: Vec<SpecClauseHir>,
+    /// The frame clauses of an iterator, over the parameters of its constructor.
     pub iterator_reads: Vec<TypedExpr>,
+    pub iterator_modifies: Vec<TypedExpr>,
     pub iterator_decreases: Vec<TypedExpr>,
     pub span: Span,
 }

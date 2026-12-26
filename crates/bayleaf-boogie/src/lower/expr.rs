@@ -8013,6 +8013,23 @@ fn wf_ref_allocated_assert(
     ));
 }
 
+/// The arguments of a call are allocated in the current heap, so only a call in `old` has a check.
+fn wf_call_ref_allocated(
+    ctx: &LowerCtx<'_>,
+    sp: Span,
+    msg: &str,
+    expr: &BoogieExpr,
+    out: &mut Vec<WfItem>,
+) {
+    if ctx.in_old_wf {
+        wf_ref_allocated_assert(ctx, sp, msg, expr, out);
+    } else {
+        let is_null = BoogieExpr::eq(expr.clone(), BoogieExpr::var("null"));
+        let is_allocated = is_allocated_ref(&ctx.cur_heap, expr.clone());
+        out.push(WfItem::Assume(BoogieExpr::or(is_null, is_allocated)));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wf_function_call_receiver<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
@@ -8041,7 +8058,9 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
                     } | Ty::Object { nullable: false }
                 )
         }) {
-            wf_non_null_assert(receiver.span, lr.clone(), out);
+            if !matches!(receiver.kind, TypedExprKind::This) {
+                wf_non_null_assert(receiver.span, lr.clone(), out);
+            }
             if ctx.in_old_wf {
                 wf_ref_allocated_assert(
                     ctx,
@@ -8052,7 +8071,7 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
                 );
             }
         }
-        wf_ref_allocated_assert(
+        wf_call_ref_allocated(
             ctx,
             receiver.span,
             "receiver argument could not be proved to be allocated in the state in which the function is invoked",
@@ -8124,7 +8143,7 @@ fn wf_function_call_args<S: BuildHasher + Clone>(
     for (i, a) in args.iter().enumerate() {
         let la = lower_expr(ctx, a, env, None);
         if uses_heap && ctx.is_ref_ty(&a.ty) {
-            wf_ref_allocated_assert(
+            wf_call_ref_allocated(
                 ctx,
                 a.span,
                 "argument could not be proved to be allocated in the state in which the function is invoked",

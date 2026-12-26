@@ -7,10 +7,11 @@ use bayleaf_syntax::{
     TypeSynonymRhs, UnOp, VarInit, Witness, error_token, expr_span,
 };
 
+use crate::model::datatypes::reference_traits;
 use crate::model::hir::{
-    NEXT_STMT_PROOF, ResolvedProgram, SpecClauseHir, SpecKind, TypeParamHir, TypedAssignLhs,
-    TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt,
-    TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
+    FieldHir, NEXT_STMT_PROOF, ResolvedProgram, SpecClauseHir, SpecKind, TypeParamHir,
+    TypedAssignLhs, TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind,
+    TypedMatchCaseStmt, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use crate::model::scope::{
     DeferredMemberCheck, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
@@ -26,20 +27,24 @@ use crate::passes::expr_resolve::{
 };
 use crate::passes::warnings::{warn_assert, warn_function, warn_method};
 
-pub fn resolve_all_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits, _opts: &DafnyOptions) {
+pub fn resolve_all_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &DafnyOptions) {
     ctx.declaration_error_count = ctx.diagnostics.len();
     resolve_newtype_constraints(ctx, pending);
     resolve_subset_constraints(ctx, pending);
     resolve_const_inits(ctx, pending);
     resolve_param_defaults(ctx, pending);
-    resolve_iterator_specs(ctx, pending);
+    resolve_iterator_specs(ctx, pending, opts);
+    for it in &pending.iterators {
+        resolve_iterator_body(ctx, it);
+    }
     let autocontracts = collect_autocontracts_owners(pending);
     resolve_function_bodies(ctx, pending, &autocontracts);
     resolve_method_bodies(ctx, pending, &autocontracts);
 }
 
 #[allow(clippy::too_many_lines)]
-fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
+fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &DafnyOptions) {
+    let reference_traits = reference_traits(&ctx.program.traits, opts.general_traits);
     for it in &pending.iterators {
         let Some(cls) = ctx.class_decl(it.class_id).cloned() else {
             continue;
@@ -53,7 +58,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         let Some(more_var) = mn_m.returns.first().cloned() else {
             continue;
         };
-        let sp = it.decl.span;
+        let sp = it.decl.name.span;
         let this_ty = Ty::Class {
             id: it.class_id,
             name: cls.name.clone(),
@@ -121,7 +126,10 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 });
             }
         }
-        let mut ctor_ensures = vec![synth_spec(SpecKind::Ensures, valid_call.clone(), sp)];
+        let (iterator_reads, _) = resolve_reads_clauses(ctx, &mut ctor_scope, &it.decl.specs);
+        let iterator_modifies = resolve_modifies_clauses(ctx, &mut ctor_scope, &it.decl.specs);
+        ctor_scope.in_ghost_or_spec = true;
+        let mut ctor_ensures = Vec::new();
         for p in &ctor_m.params {
             let f_expr = mk_field(&p.name, p.ty.clone());
             let p_expr = TypedExpr {
@@ -146,7 +154,16 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 ctor_ensures.push(synth_spec(SpecKind::Ensures, eq, sp));
             }
         }
+        ctor_ensures.push(synth_spec(SpecKind::Ensures, valid_call.clone(), sp));
         let new_ty = Ty::Set(Box::new(Ty::Object { nullable: true }));
+        for (name, frame) in [
+            ("_reads", &iterator_reads),
+            ("_modifies", &iterator_modifies),
+        ] {
+            let set = make_old(iterator_frame_set(frame, &new_ty, sp), sp);
+            let eq = make_bin_bool(BinOp::Eq, mk_field(name, new_ty.clone()), set, sp);
+            ctor_ensures.push(synth_spec(SpecKind::Ensures, eq, sp));
+        }
         let new_field = mk_field("_new", new_ty.clone());
         let empty_set = TypedExpr {
             kind: TypedExprKind::SetDisplay {
@@ -158,6 +175,36 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         };
         let eq = make_bin_bool(BinOp::Eq, new_field.clone(), empty_set, sp);
         ctor_ensures.push(synth_spec(SpecKind::Ensures, eq, sp));
+        let mut iterator_decreases =
+            resolve_iterator_decreases(ctx, &mut ctor_scope, &it.decl.specs);
+        let has_explicit_decreases = !iterator_decreases.is_empty();
+        if !has_explicit_decreases {
+            iterator_decreases = ctor_m
+                .params
+                .iter()
+                .filter(|p| is_ordered_ty(ctx, &p.ty, &reference_traits))
+                .map(|p| TypedExpr {
+                    kind: TypedExprKind::Local(p.id, p.name.clone()),
+                    ty: p.ty.clone(),
+                    span: p.span,
+                })
+                .collect();
+        }
+        let mut mn_decreases = Vec::new();
+        let mut decreases_fields = Vec::new();
+        for (idx, dec) in iterator_decreases.iter().enumerate() {
+            let name = format!("_decreases{idx}");
+            let measure = mk_field(&name, dec.ty.clone());
+            let eq = make_bin_bool(BinOp::Eq, measure.clone(), make_old(dec.clone(), sp), sp);
+            ctor_ensures.push(synth_spec(SpecKind::Ensures, eq, sp));
+            mn_decreases.push(TypedDecreases::Expr(measure));
+            decreases_fields.push(FieldHir {
+                name,
+                ty: dec.ty.clone(),
+                is_ghost: true,
+                span: sp,
+            });
+        }
         if let Some(cm) = ctx.method_mut(it.ctor_id) {
             cm.requires = ctor_requires;
             cm.ensures = ctor_ensures;
@@ -232,8 +279,15 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
             ty: new_ty.clone(),
             span: sp,
         };
-        let new_diff = make_bin(BinOp::Sub, new_field, old_new, new_ty, sp);
+        let new_diff = make_bin(BinOp::Sub, new_field.clone(), old_new, new_ty.clone(), sp);
         mn_ensures.push(make_fresh_clause(new_diff, sp));
+        let null = TypedExpr {
+            kind: TypedExprKind::Null,
+            ty: Ty::Object { nullable: true },
+            span: sp,
+        };
+        let no_null = make_bin_bool(BinOp::NotIn, null, new_field.clone(), sp);
+        mn_ensures.push(synth_spec(SpecKind::Ensures, no_null, sp));
 
         let mut yield_ensures_raw = Vec::new();
         for spec in &it.decl.specs {
@@ -290,17 +344,31 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 _ => {}
             }
         }
-        let mut mn_modifies = vec![this_expr];
-        mn_modifies.extend(resolve_modifies_clauses(ctx, &mut mn_scope, &it.decl.specs));
+        let mn_modifies = vec![
+            this_expr.clone(),
+            mk_field("_modifies", new_ty.clone()),
+            new_field.clone(),
+        ];
+        let valid_reads = vec![this_expr.clone(), mk_field("_reads", new_ty), new_field];
+        if let Some(vf) = ctx.function_mut(it.valid_fn_id) {
+            vf.reads = valid_reads;
+            vf.reads_star = false;
+        }
         if let Some(mm) = ctx.method_mut(it.move_next_id) {
             mm.requires = mn_requires;
             mm.ensures = mn_ensures;
             mm.modifies = mn_modifies;
+            mm.decreases = mn_decreases;
+            mm.has_explicit_decreases = has_explicit_decreases;
         }
         if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
             ch.yield_ensures = yield_ensures_raw;
+            ch.iterator_reads = iterator_reads;
+            ch.iterator_modifies = iterator_modifies;
+            ch.iterator_decreases = iterator_decreases;
+            (ch.immutable_fields).extend(decreases_fields.iter().map(|f| f.name.clone()));
+            ch.fields.extend(decreases_fields);
         }
-        resolve_iterator_body(ctx, it);
     }
 }
 
@@ -332,44 +400,6 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
             body_scope.assert_labels.insert(l.name.clone());
         }
     }
-    let has_explicit_decreases = it
-        .decl
-        .specs
-        .iter()
-        .any(|s| matches!(s, SpecClause::Decreases { .. }));
-    let (reads, _) = resolve_reads_clauses(ctx, &mut body_scope, &it.decl.specs);
-    let mut decreases = Vec::new();
-    let decreases_tys: Vec<Ty> = if has_explicit_decreases {
-        body_scope.in_ghost_or_spec = true;
-        let mut tys = Vec::new();
-        for spec in &it.decl.specs {
-            if let SpecClause::Decreases { items, .. } = spec {
-                for item in items {
-                    if let DecreasesItem::Expr(e) = item {
-                        let re = resolve_expr(ctx, &mut body_scope, e, None);
-                        tys.push(ctx.unifier.resolve(&re.ty));
-                        decreases.push(re);
-                    }
-                }
-            }
-        }
-        tys
-    } else {
-        ctx.method(it.ctor_id)
-            .map_or_default(|m| m.params.iter().map(|p| p.ty.clone()).collect())
-    };
-    for (idx, ty) in decreases_tys.into_iter().enumerate() {
-        let id = ctx.alloc_local();
-        body_scope.insert(
-            format!("_decreases{idx}"),
-            LocalBinding {
-                id,
-                ty,
-                is_ghost: true,
-                is_mutable: false,
-            },
-        );
-    }
     body_scope.in_ghost_or_spec = false;
     let iter_body = it
         .decl
@@ -386,74 +416,75 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
     if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
         ch.iterator_body = iter_body;
         ch.iterator_yields = iter_yields;
-        ch.iterator_reads = reads;
-        ch.iterator_decreases.clone_from(&decreases);
     }
-    set_move_next_decreases(
-        ctx,
-        it,
-        body_this.as_ref(),
-        decreases,
-        has_explicit_decreases,
-    );
 }
 
-/// Gives `MoveNext` the `decreases` clause of its iterator.
-///
-/// Dafny keeps the value of the clause in fields that the constructor sets. Here the clause itself
-/// is used. This gives the same value only if the heap cannot change it. In other cases
-/// `MoveNext` has no clause, and a recursive call of it then does not terminate.
-fn set_move_next_decreases(
+/// The measures of the `decreases` clauses of an iterator.
+fn resolve_iterator_decreases(
     ctx: &mut ResolverCtx,
-    it: &crate::passes::decl_resolve::PendingIterator,
-    this_param: Option<&VarDeclHir>,
-    mut decreases: Vec<TypedExpr>,
-    is_explicit: bool,
-) {
-    let params = ctx.method(it.ctor_id).map_or_default(|m| m.params.clone());
-    if !is_explicit && let Some(this) = this_param {
-        let receiver = TypedExpr {
-            kind: TypedExprKind::This,
-            ty: this.ty.clone(),
-            span: it.decl.span,
-        };
-        decreases = (params.iter())
-            .map(|p| TypedExpr {
-                kind: TypedExprKind::FieldRead {
-                    receiver: Box::new(receiver.clone()),
-                    owner: Some(it.class_id),
-                    field: p.name.clone(),
-                },
-                ty: p.ty.clone(),
-                span: p.span,
-            })
-            .collect();
-    }
-    let is_fixed = decreases.iter().all(|e| depends_only_on(e, &params));
-    if let Some(m) = ctx.method_mut(it.move_next_id) {
-        m.has_explicit_decreases = is_explicit;
-        if is_fixed {
-            m.decreases = decreases.into_iter().map(TypedDecreases::Expr).collect();
+    scope: &mut LocalScope,
+    specs: &[SpecClause],
+) -> Vec<TypedExpr> {
+    let mut decreases = Vec::new();
+    for spec in specs {
+        if let SpecClause::Decreases { items, .. } = spec {
+            for item in items {
+                if let DecreasesItem::Expr(e) = item {
+                    let mut measure = resolve_expr(ctx, scope, e, None);
+                    measure.ty = ctx.unifier.resolve(&measure.ty);
+                    decreases.push(measure);
+                }
+            }
         }
+    }
+    decreases
+}
+
+/// The set of the objects of a frame clause: `{r1, r2} + s1 + s2`.
+fn iterator_frame_set(frame: &[TypedExpr], set_ty: &Ty, span: Span) -> TypedExpr {
+    let (sets, elems): (Vec<_>, Vec<_>) = frame.iter().cloned().partition(|e| {
+        matches!(
+            e.ty.unwrap_newtype_and_subset_base(),
+            Ty::Set(_) | Ty::ISet(_) | Ty::Seq(_) | Ty::MultiSet(_)
+        )
+    });
+    let display = TypedExpr {
+        kind: TypedExprKind::SetDisplay {
+            is_iset: false,
+            elems,
+        },
+        ty: set_ty.clone(),
+        span,
+    };
+    sets.into_iter().fold(display, |acc, set| {
+        make_bin(BinOp::Add, acc, set, set_ty.clone(), span)
+    })
+}
+
+fn make_old(expr: TypedExpr, span: Span) -> TypedExpr {
+    TypedExpr {
+        ty: expr.ty.clone(),
+        kind: TypedExprKind::Old {
+            at_label: None,
+            expr: Box::new(expr),
+        },
+        span,
     }
 }
 
-/// Whether the value of `expr` depends only on the parameters `params` of its iterator.
-fn depends_only_on(expr: &TypedExpr, params: &[VarDeclHir]) -> bool {
-    match &expr.kind {
-        TypedExprKind::IntLit(_) | TypedExprKind::BoolLit(_) => true,
-        TypedExprKind::FieldRead {
-            receiver, field, ..
-        } => {
-            matches!(receiver.kind, TypedExprKind::This) && params.iter().any(|p| p.name == *field)
+/// Whether parameters of the type are part of a default `decreases` clause (`Type.IsOrdered`).
+fn is_ordered_ty(ctx: &ResolverCtx, ty: &Ty, reference_traits: &HashSet<DefId>) -> bool {
+    match ty.unwrap_newtype_and_subset_base() {
+        Ty::TypeParam { .. }
+        | Ty::Opaque { .. }
+        | Ty::Arrow { .. }
+        | Ty::IMap(..)
+        | Ty::ISet(_) => false,
+        Ty::Trait { id, .. } => reference_traits.contains(id),
+        Ty::Datatype { id, .. } => {
+            !(ctx.program.datatypes.iter()).any(|d| d.id == *id && d.is_codatatype)
         }
-        TypedExprKind::Unary { expr, .. } | TypedExprKind::Cardinality(expr) => {
-            depends_only_on(expr, params)
-        }
-        TypedExprKind::Binary { left, right, .. } => {
-            depends_only_on(left, params) && depends_only_on(right, params)
-        }
-        _ => false,
+        _ => true,
     }
 }
 
@@ -1273,35 +1304,52 @@ fn resolve_param_defaults(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         }
     }
     for pm in &pending.methods {
-        let Some(m) = ctx.method(pm.id).cloned() else {
+        resolve_method_defaults(
+            ctx,
+            pm.id,
+            pm.mod_idx,
+            &pm.decl.params,
+            pm.enclosing_datatype,
+        );
+    }
+    for it in &pending.iterators {
+        let class = Some(it.class_id);
+        resolve_method_defaults(ctx, it.ctor_id, it.mod_idx, &it.decl.params, class);
+    }
+}
+
+fn resolve_method_defaults(
+    ctx: &mut ResolverCtx,
+    method: DefId,
+    mod_idx: usize,
+    params: &[bayleaf_syntax::Param],
+    enclosing_type: Option<DefId>,
+) {
+    let Some(m) = ctx.method(method).cloned() else {
+        return;
+    };
+    for (pi, param) in params.iter().enumerate() {
+        let (Some(def_ast), Some(p_hir)) = (&param.default, m.params.get(pi)) else {
             continue;
         };
-        for (pi, param) in pm.decl.params.iter().enumerate() {
-            let Some(def_ast) = &param.default else {
-                continue;
-            };
-            let Some(p_hir) = m.params.get(pi) else {
-                continue;
-            };
-            let sib_params = params_except(&m.params, pi);
-            let mut scope = make_local_scope_for_callable(
-                ctx,
-                pm.mod_idx,
-                m.file_id,
-                m.is_included,
-                &m.type_params,
-                m.this_param.as_ref(),
-                &sib_params,
-                &[],
-                pm.enclosing_datatype,
-            );
-            scope.in_ghost_or_spec = p_hir.is_ghost || is_lemma_kind(m.kind);
-            let def_hir = resolve_expr(ctx, &mut scope, def_ast, Some(&p_hir.ty));
-            if let Some(target_m) = ctx.method_mut(pm.id)
-                && let Some(tp) = target_m.params.get_mut(pi)
-            {
-                tp.default = Some(Box::new(def_hir));
-            }
+        let sib_params = params_except(&m.params, pi);
+        let mut scope = make_local_scope_for_callable(
+            ctx,
+            mod_idx,
+            m.file_id,
+            m.is_included,
+            &m.type_params,
+            m.this_param.as_ref(),
+            &sib_params,
+            &[],
+            enclosing_type,
+        );
+        scope.in_ghost_or_spec = p_hir.is_ghost || is_lemma_kind(m.kind);
+        let def_hir = resolve_expr(ctx, &mut scope, def_ast, Some(&p_hir.ty));
+        if let Some(target_m) = ctx.method_mut(method)
+            && let Some(tp) = target_m.params.get_mut(pi)
+        {
+            tp.default = Some(Box::new(def_hir));
         }
     }
 }

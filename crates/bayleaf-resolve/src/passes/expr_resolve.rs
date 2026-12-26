@@ -3344,18 +3344,27 @@ fn resolve_new_object_ty(
     (out, stripped_ctor_name)
 }
 
+/// The constructor, or the method without results, that a `new` expression calls.
+struct NewObjectCtor {
+    id: DefId,
+    /// How Dafny names the constructor in errors.
+    description: String,
+    is_method: bool,
+    params: Vec<VarDeclHir>,
+    /// The type arguments of the class.
+    mapping: Vec<(u32, Ty)>,
+}
+
 fn find_new_object_ctor(
     ctx: &ResolverCtx,
     out: &Ty,
     wanted_ctor: Option<&str>,
     has_init: bool,
-) -> (Option<DefId>, Vec<Ty>) {
+) -> Option<NewObjectCtor> {
     let Ty::Class { id, args, .. } = out else {
-        return (None, Vec::new());
+        return None;
     };
-    let Some(cl) = ctx.class_decl(*id) else {
-        return (None, Vec::new());
-    };
+    let cl = ctx.class_decl(*id)?;
     let mapping = type_param_mapping(&cl.type_params, args);
     let mut fallback_ctor = None;
     let mut fallback_init_method = None;
@@ -3394,21 +3403,142 @@ fn find_new_object_ctor(
             break;
         }
     }
-    found
-        .or(fallback_ctor)
-        .or(fallback_init_method)
-        .map_or_else(
-            || (None, Vec::new()),
-            |m| {
-                (
-                    Some(m.id),
-                    m.params
-                        .iter()
-                        .map(|p| p.ty.substitute_params(&mapping))
-                        .collect(),
-                )
-            },
-        )
+    found.or(fallback_ctor).or(fallback_init_method).map(|m| {
+        let is_method = m.kind != bayleaf_syntax::MethodKind::Constructor;
+        let description = match (is_method, m.name.as_str()) {
+            (true, name) => format!("method '{name}'"),
+            (false, "constructor") => "constructor '_ctor'".to_owned(),
+            (false, name) => format!("constructor '{name}'"),
+        };
+        NewObjectCtor {
+            id: m.id,
+            description,
+            is_method,
+            params: m.params.clone(),
+            mapping,
+        }
+    })
+}
+
+/// The error for the number of positional arguments, as in Dafny's `ResolveActualParameters`.
+fn argument_count_error(ctor: &NewObjectCtor, count: usize) -> Option<String> {
+    let max = ctor.params.len();
+    let min = ctor.params.iter().filter(|p| p.default.is_none()).count();
+    if (min..=max).contains(&count) {
+        return None;
+    }
+    let expected = if min == max {
+        max.to_string()
+    } else if count < min {
+        format!("at least {min}")
+    } else {
+        format!("at most {max}")
+    };
+    let params: Vec<String> = (ctor.params.iter())
+        .map(|p| format!("{}: {}", p.name, p.ty))
+        .collect();
+    let signature = if params.is_empty() {
+        String::new()
+    } else {
+        format!(": ({})", params.join(", "))
+    };
+    Some(format!(
+        "wrong number of arguments (got {count}, but {} expects {expected}{signature})",
+        ctor.description
+    ))
+}
+
+/// Gives each parameter of the constructor its argument or its default value.
+fn resolve_new_object_args(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    ctor: &NewObjectCtor,
+    args: &[Expr],
+    span: Span,
+) -> Vec<TypedExpr> {
+    let is_named = |arg: &Expr| matches!(arg, Expr::NamedArg { .. });
+    let count_error = (!args.iter().any(is_named))
+        .then(|| argument_count_error(ctor, args.len()))
+        .flatten();
+    let has_count_error = count_error.is_some();
+    if let Some(message) = count_error {
+        ctx.error(span, message);
+    }
+    let positional = args.iter().take_while(|arg| !is_named(arg)).count();
+    let mut slots: Vec<Option<TypedExpr>> = vec![None; ctor.params.len()];
+    for (pos, arg) in args.iter().enumerate() {
+        let (value, slot) = match arg {
+            Expr::NamedArg { name, value, .. } => {
+                let slot = ctor.params.iter().position(|p| p.name == name.name);
+                let error = match slot {
+                    None => Some(format!(
+                        "the binding named '{}' does not correspond to any formal parameter",
+                        name.name
+                    )),
+                    Some(i) if i < positional => Some(format!(
+                        "the parameter named '{}' is already given positionally",
+                        name.name
+                    )),
+                    Some(i) if slots[i].is_some() => Some(format!(
+                        "duplicate binding for parameter name '{}'",
+                        name.name
+                    )),
+                    Some(_) => None,
+                };
+                let slot = slot.filter(|_| error.is_none());
+                if let Some(message) = error {
+                    ctx.error(name.span, message);
+                }
+                (&**value, slot)
+            }
+            _ if pos >= positional => {
+                let message = "a positional argument is not allowed to follow named arguments";
+                ctx.error(arg.span(), message.to_owned());
+                (arg, None)
+            }
+            _ => {
+                if pos == slots.len() && !has_count_error {
+                    let message = format!(
+                        "wrong number of arguments ({} expects {}, got {})",
+                        ctor.description,
+                        slots.len(),
+                        args.len()
+                    );
+                    ctx.error(span, message);
+                }
+                (arg, (pos < slots.len()).then_some(pos))
+            }
+        };
+        let expected =
+            slot.map(|i| param_expectation(ctx, scope.mod_idx, &ctor.params[i], &ctor.mapping));
+        let value = resolve_expr(ctx, scope, value, expected.as_ref());
+        if let Some(i) = slot {
+            slots[i] = Some(value);
+        }
+    }
+    fill_param_defaults(ctx, None, None, &ctor.params, &ctor.mapping, &mut slots);
+    let kind = if ctor.is_method {
+        "method in-parameter"
+    } else {
+        "constructor parameter"
+    };
+    for (i, param) in ctor.params.iter().enumerate() {
+        if slots[i].is_none() && !has_count_error {
+            let index = if ctor.params.len() > 1 {
+                format!(" at index {i}")
+            } else {
+                String::new()
+            };
+            let message = format!(
+                "{kind} '{}'{index} requires an argument of type {}",
+                param.name, param.ty
+            );
+            ctx.error(span, message);
+        }
+    }
+    (slots.into_iter())
+        .map(|slot| slot.unwrap_or_else(|| err_expr(Span::dummy())))
+        .collect()
 }
 
 fn resolve_new_object_expr(
@@ -3423,19 +3553,17 @@ fn resolve_new_object_expr(
     let (out, stripped_ctor_name) = resolve_new_object_ty(ctx, scope, ty, expected);
     let wanted_ctor = ctor.or(stripped_ctor_name.as_ref());
     let wanted_name = wanted_ctor.map(|c| c.name.as_str());
-    let (resolved_ctor_id, param_exps) =
-        find_new_object_ctor(ctx, &out, wanted_name, init.is_some());
-    let mut resolved_args: Vec<TypedExpr> = Vec::new();
-    if let Some(init_expr) = init {
-        match init_expr {
-            Expr::Tuple(elems, _) => {
-                resolved_args = resolve_args_against(ctx, scope, elems, &param_exps);
-            }
-            other => {
-                resolved_args.push(resolve_expr(ctx, scope, other, param_exps.first()));
-            }
-        }
-    }
+    let callee = find_new_object_ctor(ctx, &out, wanted_name, init.is_some());
+    let args = match init {
+        None => &[],
+        Some(Expr::Tuple(elems, _)) => elems.as_slice(),
+        Some(other) => std::slice::from_ref(other),
+    };
+    let resolved_args = match &callee {
+        Some(callee) if init.is_some() => resolve_new_object_args(ctx, scope, callee, args, span),
+        _ => resolve_args_against(ctx, scope, args, &[]),
+    };
+    let resolved_ctor_id = callee.map(|callee| callee.id);
     ctx.call_tokens
         .insert(span, wanted_ctor.map_or(span, |name| name.span));
     let out_ty = ctx.unifier.resolve(&out);
