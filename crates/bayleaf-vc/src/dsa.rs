@@ -82,6 +82,8 @@ pub fn passify_cfg(
     }
     // The incarnations that are the literal `true`.
     let mut known_true: HashSet<String> = HashSet::new();
+    let mut has_check = false;
+    let mut left_out: Vec<(usize, usize, DsaCmd)> = Vec::new();
     let mut dsa_blocks: Vec<DsaBlock> = (0..n)
         .map(|id| DsaBlock {
             id,
@@ -155,10 +157,14 @@ pub fn passify_cfg(
                 }
                 FlatCmd::Assert(meta, e) => {
                     let check = subst_vars(e, &cur_map);
-                    if !follows_from_literals(&check, &known_true) {
-                        dsa_blocks[bb_id]
-                            .cmds
-                            .push(DsaCmd::Assert(meta.clone(), check));
+                    let is_known = follows_from_literals(&check, &known_true);
+                    let cmds = &mut dsa_blocks[bb_id].cmds;
+                    let assertion = DsaCmd::Assert(meta.clone(), check);
+                    if is_known {
+                        left_out.push((bb_id, cmds.len(), assertion));
+                    } else {
+                        has_check = true;
+                        cmds.push(assertion);
                     }
                 }
                 FlatCmd::Assign(pairs) => {
@@ -198,6 +204,13 @@ pub fn passify_cfg(
         }
         if pending_uses[bb_id] > 0 {
             exit_maps[bb_id] = Some(cur_map);
+        }
+    }
+
+    // Dafny also counts and lists a procedure that has only such checks.
+    if !has_check {
+        for (bb_id, at, assertion) in left_out.into_iter().rev() {
+            dsa_blocks[bb_id].cmds.insert(at, assertion);
         }
     }
 

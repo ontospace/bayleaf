@@ -189,6 +189,8 @@ pub struct AssertMeta {
     pub span: Span,
     pub related: Option<Span>,
     pub related_message: Option<String>,
+    /// More locations below `related`: the parts of predicate bodies that do not hold.
+    pub nested: Vec<Span>,
     pub message: String,
     pub kind: &'static str,
     pub is_split_here: bool,

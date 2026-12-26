@@ -265,6 +265,7 @@ impl Parser<'_> {
                 }
                 _ => {
                     let expr = self.parse_expr_with(false, allow_lambda);
+                    self.report_at_parenthesis(&expr);
                     specs.push(SpecClause::Invariant {
                         attrs,
                         expr,

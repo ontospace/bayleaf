@@ -7,7 +7,7 @@ pub mod spec;
 pub mod stmt;
 pub mod ty;
 
-use bayleaf_core::{DafnyOptions, Diagnostic, Span};
+use bayleaf_core::{DafnyOptions, Diagnostic, FileId, ReportedTokens, Severity, SourceMap, Span};
 
 pub use expr::{expr_span, frame_span};
 pub use precedence::lint_precedence;
@@ -55,6 +55,25 @@ pub fn parse(tokens: &[Token], opts: &DafnyOptions) -> (Program, Vec<Diagnostic>
     (program, parser.diagnostics)
 }
 
+/// Like [`parse`], and tells `sources` where the messages about the expressions of `file` are.
+#[must_use]
+pub fn parse_file(
+    sources: &mut SourceMap,
+    file: FileId,
+    tokens: &[Token],
+    opts: &DafnyOptions,
+) -> (Program, Vec<Diagnostic>) {
+    let (mut program, diagnostics) = parse(tokens, opts);
+    let mut reported_tokens = std::mem::take(&mut program.reported_tokens);
+    // The parser gives the exact position of its own errors.
+    let is_error = |d: &&Diagnostic| d.severity == Severity::Error;
+    for error in diagnostics.iter().filter(is_error) {
+        reported_tokens.record_start(error.span);
+    }
+    sources.set_reported_tokens(file, reported_tokens);
+    (program, diagnostics)
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Parser<'a> {
     pub(crate) tokens: &'a [Token],
@@ -70,6 +89,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) diagnostics: Vec<Diagnostic>,
     /// Position of the last syntax error, reported or not (Coco's `errDist`).
     pub(crate) last_syn_err: Option<usize>,
+    pub(crate) reported_tokens: ReportedTokens,
 }
 
 impl<'a> Parser<'a> {
@@ -86,6 +106,7 @@ impl<'a> Parser<'a> {
             allow_unparen_lambda: true,
             diagnostics: Vec::new(),
             last_syn_err: None,
+            reported_tokens: ReportedTokens::default(),
         }
     }
 
@@ -311,14 +332,17 @@ impl<'a> Parser<'a> {
         let mut attrs = Vec::new();
         while self.at(&TokenKind::LBraceColon) {
             let start = self.advance().span;
+            let name_span = self.la_span();
             let name = self.parse_attribute_name();
             let args = self.parse_optional_exprs();
             let end = self.expect(&TokenKind::RBrace);
+            let span = start.merge(end);
+            self.reported_tokens.record(span, name_span);
             attrs.push(Attribute {
                 name,
                 is_at_attr: false,
                 args,
-                span: start.merge(end),
+                span,
             });
         }
         attrs
@@ -331,17 +355,21 @@ impl<'a> Parser<'a> {
         while self.at(&TokenKind::At) {
             let start = self.advance().span;
             let first_pos = self.pos;
+            let first = self.la_span();
             let is_parenthesized = self.at(&TokenKind::LParen);
             let last_syn_err = self.last_syn_err;
             let expr = self.parse_at_attribute_expr();
             let span = start.merge(self.prev_span());
             match split_attribute_call(expr) {
-                Some((name, args)) if !is_parenthesized => attrs.push(Attribute {
-                    name,
-                    is_at_attr: true,
-                    args,
-                    span,
-                }),
+                Some((name, args)) if !is_parenthesized => {
+                    self.reported_tokens.record(span, first);
+                    attrs.push(Attribute {
+                        name,
+                        is_at_attr: true,
+                        args,
+                        span,
+                    });
+                }
                 _ if self.last_syn_err == last_syn_err => {
                     let text = self.text_from(first_pos);
                     self.sem_err(span, format!("Attribute not recognized: @{text}"));
@@ -399,6 +427,7 @@ impl<'a> Parser<'a> {
             wildcards,
             null_operators: self.null_operators(),
             precedence_warnings: Vec::new(),
+            reported_tokens: std::mem::take(&mut self.reported_tokens),
             span: start.merge(end),
         }
     }

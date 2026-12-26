@@ -631,7 +631,29 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                     }
                 };
                 if split_bodies.len() > 1 {
-                    let mut parts = Vec::with_capacity(split_bodies.len());
+                    // In Dafny the parts share their triggers, and parts with the same triggers stay
+                    // in one quantifier. So only a matching loop splits a quantifier. Here each part
+                    // is a quantifier, and `no_split` marks the parts that are one quantifier there.
+                    let stays_whole = {
+                        let next_id = *ctx.next_local_id;
+                        let mut probe = |flags| {
+                            let mut found = (binders.clone(), body.clone(), Vec::new());
+                            let (binders, body, triggers) =
+                                (&mut found.0, &mut found.1, &mut found.2);
+                            finalize_quantifier_triggers(
+                                ctx, *kind, binders, body, triggers, flags, expr.span,
+                            );
+                            (found.0.len(), triggers_key(&found.2, &found.0))
+                        };
+                        let whole = probe(flags);
+                        let looping = probe(QuantTriggerFlags {
+                            allow_matching_loop: true,
+                            ..flags
+                        });
+                        *ctx.next_local_id = next_id;
+                        whole.0 == binders.len() && whole.1 == looping.1
+                    };
+                    let mut groups: Vec<(String, Vec<TypedExpr>)> = Vec::new();
                     for mut part_body in split_bodies {
                         let mut part_binders = binders.clone();
                         let mut part_triggers = Vec::new();
@@ -644,7 +666,10 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                             flags,
                             expr.span,
                         );
-                        parts.push(TypedExpr {
+                        // A part with a rewritten trigger has its own variable.
+                        let is_rewritten = part_binders.len() != binders.len();
+                        let key = triggers_key(&part_triggers, &part_binders);
+                        let part = TypedExpr {
                             kind: TypedExprKind::Quantifier {
                                 kind: *kind,
                                 binders: part_binders,
@@ -659,12 +684,25 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                             },
                             ty: Ty::Bool,
                             span: expr.span,
-                        });
+                        };
+                        let group = (groups.iter_mut())
+                            .find(|(other, _)| stays_whole || (!is_rewritten && *other == key));
+                        match group {
+                            Some((_, parts)) => parts.push(part),
+                            None => groups.push((key, vec![part])),
+                        }
                     }
-                    if let Some(joined) = parts
-                        .into_iter()
-                        .reduce(|l, r| bool_binary(join_op, l, r, expr.span))
-                    {
+                    let join = |l, r| bool_binary(join_op, l, r, expr.span);
+                    let parts = groups.into_iter().filter_map(|(_, mut parts)| {
+                        let is_joined = parts.len() > 1;
+                        for part in &mut parts {
+                            if let TypedExprKind::Quantifier { no_split, .. } = &mut part.kind {
+                                *no_split = is_joined;
+                            }
+                        }
+                        parts.into_iter().reduce(join)
+                    });
+                    if let Some(joined) = parts.reduce(join) {
                         *expr = joined;
                         return;
                     }
@@ -3168,6 +3206,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             by_block,
             is_split_here,
             is_focus,
+            is_calc_step: _,
         } => {
             let _ = write!(out, "assert({label:?},{is_split_here},{is_focus},");
             write_expr_key(out, expr, binders);
@@ -3312,6 +3351,21 @@ fn write_local_ref_key(out: &mut String, id: LocalId, binders: &[LocalId]) {
     } else {
         let _ = write!(out, "L{}", id.0);
     }
+}
+
+/// A text that is equal for equal triggers.
+fn triggers_key(triggers: &[Vec<TypedExpr>], binders: &[VarDeclHir]) -> String {
+    let mut binders: Vec<LocalId> = binders.iter().map(|b| b.id).collect();
+    let mut key = String::new();
+    for trigger in triggers {
+        key.push('{');
+        for term in trigger {
+            write_expr_key(&mut key, term, &mut binders);
+            key.push(',');
+        }
+        key.push('}');
+    }
+    key
 }
 
 #[allow(clippy::too_many_lines)]

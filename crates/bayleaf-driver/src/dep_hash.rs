@@ -1034,6 +1034,7 @@ impl<'a> HashCtx<'a> {
                 by_block,
                 is_split_here,
                 is_focus,
+                is_calc_step: _,
             } => {
                 self.h.update_u8(12);
                 self.opt_str(label.as_deref());
@@ -1090,6 +1091,7 @@ impl<'a> HashCtx<'a> {
                     op,
                     op_k,
                     hints,
+                    span: _,
                 } in lines
                 {
                     self.hash_expr(expr);

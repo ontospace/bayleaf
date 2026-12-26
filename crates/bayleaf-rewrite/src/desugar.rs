@@ -53,6 +53,7 @@ fn assert_stmt(expr: TypedExpr, span: Span) -> TypedStmt {
             by_block: None,
             is_split_here: false,
             is_focus: false,
+            is_calc_step: false,
         },
         span,
     }
@@ -284,10 +285,11 @@ fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
                     (**first).clone(),
                     first_rhs.clone(),
                     Ty::Bool,
-                    sp,
+                    first.span.merge(first_rhs.span),
                 );
                 for (op, rhs) in ops.iter().skip(1) {
-                    let cmp = bin(*op, prev, rhs.clone(), Ty::Bool, sp);
+                    let link = prev.span.merge(rhs.span);
+                    let cmp = bin(*op, prev, rhs.clone(), Ty::Bool, link);
                     acc = bin(BinOp::And, acc, cmp, Ty::Bool, sp);
                     prev = rhs.clone();
                 }
@@ -1006,6 +1008,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         by_block: None,
                         is_split_here: false,
                         is_focus: false,
+                        is_calc_step: false,
                     },
                     span: sp,
                 });
@@ -1017,6 +1020,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         by_block: Some(Vec::new()),
                         is_split_here: false,
                         is_focus: false,
+                        is_calc_step: false,
                     };
                 }
                 *stmt = TypedStmt {
@@ -1089,7 +1093,11 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     )
                 };
                 check_branch.extend(lines[idx].hints.iter().flatten().cloned());
-                check_branch.push(assert_stmt(step_expr, lines[idx].expr.span));
+                let mut step = assert_stmt(step_expr, lines[idx + 1].span);
+                if let TypedStmtKind::Assert { is_calc_step, .. } = &mut step.kind {
+                    *is_calc_step = true;
+                }
+                check_branch.push(step);
                 stmts.push(isolated_branch(check_branch, sp));
             }
             if lines.len() >= 2

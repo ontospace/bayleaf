@@ -341,6 +341,10 @@ impl Parser<'_> {
         self.parse_module_decls(&mut decls, false);
         let end = self.expect(&TokenKind::RBrace);
         self.opts = saved_opts;
+        let span = start.merge(end);
+        if let Some(last) = name.last() {
+            self.reported_tokens.record(span, last.span);
+        }
         ModuleDecl {
             attrs,
             is_abstract: mods.abstract_span.is_some() || mods.replaceable_span.is_some(),
@@ -349,7 +353,7 @@ impl Parser<'_> {
             name,
             refines,
             decls,
-            span: start.merge(end),
+            span,
         }
     }
 
@@ -387,6 +391,10 @@ impl Parser<'_> {
             }
         }
         let end = self.prev_span();
+        let span = start.merge(end);
+        if let Some(name) = &local_name {
+            self.reported_tokens.record(span, name.span);
+        }
         ImportDecl {
             attrs,
             opened,
@@ -394,7 +402,7 @@ impl Parser<'_> {
             local_name,
             target,
             export_sets,
-            span: start.merge(end),
+            span,
         }
     }
 
@@ -440,6 +448,10 @@ impl Parser<'_> {
             }
         }
         let end = self.prev_span();
+        let span = start.merge(end);
+        if let Some(name) = &name {
+            self.reported_tokens.record(span, name.span);
+        }
         ExportDecl {
             attrs,
             name,
@@ -447,7 +459,7 @@ impl Parser<'_> {
             extends,
             provides,
             reveals,
-            span: start.merge(end),
+            span,
         }
     }
 
@@ -523,6 +535,8 @@ impl Parser<'_> {
         }
         let members = self.parse_optional_members();
         let end = self.prev_span();
+        let span = start.merge(end);
+        self.reported_tokens.record(span, name.span);
         DatatypeDecl {
             attrs,
             is_codatatype,
@@ -532,7 +546,7 @@ impl Parser<'_> {
             extends,
             ctors,
             members,
-            span: start.merge(end),
+            span,
         }
     }
 
@@ -564,6 +578,8 @@ impl Parser<'_> {
         self.sync("ClassDecl", |k| *k == TokenKind::LBrace);
         let members = self.parse_members(MemberContext::Class);
         let end = self.prev_span();
+        let span = start.merge(end);
+        self.reported_tokens.record(span, name.span);
         ClassDecl {
             attrs,
             is_refining,
@@ -571,7 +587,7 @@ impl Parser<'_> {
             type_params,
             extends,
             members,
-            span: start.merge(end),
+            span,
         }
     }
 
@@ -583,6 +599,8 @@ impl Parser<'_> {
         let (is_refining, extends) = self.parse_extends_or_ellipsis();
         let members = self.parse_members(MemberContext::Class);
         let end = self.prev_span();
+        let span = start.merge(end);
+        self.reported_tokens.record(span, name.span);
         TraitDecl {
             attrs,
             is_refining,
@@ -590,7 +608,7 @@ impl Parser<'_> {
             type_params,
             extends,
             members,
-            span: start.merge(end),
+            span,
         }
     }
 
@@ -698,6 +716,8 @@ impl Parser<'_> {
         }
         self.check_decl_modifiers(&mut mods, kind, Allowed::NONE);
         let end = self.prev_span();
+        let span = start.merge(end);
+        self.reported_tokens.record(span, name.span);
         TypeDecl {
             attrs,
             is_opaque: false,
@@ -708,7 +728,7 @@ impl Parser<'_> {
             extends,
             rhs,
             members,
-            span: start.merge(end),
+            span,
         }
     }
 
@@ -754,6 +774,8 @@ impl Parser<'_> {
             self.invalid("NewtypeDecl");
         }
         let end = self.prev_span();
+        let span = start.merge(end);
+        self.reported_tokens.record(span, name.span);
         NewtypeDecl {
             attrs,
             is_refining,
@@ -765,7 +787,7 @@ impl Parser<'_> {
             constraint,
             witness,
             members,
-            span: start.merge(end),
+            span,
         }
     }
 
@@ -835,6 +857,8 @@ impl Parser<'_> {
         }
         let end = self.prev_span();
         self.eat_old_semi();
+        let span = start.merge(end);
+        self.reported_tokens.record(span, name.span);
         Some(ConstDecl {
             attrs,
             is_static: mods.static_span.is_some(),
@@ -843,7 +867,7 @@ impl Parser<'_> {
             name,
             ty,
             init,
-            span: start.merge(end),
+            span,
         })
     }
 
@@ -861,11 +885,12 @@ impl Parser<'_> {
         }
         let end = self.prev_span();
         self.eat_old_semi();
+        let span = start.merge(end);
         FieldDecl {
             attrs,
             is_ghost: mods.ghost_span.is_some(),
             names,
-            span: start.merge(end),
+            span,
         }
     }
 
@@ -1023,6 +1048,8 @@ impl Parser<'_> {
         }
         self.check_function(&mut head, &mut mods, &name, by_span, &ghost_formals);
         let end = self.prev_span();
+        let span = head.keyword.merge(end);
+        self.reported_tokens.record(span, name.span);
         FunctionDecl {
             attrs,
             is_static: mods.static_span.is_some(),
@@ -1040,7 +1067,7 @@ impl Parser<'_> {
             body,
             by_span: by_token,
             by_method,
-            span: head.keyword.merge(end),
+            span,
         }
     }
 
@@ -1398,6 +1425,10 @@ impl Parser<'_> {
             }
         });
         let end = self.prev_span();
+        let span = start.merge(end);
+        if let Some(name) = &name {
+            self.reported_tokens.record(span, name.span);
+        }
         MethodDecl {
             attrs,
             is_static: mods.static_span.is_some(),
@@ -1412,7 +1443,7 @@ impl Parser<'_> {
             k_type,
             specs,
             body,
-            span: start.merge(end),
+            span,
         }
     }
 
@@ -1455,6 +1486,8 @@ impl Parser<'_> {
         let specs = self.parse_spec_clauses(SpecContext::Iterator);
         let body = self.parse_optional_block();
         let end = self.prev_span();
+        let span = start.merge(end);
+        self.reported_tokens.record(span, name.span);
         IteratorDecl {
             attrs,
             is_refining,
@@ -1464,7 +1497,7 @@ impl Parser<'_> {
             yields,
             specs,
             body,
-            span: start.merge(end),
+            span,
         }
     }
 
@@ -1558,6 +1591,8 @@ impl Parser<'_> {
         } else {
             None
         };
+        let span = start.merge(self.prev_span());
+        self.reported_tokens.record(span, name.span);
         Param {
             attrs,
             is_ghost: mods.ghost_span.is_some(),
@@ -1566,7 +1601,7 @@ impl Parser<'_> {
             name: Some(name),
             ty: Some(ty),
             default,
-            span: start.merge(self.prev_span()),
+            span,
         }
     }
 
@@ -1643,6 +1678,10 @@ impl Parser<'_> {
                 "use of the 'nameonly' modifier must be accompanied with a parameter name",
             );
         }
+        let span = start.merge(self.prev_span());
+        if let Some(name) = &name {
+            self.reported_tokens.record(span, name.span);
+        }
         Param {
             attrs,
             is_ghost,
@@ -1651,7 +1690,7 @@ impl Parser<'_> {
             name,
             ty,
             default,
-            span: start.merge(self.prev_span()),
+            span,
         }
     }
 }

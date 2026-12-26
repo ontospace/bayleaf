@@ -25,6 +25,7 @@ fn span_to_range_json(sources: &SourceMap, span: Span) -> String {
     sources.get(span.file).map_or_else(
         || "null".to_owned(),
         |f| {
+            let span = sources.reported(span);
             let start = f.line_col(span.start);
             let end = f.line_col(span.end.max(span.start));
             format!(

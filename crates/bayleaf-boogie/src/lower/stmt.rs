@@ -20,6 +20,7 @@ use crate::lower::expr::{
     expr_contains_hide, fold_isolated_wf_items, lower_assert_expr, lower_expr, lower_fact_expr,
     obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
 };
+use crate::lower::goals::{GoalError, GoalPart, body_results, split_goal};
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
     measure_of_call, measure_of_override, sequence_rank_fact, with_rank_fact,
@@ -925,7 +926,7 @@ fn check_trait_override_function_requires<S: BuildHasher + Clone>(
         let child_req = lower_expr(ctx, &req.expr, env, None);
         let cond = guarded(parent_req_conj.as_ref(), child_req);
         let meta = ctx.alloc_assert(
-            req.span,
+            f.span,
             None,
             "function's precondition might not be weaker than or equal to the trait's precondition",
             "well-formedness",
@@ -965,7 +966,7 @@ fn check_trait_override_method_requires<S: BuildHasher + Clone>(
         let child_req = lower_expr(ctx, &req.expr, env, fuel.cloned());
         let cond = guarded(parent_req_conj.as_ref(), child_req);
         let meta = ctx.alloc_assert(
-            req.span,
+            m.span,
             None,
             "method's precondition might not be weaker than or equal to the trait's precondition",
             "well-formedness",
@@ -1631,6 +1632,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         // Bind body result to check postconditions + return type constraint
         ctx.def_rec_scc = f.is_recursive.then_some((f.scc_id, f.id));
         let raw_lowered = lower_expr(ctx, fbody, &env, fuel);
+        let results = body_results(fbody, &raw_lowered);
         let lowered_body = ctx.coerce_to_expected_sort(raw_lowered, &fbody.ty, &f.return_ty);
         ctx.def_rec_scc = None;
         body.push(BoogieCmd::Assign(vec![(ret_var.clone(), lowered_body)]));
@@ -1657,13 +1659,16 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         }
 
         if let Some(tc) = ctx.value_constraint(&BoogieExpr::var(&ret_var), fbody, &f.return_ty) {
-            let meta = ctx.alloc_assert(
-                fbody.span,
-                None,
-                format!("return value might not satisfy type '{}'", f.return_ty),
-                AssertMeta::TYPE_CHECK,
-            );
-            body.push(BoogieCmd::Assert(meta, tc));
+            for result in &results {
+                let meta = ctx.alloc_assert(
+                    result.at,
+                    None,
+                    format!("return value might not satisfy type '{}'", f.return_ty),
+                    AssertMeta::TYPE_CHECK,
+                );
+                let check = result.when_reached(tc.clone());
+                body.push(BoogieCmd::Assert(meta, check));
+            }
         }
 
         let self_var_id = f
@@ -1705,14 +1710,21 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             ctx.ensures_rec_scc = None;
             let e_assume = lower_expr(ctx, &replaced, &ens_env, ls_lz.clone());
             if !ens.span.is_copy() {
-                let mut meta = ctx.alloc_assert(
-                    f.body.as_ref().map_or(f.span, |b| b.span),
-                    Some(ens.span),
-                    "a postcondition could not be proved on this return path",
-                    "postcondition violation",
-                );
-                meta.is_forced = true;
-                body.push(BoogieCmd::Assert(meta, e_assert));
+                let goal = split_goal(ctx, &ens.expr, e_assert);
+                for result in &results {
+                    let error = GoalError {
+                        at: Some(result.at),
+                        message: "a postcondition could not be proved on this return path",
+                        kind: "postcondition violation",
+                    };
+                    for part in &goal.parts {
+                        let part = GoalPart {
+                            cond: result.when_reached(part.cond.clone()),
+                            ..part.clone()
+                        };
+                        part.emit(ctx, &error, &mut body, |meta| meta.is_forced = true);
+                    }
+                }
             }
             body.push(BoogieCmd::Assume(e_assume));
         }
@@ -2405,7 +2417,7 @@ struct ProcBuilder<'a, 'b> {
     local_tys: HashMap<LocalId, Ty>,
     env: HashMap<LocalId, BoogieExpr>,
     method: &'a MethodHir,
-    ensures_list: Vec<(Span, BoogieExpr, Option<TypedExpr>)>,
+    ensures_list: Vec<(GoalPart, Option<TypedExpr>)>,
     return_vars: Vec<(String, Ty)>,
     tracked_defass: BTreeMap<LocalId, DefassTracker>,
     /// The trackers of the out-parameters that must have a value at each return point.
@@ -2607,17 +2619,29 @@ impl ProcBuilder<'_, '_> {
         }
     }
 
+    /// The `}` at the end of the body.
+    fn body_end(&self) -> Span {
+        let whole = self.method.span;
+        match self.method.body_start {
+            Some(open) if open.file == whole.file && open.start < whole.end => {
+                Span::new(whole.file, whole.end - 1, whole.end)
+            }
+            _ => whole,
+        }
+    }
+
     /// Checks the postconditions at a `return`, or at the end of the body with `is_end`.
     fn emit_postconditions(&mut self, return_span: Span, is_end: bool, out: &mut Vec<BoogieCmd>) {
         // Each return point has this check, so the trackers stay.
         let fields = self.ctx.ctor_defass_fields.clone();
         let facts = self.ctx.ctor_type_facts.clone();
-        self.assert_ctor_fields(return_span, out);
+        let unassigned_at = if is_end { self.body_end() } else { return_span };
+        self.assert_ctor_fields(unassigned_at, out);
         self.ctx.ctor_defass_fields = fields;
         self.ctx.ctor_type_facts = facts;
         for (dvar, name) in self.return_trackers.values() {
             let meta = self.ctx.alloc_assert(
-                return_span,
+                unassigned_at,
                 None,
                 format!("out-parameter '{name}', which is subject to definite-assignment rules, might be uninitialized at this return point"),
                 "definite-assignment",
@@ -2626,10 +2650,11 @@ impl ProcBuilder<'_, '_> {
         }
         self.assume_ctor_consts(out);
         let ensures_items = self.ensures_list.clone();
-        for (ens_span, cond, ind_quant) in ensures_items {
+        for (part, ind_quant) in ensures_items {
+            let ens_span = part.at;
             // The refined module proves its postconditions, except for a `return` that is new here.
             if ens_span.is_copy() && (is_end || return_span.is_copy()) {
-                out.push(BoogieCmd::Assume(cond));
+                out.push(BoogieCmd::Assume(part.cond));
                 continue;
             }
             let start = out.len();
@@ -2664,13 +2689,12 @@ impl ProcBuilder<'_, '_> {
                     out,
                 );
             } else {
-                let meta = self.ctx.alloc_assert(
-                    at,
-                    Some(ens_span),
-                    "a postcondition could not be proved on this return path",
-                    "postcondition violation",
-                );
-                out.push(BoogieCmd::Assert(meta, cond));
+                let error = GoalError {
+                    at: Some(at),
+                    message: "a postcondition could not be proved on this return path",
+                    kind: "postcondition violation",
+                };
+                part.emit(self.ctx, &error, out, |_| {});
             }
             for cmd in out.iter_mut().skip(start) {
                 cmd.force_checks();
@@ -3461,7 +3485,8 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                 }
                 _ => None,
             };
-            ensures_list.push((ens.span, lowered, ind_quant));
+            let parts = split_goal(ctx, &ens.expr, lowered).parts;
+            ensures_list.extend(parts.into_iter().map(|part| (part, ind_quant.clone())));
         }
     }
 
@@ -3676,6 +3701,7 @@ fn assume_wf_item(item: &WfItem) -> BoogieCmd {
     let (WfItem::Assert(_, _, fact)
     | WfItem::AssertType(_, _, fact)
     | WfItem::Forced(_, _, fact)
+    | WfItem::Part { goal: fact, .. }
     | WfItem::Assume(fact)) = item;
     BoogieCmd::Assume(fact.clone())
 }
@@ -4134,7 +4160,7 @@ fn lower_rhs_with_alloc(
                     let cond = lower_call_requires(pb.ctx, &callee, &req.expr, &c_env);
                     let meta = pb.ctx.alloc_assert(
                         rhs_expr.span,
-                        Some(req.span),
+                        Some(req.expr.span),
                         "a precondition for this constructor call could not be proved",
                         "precondition violation",
                     );
@@ -4417,7 +4443,7 @@ fn emit_array_write_checks(
     idx_spans: &[Span],
     dims: usize,
     rec_span: Span,
-    stmt_span: Span,
+    lhs_span: Span,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) {
@@ -4449,7 +4475,7 @@ fn emit_array_write_checks(
     }
     let mod_cond = obj_modifiable(pb, lr, FrameTarget::WholeObject, fuel);
     let meta_mod = pb.ctx.alloc_assert(
-        stmt_span,
+        lhs_span,
         None,
         "assignment might update an array element not in the enclosing context's modifies clause",
         "modifies violation",
@@ -4467,7 +4493,7 @@ fn emit_lowered_array_write(
     elem: &Ty,
     lv: BoogieExpr,
     rec_span: Span,
-    stmt_span: Span,
+    lhs_span: Span,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) {
@@ -4478,7 +4504,7 @@ fn emit_lowered_array_write(
         idx_spans,
         dims,
         rec_span,
-        stmt_span,
+        lhs_span,
         fuel,
         out,
     );
@@ -4496,13 +4522,12 @@ fn emit_field_write_checks(
     pb: &mut ProcBuilder<'_, '_>,
     lr: &BoogieExpr,
     field: &str,
-    rec_span: Span,
-    stmt_span: Span,
+    lhs_span: Span,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) {
     let meta_null = pb.ctx.alloc_assert(
-        rec_span,
+        lhs_span,
         None,
         "target object might be null",
         "well-formedness",
@@ -4513,7 +4538,7 @@ fn emit_field_write_checks(
     ));
     let mod_cond = obj_modifiable(pb, lr, FrameTarget::Field(field), fuel);
     let meta_mod = pb.ctx.alloc_assert(
-        stmt_span,
+        lhs_span,
         None,
         "assignment might update an object field not in the enclosing context's modifies clause",
         "modifies violation",
@@ -4528,12 +4553,11 @@ fn emit_lowered_field_write(
     fname: String,
     ty: &Ty,
     lv: BoogieExpr,
-    rec_span: Span,
-    stmt_span: Span,
+    lhs_span: Span,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) {
-    emit_field_write_checks(pb, &lr, &fname, rec_span, stmt_span, fuel, out);
+    emit_field_write_checks(pb, &lr, &fname, lhs_span, fuel, out);
     let boxed = pb.ctx.box_expr(lv, ty);
     out.push(assign_heap(
         &pb.ctx.cur_heap,
@@ -4552,7 +4576,7 @@ fn emit_array_write_checks_and_update(
     dims: usize,
     elem: &Ty,
     lv: BoogieExpr,
-    stmt_span: Span,
+    lhs_span: Span,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) {
@@ -4561,7 +4585,7 @@ fn emit_array_write_checks_and_update(
         .iter()
         .map(|i| lower_expr(pb.ctx, i, &pb.env, fuel.cloned()))
         .collect();
-    let idx_spans: Vec<Span> = indices.iter().map(|i| i.span).collect();
+    let idx_spans = index_check_spans(indices, lhs_span);
     emit_lowered_array_write(
         pb,
         lr,
@@ -4571,10 +4595,19 @@ fn emit_array_write_checks_and_update(
         elem,
         lv,
         receiver.span,
-        stmt_span,
+        lhs_span,
         fuel,
         out,
     );
+}
+
+/// Where Dafny reports an index of the element at `lhs_span` that is out of range: at the bracket if
+/// there is one index, otherwise at the index.
+fn index_check_spans(indices: &[TypedExpr], lhs_span: Span) -> Vec<Span> {
+    match indices {
+        [_] => vec![lhs_span],
+        _ => indices.iter().map(|i| i.span).collect(),
+    }
 }
 
 #[derive(Clone)]
@@ -4582,12 +4615,13 @@ enum PreparedLhs {
     Local {
         id: LocalId,
         vname: String,
+        lhs_span: Span,
     },
     Field {
         rec: BoogieExpr,
         field_bname: String,
         ty: Ty,
-        rec_span: Span,
+        lhs_span: Span,
     },
     Index {
         rec: BoogieExpr,
@@ -4596,6 +4630,7 @@ enum PreparedLhs {
         dims: usize,
         elem: Ty,
         rec_span: Span,
+        lhs_span: Span,
     },
     Other,
 }
@@ -4609,15 +4644,20 @@ fn prepare_parallel_lhs(
     let mut out_lhs = Vec::with_capacity(lhs.len());
     for l in lhs {
         match l {
-            TypedAssignLhs::Local(lid, _, lty, _) => {
+            TypedAssignLhs::Local(lid, _, lty, lhs_span) => {
                 let vname = pb.register_local(*lid, lty);
-                out_lhs.push(PreparedLhs::Local { id: *lid, vname });
+                out_lhs.push(PreparedLhs::Local {
+                    id: *lid,
+                    vname,
+                    lhs_span: *lhs_span,
+                });
             }
             TypedAssignLhs::Field {
                 receiver,
                 owner,
                 field,
                 ty,
+                span,
                 ..
             } => {
                 pb.emit_wf(receiver, out);
@@ -4630,11 +4670,14 @@ fn prepare_parallel_lhs(
                     rec: BoogieExpr::var(rec_tmp),
                     field_bname,
                     ty: ty.clone(),
-                    rec_span: receiver.span,
+                    lhs_span: *span,
                 });
             }
             TypedAssignLhs::Index {
-                receiver, indices, ..
+                receiver,
+                indices,
+                span,
+                ..
             } => {
                 pb.emit_wf(receiver, out);
                 for i in indices {
@@ -4645,7 +4688,6 @@ fn prepare_parallel_lhs(
                     let rec_tmp = pb.ctx.fresh_var("assign_rec");
                     pb.locals.push((rec_tmp.clone(), BoogieSort::Ref));
                     let mut idx_exprs = Vec::with_capacity(indices.len());
-                    let mut idx_spans = Vec::with_capacity(indices.len());
                     let mut binds = vec![(rec_tmp.clone(), lr)];
                     for i in indices {
                         let li = lower_expr(pb.ctx, i, &pb.env, fuel.cloned());
@@ -4653,16 +4695,16 @@ fn prepare_parallel_lhs(
                         pb.locals.push((itmp.clone(), BoogieSort::Int));
                         binds.push((itmp.clone(), li));
                         idx_exprs.push(BoogieExpr::var(itmp));
-                        idx_spans.push(i.span);
                     }
                     out.push(BoogieCmd::Assign(binds));
                     out_lhs.push(PreparedLhs::Index {
                         rec: BoogieExpr::var(rec_tmp),
                         indices: idx_exprs,
-                        idx_spans,
+                        idx_spans: index_check_spans(indices, *span),
                         dims,
                         elem: *elem,
                         rec_span: receiver.span,
+                        lhs_span: *span,
                     });
                 } else {
                     out_lhs.push(PreparedLhs::Other);
@@ -4739,7 +4781,13 @@ fn emit_duplicate_lhs_checks(
                 _ => None,
             };
             if let Some(cond) = cond_opt {
-                let meta = pb.ctx.alloc_assert(stmt_span, None, msg, "well-formedness");
+                let at = match &prepared[j] {
+                    PreparedLhs::Local { lhs_span, .. }
+                    | PreparedLhs::Field { lhs_span, .. }
+                    | PreparedLhs::Index { lhs_span, .. } => *lhs_span,
+                    PreparedLhs::Other => stmt_span,
+                };
+                let meta = pb.ctx.alloc_assert(at, None, msg, "well-formedness");
                 out.push(BoogieCmd::Assert(meta, cond));
             }
         }
@@ -4850,20 +4898,10 @@ fn lower_parallel_assign(
                 rec,
                 field_bname,
                 ty,
-                rec_span,
+                lhs_span,
             } => {
                 let lv = unwrap_or_havoc_tmp(pb, rval, "havoc_field", &ty, out);
-                emit_lowered_field_write(
-                    pb,
-                    rec,
-                    field_bname,
-                    &ty,
-                    lv,
-                    rec_span,
-                    stmt_span,
-                    fuel,
-                    out,
-                );
+                emit_lowered_field_write(pb, rec, field_bname, &ty, lv, lhs_span, fuel, out);
             }
             PreparedLhs::Index {
                 rec,
@@ -4872,10 +4910,11 @@ fn lower_parallel_assign(
                 dims,
                 elem,
                 rec_span,
+                lhs_span,
             } => {
                 let lv = unwrap_or_havoc_tmp(pb, rval, "havoc_elem", &elem, out);
                 emit_lowered_array_write(
-                    pb, rec, &indices, &idx_spans, dims, &elem, lv, rec_span, stmt_span, fuel, out,
+                    pb, rec, &indices, &idx_spans, dims, &elem, lv, rec_span, lhs_span, fuel, out,
                 );
             }
             PreparedLhs::Other => {}
@@ -5715,6 +5754,7 @@ fn lower_assign_heap_item(
             owner,
             field,
             ty,
+            span,
             ..
         } => {
             pb.emit_wf(receiver, out);
@@ -5722,10 +5762,13 @@ fn lower_assign_heap_item(
             let lr = pb.ctx.coerce_to_ref(lr, &receiver.ty);
             let lv = lower_assign_single_rhs_expr(pb, ty, unpack, rhs_item, "havoc_field", sp, out);
             let fname = pb.ctx.field_boogie_name(*owner, &receiver.ty, field);
-            emit_lowered_field_write(pb, lr, fname, ty, lv, receiver.span, sp, Some(&fuel), out);
+            emit_lowered_field_write(pb, lr, fname, ty, lv, *span, Some(&fuel), out);
         }
         TypedAssignLhs::Index {
-            receiver, indices, ..
+            receiver,
+            indices,
+            span,
+            ..
         } => {
             pb.emit_wf(receiver, out);
             for i in indices {
@@ -5748,7 +5791,7 @@ fn lower_assign_heap_item(
                     dims,
                     &elem,
                     lv,
-                    sp,
+                    *span,
                     Some(&fuel),
                     out,
                 );
@@ -5838,7 +5881,6 @@ fn assign_lhs_ty(l: &TypedAssignLhs, prep: &PreparedLhs) -> Ty {
 fn emit_such_that_pre_checks(
     pb: &mut ProcBuilder<'_, '_>,
     prepared: &[PreparedLhs],
-    sp: Span,
     fuel: &BoogieExpr,
     out: &mut Vec<BoogieCmd>,
 ) {
@@ -5846,11 +5888,11 @@ fn emit_such_that_pre_checks(
         match prep {
             PreparedLhs::Field {
                 rec,
-                rec_span,
+                lhs_span,
                 field_bname,
                 ..
             } => {
-                emit_field_write_checks(pb, rec, field_bname, *rec_span, sp, Some(fuel), out);
+                emit_field_write_checks(pb, rec, field_bname, *lhs_span, Some(fuel), out);
             }
             PreparedLhs::Index {
                 rec,
@@ -5858,6 +5900,7 @@ fn emit_such_that_pre_checks(
                 idx_spans,
                 dims,
                 rec_span,
+                lhs_span,
                 ..
             } => {
                 emit_array_write_checks(
@@ -5867,7 +5910,7 @@ fn emit_such_that_pre_checks(
                     idx_spans,
                     *dims,
                     *rec_span,
-                    sp,
+                    *lhs_span,
                     Some(fuel),
                     out,
                 );
@@ -5959,7 +6002,7 @@ fn lower_assign_such_that_stmt(
 ) {
     let fuel = default_fuel();
     let prepared = prepare_parallel_lhs(pb, lhs, Some(&fuel), out);
-    emit_such_that_pre_checks(pb, &prepared, sp, &fuel, out);
+    emit_such_that_pre_checks(pb, &prepared, &fuel, out);
 
     let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
     let prev_heap = pb.ctx.cur_heap.clone();
@@ -6986,19 +7029,19 @@ fn assert_call_requires(
             req.expr.clone()
         };
         let cond = lower_call_requires(ctx, callee, &eff_req, c_env);
-        let mut meta = ctx.alloc_assert(
-            sp,
-            Some(req.span),
-            "a precondition for this call could not be proved",
-            "precondition violation",
-        );
-        meta.is_forced = ctx.is_refining_callee(callee, sp);
-        if let Some(reach) = &ctx.reachability
-            && !reach.inline.contains(&callee.id)
-        {
-            meta.kind = CALL_PRECONDITION;
-        }
-        out.push(BoogieCmd::Assert(meta, cond));
+        let is_forced = ctx.is_refining_callee(callee, sp);
+        let is_plain = (ctx.reachability.as_ref()).is_some_and(|r| !r.inline.contains(&callee.id));
+        let error = GoalError {
+            at: Some(sp),
+            message: "a precondition for this call could not be proved",
+            kind: if is_plain {
+                CALL_PRECONDITION
+            } else {
+                "precondition violation"
+            },
+        };
+        let goal = split_goal(ctx, &req.expr, cond);
+        goal.emit(ctx, &error, out, |meta| meta.is_forced = is_forced);
     }
 }
 
@@ -7279,7 +7322,6 @@ fn bind_call_out_vars(
 fn write_call_outs(
     pb: &mut ProcBuilder<'_, '_>,
     writes: Vec<CallOutWrite>,
-    sp: Span,
     fuel: &BoogieExpr,
     out: &mut Vec<BoogieCmd>,
 ) {
@@ -7306,19 +7348,9 @@ fn write_call_outs(
                 rec,
                 field_bname,
                 ty,
-                rec_span,
+                lhs_span,
             } => {
-                emit_lowered_field_write(
-                    pb,
-                    rec,
-                    field_bname,
-                    &ty,
-                    lv,
-                    rec_span,
-                    sp,
-                    Some(fuel),
-                    out,
-                );
+                emit_lowered_field_write(pb, rec, field_bname, &ty, lv, lhs_span, Some(fuel), out);
             }
             PreparedLhs::Index {
                 rec,
@@ -7327,6 +7359,7 @@ fn write_call_outs(
                 dims,
                 elem,
                 rec_span,
+                lhs_span,
             } => {
                 emit_lowered_array_write(
                     pb,
@@ -7337,7 +7370,7 @@ fn write_call_outs(
                     &elem,
                     lv,
                     rec_span,
-                    sp,
+                    lhs_span,
                     Some(fuel),
                     out,
                 );
@@ -7417,7 +7450,7 @@ fn lower_method_call_stmt(
     pb.ctx.active_type_param_tags = saved.tp_tags;
     pb.ctx.active_type_param_tys = saved.tp_tys;
     pb.ctx.focal_body_preds = saved.focal_preds;
-    write_call_outs(pb, out_writes, site.span, &fuel, out);
+    write_call_outs(pb, out_writes, &fuel, out);
     mark_lhs_defass(pb, site.outs, &[], out);
 }
 
@@ -7572,6 +7605,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             by_block,
             is_split_here,
             is_focus,
+            is_calc_step,
             ..
         } => {
             lower_stmt_assert(
@@ -7580,6 +7614,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                 by_block.as_ref(),
                 *is_split_here,
                 *is_focus,
+                *is_calc_step,
                 sp,
                 fuel.as_ref(),
                 out,
@@ -7723,7 +7758,6 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                     ye_env.insert(tp.id, this_e);
                 }
                 for ye in y_ensures {
-                    let mut ye_expr = ye.expr.clone();
                     if let Some(mm) = cls
                         .methods
                         .iter()
@@ -7735,17 +7769,15 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                         ye_env.insert(mm_this.id, this_e);
                     }
                     let mut obs = Vec::new();
-                    wf_expr(pb.ctx, &ye_expr, &ye_env, fuel.as_ref(), &mut obs);
+                    wf_expr(pb.ctx, &ye.expr, &ye_env, fuel.as_ref(), &mut obs);
                     emit_wf_cmds(pb.ctx, obs, out);
-                    let lowered = lower_assert_expr(pb.ctx, &ye_expr, &ye_env, fuel.clone());
-                    let _ = &mut ye_expr;
-                    let meta = pb.ctx.alloc_assert(
-                        stmt.span,
-                        Some(ye.span),
-                        "a yield ensures clause could not be proved at this yield statement",
-                        "yield-ensures violation",
-                    );
-                    out.push(BoogieCmd::Assert(meta, lowered));
+                    let lowered = lower_assert_expr(pb.ctx, &ye.expr, &ye_env, fuel.clone());
+                    let error = GoalError {
+                        at: Some(stmt.span),
+                        message: "a yield ensures clause could not be proved at this yield statement",
+                        kind: "yield-ensures violation",
+                    };
+                    split_goal(pb.ctx, &ye.expr, lowered).emit(pb.ctx, &error, out, |_| {});
                 }
             }
         }
@@ -7786,6 +7818,7 @@ fn lower_stmt_assert(
     by_block: Option<&Vec<TypedStmt>>,
     is_split_here: bool,
     is_focus: bool,
+    is_calc_step: bool,
     sp: Span,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
@@ -7814,7 +7847,7 @@ fn lower_stmt_assert(
                 range: range.as_deref(),
                 body,
                 ind_idx,
-                sp,
+                sp: expr.span,
                 related: None,
                 msg: "assertion might not hold",
                 kind: "assertion violation",
@@ -7831,22 +7864,22 @@ fn lower_stmt_assert(
     let le = lower_assert_expr(pb.ctx, expr, &pb.env, fuel.cloned());
     // `assert ...;` stands for the proposition of the refined module.
     let refined = (expr.span.is_copy() && !sp.is_copy()).then(|| expr.span.in_copy(0));
-    let mut meta = pb.ctx.alloc_assert_full(
-        sp,
-        refined,
-        "assertion might not hold",
-        "assertion violation",
-        is_split_here,
-        is_focus,
-    );
-    if refined.is_some() {
-        meta.related_message = Some("refined proposition".to_owned());
-    }
     // Like Dafny, assume the expression itself when the check has it with inlined predicates. The
     // solver could use only the inlined part, and then the calls are no trigger later.
     let fact = lower_expr(pb.ctx, expr, &pb.env, fuel.cloned());
     let has_inlined_parts = fact != le;
-    out.push(BoogieCmd::Assert(meta, le));
+    let goal = split_goal(pb.ctx, expr, le);
+    let error = GoalError {
+        at: (refined.is_some() || is_calc_step || !goal.is_split).then_some(sp),
+        message: "assertion might not hold",
+        kind: "assertion violation",
+    };
+    goal.emit(pb.ctx, &error, out, |meta| {
+        meta.related = refined;
+        meta.related_message = refined.map(|_| "refined proposition".to_owned());
+        meta.is_split_here = is_split_here;
+        meta.is_focus = is_focus;
+    });
     if has_inlined_parts {
         out.push(BoogieCmd::Assume(fact));
     }
@@ -9167,7 +9200,7 @@ fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                 prefix_k: prefix_k.as_deref(),
                 args,
                 outs,
-                span: sp,
+                span: pb.ctx.call_token(sp),
             };
             lower_method_call_stmt(pb, &site, out);
         }
@@ -9379,10 +9412,7 @@ fn loop_measure(
         .filter(|_| explicit.is_empty() && !is_alternative_loop(spec));
     let inferred = guard.is_some();
     let exprs = guard.map_or(explicit, guess_loop_measure);
-    let spans = exprs
-        .iter()
-        .map(|e| if inferred { e.span } else { e.origin() })
-        .collect();
+    let spans = exprs.iter().map(|e| e.span).collect();
     let yields = if is_for { None } else { yield_count(pb) };
     Some(LoopMeasure {
         exprs,
@@ -9748,7 +9778,22 @@ fn emit_invariant_checks(
     out: &mut Vec<BoogieCmd>,
 ) {
     let check = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, Some(default_fuel()));
-    emit_loop_check(pb, inv.span, message, AssertMeta::INVARIANT, check, out);
+    let error = GoalError {
+        at: None,
+        message,
+        kind: AssertMeta::INVARIANT,
+    };
+    let mut goal = split_goal(pb.ctx, &inv.expr, check);
+    if !goal.is_split {
+        // Like Dafny, report the invariant at the parenthesis before it.
+        let (whole, inner) = (inv.span, inv.expr.span);
+        let has_parentheses =
+            whole.file == inner.file && whole.start < inner.start && inner.end < whole.end;
+        for part in goal.parts.iter_mut().filter(|_| has_parentheses) {
+            part.at = whole;
+        }
+    }
+    goal.emit(pb.ctx, &error, out, |_| {});
 }
 
 fn lower_while_iter_branch(

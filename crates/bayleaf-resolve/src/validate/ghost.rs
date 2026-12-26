@@ -1460,7 +1460,10 @@ fn check_stmt_sem(
                     &m.name,
                     type_args,
                     sc.in_ghost,
-                    stmt.span,
+                    ctx.call_tokens
+                        .get(&stmt.span)
+                        .copied()
+                        .unwrap_or(stmt.span),
                     diags,
                 );
                 let callee = match m.kind {

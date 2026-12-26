@@ -1,0 +1,143 @@
+//! The positions of the errors of `dafny verify` 4.11.0, in the order of its output.
+//!
+//! Each `fixtures/positions/*.expect` has the answer of Dafny for the program next to it, without
+//! the warnings and the texts of the messages.
+
+use std::fs;
+use std::path::PathBuf;
+
+use bayleaf_core::parse_cli_args;
+use bayleaf_driver::run_with_options;
+
+fn verify(program: &str, options: &[&str]) -> String {
+    let args = ["verify", "--no-cache", "--stdin"].iter().chain(options);
+    let opts = parse_cli_args(args.copied()).expect("options");
+    let mut out = Vec::new();
+    let _ = run_with_options(&opts, Some(program.to_owned()), &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `(line,column): Error` or `(line,column): Related location` for each message.
+fn positions(output: &str) -> Vec<String> {
+    let lines = output.lines().filter_map(|line| {
+        let (_, message) = line.split_once(".dfy(").or_else(|| {
+            let (_, rest) = line.split_once("<stdin>(")?;
+            Some(("", rest))
+        })?;
+        let (position, text) = message.split_once("): ")?;
+        let (kind, _) = text.split_once(':')?;
+        matches!(kind, "Error" | "Related location").then(|| format!("({position}): {kind}"))
+    });
+    lines.collect()
+}
+
+fn same_as_dafny(name: &str) {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/positions");
+    let read = |extension| {
+        let path = folder.join(name).with_extension(extension);
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let output = verify(&read("dfy"), &["--show-snippets:false"]);
+    let expected = read("expect");
+    let expected: Vec<&str> = expected.lines().collect();
+    assert_eq!(positions(&output), expected, "{name}: {output}");
+}
+
+#[test]
+fn errors_of_the_verifier() {
+    same_as_dafny("verifier");
+}
+
+#[test]
+fn errors_in_refinements_specifications_and_statements() {
+    same_as_dafny("members");
+}
+
+#[test]
+fn errors_of_loops_and_calls() {
+    same_as_dafny("loops");
+}
+
+#[test]
+fn errors_of_propositions_in_parentheses() {
+    same_as_dafny("parentheses");
+}
+
+#[test]
+fn errors_of_traits_iterators_and_function_bodies() {
+    same_as_dafny("declarations");
+}
+
+#[test]
+fn errors_of_the_resolver() {
+    for name in [
+        "resolver_arrows",
+        "resolver_attributes",
+        "resolver_calls",
+        "resolver_duplicates",
+        "resolver_exports",
+        "resolver_late",
+        "resolver_modules",
+        "resolver_names",
+        "resolver_older",
+        "resolver_reads",
+        "resolver_static",
+        "resolver_types",
+    ] {
+        same_as_dafny(name);
+    }
+}
+
+/// The snippet has its caret below the operator.
+#[test]
+fn snippets_show_the_token() {
+    let output = verify("method M(x: int) { var y := 1 / x; }", &[]);
+    let caret = output.lines().find(|line| line.ends_with('^'));
+    assert_eq!(
+        caret,
+        Some("  |                               ^"),
+        "{output}"
+    );
+}
+
+/// Dafny also counts a method that has only checks of literals.
+#[test]
+fn a_method_with_only_literal_checks_is_counted() {
+    let program = "method A() { var b := true; assert b; }
+method B() { var b := true; var c := true; assert b && c; }
+method C() { }
+method D() { var b := true; if b { assert b; } }";
+    let output = verify(program, &[]);
+    assert!(output.contains("with 3 verified, 0 errors"), "{output}");
+}
+
+/// Each `return {:isolate}` has its own error, also if another path fails too.
+#[test]
+fn an_isolated_return_has_its_own_error() {
+    let program = "method M(y: int) returns (r: int)
+  ensures r > 1
+{
+  r := 0;
+  if y > 0 {
+    return {:isolate \"paths\"};
+  }
+  return 1;
+}";
+    let output = verify(program, &["--show-snippets:false"]);
+    let errors = output.matches("on this return path").count();
+    assert_eq!(errors, 2, "{output}");
+}
+
+/// The parts have the same triggers, and each has a variable that replaces `i + 1` or `i + 2`.
+#[test]
+fn quantifier_parts_keep_their_own_variables() {
+    let program = "function F(x: int): int { 10 - x * x }
+method M() {
+  assert exists i :: 0 <= i < 10 && (F(i) == F(i+1) || F(i) == F(i+2)) by {
+    assert F(0) == 10 && F(1) == 9 && F(2) == 6;
+    assume {:axiom} F(3) == F(4);
+  }
+}";
+    let output = verify(program, &["--allow-warnings"]);
+    assert!(output.contains("with 1 verified, 0 errors"), "{output}");
+}

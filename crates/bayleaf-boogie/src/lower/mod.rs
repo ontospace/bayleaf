@@ -3,6 +3,7 @@ pub mod can_call;
 pub mod coinduction;
 pub mod decls;
 pub mod expr;
+mod goals;
 mod intervals;
 pub mod lambda_canon;
 mod loop_measure;
@@ -704,18 +705,30 @@ impl<'a> LowerCtx<'a> {
         let id = self.next_assert_id;
         self.next_assert_id += 1;
         let message = message.into();
+        // Dafny shows a second location only for a condition of a specification.
+        let has_related = !matches!(
+            kind,
+            AssertMeta::TYPE_CHECK | "modifies violation" | "well-formedness"
+        );
+        let related = related.filter(|_| has_related);
         let related_message = related.map(|_| default_related_message(kind, &message).to_owned());
         AssertMeta {
             id,
             span,
             related,
             related_message,
+            nested: Vec::new(),
             message,
             kind,
             is_split_here,
             is_focus,
             is_forced: false,
         }
+    }
+
+    /// Where Dafny reports the call that is the whole statement, or the whole `new`, at `span`.
+    pub fn call_token(&self, span: Span) -> Span {
+        (self.prog.program.call_tokens.get(&span).copied()).unwrap_or(span)
     }
 
     /// Whether the inherited call at `at` calls a method of the refining module. That module can

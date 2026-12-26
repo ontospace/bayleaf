@@ -20,7 +20,7 @@ use bayleaf_resolve::{ResolvedProgram, resolve_units};
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_syntax::{
     FunctionKind, LoadedUnit, MethodKind, format_dafny_source, has_errors, lex, lint_precedence,
-    load_program_in_memory, parse,
+    load_program_in_memory, parse_file,
 };
 use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
@@ -60,7 +60,7 @@ fn span_to_json(sources: &SourceMap, span: Span) -> String {
     sources.get(span.file).map_or_else(
         || "null".to_owned(),
         |f| {
-            let lc = f.line_col(span.start);
+            let lc = f.line_col(sources.reported(span).start);
             format!(
                 "{{\"file\":{},\"line\":{},\"column\":{}}}",
                 json_string(&f.display_path(false)),
@@ -107,7 +107,7 @@ fn parse_and_resolve(
     let mut sources = SourceMap::new();
     let file_id = sources.add_file(filename, true, source.to_owned());
     let (tokens, lex_diags) = lex(file_id, source, opts.unicode_char);
-    let (mut program, parse_diags) = parse(&tokens, opts);
+    let (mut program, parse_diags) = parse_file(&mut sources, file_id, &tokens, opts);
     lint_precedence(&mut program, &tokens, &sources, file_id);
     let mut diags = lex_diags;
     diags.extend(parse_diags);
@@ -352,6 +352,7 @@ fn span_to_range_json(sources: &SourceMap, span: Span) -> String {
     sources.get(span.file).map_or_else(
         || "null".to_owned(),
         |f| {
+            let span = sources.reported(span);
             let start = f.line_col(span.start);
             let end = f.line_col(span.end.max(span.start));
             format!(
@@ -701,7 +702,7 @@ pub fn format_dafny(source: &str) -> String {
     let mut sources = SourceMap::new();
     let file_id = sources.add_file("model.dfy", true, source.to_owned());
     let (tokens, mut diags) = lex(file_id, source, opts.unicode_char);
-    let (_, parse_diags) = parse(&tokens, &opts);
+    let (_, parse_diags) = parse_file(&mut sources, file_id, &tokens, &opts);
     diags.extend(parse_diags);
     if has_errors(&diags) {
         return format!(

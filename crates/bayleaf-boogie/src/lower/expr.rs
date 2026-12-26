@@ -9,6 +9,7 @@ use bayleaf_resolve::{
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, FunctionKind, QuantKind, UnOp};
 
 use crate::ir::ast::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
+use crate::lower::goals::{precondition_parts, split_goal};
 use crate::lower::loop_measure::{MeasureStep, measure_at_most, measure_decreases};
 use crate::lower::{LowerCtx, type_param_mapping};
 
@@ -5338,6 +5339,15 @@ fn wf_havoc_local(
     cv
 }
 
+/// Where Dafny reports the index with the number `d` of the element at `at`: at the bracket if there
+/// is one index, otherwise at the index.
+fn index_check_span(indices: &[TypedExpr], d: usize, at: Span) -> Span {
+    match indices {
+        [_] => at,
+        _ => indices.get(d).map_or(at, |i| i.span),
+    }
+}
+
 fn wf_non_null_assert(sp: Span, obj: BoogieExpr, out: &mut Vec<WfItem>) {
     out.push(WfItem::Assert(
         sp,
@@ -6599,6 +6609,13 @@ pub enum WfItem {
     AssertType(Span, String, BoogieExpr),
     /// A check that stays when the code comes from a refined module.
     Forced(Span, String, BoogieExpr),
+    /// A check of one part of a proposition. `nested` has the positions of the part.
+    Part {
+        at: Span,
+        nested: Vec<Span>,
+        message: &'static str,
+        goal: BoogieExpr,
+    },
     Assume(BoogieExpr),
 }
 
@@ -6608,6 +6625,17 @@ impl WfItem {
             Self::Assert(sp, msg, g) => Self::Assert(sp, msg, f(g)),
             Self::AssertType(sp, msg, g) => Self::AssertType(sp, msg, f(g)),
             Self::Forced(sp, msg, g) => Self::Forced(sp, msg, f(g)),
+            Self::Part {
+                at,
+                nested,
+                message,
+                goal,
+            } => Self::Part {
+                at,
+                nested,
+                message,
+                goal: f(goal),
+            },
             Self::Assume(g) => Self::Assume(f(g)),
         }
     }
@@ -6629,6 +6657,16 @@ pub fn emit_wf_cmds(
             WfItem::AssertType(sp, msg, g) => {
                 let meta = ctx.alloc_assert(sp, None, msg, crate::ir::ast::AssertMeta::TYPE_CHECK);
                 out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
+            }
+            WfItem::Part {
+                at,
+                nested,
+                message,
+                goal,
+            } => {
+                let mut meta = ctx.alloc_assert(at, None, message, "well-formedness");
+                meta.nested = nested;
+                out.push(crate::ir::ast::BoogieCmd::Assert(meta, goal));
             }
             WfItem::Assume(g) => out.push(crate::ir::ast::BoogieCmd::Assume(g)),
         }
@@ -6893,13 +6931,16 @@ fn wf_assign_lhs_targets<S: BuildHasher + Clone>(
     for target in lhs {
         match target {
             TypedAssignLhs::Local(..) => {}
-            TypedAssignLhs::Field { receiver, .. } => {
+            TypedAssignLhs::Field { receiver, span, .. } => {
                 wf_expr_inner(ctx, receiver, env, current_fn, fuel, out);
                 let lr = lower_expr(ctx, receiver, env, fuel.cloned());
-                wf_non_null_assert(receiver.span, lr, out);
+                wf_non_null_assert(*span, lr, out);
             }
             TypedAssignLhs::Index {
-                receiver, indices, ..
+                receiver,
+                indices,
+                span,
+                ..
             } => {
                 wf_expr_inner(ctx, receiver, env, current_fn, fuel, out);
                 for i in indices {
@@ -6912,7 +6953,7 @@ fn wf_assign_lhs_targets<S: BuildHasher + Clone>(
                         let li = lower_expr(ctx, idx_e, env, fuel.cloned());
                         let len = BoogieExpr::app(array_dim_length_fn(*dims, d), vec![lr.clone()]);
                         out.push(WfItem::Assert(
-                            idx_e.span,
+                            index_check_span(indices, d, *span),
                             "index out of range".to_owned(),
                             index_in_range(li, len),
                         ));
@@ -6985,6 +7026,7 @@ fn wf_expr_assumed<S: BuildHasher + Clone>(
             WfItem::Assert(_, _, g)
             | WfItem::AssertType(_, _, g)
             | WfItem::Forced(_, _, g)
+            | WfItem::Part { goal: g, .. }
             | WfItem::Assume(g) => {
                 out.push(WfItem::Assume(g));
             }
@@ -7037,6 +7079,7 @@ fn wf_stmts_in_expr<S: BuildHasher + Clone>(
             WfItem::Assert(_, _, cond)
             | WfItem::Forced(_, _, cond)
             | WfItem::AssertType(_, _, cond)
+            | WfItem::Part { goal: cond, .. }
             | WfItem::Assume(cond) => Some(WfItem::Assume(cond)),
         }));
     }
@@ -7064,11 +7107,12 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
             wf_expr_inner(ctx, e, env, current_fn, fuel, out);
             let assert_lc = lower_assert_expr(ctx, e, env, None);
             let assume_lc = lower_expr(ctx, e, env, None);
-            out.push(WfItem::Assert(
-                e.span,
-                "assertion might not hold".to_owned(),
-                assert_lc,
-            ));
+            let goal = split_goal(ctx, e, assert_lc);
+            for part in goal.parts {
+                let at = if goal.is_split { part.at } else { stmt.span };
+                let message = "assertion might not hold".to_owned();
+                out.push(WfItem::Assert(at, message, part.cond));
+            }
             out.push(WfItem::Assume(assume_lc));
         }
         TypedStmtKind::AssumeWf { expr: e } => {
@@ -7220,7 +7264,7 @@ fn wf_stmt_ctrl_in_expr<S: BuildHasher + Clone>(
             ctx.has_call = true;
             wf_method_call_in_expr(
                 ctx,
-                stmt.span,
+                ctx.call_token(stmt.span),
                 *method,
                 owner_args,
                 type_args,
@@ -7865,7 +7909,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
             if let Some(idx_e) = indices.first() {
                 let li = lower_expr(ctx, idx_e, env, None);
                 out.push(WfItem::Assert(
-                    idx_e.span,
+                    expr.span,
                     "index out of range".to_owned(),
                     index_in_range(li, BoogieExpr::app("Seq#Length", vec![lr])),
                 ));
@@ -7876,7 +7920,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                 let li = lower_expr(ctx, idx_e, env, None);
                 let dom = BoogieExpr::app("Map#Domain", vec![lr]);
                 out.push(WfItem::Assert(
-                    idx_e.span,
+                    expr.span,
                     "element may not be in domain".to_owned(),
                     BoogieExpr::Select(Box::new(dom), Box::new(ctx.box_expr(li, k_ty))),
                 ));
@@ -7895,7 +7939,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
             }
             if let Some(frames) = ctx.cur_reads_frames.as_deref() {
                 out.push(WfItem::Assert(
-                    receiver.span,
+                    expr.span,
                     "insufficient reads clause to read array element".to_owned(),
                     obj_in_lowered_frames(ctx, &lr, frames),
                 ));
@@ -7906,7 +7950,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                 let len = BoogieExpr::app(array_dim_length_fn(*dims, d), vec![lr.clone()]);
                 let bounds_d = index_in_range(li, len);
                 out.push(WfItem::Assert(
-                    idx_e.span,
+                    index_check_span(indices, d, expr.span),
                     "index out of range".to_owned(),
                     bounds_d.clone(),
                 ));
@@ -7948,7 +7992,7 @@ fn wf_slice_expr<S: BuildHasher + Clone>(
         wf_non_null_assert(receiver.span, lr.clone(), out);
         if let Some(frames) = ctx.cur_reads_frames.as_deref() {
             out.push(WfItem::Assert(
-                receiver.span,
+                expr.span,
                 "insufficient reads clause to read array element".to_owned(),
                 obj_in_lowered_frames(ctx, &lr, frames),
             ));
@@ -7961,7 +8005,7 @@ fn wf_slice_expr<S: BuildHasher + Clone>(
         wf_expr_inner(ctx, lo, env, current_fn, fuel, out);
         let l_lo = lower_expr(ctx, lo, env, None);
         out.push(WfItem::Assert(
-            lo.span,
+            expr.span,
             "lower bound out of range".to_owned(),
             BoogieExpr::and(
                 BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), l_lo.clone()),
@@ -7977,7 +8021,7 @@ fn wf_slice_expr<S: BuildHasher + Clone>(
             |lo| BoogieExpr::bin(BBinOp::Le, lower_expr(ctx, lo, env, None), l_hi.clone()),
         );
         out.push(WfItem::Assert(
-            hi.span,
+            expr.span,
             "upper bound out of range".to_owned(),
             BoogieExpr::and(base_cond, BoogieExpr::bin(BBinOp::Le, l_hi, len)),
         ));
@@ -8238,6 +8282,7 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
     callee: &bayleaf_resolve::FunctionHir,
     uses_heap: bool,
     receiver: &TypedExpr,
+    call_span: Span,
     env: &HashMap<LocalId, BoogieExpr, S>,
     call_args: &mut Vec<BoogieExpr>,
     out: &mut Vec<WfItem>,
@@ -8260,7 +8305,7 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
                     } | Ty::Object { nullable: false }
                 )
         }) {
-            wf_non_null_assert(receiver.span, lr.clone(), out);
+            wf_non_null_assert(call_span, lr.clone(), out);
             if ctx.in_old_wf {
                 wf_ref_allocated_assert(
                     ctx,
@@ -8453,7 +8498,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
         && !callee.is_static
         && callee.this_param.is_some()
     {
-        wf_function_call_receiver(ctx, callee, uses_heap, r, env, &mut call_args, out);
+        wf_function_call_receiver(ctx, callee, uses_heap, r, sp, env, &mut call_args, out);
     }
     let mapping = ctx.call_type_args(
         callee.enclosing_datatype,
@@ -8472,12 +8517,22 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
         out,
     );
     if !callee.requires.is_empty() {
-        let req = BoogieExpr::app(format!("{}#pre", callee.boogie_name), call_args.clone());
-        out.push(WfItem::Assert(
-            sp,
-            "function precondition could not be proved".to_owned(),
-            req,
-        ));
+        let whole = BoogieExpr::app(format!("{}#pre", callee.boogie_name), call_args.clone());
+        let parts = precondition_parts(ctx, callee, owner_args, type_args, &call_args);
+        let is_split = parts.len() > 1;
+        for part in parts {
+            let mut nested = part.nested;
+            nested.insert(0, part.at);
+            out.push(WfItem::Part {
+                at: sp,
+                nested,
+                message: "function precondition could not be proved",
+                goal: if is_split { part.cond } else { whole.clone() },
+            });
+        }
+        if is_split {
+            out.push(WfItem::Assume(whole));
+        }
     }
     wf_check_callee_decreases(ctx, expr, callee, was_co, env, out);
     if !mapping.is_empty() && ty_contains_type_param(&callee.return_ty) {
@@ -8617,7 +8672,8 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
     let TypedExprKind::Apply { callee, args } = &expr.kind else {
         return;
     };
-    let sp = expr.span;
+    // Dafny reports the call of a function value at the function.
+    let sp = callee.span;
     wf_expr_inner(ctx, callee, env, current_fn, fuel, out);
     for a in args {
         wf_expr_inner(ctx, a, env, current_fn, fuel, out);
@@ -8999,12 +9055,12 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
                 let is_object = BoogieExpr::neq(lr.clone(), BoogieExpr::var("null"));
                 out.push(WfItem::Assume(is_object));
             } else {
-                wf_non_null_assert(receiver.span, lr.clone(), out);
+                wf_non_null_assert(expr.span, lr.clone(), out);
             }
             if ctx.in_old_wf {
                 wf_ref_allocated_assert(
                     ctx,
-                    receiver.span,
+                    expr.span,
                     "target object might not be allocated in the old state",
                     &lr,
                     out,
@@ -9012,7 +9068,7 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
             }
             if let Some(frames) = ctx.cur_reads_frames.as_deref() {
                 out.push(WfItem::Assert(
-                    receiver.span,
+                    expr.span,
                     "insufficient reads clause to read field".to_owned(),
                     obj_in_lowered_frames(ctx, &lr, frames),
                 ));
@@ -9037,7 +9093,7 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
         TypedExprKind::ArrayLength { receiver, .. } => {
             wf_expr_inner(ctx, receiver, env, current_fn, fuel, out);
             let lr = lower_expr(ctx, receiver, env, None);
-            wf_non_null_assert(receiver.span, lr, out);
+            wf_non_null_assert(expr.span, lr, out);
         }
         TypedExprKind::Unchanged { exprs, .. } | TypedExprKind::NewObject { args: exprs, .. } => {
             for e in exprs {
@@ -9374,7 +9430,7 @@ fn wf_const_ref<S: BuildHasher + Clone>(
     if let Some(r) = receiver {
         if ctx.is_ref_ty(&r.ty) && !matches!(r.kind, TypedExprKind::This) {
             let obj = lower_expr(ctx, r, env, fuel.cloned());
-            wf_non_null_assert(r.span, obj.clone(), out);
+            wf_non_null_assert(expr.span, obj.clone(), out);
             if ctx.in_old_wf {
                 wf_ref_allocated_assert(
                     ctx,

@@ -36,22 +36,10 @@ fn check_modules_and_duplicates(
     }
 
     // Duplicate top-level type declarations per module (skipping refining decls & included files).
-    let mut type_names: HashMap<usize, HashMap<String, Span>> = HashMap::new();
-    let mut check_top_type = |mod_idx: usize, name: &str, is_refining: bool, span: Span| {
-        if is_inc(pending, span) || is_refining {
-            return;
-        }
-        let seen = type_names.entry(mod_idx).or_default();
-        if seen.insert(name.to_owned(), span).is_some()
-            || ctx
-                .modules
-                .get(mod_idx)
-                .is_some_and(|m| m.submodules.contains_key(name))
-        {
-            diags.push((
-                span,
-                format!("duplicate name of top-level declaration: {name}"),
-            ));
+    let mut top_types: Vec<(usize, &str, Span)> = Vec::new();
+    let mut check_top_type = |mod_idx: usize, name, is_refining: bool, span: Span| {
+        if !is_inc(pending, span) && !is_refining {
+            top_types.push((mod_idx, name, span));
         }
     };
     for pd in &pending.datatypes {
@@ -109,6 +97,20 @@ fn check_modules_and_duplicates(
             pt.decl.is_refining,
             pt.decl.span,
         );
+    }
+    // The first declaration in the text has the name.
+    top_types.sort_by_key(|(_, _, span)| (span.file, span.start));
+    let mut type_names: HashSet<(usize, &str)> = HashSet::new();
+    for (mod_idx, name, span) in top_types {
+        let module = ctx.modules.get(mod_idx);
+        if !type_names.insert((mod_idx, name))
+            || module.is_some_and(|m| m.submodules.contains_key(name))
+        {
+            diags.push((
+                span,
+                format!("duplicate name of top-level declaration: {name}"),
+            ));
+        }
     }
 
     // Duplicate top-level value members per module (const / function / method).

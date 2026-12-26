@@ -10,7 +10,7 @@ use crate::doo::{
 };
 use crate::lexer::lex;
 use crate::model::ast::{Program, TopDecl};
-use crate::parser::{lint_precedence, parse};
+use crate::parser::{lint_precedence, parse_file};
 
 #[derive(Debug)]
 pub struct LoadedUnit {
@@ -85,7 +85,7 @@ impl<'a> Loader<'a> {
         let id = self.sources.add_file(path, is_stdin, text.to_owned());
         let (tokens, lex_diags) = lex(id, text, self.opts.unicode_char);
         self.diagnostics.extend(lex_diags);
-        let (mut program, parse_diags) = parse(&tokens, &self.opts);
+        let (mut program, parse_diags) = parse_file(self.sources, id, &tokens, &self.opts);
         lint_precedence(&mut program, &tokens, self.sources, id);
         self.diagnostics.extend(parse_diags);
         (id, program)
@@ -422,7 +422,7 @@ pub fn load_program_in_memory(
         let id = loader.sources.add_file(&vpath, false, text.clone());
         let (tokens, lex_diags) = lex(id, &text, loader.opts.unicode_char);
         loader.diagnostics.extend(lex_diags);
-        let (mut program, parse_diags) = parse(&tokens, &loader.opts);
+        let (mut program, parse_diags) = parse_file(loader.sources, id, &tokens, &loader.opts);
         lint_precedence(&mut program, &tokens, loader.sources, id);
         loader.diagnostics.extend(parse_diags);
         for inc in &program.includes {

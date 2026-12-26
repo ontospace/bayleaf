@@ -11,7 +11,7 @@ use crate::lower::LowerCtx;
 fn binary(op: BinOp, left: TypedExpr, right: TypedExpr, ty: Ty) -> TypedExpr {
     TypedExpr {
         // Dafny gives a guessed expression the position of its first operand.
-        span: left.origin(),
+        span: left.span,
         kind: TypedExprKind::Binary {
             op,
             left: Box::new(left),
@@ -55,10 +55,10 @@ fn not(expr: &TypedExpr) -> TypedExpr {
     }
 }
 
-/// The rewriter makes a conjunction from a chain `a <= b < c` and gives each part the position of
-/// the chain.
+/// The rewriter makes a conjunction from a chain `a <= b < c`. The text of `b` is then in both
+/// parts.
 fn is_chain(left: &TypedExpr, right: &TypedExpr) -> bool {
-    left.span == right.span
+    left.span.file == right.span.file && right.span.start < left.span.end
 }
 
 /// The conjuncts of `expr`, also below a negation. Dafny does not split a chain `a <= b < c`, so

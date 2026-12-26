@@ -499,6 +499,7 @@ fn span_to_lsp(span: Span, sources: &SourceMap) -> (usize, usize, usize, usize) 
     sources
         .get(span.file)
         .map_or((0, 0, 0, 1), |f: &SourceFile| {
+            let span = sources.reported(span);
             let s = f.line_col(span.start);
             let e = f.line_col(span.end.max(span.start));
             let sl = usize::try_from(s.line.saturating_sub(1)).unwrap_or(0);

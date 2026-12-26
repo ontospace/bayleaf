@@ -105,16 +105,17 @@ impl Parser<'_> {
             && let Some(op) = self.peek_decreases_to()
             && matches!(self.peek_kind(1), TokenKind::KwTo)
         {
-            self.advance();
+            let token = self.advance().span;
             self.advance();
             let right = self.parse_equiv_expr();
-            expr = binary(op, expr, right);
+            expr = self.binary(op, token, expr, right);
         }
         if self.allow_stmt_expr_semi && self.at(&TokenKind::Semi) && is_call(&expr) {
             self.advance();
             let stmt_span = expr_span(&expr);
             let rest = self.parse_expr_flags(true, self.allow_unparen_lambda, true);
             let span = stmt_span.merge(expr_span(&rest));
+            self.report_like(span, &rest);
             expr = Expr::StmtExpr {
                 stmt: Box::new(Stmt::CallOrExpr {
                     expr,
@@ -182,8 +183,9 @@ impl Parser<'_> {
     fn parse_equiv_expr(&mut self) -> Expr {
         let mut left = self.parse_implies_explies_expr();
         while self.eat(&TokenKind::Equiv) {
+            let token = self.prev_span();
             let right = self.parse_implies_explies_expr();
-            left = binary(BinOp::Equiv, left, right);
+            left = self.binary(BinOp::Equiv, token, left, right);
         }
         left
     }
@@ -191,15 +193,17 @@ impl Parser<'_> {
     fn parse_implies_explies_expr(&mut self) -> Expr {
         let mut acc = self.parse_logical_expr();
         if self.eat(&TokenKind::Implies) {
+            let token = self.prev_span();
             let right = self.parse_implies_expr();
-            return binary(BinOp::Implies, acc, right);
+            return self.binary(BinOp::Implies, token, acc, right);
         }
         if !self.at(&TokenKind::Explies) {
             return acc;
         }
         while self.eat(&TokenKind::Explies) {
+            let token = self.prev_span();
             let right = self.parse_logical_expr();
-            acc = binary(BinOp::Explies, acc, right);
+            acc = self.binary(BinOp::Explies, token, acc, right);
         }
         if self.at(&TokenKind::Implies) {
             let sp = self.advance().span;
@@ -225,17 +229,17 @@ impl Parser<'_> {
             } else if !self.eat(&TokenKind::Implies) {
                 break;
             }
+            let token = self.prev_span();
             if !self.enter_chain() {
                 break;
             }
-            lefts.push(last);
+            lefts.push((last, token));
             last = self.parse_logical_expr();
         }
         self.chain = saved_chain;
-        lefts
-            .into_iter()
-            .rev()
-            .fold(last, |right, left| binary(BinOp::Implies, left, right))
+        (lefts.into_iter().rev()).fold(last, |right, (left, token)| {
+            self.binary(BinOp::Implies, token, left, right)
+        })
     }
 
     fn report_ambiguous_implies(&mut self, sp: Span) {
@@ -271,18 +275,18 @@ impl Parser<'_> {
                 );
             }
             let right = self.parse_relational_expr();
-            acc = binary(expected, acc, right);
+            acc = self.binary(expected, op_span, acc, right);
         }
         acc
     }
 
     fn parse_relational_expr(&mut self) -> Expr {
         let first = self.parse_shift_expr();
-        let Some((_, op, k)) = self.parse_rel_op() else {
+        let Some((token, op, k)) = self.parse_rel_op() else {
             return first;
         };
         let rhs = self.parse_shift_expr();
-        let mut chain = vec![(op, k, rhs)];
+        let mut chain = vec![(token, op, k, rhs)];
         let mut kind = match op {
             BinOp::Eq | BinOp::Neq => ChainKind::Equality,
             BinOp::Lt | BinOp::Le => ChainKind::Ascending,
@@ -294,9 +298,9 @@ impl Parser<'_> {
         while let Some((op_span, op, k)) = self.parse_rel_op() {
             kind = self.check_chain_op(op_span, op, kind, &mut has_seen_neq);
             let rhs = self.parse_shift_expr();
-            chain.push((op, k, rhs));
+            chain.push((op_span, op, k, rhs));
         }
-        build_relational_chain(first, chain)
+        self.build_relational_chain(first, chain)
     }
 
     /// Report `op` if it may not continue a chain of `kind`; return the kind of the longer chain.
@@ -399,8 +403,9 @@ impl Parser<'_> {
             } else {
                 break;
             };
+            let token = self.prev_span();
             let right = self.parse_add_expr();
-            acc = binary(op, acc, right);
+            acc = self.binary(op, token, acc, right);
         }
         acc
     }
@@ -415,8 +420,9 @@ impl Parser<'_> {
             } else {
                 break;
             };
+            let token = self.prev_span();
             let right = self.parse_mul_expr();
-            acc = binary(op, acc, right);
+            acc = self.binary(op, token, acc, right);
         }
         acc
     }
@@ -433,8 +439,9 @@ impl Parser<'_> {
             } else {
                 break;
             };
+            let token = self.prev_span();
             let right = self.parse_bit_expr();
-            acc = binary(op, acc, right);
+            acc = self.binary(op, token, acc, right);
         }
         acc
     }
@@ -466,7 +473,7 @@ impl Parser<'_> {
             }
             prev_op = Some(op);
             let right = self.parse_as_is_expr();
-            acc = binary(op, acc, right);
+            acc = self.binary(op, op_span, acc, right);
         }
         acc
     }
@@ -482,6 +489,7 @@ impl Parser<'_> {
             let op_span = self.prev_span();
             let ty = self.parse_cast_type();
             let span = expr_span(&expr).merge(self.prev_span());
+            self.reported_tokens.record(span, op_span);
             let expr_box = Box::new(expr);
             expr = if is_cast {
                 Expr::As {
@@ -500,6 +508,128 @@ impl Parser<'_> {
             };
         }
         expr
+    }
+
+    /// Reports `text` where a message about `expr`, which gives it its value, is.
+    fn report_like(&mut self, text: Span, expr: &Expr) {
+        self.reported_tokens.record_like(text, expr_span(expr));
+    }
+
+    /// Reports `(x)` at its parenthesis, for an invariant or a line of a calculation.
+    pub(super) fn report_at_parenthesis(&mut self, expr: &Expr) {
+        if let Expr::Paren(_, span) = expr {
+            self.reported_tokens.record_start(*span);
+        }
+    }
+
+    /// A binary node spanning both operands.
+    fn binary(&mut self, op: BinOp, token: Span, left: Expr, right: Expr) -> Expr {
+        let span = expr_span(&left).merge(expr_span(&right));
+        self.reported_tokens.record(span, token);
+        Expr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+            span,
+        }
+    }
+
+    /// A comparison, or a chain of them. Dafny reports the whole chain at its first operator.
+    fn build_relational_chain(
+        &mut self,
+        first: Expr,
+        mut chain: Vec<(Span, BinOp, Option<Expr>, Expr)>,
+    ) -> Expr {
+        if chain.iter().all(|(_, _, bound, _)| bound.is_none()) {
+            if chain.len() == 1 {
+                let (token, op, _, rhs) = chain.remove(0);
+                return self.binary(op, token, first, rhs);
+            }
+            // The operands lose their parentheses before the chain becomes a conjunction.
+            let mut span = expr_span(&first);
+            let mut left = expr_span(without_parens(&first));
+            for (token, _, _, rhs) in &chain {
+                let right = expr_span(without_parens(rhs));
+                self.reported_tokens.record(left.merge(right), *token);
+                left = right;
+                span = span.merge(expr_span(rhs));
+            }
+            if let Some((token, ..)) = chain.first() {
+                self.reported_tokens.record(span, *token);
+            }
+            return Expr::ChainedRel {
+                span,
+                first: Box::new(first),
+                ops: (chain.into_iter())
+                    .map(|(_, op, _, rhs)| (op, rhs))
+                    .collect(),
+            };
+        }
+        // `==#[k]` has its own node, so such a chain becomes a conjunction.
+        let mut left = first;
+        let mut conjunction: Option<Expr> = None;
+        for (token, op, bound, rhs) in chain {
+            let right = rhs.clone();
+            let clause = match bound {
+                Some(k) => {
+                    let span = expr_span(&left).merge(expr_span(&right));
+                    self.reported_tokens.record(span, token);
+                    Expr::PrefixEq {
+                        is_neq: op == BinOp::Neq,
+                        k: Box::new(k),
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        span,
+                    }
+                }
+                None => self.binary(op, token, left, right),
+            };
+            conjunction = Some(match conjunction {
+                Some(acc) => self.binary(BinOp::And, token, acc, clause),
+                None => clause,
+            });
+            left = rhs;
+        }
+        conjunction.unwrap_or(left)
+    }
+
+    fn apply(&mut self, callee: Expr, open: Span, args: Vec<Expr>) -> Expr {
+        let span = expr_span(&callee).merge(self.prev_span());
+        self.reported_tokens.record(span, open);
+        match callee {
+            Expr::Member {
+                receiver,
+                member,
+                type_args,
+                span: name_span,
+            } => Expr::Call {
+                callee: Box::new(Expr::Member {
+                    receiver,
+                    member,
+                    type_args: Vec::new(),
+                    span: name_span,
+                }),
+                type_args,
+                args,
+                open,
+                span,
+            },
+            Expr::TypeAppliedIdent {
+                ident, type_args, ..
+            } => Expr::Call {
+                callee: Box::new(Expr::Ident(ident)),
+                type_args,
+                args,
+                open,
+                span,
+            },
+            other => Expr::Apply {
+                callee: Box::new(other),
+                args,
+                open,
+                span,
+            },
+        }
     }
 
     pub(crate) fn parse_unary_expr(&mut self) -> Expr {
@@ -893,6 +1023,7 @@ impl Parser<'_> {
             self.expect(&TokenKind::RBracket);
             let (open, args) = self.parse_call_args();
             let span = start.merge(self.prev_span());
+            self.reported_tokens.record(span, open);
             return Expr::PrefixCall {
                 callee: Box::new(build(Vec::new(), span)),
                 type_args,
@@ -909,12 +1040,15 @@ impl Parser<'_> {
             Vec::new()
         };
         let expr = build(type_args, start.merge(self.prev_span()));
+        if let Expr::Member { member, span, .. } = &expr {
+            self.reported_tokens.record(*span, member.span);
+        }
         // An `@` that touches the name starts a call at a label; otherwise it starts an
         // attribute of the next declaration.
         if self.at(&TokenKind::At) && self.prev_span().end == self.la_span().start {
             let _label = self.parse_optional_at_label();
             let (open, args) = self.parse_call_args();
-            return apply(expr, open, args, self.prev_span());
+            return self.apply(expr, open, args);
         }
         if !has_type_args && !may_follow_name(self.peek_kind(0)) {
             self.invalid(production);
@@ -937,12 +1071,16 @@ impl Parser<'_> {
                 self.parse_dot_suffix(receiver)
             }
             TokenKind::LBracket => {
-                self.advance();
-                self.parse_bracket_suffix(receiver)
+                let open = self.advance().span;
+                let start = expr_span(&receiver);
+                let expr = self.parse_bracket_suffix(receiver);
+                self.reported_tokens
+                    .record(start.merge(self.prev_span()), open);
+                expr
             }
             TokenKind::LParen => {
                 let (open, args) = self.parse_call_args();
-                apply(receiver, open, args, self.prev_span())
+                self.apply(receiver, open, args)
             }
             _ => {
                 let start = expr_span(&receiver);
@@ -962,12 +1100,17 @@ impl Parser<'_> {
                     self.sem_err(sp, "invalid name after a '.'");
                     return receiver;
                 };
+                let dot = sp.start + u32::try_from(first.len()).unwrap_or(0);
+                let first_span = Span::new(sp.file, sp.start, dot);
+                let second_span = Span::new(sp.file, dot + 1, sp.end);
+                let span = start.merge(first_span);
+                self.reported_tokens.record(span, first_span);
                 let inner = Expr::TupleIndex {
                     receiver: Box::new(receiver),
                     index: first.to_owned(),
-                    span: start.merge(sp),
+                    span,
                 };
-                return self.parse_tuple_index_tail(inner, second.to_owned(), start, sp);
+                return self.parse_tuple_index_tail(inner, second.to_owned(), start, second_span);
             }
             TokenKind::IntLit(index) if !index.starts_with("0x") => {
                 let sp = self.advance().span;
@@ -1018,16 +1161,18 @@ impl Parser<'_> {
         if !may_follow_name(self.peek_kind(0)) {
             self.invalid("Suffix");
         }
+        let span = start.merge(index_span);
+        self.reported_tokens.record(span, index_span);
         Expr::TupleIndex {
             receiver: Box::new(receiver),
             index,
-            span: start.merge(index_span),
+            span,
         }
     }
 
     /// `e.(f := v, g := w)`
     fn parse_datatype_update(&mut self, receiver: Expr) -> Expr {
-        self.advance(); // (
+        let open = self.advance().span;
         let mut updates = Vec::new();
         loop {
             let field = self.parse_declared_ident_or_int();
@@ -1039,6 +1184,7 @@ impl Parser<'_> {
         }
         let end = self.expect(&TokenKind::RParen);
         let span = expr_span(&receiver).merge(end);
+        self.reported_tokens.record(span, open);
         Expr::DatatypeUpdate {
             receiver: Box::new(receiver),
             updates,
@@ -1279,6 +1425,7 @@ impl Parser<'_> {
             if matches!(only, Expr::NamedArg { .. }) {
                 self.sem_err(start, "binding not allowed in parenthesized expression");
             }
+            self.report_like(span, only);
             return Expr::Paren(Box::new(only.clone()), span);
         }
         let elems = elems
@@ -1301,7 +1448,7 @@ impl Parser<'_> {
         op: BinOp,
         old: Vec<(Option<Span>, Expr)>,
     ) -> Expr {
-        self.advance(); // decreases | nonincreases
+        let token = self.advance().span; // decreases | nonincreases
         // Only the token `ident` counts here, not the keywords that can also be names.
         let is_to = self.at(&TokenKind::KwTo);
         if is_to || matches!(self.peek_kind(0), TokenKind::Ident(_)) {
@@ -1350,6 +1497,7 @@ impl Parser<'_> {
             right: Box::new(side(new)),
             span,
         };
+        self.reported_tokens.record(span, token);
         if is_plain {
             Expr::Paren(Box::new(expr), span)
         } else {
@@ -1788,47 +1936,6 @@ impl Parser<'_> {
 }
 
 /// Build the tree for `first op rhs { op rhs }`.
-fn build_relational_chain(first: Expr, mut chain: Vec<(BinOp, Option<Expr>, Expr)>) -> Expr {
-    if chain.iter().all(|(_, bound, _)| bound.is_none()) {
-        if chain.len() == 1 {
-            let (op, _, rhs) = chain.remove(0);
-            return binary(op, first, rhs);
-        }
-        let span = chain
-            .last()
-            .map_or_else(|| expr_span(&first), |(_, _, last)| expr_span(last));
-        return Expr::ChainedRel {
-            span: expr_span(&first).merge(span),
-            first: Box::new(first),
-            ops: chain.into_iter().map(|(op, _, rhs)| (op, rhs)).collect(),
-        };
-    }
-    // `==#[k]` has its own node, so such a chain becomes a conjunction.
-    let mut left = first;
-    let mut conjunction: Option<Expr> = None;
-    for (op, bound, rhs) in chain {
-        let right = rhs.clone();
-        let clause = match bound {
-            Some(k) => {
-                let span = expr_span(&left).merge(expr_span(&right));
-                Expr::PrefixEq {
-                    is_neq: op == BinOp::Neq,
-                    k: Box::new(k),
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    span,
-                }
-            }
-            None => binary(op, left, right),
-        };
-        conjunction = Some(match conjunction {
-            Some(acc) => binary(BinOp::And, acc, clause),
-            None => clause,
-        });
-        left = rhs;
-    }
-    conjunction.unwrap_or(left)
-}
 
 /// Is `expr` what Dafny calls an `ApplySuffix`, a call that may be a lemma call?
 /// `multiset(e)` and `assigned(x)` are not.
@@ -1843,54 +1950,6 @@ fn is_call(expr: &Expr) -> bool {
 }
 
 /// `callee(args)`, where type arguments that were written after the callee belong to the call.
-fn apply(callee: Expr, open: Span, args: Vec<Expr>, end: Span) -> Expr {
-    let span = expr_span(&callee).merge(end);
-    match callee {
-        Expr::Member {
-            receiver,
-            member,
-            type_args,
-            ..
-        } => Expr::Call {
-            callee: Box::new(Expr::Member {
-                receiver,
-                member,
-                type_args: Vec::new(),
-                span,
-            }),
-            type_args,
-            args,
-            open,
-            span,
-        },
-        Expr::TypeAppliedIdent {
-            ident, type_args, ..
-        } => Expr::Call {
-            callee: Box::new(Expr::Ident(ident)),
-            type_args,
-            args,
-            open,
-            span,
-        },
-        other => Expr::Apply {
-            callee: Box::new(other),
-            args,
-            open,
-            span,
-        },
-    }
-}
-
-/// A binary node spanning both operands.
-fn binary(op: BinOp, left: Expr, right: Expr) -> Expr {
-    let span = expr_span(&left).merge(expr_span(&right));
-    Expr::Binary {
-        op,
-        left: Box::new(left),
-        right: Box::new(right),
-        span,
-    }
-}
 
 pub(crate) struct NewParts {
     pub(crate) attrs: Vec<crate::model::ast::Attribute>,
@@ -1936,6 +1995,13 @@ pub fn frame_span(frame: &FrameExpr) -> Span {
         FrameExpr::Backtick(name) => name.span,
         FrameExpr::Expr(expr) => expr_span(expr),
     }
+}
+
+fn without_parens(mut expr: &Expr) -> &Expr {
+    while let Expr::Paren(inner, _) = expr {
+        expr = inner;
+    }
+    expr
 }
 
 #[must_use]
