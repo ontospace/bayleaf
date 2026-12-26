@@ -1,0 +1,1056 @@
+//! Implicit type checks, type tests and other obligations of expressions. The expected errors are
+//! those of Dafny 4.11.0.
+
+use bayleaf_core::{ExitValue, parse_cli_args};
+use bayleaf_driver::run_with_options;
+
+/// Verifies `src` and returns the line and text of each error, sorted, without duplicates.
+fn errors(options: &[&str], src: &str) -> (ExitValue, Vec<(usize, String)>) {
+    let mut args = vec!["verify", "--no-cache"];
+    args.extend_from_slice(options);
+    args.push("--stdin");
+    let opts = parse_cli_args(args).expect("parse options");
+    let mut out = Vec::new();
+    let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+    let out = String::from_utf8_lossy(&out).into_owned();
+    let mut found: Vec<(usize, String)> = out
+        .lines()
+        .filter_map(|l| {
+            let (position, text) = l.split_once("): Error: ")?;
+            let (_, position) = position.rsplit_once('(')?;
+            let (line, _) = position.split_once(',')?;
+            Some((line.parse().ok()?, text.to_owned()))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    (exit, found)
+}
+
+fn check(options: &[&str], src: &str, expected: &[(usize, &str)]) {
+    let (exit, found) = errors(options, src);
+    let found: Vec<(usize, &str)> = found.iter().map(|(l, t)| (*l, t.as_str())).collect();
+    assert_eq!(found, expected);
+    assert_eq!(exit, ExitValue::VerificationError);
+}
+
+/// Each implicit or explicit downcast needs a proof of the dynamic type.
+#[test]
+fn reference_downcasts_need_the_dynamic_type() {
+    let src = r"
+trait T extends object { }
+trait U extends T { }
+class K extends U { var n: int }
+class G<A> extends T { var a: A constructor(a: A) { this.a := a; } }
+method P(k: K) {}
+function FO(o: object): C { o }
+class C { var f: K constructor(f: K) { this.f := f; } }
+method M1(o: object) { P(o); }
+method M2(o: object) returns (k: K) { k := o; }
+method M3(o: object) returns (k: K) { return o; }
+method M4(o: object) requires o is K { var k: K := o; }
+method M5(o: object?) { var k: K? := o; }
+method M6(o: object?) requires o == null { var k: K? := o; }
+method M7(o: object, c: C) modifies c { c.f := o; }
+method M8(o: object, a: array<K>) requires a.Length > 0 modifies a { a[0] := o; }
+method M9(t: T) { var u: U := t; }
+method N1(t: T) requires t is U { var u: U := t; var t2: T := u; var o: object := t; }
+method N2(k: K) { var o: object := k; var l: K := o; var m := o as K; }
+method N3(o: object) { var a := o as array<int>; }
+method N4(o: object) { var g := o as G<int>; }
+method N5(g: G<int>) { var t: T := g; var h: G<int> := t; }
+method N6(t: T) { if t is K { var k := t as K; } else { var k := t as K; } }
+function N7(o: object): K { var k: K := o; k }
+method N8(s: set<object>) { var t: set<K> := s; }
+method N9(s: seq<object>) requires forall o <- s :: o is K { var t: seq<K> := s; }
+method O1(o: object?) { var k: K? := o as K?; }
+method O2(o: object) { if o is K && (o as K).n == 3 { } assert o is K ==> (o as K).n == (o as K).n; }
+";
+    check(
+        &[],
+        src,
+        &[
+            (
+                7,
+                "value of expression (of type 'object') is not known to be an instance of type 'C'",
+            ),
+            (
+                9,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                10,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                11,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                13,
+                "value of expression (of type 'object?') is not known to be an instance of type 'K?'",
+            ),
+            (
+                15,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                16,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                17,
+                "value of expression (of type 'T') is not known to be an instance of type 'U'",
+            ),
+            (
+                20,
+                "value of expression (of type 'object') is not known to be an instance of type 'array<int>'",
+            ),
+            (
+                21,
+                "value of expression (of type 'object') is not known to be an instance of type 'G<int>'",
+            ),
+            (
+                23,
+                "value of expression (of type 'T') is not known to be an instance of type 'K'",
+            ),
+            (
+                24,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                25,
+                "value of expression (of type 'set<object>') is not known to be an instance of type 'set<K>'",
+            ),
+            (
+                26,
+                "value of expression (of type 'seq<object>') is not known to be an instance of type 'seq<K>'",
+            ),
+            (
+                27,
+                "value of expression (of type 'object?') is not known to be an instance of type 'K?'",
+            ),
+        ],
+    );
+}
+
+/// A type test includes the type arguments, and a trait has no known set of classes.
+#[test]
+fn type_tests_compare_type_arguments() {
+    let src = r"
+trait T extends object { }
+trait U extends T { }
+class K extends U { }
+class G<A> { }
+trait GT<A> extends object { }
+class GK<B> extends GT<seq<B>> { }
+method X1(o: object) requires o is K { var t: T := o; }
+method X2(o: object) requires o is U { var t: T := o; }
+method X3(o: object) requires o is K { var u: U := o; }
+method X4(o: object, u: U) requires o == u { var t: T := o; }
+method X5<A>(g: G<int>) { var o: object := g; var h := o as G<A>; }
+method X6<A>(g: G<A>) { var o: object := g; var h := o as G<A>; }
+method X7(g: G<int>) { var o: object := g; var h := o as G<bool>; }
+method X8(g: GK<int>) { var o: object := g; var h := o as GT<seq<int>>; }
+method X9(g: GK<int>) { var o: object := g; var h := o as GT<seq<bool>>; }
+method Y1(g: G<nat>) { var o: object := g; var h := o as G<int>; }
+method Y2(t: T) ensures t is K || !(t is K) { }
+method Y3(t: T) { assert t is K; }
+method Y4(k: K) { var o: object := k; assert o is T; assert o is U; }
+method Y5(s: seq<K>) { var t: seq<object> := s; var u: seq<K> := t; }
+method Y6(a: array<K>) { var o: object := a; var b := o as array<K>; }
+method Y7(a: array<K>) { var o: object := a; var b := o as array<T>; }
+";
+    check(
+        &[],
+        src,
+        &[
+            (
+                12,
+                "value of expression (of type 'object') is not known to be an instance of type 'G<A>'",
+            ),
+            (
+                14,
+                "value of expression (of type 'object') is not known to be an instance of type 'G<bool>'",
+            ),
+            (
+                16,
+                "value of expression (of type 'object') is not known to be an instance of type 'GT<seq<bool>>'",
+            ),
+            (
+                17,
+                "value of expression (of type 'object') is not known to be an instance of type 'G<int>'",
+            ),
+            (19, "assertion might not hold"),
+            (
+                23,
+                "value of expression (of type 'object') is not known to be an instance of type 'array<T>'",
+            ),
+        ],
+    );
+}
+
+/// Fields, elements, bound variables and results keep the dynamic type of their value.
+#[test]
+fn values_carry_their_dynamic_type() {
+    let src = r"
+trait T extends object { }
+class K extends T { var n: int }
+class K2 extends T { }
+class G<A> { var a: A  var g: G?<A>  var arr: array<A> constructor(a: A) { this.a := a; g := null; arr := new A[0]; } }
+class H { var g: G<int> constructor(g: G<int>) { this.g := g; } }
+method A1() { var t: T := new K2; assert t is K; }
+method A2() { var t: T := new K2; assert !(t is K); }
+method A3() { var t: T? := null; assert t is K?; assert !(t is K); }
+method A4() { ghost var b := forall k: K :: (k as object) is K; assert b; }
+lemma L1() ensures forall k: K :: (k as object) is K { }
+method A5(o: object) { L1(); assert o is K; }
+function F1(k: K): int ensures (k as object) is K { 1 }
+method A6(o: object) requires o is K2 { assert F1(o as K) == 1; assert false; }
+method A7(g: G<int>) { var o: object := g.arr; var a := o as array<int>; var p: object? := g.g; var h := p as G?<int>; }
+method A8(g: G<int>) { var o: object := g.arr; var a := o as array<bool>; }
+method A9(h: H) { var o: object := h.g; var g := o as G<int>; }
+method B1<X>(g: G<X>) { var o: object := g.arr; var a := o as array<X>; }
+method B2<X, Y>(g: G<X>) { var o: object := g; var a := o as G<Y>; }
+ghost function F2<X>(o: object): bool { o is G<X> }
+method B3(g: G<int>, h: G<nat>) { assert F2<int>(g); assert F2<nat>(h); }
+method B4(g: G<int>) { assert F2<nat>(g); }
+method B5(g: G<int>) { assert F2<bool>(g); }
+method B6(s: seq<K>, i: nat) requires i < |s| { var o: object := s[i]; var k := o as K; }
+method B7(m: map<int, K>) requires 1 in m { var o: object := m[1]; var k: K := o; }
+method B8(a: array<K>) requires a.Length > 0 { var o: object := a[0]; var k: K := o; }
+method B9(s: set<K>) requires s != {} { var o :| o in s; var p: object := o; assert p is K; }
+datatype DT = DT(k: K, t: T)
+method C1(d: DT) { var o: object := d.k; var k: K := o; var x: object := d.t; assert x is T; }
+method C2(d: DT) { var k: K := d.t; }
+function F3(o: object): K requires o is K { o }
+function F4(t: T): int { 0 }
+method C3(o: object) { var x := F4(o); }
+method C4(k: K) { var x := F4(k); }
+method C5() returns (k: K) { k := new K; var o: object := k; assert o is K; }
+method C6(ts: seq<T>) requires forall t <- ts :: t is K { ghost var ks: seq<K> := ts; }
+method C7(f: K -> int, t: T) { var x := f(t); }
+method C8(p: (K, int)) { var o: object := p.0; assert o is K; }
+method C9(m: map<int, object>) { var n: map<int, K> := m; }
+method D1(m: multiset<K>, k: K) { var n: multiset<object> := m; }
+iterator It(n: int) yields (y: int) { }
+method D2(i: It) { var o: object := i; var j := o as It; }
+class S { static function Id(s: S): S { s } method Me() returns (o: object) ensures o is S { o := this; } }
+";
+    check(
+        &[],
+        src,
+        &[
+            (7, "assertion might not hold"),
+            (12, "assertion might not hold"),
+            (
+                14,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                16,
+                "value of expression (of type 'object') is not known to be an instance of type 'array<bool>'",
+            ),
+            (
+                19,
+                "value of expression (of type 'object') is not known to be an instance of type 'G<Y>'",
+            ),
+            (22, "assertion might not hold"),
+            (23, "assertion might not hold"),
+            (
+                30,
+                "value of expression (of type 'T') is not known to be an instance of type 'K'",
+            ),
+            (
+                33,
+                "value of expression (of type 'object') is not known to be an instance of type 'T'",
+            ),
+            (
+                36,
+                "value of expression (of type 'seq<T>') is not known to be an instance of type 'seq<K>'",
+            ),
+            (
+                37,
+                "value of expression (of type 'T') is not known to be an instance of type 'K'",
+            ),
+            (
+                39,
+                "value of expression (of type 'map<int, object>') is not known to be an instance of type 'map<int, K>'",
+            ),
+        ],
+    );
+}
+
+/// All forms of assignment check the type of the value.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn assignments_check_the_dynamic_type() {
+    let src = r"
+trait T extends object { method Get() returns (o: object)  function FO(): object { this } }
+class K extends T { var n: int  method Get() returns (o: object) { o := this; } }
+class B<A> { var v: A  constructor(v: A) { this.v := v; } }
+method MO() returns (o: object) { o := new K; }
+method MK() returns (k: K) { k := new K; }
+method P1() { var k: K := MO(); }
+method P2() returns (k: K) { k := MO(); }
+method P3(c: K) { var k: K; k := c.Get(); }
+method P4(c: K) { var k: K; k := MO(); }
+method P5() { var o: object := MK(); var k: K := o; }
+method P6(s: set<object>) requires s != {} { var k: K :| k in s; }
+method P7(s: set<object>) { ghost var t := set k: K | k in s; assert forall k <- t :: k in s; }
+method P8(o: object, p: object) { var k: K, l: T := o, p; }
+method P9(o: object, p: object) { var k: K; var l: T; k, l := o, p; }
+method Q1(b: B<K>, o: object) modifies b { b.v := o; }
+method Q2(o: object) { var b := new B<K>(o); }
+method Q4(o: object) { }
+method Q5(o: object) returns (k: K, i: int) { return o, 1; }
+method Q6(o: object) returns (k: K, i: int) { i := 1; k := o; if i == 1 { return; } }
+function Q7(o: object): K { o }
+function Q8(o: object, b: bool): K requires b ==> o is K { if b then o else new_K() }
+function {:axiom} new_K(): K
+method R2(f: () -> object) { var k: K := f(); }
+method R5(o: object?) { var t: object := o; }
+method R6(o: object?) requires o != null { var t: object := o; }
+method R7(k: K) { var o: object := k.FO(); var l: K := o; }
+method R9(o: object, n: nat) { var i := 0; var x: object := o; while i < n { i := i + 1; x := o; } var k: K := x; }
+method S1(o: object) requires o is K { var i := 0; var x: object := o; while i < 10 invariant x is K { i := i + 1; x := o; } var k: K := x; }
+method S2(o: object, i: int) requires i > 0 ==> o is K { if i > 0 { var k: K := o; } else { var k: K := o; } }
+method S3(k: K) modifies k { k.n := 1; var o: object := k; label L: k.n := 2; assert old@L(k.n) == 1; assert o is K; }
+method S4() { var k := new K; var o: object := k; k.n := 3; assert (o as K).n == 3; }
+lemma S5(o: object) requires o is K ensures (o as K).n == (o as K).n { }
+method S6(o: object, c: K) { if o == c { var k: K := o; } }
+";
+    check(
+        &[],
+        src,
+        &[
+            (
+                7,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                8,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                9,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                10,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                12,
+                "cannot establish the existence of LHS values that satisfy the such-that predicate",
+            ),
+            (
+                14,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                14,
+                "value of expression (of type 'object') is not known to be an instance of type 'T'",
+            ),
+            (
+                15,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                15,
+                "value of expression (of type 'object') is not known to be an instance of type 'T'",
+            ),
+            (
+                16,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                17,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                19,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                20,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                21,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                24,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                25,
+                "value of expression (of type 'object?') is not known to be an instance of type 'object', because it might be null",
+            ),
+            (
+                28,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+            (
+                30,
+                "value of expression (of type 'object') is not known to be an instance of type 'K'",
+            ),
+        ],
+    );
+}
+
+/// A trait that does not extend `object` can hold a datatype value.
+#[test]
+fn non_reference_traits_need_a_type_test() {
+    let src = r"
+trait V { const n: int }
+datatype D extends V = D1 | D2
+class C extends V { }
+trait R extends V, object { }
+method Z1(v: V) { var d := v as D; }
+method Z2(d: D) { var v: V := d; var e := v as D; }
+method Z3(c: C) { var v: V := c as V; var e := v as C; }
+method Z5(v: V) requires v is D { var d: D := v as D; }
+method Z6(d: D) { assert (d as V) is D; assert (d as V) is C; }
+";
+    check(
+        &["--general-traits=datatype", "--type-system-refresh"],
+        src,
+        &[
+            (
+                6,
+                "value of expression (of type 'V') is not known to be an instance of type 'D'",
+            ),
+            (10, "assertion might not hold"),
+        ],
+    );
+}
+
+/// Out-parameters, arguments of generic members, displays and array initializers.
+#[test]
+fn call_results_and_generic_arguments_are_checked() {
+    let src = r"
+method MI() returns (r: int) ensures r == -1 { r := -1; }
+method Y1() { var n: nat := MI(); assert false; }
+method Y2() { var n: nat; n := MI(); assert false; }
+class N { var f: nat }
+method Y3(c: N) modifies c { c.f := MI(); assert false; }
+method Y4(a: array<nat>) requires a.Length > 0 modifies a { a[0] := MI(); }
+method Id<A>(x: A) returns (y: A) ensures x == y { y := x; }
+method Y5() { var n: nat := Id(-1); assert false; }
+method Y6(k: nat) { var n: nat := Id(k); }
+method Y7() { var n := Id<nat>(-1); }
+function FI<A>(x: A): A { x }
+method Y8() { var n: nat := FI(-1); }
+method Y9() { var n := FI<nat>(-1); }
+class Box<A> { var v: A  constructor(v: A) ensures this.v == v { this.v := v; }  method Set(v: A) modifies this ensures this.v == v { this.v := v; }  function Same(a: A): A { a }  method Get() returns (r: A) ensures r == v { r := v; } }
+method Z1() { var b := new Box<nat>(-1); }
+method Z2(b: Box<nat>) modifies b { b.Set(-1); }
+method Z3(b: Box<nat>) { var x := b.Same(-1); }
+method Z4(b: Box<int>) { var n: nat := b.Get(); }
+method Z5(b: Box<nat>) { var n: nat := b.Get(); assert n >= 0; }
+trait Tr<X> extends object { method Put(x: X)  }
+class Cl extends Tr<nat> { method Put(x: nat) { } }
+method Z6(c: Cl, t: Tr<nat>) { t.Put(-1); }
+method Z7(c: Cl) { c.Put(-1); }
+lemma LG<A>(x: A) { }
+function Z8(): int { LG<nat>(-1); 0 }
+datatype Opt<A> = None | Some(v: A)
+method Z9() { var o: Opt<nat> := Some(-1); }
+method ZA(i: int) { var o := Some(i); var p: Opt<nat> := o; }
+method ZB() { var s: seq<nat> := [-1]; }
+method ZC() { var a := new nat[1] [-1]; }
+method ZD() { }
+";
+    check(
+        &[],
+        src,
+        &[
+            (3, "value does not satisfy the subset constraints of 'nat'"),
+            (4, "value does not satisfy the subset constraints of 'nat'"),
+            (6, "value does not satisfy the subset constraints of 'nat'"),
+            (7, "value does not satisfy the subset constraints of 'nat'"),
+            (9, "value does not satisfy the subset constraints of 'nat'"),
+            (11, "value does not satisfy the subset constraints of 'nat'"),
+            (13, "value does not satisfy the subset constraints of 'nat'"),
+            (14, "value does not satisfy the subset constraints of 'nat'"),
+            (16, "value does not satisfy the subset constraints of 'nat'"),
+            (17, "value does not satisfy the subset constraints of 'nat'"),
+            (18, "value does not satisfy the subset constraints of 'nat'"),
+            (19, "value does not satisfy the subset constraints of 'nat'"),
+            (23, "value does not satisfy the subset constraints of 'nat'"),
+            (24, "value does not satisfy the subset constraints of 'nat'"),
+            (26, "value does not satisfy the subset constraints of 'nat'"),
+            (28, "value does not satisfy the subset constraints of 'nat'"),
+            (
+                29,
+                "value of expression (of type 'Opt<int>') is not known to be an instance of type 'Opt<nat>'",
+            ),
+            (30, "value does not satisfy the subset constraints of 'nat'"),
+            (31, "value does not satisfy the subset constraints of 'nat'"),
+        ],
+    );
+}
+
+/// Shift amounts, multiset counts, arguments of function values and constructors, and lemma calls.
+#[test]
+fn partial_operators_have_obligations() {
+    let src = r"
+method S1(x: bv8) { var y := x << 9; }
+method S3(x: bv8) { var y := x << 300; }
+method S4(x: bv8, n: nat) requires n <= 8 { var y := x << n; }
+method S6(x: bv8, s: bv4) { var y := x << s; }
+method S8(x: bv8) ensures x << 256 == x { }
+method S9(x: bv4, n: nat) requires n <= 4 { var y := x >> n; }
+method SA(x: bv0, n: int) { var y := x << n; }
+method T1(m: multiset<int>) { var n := m[3 := -1]; }
+method T2(m: multiset<int>, k: nat) { var n := m[3 := k]; }
+method T3(m: multiset<int>, k: int) { var n := m[3 := k]; assert n[3] == k; }
+method U1(f: nat -> nat) { var x := f(-1); }
+method U2(f: nat --> int) { var x := f(-1); }
+method U3(f: nat -> nat, n: nat) { var x := f(n); }
+datatype D = D(n: nat, g: seq<nat>)
+method V1() { assert D(-1, []).n < 0; }
+method V2(d: D) { assert d.(n := -1).n < 0; }
+method V3() { var d := D(-1, [-2]); }
+method V4(s: seq<int>) { var d := D(1, s); }
+method V5(d: D) { var e := d.(g := [3], n := 2); }
+lemma P(n: nat) ensures n >= 0 { }
+function F(): int ensures false { P(-1); 0 }
+function F2(k: nat): int { P(k); 0 }
+";
+    check(
+        &[],
+        src,
+        &[
+            (
+                2,
+                "shift amount must not exceed the width of the result (8)",
+            ),
+            (
+                3,
+                "when converting shift amount to a bit vector, the value to be converted might not fit in bv4",
+            ),
+            (
+                5,
+                "shift amount must not exceed the width of the result (8)",
+            ),
+            (
+                6,
+                "when converting shift amount to a bit vector, the value to be converted might not fit in bv4",
+            ),
+            (
+                8,
+                "when converting shift amount to a bit vector, the value to be converted might not fit in bv0",
+            ),
+            (9, "new number of occurrences might be negative"),
+            (11, "new number of occurrences might be negative"),
+            (12, "value does not satisfy the subset constraints of 'nat'"),
+            (13, "value does not satisfy the subset constraints of 'nat'"),
+            (16, "value does not satisfy the subset constraints of 'nat'"),
+            (17, "value does not satisfy the subset constraints of 'nat'"),
+            (18, "value does not satisfy the subset constraints of 'nat'"),
+            (
+                19,
+                "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<nat>'",
+            ),
+            (22, "value does not satisfy the subset constraints of 'nat'"),
+        ],
+    );
+}
+
+/// The conditions and texts of casts between number types.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn numeric_casts_report_each_condition() {
+    let src = r"
+newtype byte = x: int | 0 <= x < 256
+newtype big = int
+newtype unit = r: real | 0.0 <= r <= 1.0
+type even = x: int | x % 2 == 0 witness 0
+method A1(i: int) { var c := i as char; }
+method A2(i: int) { ghost var o := i as ORDINAL; }
+method A3(b: bv32) { var c := b as char; }
+method A4(b: bv16) { var c := b as bv8; }
+method A5(i: int) { var c := i as byte; }
+method A6(i: int) { var c := i as even; }
+method A7(o: ORDINAL) { ghost var i := o as int; }
+method A8(o: ORDINAL) { ghost var i := o as nat; }
+method A9(r: real) { var c := r as byte; }
+method B1(b: bv8) { var c := b as nat; }
+method B2(b: bv8) { var c := b as even; }
+method B3(c: char) { var n := c as nat; var o := c as byte; }
+method B4(b: byte) { var c := b as bv4; var i := b as int; var n := b as nat; }
+method B5(b: big) { var c := b as nat; }
+method B6(r: real) { var c := r as unit; }
+method B7(u: unit) { var c := u as int; }
+method B8(r: real) { var c := r as char; }
+method B9(b: bv8) { var c := b as byte; }
+method C1(i: int) { var c := i as bv0; }
+method C2(i: int) { var c := i as bv8; }
+method C3(b: bv64) { var c := b as char; }
+method C4(b: byte) { var c := b as char; }
+method C5(e: even) { var c := e as byte; }
+method C6(n: nat) { ghost var o := n as ORDINAL; var c := n as real; }
+method C7(b: bv16) { ghost var o := b as ORDINAL; assert o == (b as int) as ORDINAL; }
+method W2() { var c := 65.5 as char; }
+method W3() { var y := 1.5 as int; }
+method W5() { var c := 65.0 as char; assert c == 'A'; }
+method W6(b: bv8) { ghost var o: ORDINAL := b as ORDINAL; assert o.IsNat; }
+method W7() { ghost var o: ORDINAL := 'A' as ORDINAL; assert o.IsNat; }
+method W9(o: ORDINAL) { ghost var r := o as real; }
+method WC(i: int) { var n := i as nat; }
+method WE(c: char) { var r := c as real; var b := c as bv4; }
+type SC = c: char | c != 'x'
+type SB = b: bv8 | b <= 255 witness 0
+method X1(i: int) requires 0 <= i <= 0x1_0000 { var x := i as SB; }
+method X2(b: bv32) { var x := b as SB; }
+method X3(r: real) requires r == 100000000.0 { var x := r as SC; }
+";
+    check(
+        &[],
+        src,
+        &[
+            (6, "value to be converted might not fit in char"),
+            (7, "a negative integer cannot be converted to an ORDINAL"),
+            (8, "bit-vector value to be converted might not fit in char"),
+            (9, "value to be converted might not fit in bv8"),
+            (
+                10,
+                "result of operation might violate newtype constraint for 'byte'",
+            ),
+            (
+                11,
+                "result of operation might violate subset type constraint for 'even'",
+            ),
+            (
+                12,
+                "value to be converted might be bigger than every natural number",
+            ),
+            (
+                13,
+                "value to be converted might be bigger than every natural number",
+            ),
+            (
+                14,
+                "result of operation might violate newtype constraint for 'byte'",
+            ),
+            (
+                14,
+                "the real-based number must be an integer (if you want truncation, apply .Floor to the real-based number)",
+            ),
+            (
+                16,
+                "result of operation might violate subset type constraint for 'even'",
+            ),
+            (
+                17,
+                "result of operation might violate newtype constraint for 'byte'",
+            ),
+            (18, "value to be converted might not fit in bv4"),
+            (
+                19,
+                "result of operation might violate subset type constraint for 'nat'",
+            ),
+            (
+                20,
+                "result of operation might violate newtype constraint for 'unit'",
+            ),
+            (
+                21,
+                "the real-based number must be an integer (if you want truncation, apply .Floor to the real-based number)",
+            ),
+            (22, "real value to be converted might not fit in char"),
+            (
+                22,
+                "the real-based number must be an integer (if you want truncation, apply .Floor to the real-based number)",
+            ),
+            (24, "value to be converted might not fit in bv0"),
+            (25, "value to be converted might not fit in bv8"),
+            (26, "bit-vector value to be converted might not fit in char"),
+            (
+                28,
+                "result of operation might violate newtype constraint for 'byte'",
+            ),
+            (
+                31,
+                "the real-based number must be an integer (if you want truncation, apply .Floor to the real-based number)",
+            ),
+            (
+                32,
+                "the real-based number must be an integer (if you want truncation, apply .Floor to the real-based number)",
+            ),
+            (
+                36,
+                "value to be converted might be bigger than every natural number",
+            ),
+            (
+                37,
+                "result of operation might violate subset type constraint for 'nat'",
+            ),
+            (38, "value to be converted might not fit in bv4"),
+            (41, "value to be converted might not fit in SB"),
+            (42, "value to be converted might not fit in SB"),
+            (43, "real value to be converted might not fit in SC"),
+        ],
+    );
+}
+
+/// `G<T>` can be `G<int>`, but `G<int>` is not `G<bool>`.
+#[test]
+fn type_parameters_can_be_equal_to_other_types() {
+    let src = r"
+class G<T> { constructor () { } }
+method Q1<T>(o: G<T>) { var x: object := o; assert !(x is G<int>); }
+method Q2<T, U>(o: G<T>) { var x: object := o; assert !(x is G<U>); }
+method Q3<T>(o: G<seq<T>>) { var x: object := o; assert !(x is G<seq<int>>); }
+method Q4<T>(o: G<seq<T>>) { var x: object := o; assert !(x is G<set<int>>); }
+method Q5<T>(o: G<T>) { var x: object := o; assert x is G<T>; }
+method Q6(o: G<int>) { var x: object := o; assert !(x is G<bool>); }
+type Op
+method Q7(o: G<Op>) { var x: object := o; assert !(x is G<int>); }
+method Q8(o: G<array<int>>) { var x: object := o; assert !(x is G<array?<int>>); }
+method Q9(o: G<int -> int>) { var x: object := o; assert !(x is G<int ~> int>); }
+";
+    check(
+        &[],
+        src,
+        &[
+            (3, "assertion might not hold"),
+            (4, "assertion might not hold"),
+            (5, "assertion might not hold"),
+            (10, "assertion might not hold"),
+        ],
+    );
+}
+
+/// Element types are inferred from all elements, and an update keeps the type.
+#[test]
+fn displays_and_updates_check_their_elements() {
+    let src = r"
+method A1(s: seq<nat>) requires |s| > 0 { var t := s[0 := -1]; }
+method A2(m: map<nat, nat>) { var t := m[-1 := 3]; }
+method A3(m: map<nat, nat>) { var t := m[1 := -3]; }
+method A4(s: seq<nat>, i: nat) { var t := s + [i]; }
+method A5(s: seq<nat>, u: seq<nat>) { var t := s + u; }
+method A6(s: seq<nat>, u: seq<int>) { var t: seq<int> := u + s; }
+method A7(m: map<nat, nat>, k: map<nat, nat>) { var t := m + k; }
+method A8(m: map<int, int>) { var t := m[-1 := 3]; }
+method A9(s: set<nat>, u: set<nat>) { var t := s + u; var v := s * u; var w := s - u; }
+method B1(n: nat) { var t := [n][0 := -1]; }
+method B3(n: nat, i: int) { var t: set<int> := {n, i}; var u: seq<int> := [i, n]; }
+method B4(n: nat, i: int) { var t: seq<int> := [n, i]; }
+method B5(n: nat, i: int, b: bool) { var t: seq<int> := if b then [n] else [i]; }
+method B6(n: nat, i: int) { var t := map[n := 1, i := 2]; }
+method B7(n: nat, i: int) { var t := (n, i); var p: seq<(int, int)> := [(n, i), (i, n)]; }
+method B8(n: nat, i: int) { var p: seq<(int, int)> := [(n, i), (i, n)]; }
+method B9(s: seq<nat>, m: multiset<nat>, i: int) { var y := m[-1 := 2]; }
+datatype Pr<A> = Pr(a: A, b: A)
+method C1(n: nat, i: int) { var x := Pr(n, i); }
+method C2(n: nat, i: int) { var x := Pr(i, n); }
+function Pk<A>(a: A, b: A): A { a }
+method C3(n: nat, i: int) { var x := Pk(n, i); }
+";
+    check(
+        &[],
+        src,
+        &[
+            (2, "value does not satisfy the subset constraints of 'nat'"),
+            (3, "value does not satisfy the subset constraints of 'nat'"),
+            (4, "value does not satisfy the subset constraints of 'nat'"),
+            (11, "value does not satisfy the subset constraints of 'nat'"),
+            (18, "value does not satisfy the subset constraints of 'nat'"),
+        ],
+    );
+}
+
+/// Results of calls and arguments of type parameters are checked against the necessary type.
+#[test]
+fn inferred_type_arguments_do_not_hide_checks() {
+    let src = r"
+type Pos = x: int | x > 0 witness 1
+method G<X>(x: X, y: X) returns (z: X)
+function F<X>(x: X, y: X): X
+class K<X> { var f: X constructor(x: X) { f := x; } }
+method N1(p: Pos, i: int) { var y: Pos := G<int>(p, i); }
+method N2(p: Pos, i: int) { var y: Pos := G<Pos>(p, i); }
+method N3(p: Pos, i: int) { var y := G<Pos>(p, i); }
+method N4(p: Pos, i: int) { var y := G(p, i); }
+method N5(p: Pos, i: int) { var y: Pos := G(i, i); }
+method N6(p: Pos, i: int) { var y: Pos := F<int>(p, i); }
+method N7(p: Pos, i: int) { var y: Pos := F(p, i); }
+method N8(p: Pos, i: int) { var y := F<Pos>(p, i); }
+method N9(p: Pos, i: int) { var y: Pos; y := G<int>(p, i); }
+method N10(p: Pos, i: int) returns (y: Pos) { y := G(p, i); }
+method I() returns (z: int)
+method N11() returns (y: Pos) { y := I(); }
+method N12() { var y: Pos := I(); }
+method N13() { var y: nat := I(); }
+method N14(p: Pos, i: int) { var y: K<Pos> := new K(i); }
+method N15(p: Pos, i: int) { var y := new K<Pos>(i); }
+method N16(p: Pos, i: int) { var y: nat := G(p, i); }
+method N17(i: int) { var y: nat := G(i, i); }
+method N18(i: int) returns (y: nat) { y := G(i, i); }
+";
+    check(
+        &[],
+        src,
+        &[
+            (6, "value does not satisfy the subset constraints of 'Pos'"),
+            (7, "value does not satisfy the subset constraints of 'Pos'"),
+            (8, "value does not satisfy the subset constraints of 'Pos'"),
+            (10, "value does not satisfy the subset constraints of 'Pos'"),
+            (11, "value does not satisfy the subset constraints of 'Pos'"),
+            (12, "value does not satisfy the subset constraints of 'Pos'"),
+            (13, "value does not satisfy the subset constraints of 'Pos'"),
+            (14, "value does not satisfy the subset constraints of 'Pos'"),
+            (15, "value does not satisfy the subset constraints of 'Pos'"),
+            (17, "value does not satisfy the subset constraints of 'Pos'"),
+            (18, "value does not satisfy the subset constraints of 'Pos'"),
+            (19, "value does not satisfy the subset constraints of 'nat'"),
+            (20, "value does not satisfy the subset constraints of 'Pos'"),
+            (21, "value does not satisfy the subset constraints of 'Pos'"),
+            (22, "value does not satisfy the subset constraints of 'nat'"),
+            (23, "value does not satisfy the subset constraints of 'nat'"),
+            (24, "value does not satisfy the subset constraints of 'nat'"),
+        ],
+    );
+}
+
+/// A value of a trait type can be an instance of any class.
+#[test]
+fn type_tests_of_trait_values() {
+    let src = r"
+trait T extends object { var v: int }
+class A extends T { constructor() {} }
+class G<X> { constructor() {} }
+method C1(t: T) { var a: A := t as A; }
+method C2(t: T) { var a: A := t; }
+method C3(o: object) { assert o is T; }
+method C4(o: object) { assert o is G<int>; }
+method C5(o: object) { assert o is array<int>; }
+method C6(o: object?) { assert o is A?; }
+method C7(t: T, a: A) requires t == a { assert t is A; }
+method C8(t: T) requires t is A { var a := t as A; }
+method C9(t: T) { if t is A { var a := t as A; } else { assert !(t is A); assert false; } }
+";
+    check(
+        &[],
+        src,
+        &[
+            (
+                5,
+                "value of expression (of type 'T') is not known to be an instance of type 'A'",
+            ),
+            (
+                6,
+                "value of expression (of type 'T') is not known to be an instance of type 'A'",
+            ),
+            (7, "assertion might not hold"),
+            (8, "assertion might not hold"),
+            (9, "assertion might not hold"),
+            (10, "assertion might not hold"),
+            (13, "assertion might not hold"),
+        ],
+    );
+}
+
+/// A literal has no subset type, also when its context has one.
+#[test]
+fn witnesses_and_patterns_name_the_failed_constraint() {
+    let src = r"
+type Pos = x: int | 0 < x witness 1
+type Q1 = x: Pos | x < 9 witness 0
+type Q2 = x: Pos | x < 9 witness -1
+type Q3 = x: Pos | x < 9 witness 3 - 4
+type Q4 = x: Pos | x < 9 witness Z()
+type Q5 = x: Pos | x < 9 witness 10
+type Q6 = x: Pos | x < 9 ghost witness 10
+type Q7 = s: seq<Pos> | |s| < 9 witness [0]
+newtype NQ = x: Pos | x < 9 witness 0
+function Z(): int { 0 }
+function ZS(): seq<int> { [0] }
+method A1() { var x: Pos := -1; }
+method A2(a: int) { var x: Pos := a - 1; }
+method A3(a: int) { var x: Pos; x := a + 1; }
+method A4(a: Pos) { var (x: Pos, y: int) := (0, 1); }
+method A5(a: (int, int)) { var (x: Pos, y: int) := a; }
+method A6(a: (int, int)) { var (x: Pos, y: Pos) := a; }
+function A7(a: (int, int)): int { var (x: Pos, y: Pos) := a; x }
+method A8(a: (int, int)) { var x: (Pos, int) := a; }
+method A9(a: (int, int)) { var x: (Pos, int) := (0, 1); }
+";
+    check(
+        &[],
+        src,
+        &[
+            (
+                3,
+                "result of operation might violate subset type constraint for 'Pos'",
+            ),
+            (
+                4,
+                "result of operation might violate subset type constraint for 'Pos'",
+            ),
+            (
+                5,
+                "result of operation might violate subset type constraint for 'Pos'",
+            ),
+            (
+                6,
+                "result of operation might violate subset type constraint for 'Pos'",
+            ),
+            (
+                7,
+                "the given witness expression might not satisfy constraint",
+            ),
+            (
+                8,
+                "the given witness expression might not satisfy constraint",
+            ),
+            (9, "value does not satisfy the subset constraints of 'Pos'"),
+            (
+                10,
+                "result of operation might violate subset type constraint for 'Pos'",
+            ),
+            (13, "value does not satisfy the subset constraints of 'Pos'"),
+            (14, "value does not satisfy the subset constraints of 'Pos'"),
+            (15, "value does not satisfy the subset constraints of 'Pos'"),
+            (16, "value does not satisfy the subset constraints of 'Pos'"),
+            (17, "value does not satisfy the subset constraints of 'Pos'"),
+            (18, "value does not satisfy the subset constraints of 'Pos'"),
+            (19, "value does not satisfy the subset constraints of 'Pos'"),
+            (
+                20,
+                "value of expression (of type '(int, int)') is not known to be an instance of type '(Pos, int)'",
+            ),
+            (21, "value does not satisfy the subset constraints of 'Pos'"),
+        ],
+    );
+}
+
+/// Dafny treats `->` as a subset type of `~>`.
+#[test]
+fn arrow_targets_have_their_own_text() {
+    let src = r"
+class C { var x: int }
+method A4(f: int -> int) { var g: int -> nat := f; }
+method A7(f: object -> int) { var g: C -> int := f; }
+method A8(f: int -> object) { var g: int -> C := f; }
+";
+    check(
+        &[],
+        src,
+        &[
+            (
+                3,
+                "value does not satisfy the subset constraints of 'int -> nat' (possible cause: it may be partial or have read effects)",
+            ),
+            (
+                5,
+                "value does not satisfy the subset constraints of 'int -> C' (possible cause: it may be partial or have read effects)",
+            ),
+        ],
+    );
+}
+
+/// A copy of a class in a refining module is the class that the inherited functions take.
+#[test]
+fn refined_classes_keep_their_identity() {
+    let src = r"
+abstract module M0 {
+  class Node { var next: Node? }
+  ghost predicate Reach(from: Node, to: Node, S: set<Node>) reads S { from in S && to in S }
+}
+module M1 refines M0 {
+  method B(root: Node, S: set<Node>, o: object) requires root in S {
+    var t: Node? := root;
+    assert Reach(root, t, S);
+    var u: Node := o;
+  }
+}
+";
+    check(
+        &[],
+        src,
+        &[(
+            10,
+            "value of expression (of type 'object') is not known to be an instance of type 'Node'",
+        )],
+    );
+}
+
+/// Each type has the well-founded order of Dafny.
+#[test]
+fn decreases_uses_the_order_of_each_type() {
+    let src = r"
+ghost function R1(r: real): nat decreases r { if r <= 0.0 then 0 else 1 + R1(r / 2.0) }
+ghost function R2(r: real): nat decreases r { if r <= 1.0 then 0 else 1 + R2(r - 1.0) }
+ghost function R3(s: iset<int>): nat decreases s { if exists x :: x in s then var x :| x in s; 1 + R3(s - iset{x}) else 0 }
+function R4(s: seq<int>): int decreases s { if |s| < 2 then 0 else R4([7]) }
+function R5(s: seq<int>): int decreases s { if |s| < 2 then 0 else R5(s[1..]) }
+function R6(m: map<int,int>, n: map<int,int>): int decreases m { if |n| < |m| then R6(n, m) else 0 }
+ghost function R7(m: map<int,int>): int decreases m { if k :| k in m then R7(m - {k}) else 0 }
+class C { }
+function R8(c: C?): int decreases c { if c == null then 0 else R8(null) }
+method M8(c: C?) decreases c { if c != null { M8(null); } }
+function R9(c: char): int decreases c { if c > 'a' then R9('a') else 0 }
+function RA(b: bool): int decreases b { if b then RA(false) else 0 }
+ghost function RB(m: imap<int,int>, k: int): int decreases m { if k in m then RB(m - {k}, k) else 0 }
+ghost function RC<A>(a: A, b: A, n: nat): int decreases a, n { if n > 0 then RC(a, b, n - 1) else 0 }
+ghost function RD<A>(a: A, b: A, n: nat): int decreases a, n { if n > 0 then RD(b, b, n) else 0 }
+datatype T = L | N(seq<T>)
+function RE(t: T): int decreases t { match t case L => 0 case N(s) => RF(s) }
+function RF(s: seq<T>): int decreases s { if |s| == 0 then 0 else RE(s[0]) + RF(s[1..]) }
+function RG(s: set<int>): int decreases s, 0 { if |s| > 0 then RH(map[]) else 0 }
+function RH(m: map<int,int>): int decreases m, 0 { if |m| > 0 then RG({}) else 0 }
+method L1(x: real) { var r := x; while r > 0.0 decreases r { r := r / 2.0; } }
+method L2(x: real) { var r := x; while r > 0.0 decreases r { r := r - 1.0; } }
+ghost function RI(f: int -> int, n: nat): int decreases f, n { if n > 0 then RI(f, n - 1) else 0 }
+function RJ(s: multiset<int>): int decreases s { if 3 in s then RJ(s - multiset{3}) else 0 }
+function RK(b: bv8): int decreases b { if b > 0 then RK(b - 1) else 0 }
+type Op(==)
+function A1(o: Op, n: nat): int decreases o, n { if n == 0 then 0 else A1(o, n - 1) }
+function A2(o: Op, n: nat): int decreases n, o { if n == 0 then 0 else A2(o, n - 1) }
+method A3(o: Op, n: nat) decreases o, n { if n > 0 { A3(o, n - 1); } }
+method A4<T>(o: T, n: nat) decreases n, o { if n > 0 { A4(o, n - 1); } }
+abstract module M { type Q  function C1(q: Q, n: nat): int decreases q, n { if n == 0 then 0 else C1(q, n - 1) } }
+";
+    check(
+        &[],
+        src,
+        &[
+            (2, "decreases clause might not decrease"),
+            (4, "decreases clause might not decrease"),
+            (5, "decreases clause might not decrease"),
+            (7, "decreases clause might not decrease"),
+            (14, "decreases clause might not decrease"),
+            (15, "decreases clause might not decrease"),
+            (16, "decreases clause might not decrease"),
+            (20, "decreases clause might not decrease"),
+            (21, "decreases clause might not decrease"),
+            (22, "decreases expression might not decrease"),
+            (28, "decreases clause might not decrease"),
+            (30, "decreases clause might not decrease"),
+            (32, "decreases clause might not decrease"),
+        ],
+    );
+}
+
+/// Lambdas, sequence comprehensions and let-such-that expressions can read an old heap.
+#[test]
+fn lifted_expressions_keep_the_old_heap() {
+    let src = r"
+class K { var x: int }
+method M1(a: array<int>) modifies a { ghost var s := seq(a.Length, i requires 0 <= i < a.Length => old(a[i])); }
+method M2(k: K) modifies k { var w := k.x; k.x := 1; assert (var z :| z == old(k.x); z) == w; }
+method M3(k: K) modifies k { label L: k.x := 1; ghost var f := () reads k => old@L(k.x); assert f() == f(); }
+method M4(k: K) modifies k { k.x := 1; ghost var f := (i: int) => old(k.x) + i; assert f(2) == old(k.x) + 2; }
+method M5(k: K) modifies k { label A: k.x := 1; label B: k.x := 2; ghost var f := (i: int) => old@A(k.x) + old@B(k.x) + i; assert f(0) == old(k.x) + 1; }
+method M6(k: K) modifies k { k.x := 5; ghost var s := seq(3, i => old(k.x) + i); assert s[1] == old(k.x) + 1; }
+method M7(k: K) modifies k { k.x := 5; ghost var s := seq(3, i => old(k.x) + i); assert s[1] == k.x + 1; }
+twostate function T(k: K): int reads k { old(k.x) + k.x }
+";
+    check(&[], src, &[(9, "assertion might not hold")]);
+}

@@ -3619,7 +3619,13 @@ fn emit_witness_wf_proc(
                 let meta = ctx.alloc_assert(
                     w_expr.span,
                     None,
-                    format!("trying witness: value of expression might not satisfy type '{base}'"),
+                    if matches!(base, Ty::Nat | Ty::Subset { .. }) {
+                        format!(
+                            "result of operation might violate subset type constraint for '{base}'"
+                        )
+                    } else {
+                        ctx.type_check_message(&w_expr.ty, base)
+                    },
                     AssertMeta::TYPE_CHECK,
                 );
                 cmds.push(BoogieCmd::Assert(meta, tc));
@@ -3628,7 +3634,7 @@ fn emit_witness_wf_proc(
                 let meta = ctx.alloc_assert(
                     w_expr.span,
                     None,
-                    format!("value might not satisfy constraint for '{display_name}'"),
+                    "the given witness expression might not satisfy constraint",
                     "witness well-formedness",
                 );
                 cmds.push(BoogieCmd::Assert(meta, BoogieExpr::app(pfn, vec![coerced])));

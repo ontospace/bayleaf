@@ -298,6 +298,8 @@ fn has_checked_type(e: &TypedExpr) -> bool {
         | TypedExprKind::ConstRef(..)
         | TypedExprKind::FieldRead { .. }
         | TypedExprKind::FunctionCall { .. }
+        | TypedExprKind::Cardinality(_)
+        | TypedExprKind::ArrayLength { .. }
         | TypedExprKind::DatatypeCtor { .. } => true,
         TypedExprKind::Apply { callee, .. } => has_checked_type(callee),
         TypedExprKind::If {
@@ -330,17 +332,25 @@ fn has_checked_type(e: &TypedExpr) -> bool {
             }
             _ => false,
         },
-        // A collection has its type because of its elements.
-        TypedExprKind::SetDisplay { elems, .. }
-        | TypedExprKind::MultiSetDisplay(elems)
-        | TypedExprKind::SeqDisplay(elems) => element_type(&e.ty)
-            .is_some_and(|ty| elems.iter().all(|x| x.ty == *ty && has_checked_type(x))),
-        TypedExprKind::MapDisplay { entries, .. } => match &e.ty {
-            Ty::Map(key, value) | Ty::IMap(key, value) => entries.iter().all(|(k, v)| {
-                k.ty == **key && has_checked_type(k) && v.ty == **value && has_checked_type(v)
-            }),
-            _ => false,
-        },
+        // An operation on collections of one type has elements of its operands only.
+        TypedExprKind::Binary { left, right, .. } => {
+            matches!(
+                e.ty,
+                Ty::Seq(_)
+                    | Ty::Set(_)
+                    | Ty::ISet(_)
+                    | Ty::MultiSet(_)
+                    | Ty::Map(..)
+                    | Ty::IMap(..)
+            ) && [left, right]
+                .into_iter()
+                .all(|x| x.ty == e.ty && has_checked_type(x))
+        }
+        // Each element of a display was checked.
+        TypedExprKind::SetDisplay { .. }
+        | TypedExprKind::MultiSetDisplay(_)
+        | TypedExprKind::SeqDisplay(_)
+        | TypedExprKind::MapDisplay { .. } => true,
         TypedExprKind::SeqComprehension { init, .. } => match (&init.kind, element_type(&e.ty)) {
             (TypedExprKind::Lambda { body, .. }, Some(ty)) => {
                 body.ty == *ty && has_checked_type(body)
@@ -1108,6 +1118,13 @@ impl<'a> LowerCtx<'a> {
         } else {
             tag
         }
+    }
+
+    /// The number of the field `name` in a memory location. It is positive.
+    fn location_tag(&self, name: String) -> BoogieExpr {
+        let mut tags = self.type_tags.borrow_mut();
+        let next = i64::try_from(tags.len() + 1).unwrap_or(1);
+        BoogieExpr::int(*tags.entry(format!("field {name}")).or_insert(next))
     }
 
     /// The tag of type argument `idx` of the object `obj`, as an instance of `owner`.

@@ -4573,21 +4573,26 @@ fn resolve_memloc_locals_or_method(
             ctx.error(span, "expected field name after locals`");
             return Some(err_expr(span));
         };
-        let in_locals = scope.lookup(&fid.name).is_some_and(|b| {
-            !(scope.in_requires && scope.return_vars.iter().any(|r| r.id == b.id))
-        });
-        if !in_locals {
+        let local = scope
+            .lookup(&fid.name)
+            .filter(|b| !(scope.in_requires && scope.return_vars.iter().any(|r| r.id == b.id)));
+        let Some(local) = local else {
             ctx.error(
                 span,
                 format!("locals`{} is not defined in this scope", fid.name),
             );
             return Some(err_expr(span));
-        }
+        };
         return Some(TypedExpr {
             kind: TypedExprKind::MemLoc {
                 receiver: None,
                 field: Some(format!("locals`{}", fid.name)),
-                indices: Vec::new(),
+                // Methods can have variables of the same name.
+                indices: vec![TypedExpr {
+                    kind: TypedExprKind::Local(local.id, fid.name.clone()),
+                    ty: local.ty.clone(),
+                    span,
+                }],
             },
             ty: obj_field_ty(),
             span,

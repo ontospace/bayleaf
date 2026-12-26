@@ -477,6 +477,10 @@ impl LowerCtx<'_> {
                         std::slice::from_ref(e2.as_ref()),
                     )
             }
+            // A bound can allow null.
+            (Ty::TypeParam { .. }, Ty::Object { .. } | Ty::Trait { .. }) => {
+                self.declared_parents(src).iter().any(|p| sub(p, dst))
+            }
             (_, Ty::Object { .. }) => {
                 null_ok
                     && (self.is_ref_ty(src)
@@ -586,6 +590,36 @@ impl LowerCtx<'_> {
         }
     }
 
+    /// An instance of a trait is an instance for its own type arguments, `$TyArgOf`.
+    fn emit_own_type_args(
+        &mut self,
+        id: DefId,
+        name: &str,
+        sort: BoogieSort,
+        arg_vars: &[(String, BoogieSort)],
+    ) {
+        if !(self.ty_arg_fns.borrow().values()).any(|(owner, _)| *owner == id) {
+            return;
+        }
+        let o = BoogieExpr::var("o");
+        let mut args = vec![o.clone()];
+        args.extend(arg_vars.iter().map(|(a, _)| BoogieExpr::var(a)));
+        let given = BoogieExpr::app(name, args);
+        let mut own = vec![o.clone()];
+        own.extend((0..arg_vars.len()).map(|i| self.ty_arg_of(id, i, o.clone())));
+        let mut vars = vec![("o".to_owned(), sort)];
+        vars.extend(arg_vars.iter().cloned());
+        self.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vars,
+                vec![vec![given.clone()]],
+                None,
+                BoogieExpr::implies(given, BoogieExpr::app(name, own)),
+            ),
+            uses: vec![name.to_owned()],
+        });
+    }
+
     fn emit_trait_predicate(&mut self, id: DefId) {
         let Some(tr) = self.traits_by_id.get(&id).copied() else {
             return;
@@ -599,15 +633,16 @@ impl LowerCtx<'_> {
         let arg_vars: Vec<(String, BoogieSort)> = (0..tr.type_params.len())
             .map(|i| (format!("$x{i}"), BoogieSort::Int))
             .collect();
-        let mut params = vec![("o".to_owned(), sort)];
+        let mut params = vec![("o".to_owned(), sort.clone())];
         params.extend(arg_vars.iter().cloned());
         self.decls.push(BoogieDecl::Function {
             name: name.clone(),
             params,
             ret: BoogieSort::Bool,
             body: None,
-            uses: vec![name],
+            uses: vec![name.clone()],
         });
+        self.emit_own_type_args(id, &name, sort, &arg_vars);
         let program = &self.prog.program;
         let own = |ps: &[bayleaf_resolve::TypeParamHir]| -> Vec<Ty> {
             ps.iter()

@@ -3172,6 +3172,26 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         uses: vec!["dtype".to_owned()],
     });
     d.push(BoogieDecl::Function {
+        name: "$MemLoc".to_owned(),
+        params: vec![
+            ("o".to_owned(), BoogieSort::Ref),
+            ("p".to_owned(), BoogieSort::Int),
+        ],
+        ret: BoogieSort::Datatype,
+        body: None,
+        uses: vec!["$MemLoc".to_owned()],
+    });
+    d.push(BoogieDecl::Function {
+        name: "$MemLocIndex".to_owned(),
+        params: vec![
+            ("p".to_owned(), BoogieSort::Int),
+            ("i".to_owned(), BoogieSort::Int),
+        ],
+        ret: BoogieSort::Int,
+        body: None,
+        uses: vec!["$MemLocIndex".to_owned()],
+    });
+    d.push(BoogieDecl::Function {
         name: "$TypeArg".to_owned(),
         params: vec![
             ("r".to_owned(), BoogieSort::Ref),

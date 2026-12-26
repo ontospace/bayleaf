@@ -18,7 +18,7 @@ use crate::lower::LowerCtx;
 use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, contains_hide, emit_wf_cmds,
     expr_contains_hide, fold_isolated_wf_items, lower_assert_expr, lower_expr, lower_fact_expr,
-    obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
+    lower_frame_expr, obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
@@ -257,19 +257,6 @@ fn assume_var_and_alloc_constraints(
     assume_var_constraints(ctx, var_expr, ty, cmds);
     if uses_heap && let Some(ac) = ctx.alloc_constraint(var_expr, ty, heap) {
         cmds.push(BoogieCmd::Assume(ac));
-    }
-}
-
-fn frame_lowered_ty(expr: &TypedExpr) -> Ty {
-    match &expr.kind {
-        bayleaf_resolve::TypedExprKind::MemLoc {
-            receiver: Some(rec),
-            ..
-        } => rec.ty.clone(),
-        bayleaf_resolve::TypedExprKind::MemLoc { receiver: None, .. } => {
-            Ty::Object { nullable: false }
-        }
-        _ => expr.ty.clone(),
     }
 }
 
@@ -560,7 +547,7 @@ fn check_trait_override_reads<S: BuildHasher + Clone>(
     );
     let mut child_frames = Vec::with_capacity(f.reads.len());
     for r in &f.reads {
-        child_frames.push((lower_expr(ctx, r, env, None), frame_lowered_ty(r)));
+        child_frames.push(lower_frame_expr(ctx, r, env, None));
     }
     let (parent_frames, parent_req_conj) = in_parent_scope(
         ctx,
@@ -571,7 +558,7 @@ fn check_trait_override_reads<S: BuildHasher + Clone>(
         |ctx| {
             let mut frames = Vec::with_capacity(parent_f.reads.len());
             for r in &parent_f.reads {
-                frames.push((lower_expr(ctx, r, &parent_env, None), frame_lowered_ty(r)));
+                frames.push(lower_frame_expr(ctx, r, &parent_env, None));
             }
             let req = lower_conjunction(ctx, &parent_f.requires, &parent_env, None);
             (frames, req)
@@ -660,7 +647,7 @@ fn check_concurrent_fn<S: BuildHasher + Clone>(
         let frames: Vec<(BoogieExpr, Ty)> = f
             .reads
             .iter()
-            .map(|r| (lower_expr(ctx, r, env, None), frame_lowered_ty(r)))
+            .map(|r| lower_frame_expr(ctx, r, env, None))
             .collect();
         let o = BoogieExpr::var("$o");
         let not_in = BoogieExpr::not(obj_in_lowered_frames(ctx, &o, &frames));
@@ -1490,7 +1477,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                             && matches!(receiver.ty.unwrap_subset_base(), Ty::Arrow { .. })
                 )
             })
-            .map(|r| (lower_expr(ctx, r, &env, None), frame_lowered_ty(r)))
+            .map(|r| lower_frame_expr(ctx, r, &env, None))
             .collect();
         ctx.cur_reads_frames = Some(frames);
     }
@@ -2062,10 +2049,6 @@ struct CtorConst {
 /// The `LocalId` of the local that stands for the const `id` in a constructor.
 const fn ctor_const_local(id: DefId) -> LocalId {
     LocalId(9_800_000 + id.0)
-}
-
-const fn is_ctor_const_local(id: LocalId) -> bool {
-    id.0 >= 9_800_000 && !id.is_tracker()
 }
 
 /// The body-less instance consts of the class of the constructor `m`, its own and inherited.
@@ -3520,12 +3503,7 @@ pub(crate) fn obj_in_frame_expr<S: BuildHasher + Clone>(
     let prev_heap = std::mem::replace(&mut ctx.cur_heap, frame_heap);
     let lowered: Vec<(BoogieExpr, Ty)> = frame_exprs
         .iter()
-        .map(|me| {
-            (
-                lower_expr(ctx, me, frame_env, fuel.cloned()),
-                frame_lowered_ty(me),
-            )
-        })
+        .map(|me| lower_frame_expr(ctx, me, frame_env, fuel.cloned()))
         .collect();
     ctx.cur_heap = prev_heap;
     crate::lower::expr::obj_in_lowered_frames(ctx, obj, &lowered)
@@ -4595,14 +4573,11 @@ fn eval_parallel_rhs(
             rhs_vals.push(None);
             continue;
         };
-        let (target_ty, rel_span): (Ty, Option<Span>) = match l {
-            TypedAssignLhs::Local(id, _, lty, lsp) => {
-                (lty.clone(), (!is_ctor_const_local(*id)).then_some(*lsp))
-            }
-            TypedAssignLhs::Field { ty, .. } => (ty.clone(), None),
+        let target_ty = match l {
+            TypedAssignLhs::Local(_, _, ty, _) | TypedAssignLhs::Field { ty, .. } => ty.clone(),
             TypedAssignLhs::Index { ty, .. } => match &prepared[idx] {
-                PreparedLhs::Index { elem, .. } => (elem.clone(), None),
-                _ => (ty.clone(), None),
+                PreparedLhs::Index { elem, .. } => elem.clone(),
+                _ => ty.clone(),
             },
         };
         let le = lower_rhs_with_alloc(pb, e, fuel.cloned(), out);
@@ -4612,7 +4587,7 @@ fn eval_parallel_rhs(
         {
             let meta = pb.ctx.alloc_assert(
                 e.span,
-                rel_span,
+                None,
                 (pb.ctx).type_check_message(&pb.ctx.own_type(e), &target_ty),
                 AssertMeta::TYPE_CHECK,
             );
@@ -4789,7 +4764,7 @@ fn havoc_lhs_locals(
 fn lower_var_decl_assign_init(
     pb: &mut ProcBuilder<'_, '_>,
     vars: &[VarDeclHir],
-    lhs_names: &[(String, Ty, Span)],
+    lhs_names: &[(String, Ty)],
     rhs_list: &[TypedAssignRhs],
     out: &mut Vec<BoogieCmd>,
 ) {
@@ -4802,13 +4777,13 @@ fn lower_var_decl_assign_init(
         pb.ctx.ensure_tuple_arity(lhs_names.len());
         let le = lower_rhs_with_alloc(pb, e, fuel, out);
         let tup_var = pb.bind_local("tup", BoogieSort::Datatype, le, out);
-        for (idx, (vname, vty, vsp)) in lhs_names.iter().enumerate() {
+        for (idx, (vname, vty)) in lhs_names.iter().enumerate() {
             let proj = tuple_proj(lhs_names.len(), idx, &tup_var);
             let unboxed = pb.ctx.unbox_expr(proj, vty);
             if let Some(tc) = pb.ctx.type_constraint(&unboxed, vty) {
                 let meta = pb.ctx.alloc_assert(
                     e.span,
-                    Some(*vsp),
+                    None,
                     pb.ctx.type_check_message(vty, vty),
                     AssertMeta::TYPE_CHECK,
                 );
@@ -4819,7 +4794,7 @@ fn lower_var_decl_assign_init(
     } else {
         let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
         for (idx, r) in rhs_list.iter().enumerate() {
-            let Some((vname, vty, vsp)) = lhs_names.get(idx) else {
+            let Some((vname, vty)) = lhs_names.get(idx) else {
                 continue;
             };
             match r {
@@ -4829,7 +4804,7 @@ fn lower_var_decl_assign_init(
                     if let Some(tc) = pb.ctx.value_constraint(&coerced, e, vty) {
                         let meta = pb.ctx.alloc_assert(
                             e.span,
-                            Some(*vsp),
+                            None,
                             (pb.ctx).type_check_message(&pb.ctx.own_type(e), vty),
                             AssertMeta::TYPE_CHECK,
                         );
@@ -4852,21 +4827,19 @@ fn lower_var_decl_assign_init(
 fn lower_var_decl_such_that(
     pb: &mut ProcBuilder<'_, '_>,
     vars: &[VarDeclHir],
-    lhs_names: &[(String, Ty, Span)],
+    lhs_names: &[(String, Ty)],
     pred: &TypedExpr,
     has_assume: bool,
     sp: Span,
     out: &mut Vec<BoogieCmd>,
 ) {
     let trivial_auto_init = matches!(pred.kind, TypedExprKind::BoolLit(true))
-        && lhs_names
-            .iter()
-            .all(|(_, ty, _)| pb.ctx.is_auto_init_ty(ty));
+        && lhs_names.iter().all(|(_, ty)| pb.ctx.is_auto_init_ty(ty));
     let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
     let mut q_env = pb.env.clone();
     let mut qvars = Vec::with_capacity(vars.len());
     let mut var_tcs = Vec::new();
-    for (idx, (v, (_, vty, _))) in vars.iter().zip(lhs_names.iter()).enumerate() {
+    for (idx, (v, (_, vty))) in vars.iter().zip(lhs_names.iter()).enumerate() {
         let qname = pb.ctx.fresh_var(&format!("wst_stmt_{idx}"));
         let qv = BoogieExpr::var(&qname);
         if let Some(tc) = pb.ctx.type_constraint(&qv, vty) {
@@ -4898,7 +4871,7 @@ fn lower_var_decl_such_that(
         let typed: Vec<VarDeclHir> = vars
             .iter()
             .zip(lhs_names)
-            .map(|(v, (_, ty, _))| VarDeclHir {
+            .map(|(v, (_, ty))| VarDeclHir {
                 ty: ty.clone(),
                 ..v.clone()
             })
@@ -4915,9 +4888,9 @@ fn lower_var_decl_such_that(
         out.push(BoogieCmd::Assert(meta, ex_assert));
     }
     out.push(BoogieCmd::Havoc(
-        lhs_names.iter().map(|(n, _, _)| n.clone()).collect(),
+        lhs_names.iter().map(|(n, _)| n.clone()).collect(),
     ));
-    for (vname, vty, _) in lhs_names {
+    for (vname, vty) in lhs_names {
         assume_var_and_alloc_constraints(
             pb.ctx,
             uses_heap,
@@ -4945,11 +4918,17 @@ fn lower_var_decl_stmt(
     }
     let mut lhs_names = Vec::with_capacity(vars.len());
     for v in vars {
-        lhs_names.push((pb.register_local(v.id, &v.ty), v.ty.clone(), v.span));
+        lhs_names.push((pb.register_local(v.id, &v.ty), v.ty.clone()));
     }
     match init {
         Some(TypedVarInit::Assign(rhs_list)) => {
             lower_var_decl_assign_init(pb, vars, &lhs_names, rhs_list, out);
+            // Dafny also tracks a variable with an initial value if its type has no default.
+            for v in vars.iter().filter(|v| !v.name.starts_with('$')) {
+                if pb.ctx.lacks_default(pb.ctx.is_ghost_var(v), &v.ty) {
+                    (pb.env.entry(v.id.tracker())).or_insert(BoogieExpr::BoolLit(true));
+                }
+            }
         }
         Some(TypedVarInit::SuchThat {
             predicate: pred,
@@ -4958,7 +4937,7 @@ fn lower_var_decl_stmt(
             lower_var_decl_such_that(pb, vars, &lhs_names, pred, *has_assume, sp, out);
         }
         None => {
-            for ((vname, vty, _), v) in lhs_names.iter().zip(vars.iter()) {
+            for ((vname, vty), v) in lhs_names.iter().zip(vars.iter()) {
                 if v.is_assumption && matches!(v.ty.unwrap_subset_base(), Ty::Bool) {
                     out.push(BoogieCmd::Assign(vec![(
                         vname.clone(),
@@ -5456,14 +5435,14 @@ fn find_implicit_k_in_expr(expr: &TypedExpr, out: &mut BTreeMap<u32, Ty>) {
 
 fn lower_assign_local_item(
     pb: &mut ProcBuilder<'_, '_>,
-    target: (String, &Ty, Option<Span>),
+    target: (String, &Ty),
     unpack: TupleUnpack<'_>,
     rhs_item: Option<&TypedAssignRhs>,
     pairs: &mut Vec<(String, BoogieExpr)>,
     havocs: &mut Vec<(String, Ty)>,
     out: &mut Vec<BoogieCmd>,
 ) {
-    let (vname, lty, lsp) = target;
+    let (vname, lty) = target;
     let fuel = Some(default_fuel());
     if let Some((tup_var, rhs_sp)) = unpack.tup {
         let proj = tuple_proj(unpack.lhs_len, unpack.idx, tup_var);
@@ -5471,7 +5450,7 @@ fn lower_assign_local_item(
         if let Some(tc) = pb.ctx.type_constraint(&unboxed, lty) {
             let meta = pb.ctx.alloc_assert(
                 *rhs_sp,
-                lsp,
+                None,
                 pb.ctx.type_check_message(lty, lty),
                 AssertMeta::TYPE_CHECK,
             );
@@ -5484,7 +5463,7 @@ fn lower_assign_local_item(
         if let Some(tc) = pb.ctx.value_constraint(&coerced, e, lty) {
             let meta = pb.ctx.alloc_assert(
                 e.span,
-                lsp,
+                None,
                 (pb.ctx).type_check_message(&pb.ctx.own_type(e), lty),
                 AssertMeta::TYPE_CHECK,
             );
@@ -5572,11 +5551,11 @@ fn lower_assign_target_loop(
             idx,
             lhs_len: lhs.len(),
         };
-        if let TypedAssignLhs::Local(lid, _, lty, lsp) = l {
+        if let TypedAssignLhs::Local(lid, _, lty, _) = l {
             let vname = pb.register_local(*lid, lty);
             lower_assign_local_item(
                 pb,
-                (vname, lty, (!is_ctor_const_local(*lid)).then_some(*lsp)),
+                (vname, lty),
                 unpack,
                 rhs.get(idx),
                 &mut pairs,
@@ -6961,9 +6940,10 @@ fn assert_callee_modifies(
     out: &mut Vec<BoogieCmd>,
 ) {
     for me in &callee.modifies {
+        let (value, ty) = lower_frame_expr(pb.ctx, me, c_env, fuel.cloned());
         let item = FrameItem {
-            value: lower_expr(pb.ctx, me, c_env, fuel.cloned()),
-            ty: frame_lowered_ty(me),
+            value,
+            ty,
             field: frame_field(pb.ctx, callee.enclosing_datatype, me),
         };
         let callee_this = pb.ctx.cur_this.clone();
@@ -9398,8 +9378,7 @@ fn lower_frame(
     let mut checks = Vec::with_capacity(frames.len());
     for item in frames {
         pb.emit_wf(item, out);
-        let value = lower_expr(pb.ctx, item, &pb.env, fuel.clone());
-        let ty = frame_lowered_ty(item);
+        let (value, ty) = lower_frame_expr(pb.ctx, item, &pb.env, fuel.clone());
         let sort = pb.ctx.sort_of_ty(&ty);
         let value = BoogieExpr::var(pb.bind_local("loop_frame", sort, value, out));
         let field = frame_field(pb.ctx, owner, item);
