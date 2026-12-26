@@ -55,6 +55,45 @@ const CORE_SORTS_HEADER: &str = "\
 (declare-sort DafnyField 0)
 ";
 
+/// The heap is not an array of Z3. Like Boogie, it has uninterpreted functions with two axioms each,
+/// because the array theory of Z3 needs very long for the frame conditions of many calls. The
+/// other maps stay arrays. Z3 selects the version of `MapSelect` with the sort of the map.
+const HEAP_THEORY: &str = "\
+(declare-sort DafnyHeap 0)
+(declare-sort DafnyFields 0)
+(declare-fun MapSelect (DafnyHeap DafnyRef) DafnyFields)
+(declare-fun MapStore (DafnyHeap DafnyRef DafnyFields) DafnyHeap)
+(assert (forall ((v DafnyFields) (m DafnyHeap) (x DafnyRef)) (! (= (MapSelect (MapStore m x v) x) v) :weight 0)))
+(assert (forall ((v DafnyFields) (m DafnyHeap) (x DafnyRef) (y DafnyRef)) (! (or (= x y) (= (MapSelect (MapStore m x v) y) (MapSelect m y))) :weight 0)))
+(declare-fun MapSelect (DafnyFields DafnyField) DafnyBox)
+(declare-fun MapStore (DafnyFields DafnyField DafnyBox) DafnyFields)
+(assert (forall ((v DafnyBox) (m DafnyFields) (x DafnyField)) (! (= (MapSelect (MapStore m x v) x) v) :weight 0)))
+(assert (forall ((v DafnyBox) (m DafnyFields) (x DafnyField) (y DafnyField)) (! (or (= x y) (= (MapSelect (MapStore m x v) y) (MapSelect m y))) :weight 0)))
+";
+
+/// The names of the array functions for the maps that stay arrays.
+const ARRAY_MAPS: &str = "\
+(define-fun MapSelect ((m (Array DafnyBox Bool)) (x DafnyBox)) Bool (select m x))
+(define-fun MapStore ((m (Array DafnyBox Bool)) (x DafnyBox) (v Bool)) (Array DafnyBox Bool) (store m x v))
+(define-fun MapSelect ((m (Array DafnyBox Int)) (x DafnyBox)) Int (select m x))
+(define-fun MapStore ((m (Array DafnyBox Int)) (x DafnyBox) (v Int)) (Array DafnyBox Int) (store m x v))
+(define-fun MapSelect ((m (Array DafnyBox DafnyBox)) (x DafnyBox)) DafnyBox (select m x))
+(define-fun MapStore ((m (Array DafnyBox DafnyBox)) (x DafnyBox) (v DafnyBox)) (Array DafnyBox DafnyBox) (store m x v))
+";
+
+/// Writes the definitions of the maps at `start` if the text after it uses them. The other queries
+/// stay without them: an unused axiom or symbol changes the order of the proof search.
+fn insert_map_theories(out: &mut String, start: usize) {
+    let uses = |name| out.get(start..).is_some_and(|text| text.contains(name));
+    let (uses_heap, uses_maps) = (uses("DafnyHeap"), uses("(Map"));
+    if uses_maps {
+        out.insert_str(start, ARRAY_MAPS);
+    }
+    if uses_heap {
+        out.insert_str(start, HEAP_THEORY);
+    }
+}
+
 /// Boogie asserts this in each query. Without an uninterpreted function, Z3 selects a tactic that
 /// eliminates quantifiers, and proves goals that Dafny does not prove.
 const TICKLE_BOOL: &str = "\
@@ -100,6 +139,8 @@ const fn is_core_sort_name(name: &str) -> bool {
             | b"DafnyHandle"
             | b"DafnyRef"
             | b"DafnyField"
+            | b"DafnyHeap"
+            | b"DafnyFields"
     )
 }
 
@@ -552,6 +593,8 @@ pub fn emit_shared_preamble(
     }
     out.push('\n');
     out.push_str(CORE_SORTS_HEADER);
+    out.push_str(HEAP_THEORY);
+    out.push_str(ARRAY_MAPS);
 
     write_decls(&mut out, &cache.entries(shared_indices.iter().copied()));
     out
@@ -641,6 +684,7 @@ pub fn emit_smt2_cached(
 ) -> String {
     let mut out = String::with_capacity(32_768);
     write_header_options(&mut out, plan, opts);
+    let start = out.len();
     let decls: Vec<_> = pruned
         .indices
         .iter()
@@ -649,6 +693,7 @@ pub fn emit_smt2_cached(
         .collect();
     write_decls(&mut out, &decls);
     write_plan_tail(&mut out, plan);
+    insert_map_theories(&mut out, start);
     out
 }
 
@@ -667,6 +712,7 @@ pub fn emit_batched_smt2(
     let mut out = String::with_capacity(65_536);
     let any_int_to_bv = items.iter().any(|(p, _)| plan_uses_int_to_bv(p));
     write_header_options_inner(&mut out, items[0].0, opts, any_int_to_bv, true);
+    let start = out.len();
 
     let mut decl_members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (k, (_, pruned)) in items.iter().enumerate() {
@@ -694,6 +740,7 @@ pub fn emit_batched_smt2(
         }
     }
     write_batch_plans(&mut out, items);
+    insert_map_theories(&mut out, start);
     out
 }
 
@@ -701,6 +748,7 @@ pub fn emit_batched_smt2(
 pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -> String {
     let mut out = String::with_capacity(16_384);
     write_header_options(&mut out, plan, opts);
+    let start = out.len();
     let decls: Vec<_> = pruned
         .decls
         .iter()
@@ -708,6 +756,7 @@ pub fn emit_smt2(plan: &VcPlan, pruned: &PrunedDecls<'_>, opts: &DafnyOptions) -
         .collect();
     write_decls(&mut out, &decls);
     write_plan_tail(&mut out, plan);
+    insert_map_theories(&mut out, start);
     out
 }
 
@@ -795,7 +844,9 @@ fn is_smt2_reserved(s: &str) -> bool {
             | "to_int"
             | "is_int"
             | "select"
+            | "MapSelect"
             | "store"
+            | "MapStore"
             | "const"
             | "bvadd"
             | "bvsub"
@@ -861,7 +912,7 @@ fn write_smt_sort(out: &mut String, sort: &BoogieSort) {
         BoogieSort::Handle => out.push_str("DafnyHandle"),
         BoogieSort::Ref => out.push_str("DafnyRef"),
         BoogieSort::Field => out.push_str("DafnyField"),
-        BoogieSort::Heap => out.push_str("(Array DafnyRef (Array DafnyField DafnyBox))"),
+        BoogieSort::Heap => out.push_str("DafnyHeap"),
         BoogieSort::Named(s) => {
             if s == "(Array Box Box)" {
                 out.push_str("(Array DafnyBox DafnyBox)");
@@ -1101,14 +1152,14 @@ fn write_smt_expr_prefixed<'a>(
             out.push(')');
         }
         BoogieExpr::Select(arr, idx) => {
-            out.push_str("(select ");
+            out.push_str("(MapSelect ");
             write_smt_expr_prefixed(out, arr, prefix, locals, shadowed);
             out.push(' ');
             write_smt_expr_prefixed(out, idx, prefix, locals, shadowed);
             out.push(')');
         }
         BoogieExpr::Store(arr, idx, val) => {
-            out.push_str("(store ");
+            out.push_str("(MapStore ");
             write_smt_expr_prefixed(out, arr, prefix, locals, shadowed);
             out.push(' ');
             write_smt_expr_prefixed(out, idx, prefix, locals, shadowed);

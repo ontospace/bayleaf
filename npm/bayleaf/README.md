@@ -40,6 +40,20 @@ const result = await verifyDafnyWasm(source, "model.dfy", solver, {
 })
 ```
 
+A result that is longer than one JavaScript string can be (512 MB in V8) is `ok: false` with an error diagnostic. For large programs, get the session in parts:
+
+```ts
+import { compileToVcsSessionParts } from "@ontoapp/bayleaf"
+
+const status = compileToVcsSessionParts(source, "model.dfy", 30, ["Check_"], (part) => {
+  if ("shared_preamble" in part) start(part.shared_preamble, part.vc_count)
+  else for (const vc of part.vcs) solve(vc)
+})
+if (!status.complete) throw new Error(status.diagnostics[0]?.message)
+```
+
+A program can also be too large for the 4 GB of WebAssembly memory. Then the function throws an `Error` that says so, with the WebAssembly trap in `cause`. In Node, Bun and Workers the next call uses a new instance. In a browser bundle, load the module again (for example in a new Web Worker).
+
 ## Native binaries
 
 For CLI usage, CI, or local development where native binaries are supported, download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) (with statically bundled Z3 and the Dafny `4.11.0` standard library) or install via `cargo install bayleaf-cli`.

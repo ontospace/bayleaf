@@ -415,7 +415,6 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
     type_tag_vars: &[(String, BoogieExpr)],
     req_params: &[(String, BoogieSort)],
     val_args: &[BoogieExpr],
-    req_conj: &BoogieExpr,
     can_call: &str,
     env: &std::collections::HashMap<LocalId, BoogieExpr, S>,
 ) {
@@ -501,17 +500,6 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
     // 3. Step axiom (0 < k)
     let req_args: Vec<BoogieExpr> = req_params.iter().map(|(n, _)| BoogieExpr::var(n)).collect();
     let can_call_app = BoogieExpr::app(can_call, req_args);
-    if !req_params.is_empty() {
-        ctx.decls.push(BoogieDecl::Axiom {
-            expr: BoogieExpr::forall(
-                params.clone(),
-                vec![vec![p_layer.clone()]],
-                None,
-                BoogieExpr::implies(req_conj.clone(), can_call_app.clone()),
-            ),
-            uses: uses.clone(),
-        });
-    }
 
     if let Some(body) = &f.body {
         let k_minus_1 = BoogieExpr::bin(BBinOp::Sub, k_var.clone(), BoogieExpr::int(1));
@@ -530,6 +518,10 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
         } else {
             BoogieExpr::BoolLit(true)
         };
+        let step_fact = ctx.can_call.with_assumption_of(
+            &step_body,
+            BoogieExpr::bin(BBinOp::Equiv, p_step.clone(), step_body.clone()),
+        );
         let k_pos = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), k_var.clone());
         let k_is_lim = BoogieExpr::app("ORD#IsLimit", vec![k_var.clone()]);
         let guard = BoogieExpr::and(
@@ -544,10 +536,7 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
                 params.clone(),
                 vec![vec![p_step.clone()]],
                 None,
-                BoogieExpr::implies(
-                    guard,
-                    BoogieExpr::bin(BBinOp::Equiv, p_step.clone(), step_body),
-                ),
+                BoogieExpr::implies(guard, step_fact),
             ),
             uses: uses.clone(),
         });

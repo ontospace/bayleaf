@@ -1,29 +1,12 @@
 import type { CodegenTarget, PlaygroundOptions, TranslateResult, VirtualFile } from "../types"
+import { wasmLoader } from "./wasm-module"
 
 type CodegenWasmExports = {
-  default: (init?: { module_or_path?: string | URL } | string | URL) => Promise<unknown>
   version: () => string
   translate_project: (filesJson: string, entryFile: string, target: string, optsJson: string) => string
 }
 
-let modulePromise: Promise<CodegenWasmExports> | null = null
-
-export function loadBayleafCodegen(): Promise<CodegenWasmExports> {
-  if (!modulePromise) {
-    modulePromise = (async () => {
-      const url = `${import.meta.env.BASE_URL}wasm/codegen/bayleaf_codegen_wasm.js`
-      const mod = (await import(/* @vite-ignore */ url)) as CodegenWasmExports
-      await mod.default({
-        module_or_path: `${import.meta.env.BASE_URL}wasm/codegen/bayleaf_codegen_wasm_bg.wasm`,
-      })
-      return mod
-    })().catch((err) => {
-      modulePromise = null
-      throw err
-    })
-  }
-  return modulePromise
-}
+export const loadBayleafCodegen = wasmLoader<CodegenWasmExports>("codegen", "bayleaf_codegen_wasm")
 
 export async function translateProject(
   files: VirtualFile[],

@@ -15,11 +15,12 @@ cargo build --release --target wasm32-unknown-unknown -p bayleaf-wasm
 echo "Building bayleaf-codegen-wasm (wasm32-unknown-unknown --release)..."
 cargo build --release --target wasm32-unknown-unknown -p bayleaf-codegen-wasm
 
+# `playground/src/engine/wasm-module.ts` uses the reset function to start again after a trap.
 echo "Running wasm-bindgen (--target web)..."
 rm -rf "${CORE_OUT:?}/"* "${CODEGEN_OUT:?}/"*
-wasm-bindgen --target web --out-dir "${CORE_OUT}" \
+wasm-bindgen --target web --experimental-reset-state-function --out-dir "${CORE_OUT}" \
   target/wasm32-unknown-unknown/release/bayleaf_wasm.wasm
-wasm-bindgen --target web --out-dir "${CODEGEN_OUT}" \
+wasm-bindgen --target web --experimental-reset-state-function --out-dir "${CODEGEN_OUT}" \
   target/wasm32-unknown-unknown/release/bayleaf_codegen_wasm.wasm
 
 if command -v wasm-opt >/dev/null 2>&1; then

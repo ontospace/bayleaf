@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Fixed false proofs: a function could use its own postcondition before its termination check, for example in a lambda expression or in `seq(3, i => F(i))`. As in Dafny, facts about a call are now known only where the call is well-formed.
+- A function with a precondition or a `reads` clause is not a value of type `A -> B`, and `requires` and `reads` of a function value are ghost. The constraint of a subset type or newtype must be well-formed.
+- The checks and preconditions contain the bodies of the predicates, as in Dafny. Some programs that had a time-out now verify.
 - Options that had no effect now work as in Dafny: `--warn-shadowing`, `--warn-missing-constructor-parentheses`, `--find-project`, and `--methods-to-test`. An unknown key or a wrong value type in `[options]` of `dfyconfig.toml` gives the message of Dafny.
 - `--enforce-determinism` applies the rules of Dafny, and gives exit code `1` together with `--relax-definite-assignment`.
 - Added the warnings of Dafny about redundant `match` branches, unusual indentation, and methods in failure types. All warnings are in the order of Dafny. These warnings give exit code `2` without `--allow-warnings`.
@@ -11,6 +14,10 @@
 - `--library` accepts a `.dfy` file, a folder, and a list with commas. `run`, `build`, `translate`, and `test` stop after the warning about such a file, unless `--allow-warnings` is given.
 - `dfyconfig.toml` accepts file names in another letter case, numbers for the values of an option, and an empty array.
 - A comparison of a local variable with `null` gives a warning only if the variable cannot be null.
+- Fixed a WebAssembly trap (out of memory) in `compileToVcs`, `compileToVcsBatched` and `compileToVcsSession` on large programs. Each script is now made, written and dropped before the next one. A result that does not fit in one string, or memory that ends while the conditions are made, is `ok: false` with an error diagnostic.
+- Added `compileToVcsSessionParts` and `compileProjectToVcsSessionParts` to `@ontoapp/bayleaf`: they give a session of any total size in parts.
+- A WebAssembly trap in `@ontoapp/bayleaf` or the playground is now an error with a clear text, and the next call uses a new instance where the runtime permits it.
+- `@ontoapp/bayleaf` loads in Bun without a plugin.
 
 ## [0.5.0] - 2026-12-23
 

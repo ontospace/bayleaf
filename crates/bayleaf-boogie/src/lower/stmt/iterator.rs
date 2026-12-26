@@ -9,7 +9,7 @@ use super::{
     HashMap, HashSet, LocalId, LowerCtx, MethodHir, ProcBuilder, Span, SpecClauseHir, Ty,
     TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind, WhileSpec,
     assign_heap, assume_heap_pred, assume_var_and_alloc_constraints, check_default_values,
-    cmd_has_assert, collect_direct_fn_callees_expr, collect_direct_fn_callees_stmt,
+    cmd_has_assert, collect_direct_fn_callees_expr, collect_direct_fn_callees_stmt, contains_hide,
     collect_proc_hides_stmt, declare_implicit_k_locals, default_fuel, default_values,
     emit_auto_reveal_assumptions, emit_heap_frame_preservation, emit_hide_entry_assumptions,
     ensure_reveal_lbl_locals, is_allocated, lower_assert_expr, lower_expr, lower_stmt,
@@ -598,6 +598,7 @@ fn in_iterator_proc(
         ctx.cur_this = Some(this);
     }
     ctx.has_call = false;
+    ctx.contains_hide = (cls.iterator_body.as_deref()).is_some_and(contains_hide);
     set_caller(ctx, members.move_next, method, &env);
     let mut pb = ProcBuilder {
         ctx,
@@ -639,6 +640,7 @@ fn in_iterator_proc(
         });
     }
     ctx.caller = None;
+    ctx.contains_hide = false;
     (
         ctx.heap_in_scope,
         ctx.in_ghost_wf,

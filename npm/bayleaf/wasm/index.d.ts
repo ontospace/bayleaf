@@ -58,6 +58,22 @@ export declare function compileToVcsSession(
   timeoutSecs?: number,
   memberPrefixes?: string[]
 ): WasmSessionCompileResult
+export type WasmSessionHeader<Diagnostic> = {
+  ok: boolean
+  diagnostics: Diagnostic[]
+  shared_preamble: string
+  vc_count: number
+  batch_count: number
+}
+export type WasmSessionItems<Vc> = { vcs: Vc[]; batches: WasmSessionBatch[] }
+export type WasmSessionStatus<Diagnostic> = { ok: boolean; diagnostics: Diagnostic[]; complete: boolean }
+export declare function compileToVcsSessionParts(
+  source: string,
+  filename: string,
+  timeoutSecs: number,
+  memberPrefixes: string[],
+  onPart: (part: WasmSessionHeader<WasmDiagnostic> | WasmSessionItems<WasmSessionVc>) => void
+): WasmSessionStatus<WasmDiagnostic>
 export declare function finalizeReport(filename: string, verdicts: WasmVerdictInput[]): WasmJsonReport
 export type WasmRangeSpan = { file: string; line: number; column: number; end_line: number; end_column: number }
 export type WasmRichDiagnostic = {
@@ -112,6 +128,12 @@ export type WasmRichSessionCompileResult = {
   vcs: WasmRichSessionVc[]
   batches: WasmSessionBatch[]
 }
+export declare function compileProjectToVcsSessionParts(
+  files: WasmVirtualFile[],
+  entryFile: string,
+  opts: WasmProjectOptions,
+  onPart: (part: WasmSessionHeader<WasmRichDiagnostic> | WasmSessionItems<WasmRichSessionVc>) => void
+): WasmSessionStatus<WasmRichDiagnostic>
 export type WasmCounterexample = { raw: string; bindings: { name: string; value: string }[] }
 
 export declare function formatDafny(source: string): {

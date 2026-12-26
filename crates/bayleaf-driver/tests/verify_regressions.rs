@@ -3725,6 +3725,29 @@ method Bad(x: int) returns (b: Boxed) {
     );
 }
 
+/// With the heap as an array of Z3, the solver did not end for this method and ignored its limits.
+#[test]
+fn many_new_objects_in_one_method_verify() {
+    let news = ["int", "bool", "char", "seq<int>"].repeat(6);
+    let news: Vec<_> = (0..)
+        .zip(news)
+        .map(|(i, ty)| format!("  var c{i} := new C<{ty}>();"))
+        .collect();
+    let news = news.join("\n");
+    let src = format!(
+        r"class C<T(0)> {{
+  var t: T
+  constructor () {{ }}
+}}
+method Test() {{
+{news}
+  assert c0 != c4;
+}}
+"
+    );
+    assert_verify_ok(&["--verification-time-limit:15"], &src, "24 new objects");
+}
+
 /// Dafny checks the whole statement after the proof. After the statement it assumes only that the
 /// values are well-formed.
 #[test]
