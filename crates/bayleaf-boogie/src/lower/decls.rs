@@ -399,6 +399,7 @@ impl<'a> ReachBuilder<'a> {
                 }
             }
             TypedExprKind::FunctionCall {
+                at_label: _,
                 func,
                 owner_args,
                 type_args,

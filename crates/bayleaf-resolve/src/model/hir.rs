@@ -463,6 +463,8 @@ pub enum TypedExprKind {
         updates: Vec<(String, TypedExpr)>,
     },
     FunctionCall {
+        /// The label of the previous state of a two-state function.
+        at_label: Option<Box<str>>,
         func: DefId,
         /// Arguments of the type parameters of the type that declares `func`.
         owner_args: Vec<Ty>,
@@ -710,6 +712,8 @@ pub enum TypedStmtKind {
         predicate: TypedExpr,
     },
     MethodCall {
+        /// The label of the previous state of a two-state lemma.
+        at_label: Option<Box<str>>,
         method: DefId,
         /// Arguments of the type parameters of the type that declares `method`.
         owner_args: Vec<Ty>,

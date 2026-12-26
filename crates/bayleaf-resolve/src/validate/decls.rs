@@ -35,124 +35,9 @@ fn check_modules_and_duplicates(
         }
     }
 
-    // Duplicate top-level type declarations per module (skipping refining decls & included files).
-    let mut type_names: HashMap<usize, HashMap<String, Span>> = HashMap::new();
-    let mut check_top_type = |mod_idx: usize, name: &str, is_refining: bool, span: Span| {
-        if is_inc(pending, span) || is_refining {
-            return;
-        }
-        let seen = type_names.entry(mod_idx).or_default();
-        if seen.insert(name.to_owned(), span).is_some()
-            || ctx
-                .modules
-                .get(mod_idx)
-                .is_some_and(|m| m.submodules.contains_key(name))
-        {
-            diags.push((
-                span,
-                format!("duplicate name of top-level declaration: {name}"),
-            ));
-        }
-    };
-    for pd in &pending.datatypes {
-        check_top_type(
-            pd.mod_idx,
-            &pd.decl.name.name,
-            pd.decl.is_refining,
-            pd.decl.span,
-        );
-    }
-    for pc in &pending.classes {
-        check_top_type(
-            pc.mod_idx,
-            &pc.decl.name.name,
-            pc.decl.is_refining,
-            pc.decl.span,
-        );
-    }
-    for pt in &pending.traits {
-        check_top_type(
-            pt.mod_idx,
-            &pt.decl.name.name,
-            pt.decl.is_refining,
-            pt.decl.span,
-        );
-    }
-    for pn in &pending.newtypes {
-        check_top_type(
-            pn.mod_idx,
-            &pn.decl.name.name,
-            pn.decl.is_refining,
-            pn.decl.span,
-        );
-    }
-    for po in &pending.opaques {
-        check_top_type(
-            po.mod_idx,
-            &po.decl.name.name,
-            po.decl.is_refining,
-            po.decl.span,
-        );
-    }
-    for ps in &pending.subsets {
-        check_top_type(
-            ps.mod_idx,
-            &ps.decl.name.name,
-            ps.decl.is_refining,
-            ps.decl.span,
-        );
-    }
-    for pt in &pending.types {
-        check_top_type(
-            pt.mod_idx,
-            &pt.decl.name.name,
-            pt.decl.is_refining,
-            pt.decl.span,
-        );
-    }
-
-    // Duplicate top-level value members per module (const / function / method).
-    let mut top_vals: HashMap<usize, HashMap<String, Span>> = HashMap::new();
-    let mut check_top_val = |mod_idx: usize, name: &str, is_refining: bool, span: Span| {
-        if is_inc(pending, span) || is_refining {
-            return;
-        }
-        let seen = top_vals.entry(mod_idx).or_default();
-        if seen.insert(name.to_owned(), span).is_some()
-            || ctx
-                .modules
-                .get(mod_idx)
-                .is_some_and(|m| m.submodules.contains_key(name))
-        {
-            diags.push((span, format!("Duplicate member name: {name}")));
-        }
-    };
-    for pc in &pending.consts {
-        if pc.enclosing_type.is_none() {
-            check_top_val(pc.mod_idx, &pc.decl.name.name, false, pc.decl.span);
-        }
-    }
-    for pf in &pending.functions {
-        if pf.enclosing_datatype.is_none() {
-            check_top_val(
-                pf.mod_idx,
-                &pf.decl.name.name,
-                pf.decl.is_refining,
-                pf.decl.span,
-            );
-        }
-    }
-    for pm in &pending.methods {
-        if pm.enclosing_datatype.is_none()
-            && let Some(n) = &pm.decl.name
-        {
-            check_top_val(pm.mod_idx, &n.name, pm.decl.is_refining, pm.decl.span);
-        }
-    }
-
     // Compiled modules cannot import non-replaceable abstract modules.
     for &(dest_mod, lookup_mod, ref imp) in &pending.imports {
-        if is_inc(pending, imp.span) || pending.inherited_imports.contains(&(dest_mod, imp.span)) {
+        if is_inc(pending, imp.span) {
             continue;
         }
         let dest_abs = ctx.modules.get(dest_mod).is_some_and(|m| m.is_abstract);
@@ -164,14 +49,13 @@ fn check_modules_and_duplicates(
                     .get(target_mod)
                     .is_some_and(|m| m.is_abstract && !m.is_replaceable)
             {
-                let dest_name = ctx
-                    .modules
-                    .get(dest_mod)
-                    .map_or("module", |m| m.path.last().map_or("module", String::as_str));
-                let names: Vec<&str> = imp.target.iter().map(|i| i.name.as_str()).collect();
-                let tgt_name = names.join(".");
+                let dest_name = ctx.modules.get(dest_mod).map_or("_module", |m| {
+                    m.path.last().map_or("_module", String::as_str)
+                });
+                let tgt_name = path.join(".");
+                let position = imp.target.first().map_or(imp.span, |name| name.span);
                 diags.push((
-                    imp.target.first().map_or(imp.span, |part| part.span),
+                    position,
                     format!(
                         "a compiled module ({dest_name}) is not allowed to import an abstract module ({tgt_name})"
                     ),
@@ -211,83 +95,94 @@ fn check_module_cycles_and_names(
             .map_or("", |i| i.name.as_str());
         if !local_name.is_empty() {
             let mod_scope = &ctx.modules[mod_idx];
-            if !imp.opened && mod_idx != 0 && mod_scope.submodules.contains_key(local_name) {
+            if !imp.opened && mod_scope.submodules.contains_key(local_name) {
                 diags.push((
-                    imp.span,
+                    imp.local_name.as_ref().map_or(imp.span, |name| name.span),
                     format!(
                         "Import declaration uses same name as a module in the same scope: {local_name}"
                     ),
                 ));
+                continue;
             }
             let seen = import_spans.entry(mod_idx).or_default();
             if seen.insert(local_name, imp.span).is_some() {
-                diags.push((imp.span, format!("Duplicate name of import: {local_name}")));
+                diags.push((
+                    imp.local_name.as_ref().map_or(imp.span, |name| name.span),
+                    format!("Duplicate name of import: {local_name}"),
+                ));
             }
         }
     }
 }
 
 fn check_duplicate_members(pending: &PendingUnits, diags: &mut Vec<(Span, String)>) {
-    let check_members = |members: &[TopDecl], diags: &mut Vec<(Span, String)>| {
-        let mut seen: HashSet<&str> = HashSet::new();
-        for d in members {
-            match d {
-                TopDecl::Field(f) => {
-                    for (name, _) in &f.names {
-                        if !seen.insert(name.name.as_str()) {
-                            diags
-                                .push((name.span, format!("Duplicate member name: {}", name.name)));
-                        }
-                    }
-                }
-                TopDecl::Const(c) => {
-                    if !seen.insert(c.name.name.as_str()) {
-                        diags.push((c.span, format!("Duplicate member name: {}", c.name.name)));
-                    }
-                }
-                TopDecl::Function(f) => {
-                    if !seen.insert(f.name.name.as_str()) {
-                        diags.push((f.span, format!("Duplicate member name: {}", f.name.name)));
-                    }
-                }
-                TopDecl::Method(m) => {
-                    if m.kind != MethodKind::Constructor
-                        && let Some(mname) = &m.name
-                        && !mname.name.is_empty()
-                        && !seen.insert(mname.name.as_str())
-                    {
-                        diags.push((m.span, format!("Duplicate member name: {}", mname.name)));
-                    }
-                }
-                _ => {}
-            }
-        }
-    };
-
     for pc in &pending.classes {
         if !is_inc(pending, pc.decl.span) {
-            check_members(&pc.decl.members, diags);
+            check_members(HashSet::new(), &pc.decl.members, diags);
         }
     }
     for pt in &pending.traits {
         if !is_inc(pending, pt.decl.span) {
-            check_members(&pt.decl.members, diags);
+            check_members(HashSet::new(), &pt.decl.members, diags);
+        }
+    }
+    for pn in &pending.newtypes {
+        if !is_inc(pending, pn.decl.span) {
+            check_members(HashSet::new(), &pn.decl.members, diags);
+        }
+    }
+    for po in &pending.opaques {
+        if !is_inc(pending, po.decl.span) {
+            check_members(HashSet::new(), &po.decl.members, diags);
         }
     }
     for pd in &pending.datatypes {
         if is_inc(pending, pd.decl.span) {
             continue;
         }
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut names: HashSet<String> = HashSet::new();
         for c in &pd.decl.ctors {
-            if !seen.insert(c.name.name.as_str()) {
+            if !names.insert(format!("{}?", c.name.name)) {
                 diags.push((
-                    c.span,
-                    format!("Duplicate constructor name: {}", c.name.name),
+                    c.name.span,
+                    format!("Duplicate datatype constructor name: {}", c.name.name),
                 ));
             }
         }
-        check_members(&pd.decl.members, diags);
+        let params = pd.decl.ctors.iter().flat_map(|c| &c.params);
+        names.extend(params.filter_map(|p| p.name.as_ref().map(|name| name.name.clone())));
+        check_members(names, &pd.decl.members, diags);
+    }
+}
+
+/// Reports the members with a name that occurs earlier. `names` has the names that the type has
+/// without its members.
+fn check_members(mut names: HashSet<String>, members: &[TopDecl], diags: &mut Vec<(Span, String)>) {
+    let mut has_unnamed_constructor = false;
+    for member in members {
+        let declared: Vec<&bayleaf_syntax::Ident> = match member {
+            TopDecl::Field(field) => field.names.iter().map(|(name, _)| name).collect(),
+            TopDecl::Const(constant) => vec![&constant.name],
+            TopDecl::Function(function) => vec![&function.name],
+            TopDecl::Method(method) => {
+                let is_constructor = method.kind == MethodKind::Constructor;
+                let name = (method.name.as_ref()).filter(|name| !name.name.is_empty());
+                if name.is_none() && is_constructor {
+                    if has_unnamed_constructor {
+                        let message = "More than one anonymous constructor".to_owned();
+                        diags.push((method.span, message));
+                    }
+                    has_unnamed_constructor = true;
+                }
+                name.into_iter().collect()
+            }
+            _ => Vec::new(),
+        };
+        for name in declared {
+            if !names.insert(name.name.clone()) {
+                diags.push((name.span, format!("Duplicate member name: {}", name.name)));
+            }
+        }
     }
 }
 

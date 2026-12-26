@@ -625,6 +625,7 @@ impl<'a> HashCtx<'a> {
                 }
             }
             TypedExprKind::FunctionCall {
+                at_label,
                 func,
                 owner_args,
                 type_args,
@@ -633,6 +634,7 @@ impl<'a> HashCtx<'a> {
                 args,
             } => {
                 self.h.update_u8(29);
+                self.opt_str(at_label.as_deref());
                 self.def_ref(*func);
                 self.hash_tys(owner_args);
                 self.hash_tys(type_args);
@@ -944,6 +946,7 @@ impl<'a> HashCtx<'a> {
                 self.hash_expr(predicate);
             }
             TypedStmtKind::MethodCall {
+                at_label,
                 method,
                 owner_args,
                 type_args,
@@ -954,6 +957,7 @@ impl<'a> HashCtx<'a> {
                 by_block,
             } => {
                 self.h.update_u8(5);
+                self.opt_str(at_label.as_deref());
                 self.def_ref(*method);
                 self.hash_tys(owner_args);
                 self.hash_tys(type_args);

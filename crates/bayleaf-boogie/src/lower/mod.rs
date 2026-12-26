@@ -238,16 +238,59 @@ const fn arrow_freedom(kind: bayleaf_syntax::ArrowKind) -> u8 {
     }
 }
 
-/// `src` is an arrow type that allows more preconditions or more `reads` than the arrow type `dst`.
-fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
-    let freedom = |ty: &Ty| match unwrap_ghost_ty(ty) {
-        Ty::Arrow { kind, .. } => Some(arrow_freedom(*kind)),
-        _ => None,
+/// A function of the arrow type `src` accepts each argument that the arrow type `dst` allows.
+fn accepts_arguments(src: &Ty, dst: &Ty) -> bool {
+    match (unwrap_ghost_ty(src), unwrap_ghost_ty(dst)) {
+        (Ty::Arrow { params: own, .. }, Ty::Arrow { params: wanted, .. }) => {
+            (wanted.iter().zip(own)).all(|(wanted, own)| is_value_subtype(wanted, own))
+        }
+        _ => true,
+    }
+}
+
+/// Whether the constraint of `ty` says all that a value of a wider type needs to be a value of `ty`.
+///
+/// It does not for a function, whose precondition is not in the constraint, and for a reference,
+/// whose class is not in the constraint. Nor does it for a type that is nested too deep.
+fn has_complete_constraint(ty: &Ty, depth: usize) -> bool {
+    let all = |parts: &[Ty]| {
+        (parts.iter()).all(|part| depth < 3 && has_complete_constraint(part, depth + 1))
     };
+    let one = |part: &Ty| all(std::slice::from_ref(part));
+    match ty {
+        Ty::Bool
+        | Ty::Int
+        | Ty::Nat
+        | Ty::Real
+        | Ty::Char
+        | Ty::BitVec(_)
+        | Ty::Ordinal
+        | Ty::TypeParam { .. } => true,
+        Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) | Ty::Ghost(elem) => {
+            one(elem)
+        }
+        Ty::Map(key, value) | Ty::IMap(key, value) => one(key) && one(value),
+        Ty::Tuple(args) | Ty::Datatype { args, .. } => all(args),
+        Ty::Subset { base, args, .. } => one(base) && all(args),
+        Ty::Newtype { base, .. } => one(base),
+        _ => false,
+    }
+}
+
+/// `src` is an arrow type that allows more preconditions or more `reads` than the arrow type `dst`,
+/// or that accepts fewer arguments.
+fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
     if let (Some(src), Some(dst)) = (element_type(src), element_type(dst)) {
         return narrows_arrow(src, dst);
     }
-    matches!((freedom(src), freedom(dst)), (Some(src), Some(dst)) if src > dst)
+    let arrow = |ty: &Ty| match unwrap_ghost_ty(ty) {
+        Ty::Arrow { kind, .. } => Some(arrow_freedom(*kind)),
+        _ => None,
+    };
+    let (Some(from), Some(to)) = (arrow(src), arrow(dst)) else {
+        return false;
+    };
+    from > to || !accepts_arguments(src, dst)
 }
 
 const fn is_partial_arrow(ty: &Ty) -> bool {
@@ -1629,8 +1672,8 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// A function of type `->` has no precondition, and only a function of type `~>` can read the
-    /// heap. The obligation that the function `expr` of type `src` is a value of the arrow type
-    /// `dst`.
+    /// heap. A function of the type `dst` accepts all arguments of that type. The obligation that the
+    /// function `expr` of type `src` is a value of the arrow type `dst`.
     pub(super) fn arrow_constraint(
         &self,
         expr: &BoogieExpr,
@@ -1660,9 +1703,18 @@ impl<'a> LowerCtx<'a> {
                 BoogieExpr::implies(is_in, fits),
             ));
         }
-        let (Ty::Arrow { kind: from, .. }, Ty::Arrow { params, kind, .. }) = (src, dst) else {
+        let (
+            Ty::Arrow {
+                kind: from,
+                params: own_params,
+                ..
+            },
+            Ty::Arrow { params, kind, .. },
+        ) = (src, dst)
+        else {
             return None;
         };
+        let mut parts = Vec::new();
         let mut vars = Vec::new();
         let mut args = vec![expr.clone()];
         let mut guards = Vec::new();
@@ -1670,17 +1722,22 @@ impl<'a> LowerCtx<'a> {
             let name = format!("$arg_{index}");
             let arg = BoogieExpr::var(&name);
             guards.extend(self.is_constraint(&arg, ty));
+            if let Some(own) = own_params.get(index)
+                && !is_value_subtype(ty, own)
+            {
+                parts.extend(self.is_constraint(&arg, own));
+            }
             vars.push((name, self.sort_of_ty(ty)));
             args.push(self.box_expr(arg, ty));
         }
         let arity = params.len();
-        let mut parts = Vec::new();
-        if *kind == bayleaf_syntax::ArrowKind::Pure {
+        let is_freer = arrow_freedom(*from) > arrow_freedom(*kind);
+        if is_freer && *kind == bayleaf_syntax::ArrowKind::Pure {
             let used = &self.partial_arrow_arities;
             used.set(used.get() | 1 << arity);
             parts.push(BoogieExpr::app(format!("Requires#{arity}"), args.clone()));
         }
-        if *from == bayleaf_syntax::ArrowKind::Total {
+        if is_freer && *from == bayleaf_syntax::ArrowKind::Total {
             let used = &self.reading_arrow_arities;
             used.set(used.get() | 1 << arity);
             parts.push(BoogieExpr::app(
@@ -1700,6 +1757,47 @@ impl<'a> LowerCtx<'a> {
             body
         } else {
             BoogieExpr::forall(vars, Vec::new(), None, body)
+        })
+    }
+
+    /// The fact that the function `value` of type `->` has no precondition. A proof needs it where
+    /// this function is also a value of a type `-->` or `~>`.
+    ///
+    /// The fact is only for arguments of the declared parameter types. There is no fact if our text
+    /// cannot state the type of a parameter in full: see [`has_complete_constraint`].
+    pub(super) fn total_arrow_fact(&self, value: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+        let Ty::Arrow {
+            params,
+            kind: bayleaf_syntax::ArrowKind::Pure,
+            ..
+        } = unwrap_ghost_ty(ty)
+        else {
+            return None;
+        };
+        if !params.iter().all(|ty| has_complete_constraint(ty, 0)) {
+            return None;
+        }
+        let mut vars = Vec::new();
+        let mut args = vec![value.clone()];
+        let mut guards = Vec::new();
+        for (index, ty) in params.iter().enumerate() {
+            let name = format!("$arg_{index}");
+            let arg = BoogieExpr::var(&name);
+            guards.extend(self.is_constraint(&self.unbox_expr(arg.clone(), ty), ty));
+            vars.push((name, BoogieSort::Box));
+            args.push(arg);
+        }
+        let used = &self.partial_arrow_arities;
+        used.set(used.get() | 1 << params.len());
+        let requires = BoogieExpr::app(format!("Requires#{}", params.len()), args);
+        let body = (guards.into_iter().reduce(BoogieExpr::and)).map_or_else(
+            || requires.clone(),
+            |guard| BoogieExpr::implies(guard, requires.clone()),
+        );
+        Some(if vars.is_empty() {
+            body
+        } else {
+            BoogieExpr::forall(vars, vec![vec![requires]], None, body)
         })
     }
 
@@ -1730,6 +1828,15 @@ impl<'a> LowerCtx<'a> {
             *kind = own;
         }
         // The elements of a display decide the type of the elements.
+        if let TypedExprKind::SeqDisplay(elems) | TypedExprKind::SetDisplay { elems, .. } = &e.kind
+            && matches!(element_type(&e.ty), Some(Ty::Arrow { .. }))
+            && let Some(narrow) = elems
+                .iter()
+                .find(|x| element_type(&e.ty).is_some_and(|elem| !is_value_subtype(&x.ty, elem)))
+            && let Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) = ty.to_mut()
+        {
+            **elem = narrow.ty.clone();
+        }
         if let TypedExprKind::SeqDisplay(elems) | TypedExprKind::SetDisplay { elems, .. } = &e.kind
             && matches!(element_type(&e.ty), Some(Ty::Arrow { .. }))
             && let Some(widest) = elems
@@ -1820,7 +1927,12 @@ impl<'a> LowerCtx<'a> {
                 return None;
             }
             let value = self.coerce_to_expected_sort(value.clone(), &own, param_ty);
-            let constraint = self.assert_type_constraint(&value, &own, param_ty)?;
+            // The parameters of an arrow type can have type parameters here, so they say nothing.
+            let constraint = if narrows_arrow(&own, param_ty) {
+                self.is_constraint(&value, param_ty)?
+            } else {
+                self.assert_type_constraint(&value, &own, param_ty)?
+            };
             return Some(ArgumentConstraint {
                 is_known: true,
                 ty,

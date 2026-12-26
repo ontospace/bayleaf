@@ -241,6 +241,7 @@ fn fuzz_smoke_pipeline_500_cases() {
                 is_root: true,
                 is_library: false,
                 program,
+                line_starts: bayleaf_syntax::line_starts(&sources, file_id),
             };
             if let Ok(resolved) = resolve_units(&[unit], &opts) {
                 let rewritten = rewrite_program(&resolved, &opts);

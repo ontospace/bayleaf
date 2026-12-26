@@ -4,4 +4,4 @@ pub(crate) mod scc;
 pub mod scope;
 pub mod types;
 pub mod unify;
-pub(crate) mod visitor;
+pub mod visitor;

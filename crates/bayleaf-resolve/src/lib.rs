@@ -39,6 +39,7 @@ fn new_context(opts: &DafnyOptions) -> ResolverCtx {
 /// # Errors
 /// Returns resolution or type-checking [`Diagnostic`]s when semantic checking fails. The warnings of
 /// the program come before the errors.
+#[allow(clippy::too_many_lines)]
 pub fn resolve_units(
     units: &[LoadedUnit],
     opts: &DafnyOptions,
@@ -54,11 +55,14 @@ pub fn resolve_units(
     let mut pending = PendingUnits::new();
 
     for unit in units {
+        ctx.line_starts
+            .insert(unit.file_id, unit.line_starts.clone());
         let is_included = unit.is_library || !unit.is_root;
         if is_included {
             pending.included_files.insert(unit.file_id);
             ctx.included_files.insert(unit.file_id);
         }
+        ctx.assign_ops.extend(&unit.program.assign_ops);
         register_declarations(
             &mut ctx,
             &unit.program.decls,
@@ -83,14 +87,25 @@ pub fn resolve_units(
     resolve_all_bodies(&mut ctx, &pending, opts);
     let body_errors = signature_errors..ctx.diagnostics.len();
     passes::pretype::solve_deferred_members(&mut ctx);
+    ctx.unifier.bind_open_reals();
+    passes::operands::check_deferred_operands(&mut ctx);
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
     passes::expr_resolve::infer_remaining_cast_types(&mut ctx);
+    crate::validate::solve_type_bounds(&mut ctx);
     let resolver_errors = ctx.diagnostics.len();
     crate::validate::validate_pre_finalize(&mut ctx, &pending, opts);
+    let underspecified = crate::validate::underspecified_types(&ctx, &pending);
     finalize_program_types(&mut ctx);
     passes::refine_modules::record_replaced_defs(&mut ctx, &pending);
     crate::validate::validate_program(&mut ctx, &pending, opts);
+    if ctx.diagnostics.is_empty() {
+        for (span, message) in underspecified {
+            ctx.error(span, message);
+        }
+    }
+    let phases = passes::shadow::ErrorPhases::new(&ctx.diagnostics, resolver_errors, body_errors);
+    crate::validate::skip_dependent_modules(&mut ctx, &pending, units);
     let is_resolved = ctx.diagnostics.is_empty();
     if is_resolved {
         passes::refine_modules::check_replacements(&mut ctx, &pending);
@@ -107,8 +122,7 @@ pub fn resolve_units(
     let late = passes::shadow::LateWarnings {
         matches,
         precedence: passes::precedence::find_precedence_warnings(&ctx, units),
-        resolver_errors,
-        body_errors,
+        phases,
         inference: found.inference,
         limit: match opts.resource_limit {
             None | Some(0) => "timeLimit",
@@ -229,14 +243,6 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
     }
 }
 
-fn default_proxy_except(ty: &Ty, keep: &HashSet<u32>) -> Ty {
-    match ty {
-        Ty::Proxy(id) if !keep.contains(id) => Ty::Int,
-        Ty::Proxy(_) => ty.clone(),
-        _ => ty.map_children(&mut |c| default_proxy_except(c, keep)),
-    }
-}
-
 /// For the position of an expression: the type that it got early, and its last type.
 type WidenedTypes = HashMap<Span, Vec<(Ty, Ty)>>;
 
@@ -287,7 +293,7 @@ impl<'u> Finalizer<'u> {
     }
 
     fn ty(&self, ty: &mut Ty) {
-        *ty = default_proxy_except(&self.unifier.resolve(ty), &self.keep);
+        *ty = self.unifier.resolve(ty).default_proxies(&self.keep);
     }
 
     fn tys<'a>(&self, tys: impl IntoIterator<Item = &'a mut Ty>) {
@@ -838,7 +844,7 @@ method Ok(p: Plain<F>) {}
             resolve_src(&format!("{src}method Bad(p: Eq<F>) {{}}\n")).expect_err("must fail");
         assert_eq!(
             errs,
-            ["type parameter passed to 'Eq' must support equality (got 'F')"]
+            ["type parameter (T) passed to type Eq must support equality (got F)"]
         );
     }
 
