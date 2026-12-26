@@ -559,7 +559,7 @@ impl<'a> LowerCtx<'a> {
             hidden_defs: HashSet::new(),
             has_hide_all: false,
             auto_reveal_opacity: opts.default_function_opacity.as_deref()
-                == Some("autoRevealDependencies"),
+                == Some("AutoRevealDependencies"),
             consts_by_id: prog.program.consts.iter().map(|c| (c.id, c)).collect(),
             bodyless_loops: &prog.program.bodyless_loops,
             cur_heap: BoogieExpr::var("$Heap"),

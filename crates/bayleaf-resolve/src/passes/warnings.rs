@@ -16,6 +16,7 @@ use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::model::visitor::{HirVisitor, PatternVars, guard_vars, walk_expr, walk_stmt};
 use crate::passes::decl_resolve::attr_bool;
+use crate::passes::null_flow::NullFlow;
 
 /// Does the declaration have `{:name}`, or `@AtName`?
 fn has_attribute(attrs: &[Attribute], name: &str, at_name: &str) -> bool {
@@ -363,6 +364,7 @@ pub fn find_body_warnings(ctx: &ResolverCtx, units: &[LoadedUnit]) -> BodyWarnin
         fixed: HashSet::new(),
         mutable: HashSet::new(),
         found: BodyWarnings::default(),
+        null_tests: Vec::new(),
     };
     for f in &ctx.program.functions {
         finder.defaults(&f.params);
@@ -415,6 +417,12 @@ pub fn find_body_warnings(ctx: &ResolverCtx, units: &[LoadedUnit]) -> BodyWarnin
         ty.constraint.iter().for_each(|e| finder.visit_expr(e));
     }
     finder.found.linter.truncate(linter);
+    if !finder.null_tests.is_empty() {
+        let flow = NullFlow::new(ctx);
+        finder.null_tests.retain(|(_, e)| flow.can_be_null(e));
+        let uncertain: HashSet<Span> = finder.null_tests.iter().map(|(at, _)| *at).collect();
+        (finder.found.inference).retain(|warning| !uncertain.contains(&warning.span));
+    }
     finder.found
 }
 
@@ -431,6 +439,8 @@ struct Finder<'a> {
     /// The local variables and out-parameters. Bound variables and in-parameters never change.
     mutable: HashSet<LocalId>,
     found: BodyWarnings,
+    /// The operators and the other operands of the warnings about `null`.
+    null_tests: Vec<(Span, TypedExpr)>,
 }
 
 impl Finder<'_> {
@@ -548,8 +558,25 @@ impl Finder<'_> {
             (BinOp::Eq | BinOp::Neq, ty) if is_non_null(ty) => {
                 let name = match &other.kind {
                     TypedExprKind::Local(_, name) => Some(format!("variable '{name}'")),
-                    TypedExprKind::FieldRead { field, .. } => Some(format!("field '{field}'")),
-                    TypedExprKind::ConstRef(_, name, ..) => Some(format!("field '{name}'")),
+                    TypedExprKind::FieldRead {
+                        receiver,
+                        owner,
+                        field,
+                    } => (self.is_field_non_null(receiver, *owner, field))
+                        .then(|| format!("field '{field}'")),
+                    TypedExprKind::ConstRef(id, name, ..) => (self.ctx.const_decl(*id))
+                        .is_none_or(|c| is_non_null(&c.ty))
+                        .then(|| format!("field '{name}'")),
+                    TypedExprKind::DatatypeDestructor {
+                        datatype,
+                        field_name,
+                        ..
+                    } => (self.ctx.datatype(*datatype))
+                        .into_iter()
+                        .flat_map(|datatype| &datatype.ctors)
+                        .flat_map(|ctor| &ctor.params)
+                        .any(|param| param.name == *field_name && is_non_null(&param.ty))
+                        .then(|| format!("field '{field_name}'")),
                     _ => None,
                 };
                 let hint = name.map_or_else(String::new, |name| {
@@ -570,7 +597,29 @@ impl Finder<'_> {
             }
             _ => return,
         };
+        self.null_tests.push((at, other.clone()));
         (self.found.inference).push(Diagnostic::warning(at, message));
+    }
+
+    /// Has the declaration of a field a type without `null`? If the type is a type parameter, Dafny
+    /// does not name the field.
+    fn is_field_non_null(&self, receiver: &TypedExpr, owner: Option<DefId>, name: &str) -> bool {
+        let program = &self.ctx.program;
+        let receiver = self.ctx.unifier.resolve(&receiver.ty);
+        let owner = owner.or_else(|| match receiver.unwrap_ghost().unwrap_subset_base() {
+            Ty::Class { id, .. } | Ty::Trait { id, .. } => Some(*id),
+            _ => None,
+        });
+        let of_class = (program.classes.iter())
+            .filter(|class| Some(class.id) == owner)
+            .flat_map(|class| &class.fields)
+            .find(|field| field.name == name);
+        // The field can come from a trait.
+        let field = of_class.or_else(|| {
+            let fields = program.traits.iter().flat_map(|t| &t.fields);
+            fields.into_iter().find(|field| field.name == name)
+        });
+        field.is_none_or(|field| is_non_null(&field.ty))
     }
 }
 

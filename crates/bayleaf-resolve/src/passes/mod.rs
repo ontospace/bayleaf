@@ -3,6 +3,7 @@ pub mod decl_resolve;
 pub mod determinism;
 pub mod expr_resolve;
 pub mod module_dependencies;
+pub mod null_flow;
 pub mod precedence;
 pub mod pretype;
 pub mod redundant_branches;

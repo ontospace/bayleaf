@@ -37,8 +37,8 @@ fn observe(name: &str, options: &[&str]) -> Vec<String> {
     lines
 }
 
-fn check_directory(directory: &str) {
-    let path = PathBuf::from(FIXTURES).join(directory);
+fn check_directory() {
+    let path = PathBuf::from(FIXTURES);
     let mut names: Vec<String> = fs::read_dir(path)
         .expect("fixtures")
         .map(|e| e.expect("entry").path())
@@ -49,7 +49,6 @@ fn check_directory(directory: &str) {
     assert_ne!(names, Vec::<String>::new());
     let mut wrong = Vec::new();
     for name in names {
-        let name = format!("{directory}{name}");
         let expected = fs::read_to_string(format!("{FIXTURES}/{name}.expected")).expect("expected");
         let mut lines = expected.lines().map(str::to_owned);
         let exit = lines.next();
@@ -68,29 +67,19 @@ fn check_directory(directory: &str) {
 
 #[test]
 fn verdicts_are_those_of_dafny() {
-    check_directory("");
+    check_directory();
 }
 
-/// Dafny gives other verdicts here, because an earlier probe changes its program. See the comment
-/// of the module `dead_code`.
+/// Dafny gives the result of the last block to all blocks of an unrolled program.
 #[test]
-fn verdicts_are_those_of_the_solver_where_dafny_keeps_an_old_probe() {
-    check_directory("differences/");
-}
-
-#[test]
-fn an_unrolled_loop_reaches_only_the_given_number_of_visits() {
-    let dead = |visits: &str| -> Vec<String> {
+fn an_unrolled_program_has_one_verdict() {
+    let last = |visits: &str| {
         let lines = observe("while_break", &["--loop-unroll", visits]);
-        let dead = lines.into_iter().filter(|l| l.contains("unreachable"));
-        dead.map(|l| l.replace("Code at while_break.dfy", ""))
-            .collect()
+        lines.into_iter().find(|l| l.starts_with("Out of"))
     };
-    let after = |position: &str| format!("{position} is potentially unreachable.");
-    assert!(dead("0").contains(&after("(18,11)")));
-    assert!(!dead("0").contains(&after("(5,10)")));
-    // The loop leaves at 3 with `break`, so no number of visits reaches the branch for 4.
-    assert_eq!(dead("5"), [after("(12,18)")]);
+    let summary = |n: u32| Some(format!("Out of 9 basic blocks, {n} are reachable."));
+    assert_eq!(last("0"), summary(0));
+    assert_eq!(last("5"), summary(9));
 }
 
 #[test]
@@ -192,6 +181,10 @@ fn wrong_inputs_are_errors() {
         out,
         "*** Error: Only one .dfy file can be specified for testing\n"
     );
+    let library = fixture("while_break");
+    let (exit, out) = run(&["--allow-warnings", "--library", &library, &fixture("lemma")]);
+    assert_eq!(exit, ExitValue::PreprocessingError);
+    assert!(out.ends_with("Error: Only one .dfy file can be specified for testing\n"));
     let (exit, out) = run(&[&fixture("missing")]);
     assert_eq!(exit, ExitValue::PreprocessingError);
     assert!(out.starts_with("CLI: Error: file "), "{out}");

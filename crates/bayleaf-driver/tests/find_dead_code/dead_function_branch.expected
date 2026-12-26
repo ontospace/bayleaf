@@ -1,0 +1,8 @@
+exit 0
+Code at dead_function_branch.dfy(5,25) is reachable.
+Code at dead_function_branch.dfy(2,2) is reachable.
+Code at dead_function_branch.dfy(6,2) is reachable.
+Code at dead_function_branch.dfy(2,2):initialstate is reachable.
+Code at dead_function_branch.dfy(5,25)#elseBranch is reachable.
+Code at dead_function_branch.dfy(5,18)#thenBranch is reachable.
+Out of 6 basic blocks, 6 are reachable.

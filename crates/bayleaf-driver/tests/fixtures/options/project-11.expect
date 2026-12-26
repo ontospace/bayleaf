@@ -1,0 +1,4 @@
+verify plog/dfyconfig.toml
+dfyconfig.toml(1,0): Error: unsupported verification logger config: foo
+Dafny program verifier finished with 1 verified, 0 errors
+[exit 4]

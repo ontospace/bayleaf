@@ -74,7 +74,9 @@ pub fn resolve_units(
     refresh_cached_export_views(&mut ctx);
     populate_export_member_sigs(&mut ctx, &pending);
     check_extends_and_overrides(&mut ctx, &pending, opts);
+    let signature_errors = ctx.diagnostics.len();
     resolve_all_bodies(&mut ctx, &pending, opts);
+    let body_errors = signature_errors..ctx.diagnostics.len();
     passes::pretype::solve_deferred_members(&mut ctx);
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
@@ -100,6 +102,7 @@ pub fn resolve_units(
         matches,
         precedence: passes::precedence::find_precedence_warnings(&ctx, units),
         resolver_errors,
+        body_errors,
         inference: found.inference,
         limit: match opts.resource_limit {
             None | Some(0) => "timeLimit",
@@ -118,9 +121,10 @@ pub fn resolve_units(
             .map(|d| d.with_refining_module(modules))
             .collect()
     };
-    let (warnings, errors) = (locate(ctx.warnings), locate(ctx.diagnostics));
-    if !errors.is_empty() {
-        return Err([warnings, errors].concat());
+    let has_errors = !ctx.diagnostics.is_empty();
+    let warnings = locate(ctx.warnings);
+    if has_errors {
+        return Err(warnings);
     }
     ctx.program.warnings = warnings;
 

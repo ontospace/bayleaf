@@ -157,6 +157,8 @@ pub struct ResolverCtx {
     /// the type at that time, and the type with its inferred parts. A later use can widen the
     /// inferred part, for example from `nat` to `int`.
     pub provisional_types: Vec<(Span, Ty, Ty)>,
+    /// The local variables without a declared type.
+    pub inferred_locals: HashSet<LocalId>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     pub export_fn_sigs: HashMap<(usize, DefId), (Vec<Ty>, Ty)>,
     pub export_method_sigs: HashMap<(usize, DefId), (Vec<Ty>, Vec<Ty>)>,
@@ -244,6 +246,7 @@ impl ResolverCtx {
             deferred_members: Vec::new(),
             late_consts: Vec::new(),
             provisional_types: Vec::new(),
+            inferred_locals: HashSet::new(),
             deferred_in_bounds: Vec::new(),
             export_fn_sigs: HashMap::new(),
             export_method_sigs: HashMap::new(),

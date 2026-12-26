@@ -2366,10 +2366,27 @@ fn apply_widened_local_tys_expr(expr: &mut TypedExpr, widened: &HashMap<LocalId,
             apply_widened_local_tys_expr(b, widened);
             apply_widened_local_tys_expr(c, widened);
         }
+        TypedExprKind::ArrayLength { receiver: e, .. } => {
+            apply_widened_local_tys_expr(e, widened);
+        }
+        TypedExprKind::MemLoc {
+            receiver, indices, ..
+        } => {
+            for e in receiver.as_deref_mut().into_iter().chain(indices) {
+                apply_widened_local_tys_expr(e, widened);
+            }
+        }
+        TypedExprKind::NewArray { dims, init, .. } => {
+            for e in dims.iter_mut().chain(init.as_deref_mut()) {
+                apply_widened_local_tys_expr(e, widened);
+            }
+        }
         TypedExprKind::Tuple(xs)
         | TypedExprKind::SeqDisplay(xs)
         | TypedExprKind::SetDisplay { elems: xs, .. }
         | TypedExprKind::MultiSetDisplay(xs)
+        | TypedExprKind::NewObject { args: xs, .. }
+        | TypedExprKind::Unchanged { exprs: xs, .. }
         | TypedExprKind::DatatypeCtor { args: xs, .. } => {
             for x in xs {
                 apply_widened_local_tys_expr(x, widened);
@@ -2498,6 +2515,17 @@ fn apply_widened_local_tys_expr(expr: &mut TypedExpr, widened: &HashMap<LocalId,
     }
 }
 
+fn apply_widened_local_tys_decreases(
+    decreases: &mut [TypedDecreases],
+    widened: &HashMap<LocalId, Ty>,
+) {
+    for measure in decreases {
+        if let TypedDecreases::Expr(e) = measure {
+            apply_widened_local_tys_expr(e, widened);
+        }
+    }
+}
+
 fn apply_widened_local_tys_rhs(rhs: &mut [TypedAssignRhs], widened: &HashMap<LocalId, Ty>) {
     for r in rhs {
         if let TypedAssignRhs::Expr(e) = r {
@@ -2602,13 +2630,14 @@ fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<Loca
             TypedStmtKind::While {
                 cond,
                 invariants,
+                decreases,
                 modifies,
                 body,
-                ..
             } => {
                 if let Some(c) = cond {
                     apply_widened_local_tys_expr(c, widened);
                 }
+                apply_widened_local_tys_decreases(decreases, widened);
                 for inv in invariants {
                     apply_widened_local_tys_expr(&mut inv.expr, widened);
                 }
@@ -2623,11 +2652,13 @@ fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<Loca
                 start,
                 end,
                 invariants,
+                decreases,
                 modifies,
                 body,
                 ..
             } => {
                 apply_widened_local_tys_expr(start, widened);
+                apply_widened_local_tys_decreases(decreases, widened);
                 if let Some(e) = end {
                     apply_widened_local_tys_expr(e, widened);
                 }
@@ -3168,6 +3199,9 @@ fn build_var_decl_method_outs(
             }
             resolved_ty
         } else {
+            // Later values can give the variable a wider type.
+            scope.unannotated_locals.insert(id);
+            ctx.inferred_locals.insert(id);
             inferred_ret.unwrap_or_else(|| ctx.unifier.fresh_proxy())
         };
         ctx.check_new_name(scope, "local-variable", &bv.name.name, bv.name.span);
@@ -3412,6 +3446,7 @@ fn build_var_decl_bindings(
                 .is_some();
         if bv.ty.is_none() {
             scope.unannotated_locals.insert(id);
+            ctx.inferred_locals.insert(id);
         } else {
             ctx.typed_locals.insert(id);
         }

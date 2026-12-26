@@ -1,0 +1,8 @@
+includes = ["A.DFY"]
+
+[options]
+default-function-opacity = 0
+general-traits = 1
+warn-shadowing = []
+warn-missing-constructor-parentheses = " true "
+unknown = { a = 1 }
