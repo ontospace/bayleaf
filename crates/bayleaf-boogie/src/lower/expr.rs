@@ -2132,16 +2132,17 @@ fn lower_arrow_meta<S: BuildHasher + Clone>(
     fuel: Option<&BoogieExpr>,
 ) -> BoogieExpr {
     let is_req = matches!(expr.kind, TypedExprKind::ArrowRequires { .. });
-    if is_req
-        && matches!(
-            callee.ty.unwrap_subset_base(),
-            Ty::Arrow {
-                kind: ArrowKind::Pure,
-                ..
-            }
-        )
-    {
-        return BoogieExpr::BoolLit(true);
+    // The type of the function gives the answer: a `->` has no precondition, and only a `~>` reads.
+    match ctx.own_type(callee).unwrap_subset_base() {
+        Ty::Arrow {
+            kind: ArrowKind::Pure,
+            ..
+        } if is_req => return BoogieExpr::BoolLit(true),
+        Ty::Arrow {
+            kind: ArrowKind::Pure | ArrowKind::Partial,
+            ..
+        } if !is_req => return BoogieExpr::app("Set#Empty", Vec::new()),
+        _ => {}
     }
     let lc = lower_expr(ctx, callee, env, fuel.cloned());
     let mut full_args = vec![lc];
@@ -8586,7 +8587,7 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
             wf_argument_type(ctx, a, &la, param_ty, &[], ARGUMENT_TYPE, out);
         }
     }
-    if let Ty::Arrow { kind, params, .. } = callee.ty.unwrap_subset_base()
+    if let Ty::Arrow { kind, params, .. } = ctx.own_type(callee).unwrap_subset_base()
         && !matches!(kind, ArrowKind::Pure)
     {
         let lc = lower_expr(ctx, callee, env, None);
@@ -9127,6 +9128,26 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
             wf_expr_inner(ctx, callee, env, current_fn, fuel, out);
             for a in args {
                 wf_expr_inner(ctx, a, env, current_fn, fuel, out);
+            }
+            // `f.reads(x)` of a `~>` has the precondition of `f(x)`.
+            if matches!(expr.kind, TypedExprKind::ArrowReads { .. })
+                && let Ty::Arrow {
+                    kind: ArrowKind::Total,
+                    params,
+                    ..
+                } = ctx.own_type(callee).unwrap_subset_base()
+            {
+                let mut call_args = vec![lower_expr(ctx, callee, env, None)];
+                for (a, ty) in args.iter().zip(params) {
+                    let arg = lower_expr(ctx, a, env, None);
+                    call_args.push(ctx.box_expr(arg, ty));
+                }
+                let requires = ensure_requires_decl(ctx, args.len());
+                out.push(WfItem::Assert(
+                    sp,
+                    "function precondition could not be proved".to_owned(),
+                    BoogieExpr::app(requires, call_args),
+                ));
             }
         }
         TypedExprKind::DatatypeUpdate {

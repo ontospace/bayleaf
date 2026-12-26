@@ -1491,11 +1491,6 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     )
     .map(std::rc::Rc::new);
     if uses_heap && !f.reads_star {
-        for r in &f.reads {
-            let mut r_obs = Vec::new();
-            wf_expr(ctx, r, &env, None, &mut r_obs);
-            emit_wf_cmds(ctx, r_obs, &mut body);
-        }
         let frames = f
             .reads
             .iter()
@@ -1554,6 +1549,14 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             )));
         } else {
             body.push(BoogieCmd::Assume(req_expr));
+        }
+    }
+    // The preconditions are known in the `reads` clause.
+    if uses_heap && !f.reads_star {
+        for r in &f.reads {
+            let mut r_obs = Vec::new();
+            wf_expr(ctx, r, &env, None, &mut r_obs);
+            emit_wf_cmds(ctx, r_obs, &mut body);
         }
     }
     check_trait_override_reads(ctx, f, &env, &mut body);

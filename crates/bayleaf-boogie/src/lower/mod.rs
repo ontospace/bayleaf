@@ -268,6 +268,7 @@ fn is_value_subtype(a: &Ty, b: &Ty) -> bool {
                 && is_value_subtype(r1, r2)
         }
         (Ty::Seq(a), Ty::Seq(b)) | (Ty::Set(a), Ty::Set(b)) => is_value_subtype(a, b),
+        (Ty::Nat, Ty::Int) => true,
         _ if a == b => true,
         (Ty::Subset { base, .. }, _) => is_value_subtype(base, b),
         _ => false,
