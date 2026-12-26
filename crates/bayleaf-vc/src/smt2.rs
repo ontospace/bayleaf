@@ -1333,7 +1333,7 @@ fn fp_smt_define_fun(name: &str) -> Option<String> {
         "is_positive" => format!("((x {sort})) Bool (fp.isPositive x)"),
         "is_negative" => format!("((x {sort})) Bool (fp.isNegative x)"),
         "is_finite" => {
-            format!("((x {sort})) Bool (and (not (fp.isNaN x)) (not (fp.isInfinite x))))")
+            format!("((x {sort})) Bool (and (not (fp.isNaN x)) (not (fp.isInfinite x)))")
         }
         "equal" => format!("((x {sort}) (y {sort})) Bool (fp.eq x y)"),
         "lt" => format!("((x {sort}) (y {sort})) Bool (fp.lt x y)"),
@@ -1355,7 +1355,7 @@ fn fp_smt_define_fun(name: &str) -> Option<String> {
         "truncate" => format!("((x {sort})) {sort} (fp.roundToIntegral RTZ x)"),
         "to_real" => format!("((x {sort})) Real (fp.to_real x)"),
         "to_int" => {
-            format!("((x {sort})) Int (to_int (fp.to_real (fp.roundToIntegral RTZ x))))")
+            format!("((x {sort})) Int (to_int (fp.to_real (fp.roundToIntegral RTZ x)))")
         }
         _ => return None,
     };
@@ -1498,5 +1498,51 @@ mod tests {
         assert!(pre_no_fp.contains("(set-option :smt.arith.solver 2)"));
         let pre_delta_fp = emit_shared_preamble(&[0], &cache, &opts, true);
         assert!(pre_delta_fp.contains("(set-option :smt.arith.solver 6)"));
+
+        for prefix in ["fp32", "fp64"] {
+            for op in [
+                "is_nan",
+                "is_infinite",
+                "is_zero",
+                "is_normal",
+                "is_subnormal",
+                "is_positive",
+                "is_negative",
+                "is_finite",
+                "equal",
+                "lt",
+                "le",
+                "gt",
+                "ge",
+                "add",
+                "sub",
+                "mul",
+                "div",
+                "min",
+                "max",
+                "neg",
+                "abs",
+                "sqrt",
+                "floor",
+                "ceiling",
+                "round",
+                "truncate",
+                "to_real",
+                "to_int",
+            ] {
+                let name = format!("{prefix}_{op}");
+                let def = fp_smt_define_fun(&name).expect("fp define-fun");
+                let mut depth = 0_i32;
+                for ch in def.chars() {
+                    if ch == '(' {
+                        depth += 1;
+                    } else if ch == ')' {
+                        depth -= 1;
+                        assert!(depth >= 0, "unbalanced ) in {def}");
+                    }
+                }
+                assert_eq!(depth, 0, "unbalanced parens in {def}");
+            }
+        }
     }
 }
