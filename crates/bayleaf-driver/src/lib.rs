@@ -587,8 +587,7 @@ fn verify_collecting_logs(
                     // The proof of an `assert` and the code after it can have the same check.
                     let mut reads_errors = HashSet::new();
                     for meta in failing.iter().filter_map(|&idx| vc.assertions.get(idx)) {
-                        if meta.kind == AssertMeta::READS_CHECK
-                            && !reads_errors.insert((meta.span, &meta.message))
+                        if meta.is_reads_check() && !reads_errors.insert((meta.span, &meta.message))
                         {
                             continue;
                         }

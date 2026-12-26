@@ -95,9 +95,9 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
                         BoogieExpr::and(BoogieExpr::var(&cur_reach), BoogieExpr::not(e.clone())),
                     ));
                     assertions.push((meta.clone(), fail_flag));
-                    let is_opaque =
-                        meta.kind == AssertMeta::READS_CHECK || meta.kind == "well-formedness";
-                    if is_opaque && contains_quant(e, false) {
+                    if meta.kind == AssertMeta::READS_CHECK_ONLY
+                        || meta.kind == "well-formedness" && contains_quant(e, false)
+                    {
                         continue;
                     }
                     e

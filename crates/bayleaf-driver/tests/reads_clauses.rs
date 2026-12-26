@@ -715,3 +715,47 @@ fn arguments_that_read_nothing_need_no_reads_clause() {
         same_as_dafny("--reads-clauses-on-methods:false", &[(&program, expected)]);
     }
 }
+
+/// A failed check is a fact for the later checks, but not if it is in the condition of a statement.
+#[test]
+fn a_reads_check_hides_the_same_check_after_it() {
+    let read = "insufficient reads clause to invoke function";
+    for (code, expected) in [
+        ("method A(c: K) reads {} { if c.F() == c.F() { } }", 1),
+        (
+            "method P(i: int, j: int) { } method A(c: K) reads {} { P(c.F(), c.F()); }",
+            1,
+        ),
+        ("method A(c: K) reads {} { var x := c.F() + c.F(); }", 1),
+        ("method A(c: K) reads {} { assert c.F() == c.F(); }", 2),
+        ("method A(c: K) reads {} { print c.F() + c.F(); }", 2),
+        ("method A(c: K) reads {} { expect c.F() == c.F(); }", 2),
+        (
+            "method A(c: K) reads {} { assert c.F() == 1; assert c.F() == 1; }",
+            2,
+        ),
+        (
+            "function A(c: K): int { if c.F() == c.F() then 1 else 2 }",
+            1,
+        ),
+        (
+            "lemma Q(i: int, j: int) { } function A(c: K): int { Q(c.F(), c.F()); 1 }",
+            1,
+        ),
+        ("function A(c: K): int { var x := c.F() + c.F(); x }", 1),
+        (
+            "function A(c: K): int { assume {:axiom} c.F() == c.F(); 1 }",
+            2,
+        ),
+        ("function A(c: K): int { assert c.F() == c.F(); c.F() }", 3),
+        (
+            "function A(f: int ~> int): int requires f.requires(1) { f(1) + f(1) }",
+            1,
+        ),
+        ("function A(c: K): int requires c.F() == c.F() { c.F() }", 1),
+    ] {
+        let errors = errors(code, "--reads-clauses-on-methods");
+        let count = errors.iter().filter(|e| *e == read).count();
+        assert_eq!(count, expected, "{code}\n{errors:#?}");
+    }
+}

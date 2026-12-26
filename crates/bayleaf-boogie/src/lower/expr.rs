@@ -6604,8 +6604,10 @@ pub enum WfItem {
     AssertType(Span, String, BoogieExpr),
     /// A check that stays when the code comes from a refined module.
     Forced(Span, String, BoogieExpr),
-    /// A check of the `reads` clause. Dafny does not assume it after the check.
+    /// A check of the `reads` clause.
     Reads(Span, String, BoogieExpr),
+    /// A check of the `reads` clause that is not a fact after the check.
+    ReadsOnly(Span, String, BoogieExpr),
     Assume(BoogieExpr),
 }
 
@@ -6616,6 +6618,7 @@ impl WfItem {
             Self::AssertType(sp, msg, g) => Self::AssertType(sp, msg, f(g)),
             Self::Forced(sp, msg, g) => Self::Forced(sp, msg, f(g)),
             Self::Reads(sp, msg, g) => Self::Reads(sp, msg, f(g)),
+            Self::ReadsOnly(sp, msg, g) => Self::ReadsOnly(sp, msg, f(g)),
             Self::Assume(g) => Self::Assume(f(g)),
         }
     }
@@ -6626,13 +6629,17 @@ impl WfItem {
 pub(super) fn postpone_reads_checks(items: &mut Vec<WfItem>, postponed: &mut Vec<WfItem>) {
     let (reads, others) = std::mem::take(items)
         .into_iter()
-        .partition::<Vec<_>, _>(|item| matches!(item, WfItem::Reads(..)));
+        .partition::<Vec<_>, _>(|item| matches!(item, WfItem::Reads(..) | WfItem::ReadsOnly(..)));
     *items = others;
-    // Dafny keeps the result in a variable and asserts it later, so it is a fact after that.
-    for check in reads {
-        if let WfItem::Reads(_, _, goal) = &check {
-            let fact = WfItem::Assume(goal.clone());
-            postponed.extend([check, fact]);
+    postponed.extend(reads);
+}
+
+/// Makes the reads checks in the condition of a statement no facts. Dafny gives the checks of
+/// such a condition the attribute `{:subsumption 0}`.
+pub(super) fn forget_reads_checks(items: &mut [WfItem]) {
+    for item in items {
+        if let WfItem::Reads(sp, msg, goal) = item {
+            *item = WfItem::ReadsOnly(*sp, std::mem::take(msg), goal.clone());
         }
     }
 }
@@ -6656,6 +6663,11 @@ pub fn emit_wf_cmds(
             }
             WfItem::Reads(sp, msg, g) => {
                 let meta = ctx.alloc_assert(sp, None, msg, crate::ir::ast::AssertMeta::READS_CHECK);
+                out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
+            }
+            WfItem::ReadsOnly(sp, msg, g) => {
+                let kind = crate::ir::ast::AssertMeta::READS_CHECK_ONLY;
+                let meta = ctx.alloc_assert(sp, None, msg, kind);
                 out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
             }
             WfItem::Assume(g) => out.push(crate::ir::ast::BoogieCmd::Assume(g)),
@@ -7016,9 +7028,24 @@ fn wf_expr_assumed<S: BuildHasher + Clone>(
             | WfItem::Assume(g) => {
                 out.push(WfItem::Assume(g));
             }
-            WfItem::Reads(..) => {}
+            WfItem::Reads(..) | WfItem::ReadsOnly(..) => {}
         }
     }
+}
+
+/// The checks for the condition of a statement in an expression.
+fn wf_condition_in_stmt<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    condition: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) {
+    let mut items = Vec::new();
+    wf_expr_inner(ctx, condition, env, current_fn, fuel, &mut items);
+    forget_reads_checks(&mut items);
+    out.append(&mut items);
 }
 
 /// Like `wf_stmt_in_expr` for each statement, with the proof that a marker holds for the next one.
@@ -7063,7 +7090,7 @@ fn wf_stmts_in_expr<S: BuildHasher + Clone>(
             {
                 None
             }
-            WfItem::Reads(..) => None,
+            WfItem::Reads(..) | WfItem::ReadsOnly(..) => None,
             WfItem::Assert(_, _, cond)
             | WfItem::Forced(_, _, cond)
             | WfItem::AssertType(_, _, cond)
@@ -7087,11 +7114,11 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
             by_block: Some(_),
             ..
         } => {
-            wf_expr_inner(ctx, e, env, current_fn, fuel, out);
+            wf_condition_in_stmt(ctx, e, env, current_fn, fuel, out);
             out.push(WfItem::Assume(lower_expr(ctx, e, env, fuel.cloned())));
         }
         TypedStmtKind::Assert { expr: e, .. } => {
-            wf_expr_inner(ctx, e, env, current_fn, fuel, out);
+            wf_condition_in_stmt(ctx, e, env, current_fn, fuel, out);
             let assert_lc = lower_assert_expr(ctx, e, env, None);
             let assume_lc = lower_expr(ctx, e, env, None);
             out.push(WfItem::Assert(
@@ -7108,12 +7135,12 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
             if *assume_wf {
                 wf_expr_assumed(ctx, e, env, current_fn, fuel, out);
             } else {
-                wf_expr_inner(ctx, e, env, current_fn, fuel, out);
+                wf_condition_in_stmt(ctx, e, env, current_fn, fuel, out);
             }
             out.push(WfItem::Assume(lower_expr(ctx, e, env, fuel.cloned())));
         }
         TypedStmtKind::Expect { expr: e, .. } => {
-            wf_expr_inner(ctx, e, env, current_fn, fuel, out);
+            wf_condition_in_stmt(ctx, e, env, current_fn, fuel, out);
         }
         TypedStmtKind::Block(stmts) | TypedStmtKind::Opaque { body: stmts, .. } => {
             let mut block_env = env.clone();
@@ -7183,7 +7210,7 @@ fn wf_calc_or_match_in_expr<S: BuildHasher + Clone>(
                 for hint_blk in &line.hints {
                     wf_stmts_in_expr(ctx, hint_blk, &mut hint_env, current_fn, fuel, out);
                 }
-                wf_expr_inner(ctx, &line.expr, env, current_fn, fuel, out);
+                wf_condition_in_stmt(ctx, &line.expr, env, current_fn, fuel, out);
             }
         }
         TypedStmtKind::Match { scrutinee, cases } => {

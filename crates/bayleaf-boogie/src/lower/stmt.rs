@@ -18,8 +18,9 @@ use crate::ir::ast::{
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, contains_hide, emit_wf_cmds,
-    expr_contains_hide, fold_isolated_wf_items, lower_assert_expr, lower_expr, lower_fact_expr,
-    obj_in_lowered_frames, postpone_reads_checks, wf_expr, wf_expr_with_callee_decreases,
+    expr_contains_hide, fold_isolated_wf_items, forget_reads_checks, lower_assert_expr, lower_expr,
+    lower_fact_expr, obj_in_lowered_frames, postpone_reads_checks, wf_expr,
+    wf_expr_with_callee_decreases,
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
@@ -2569,6 +2570,15 @@ impl ProcBuilder<'_, '_> {
         emit_wf_cmds(self.ctx, obs, out);
     }
 
+    /// Like `emit_wf`, for a condition of a statement: its reads checks are not facts.
+    fn emit_wf_condition(&mut self, expr: &TypedExpr, out: &mut Vec<BoogieCmd>) {
+        let fuel = default_fuel();
+        let mut obs = Vec::new();
+        wf_expr(self.ctx, expr, &self.env, Some(&fuel), &mut obs);
+        forget_reads_checks(&mut obs);
+        emit_wf_cmds(self.ctx, obs, out);
+    }
+
     fn emit_wf_assumed(&mut self, expr: &TypedExpr, out: &mut Vec<BoogieCmd>) {
         let fuel = default_fuel();
         let mut obs = Vec::new();
@@ -3523,7 +3533,7 @@ fn assume_wf_item(item: &WfItem) -> Option<BoogieCmd> {
         | WfItem::AssertType(_, _, fact)
         | WfItem::Forced(_, _, fact)
         | WfItem::Assume(fact) => Some(BoogieCmd::Assume(fact.clone())),
-        WfItem::Reads(..) => None,
+        WfItem::Reads(..) | WfItem::ReadsOnly(..) => None,
     }
 }
 
@@ -7362,7 +7372,7 @@ fn lower_opaque_stmt(
     let prev_ghost = pb.ctx.in_ghost_wf;
     pb.ctx.in_ghost_wf = true;
     for ens in ensures {
-        pb.emit_wf(&ens.expr, &mut check_branch);
+        pb.emit_wf_condition(&ens.expr, &mut check_branch);
         let cond = lower_expr(pb.ctx, &ens.expr, &pb.env, Some(fuel.clone()));
         let meta = pb.ctx.alloc_assert(
             ens.span,
@@ -7483,7 +7493,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             if *assume_wf {
                 pb.emit_wf_assumed(expr, out);
             } else if !is_synth_induction {
-                pb.emit_wf(expr, out);
+                pb.emit_wf_condition(expr, out);
             }
             let eff_fuel = if is_synth_induction {
                 Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]))
@@ -7503,11 +7513,11 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             pb.ctx.in_ghost_wf = prev_ghost;
         }
         TypedStmtKind::Expect { expr, msg } => {
-            pb.emit_wf(expr, out);
+            pb.emit_wf_condition(expr, out);
             let cond = lower_expr(pb.ctx, expr, &pb.env, fuel);
             if let Some(m) = msg {
                 let mut msg_cmds = Vec::new();
-                pb.emit_wf(m, &mut msg_cmds);
+                pb.emit_wf_condition(m, &mut msg_cmds);
                 if !msg_cmds.is_empty() {
                     out.push(BoogieCmd::If {
                         cond: Some(BoogieExpr::not(cond.clone())),
@@ -7520,7 +7530,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
         }
         TypedStmtKind::Print(args) => {
             for a in args {
-                pb.emit_wf(a, out);
+                pb.emit_wf_condition(a, out);
             }
         }
         TypedStmtKind::Yield(values) => iterator::lower_yield(pb, values, sp, out),
@@ -7602,7 +7612,7 @@ fn lower_stmt_assert(
         pb.ctx.in_ghost_wf = prev_ghost;
         return;
     }
-    pb.emit_wf(expr, out);
+    pb.emit_wf_condition(expr, out);
     let le = lower_assert_expr(pb.ctx, expr, &pb.env, fuel.cloned());
     // `assert ...;` stands for the proposition of the refined module.
     let refined = (expr.span.is_copy() && !sp.is_copy()).then(|| expr.span.in_copy(0));
@@ -8211,7 +8221,7 @@ fn lower_assert_forall_induction(
         _ => &[],
     };
     if emit_wf {
-        pb.emit_wf(full_expr, out);
+        pb.emit_wf_condition(full_expr, out);
     }
     let uses_heap = pb.ctx.heap_methods.contains(&pb.method.id);
     let mut then_cmds = Vec::new();
@@ -8752,7 +8762,8 @@ fn lower_with_proof(
         | "read"
         | "assertion violation"
         | AssertMeta::TYPE_CHECK
-        | AssertMeta::READS_CHECK => Check::Assume,
+        | AssertMeta::READS_CHECK
+        | AssertMeta::READS_CHECK_ONLY => Check::Assume,
         "modifies violation" if meta.message != CALL_FRAME_ERROR => Check::Assume,
         _ => Check::Remove,
     });
@@ -9857,7 +9868,7 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     let mut invariant_wf = facts.clone();
     pb.ctx.in_ghost_wf = true;
     for inv in invariants {
-        pb.emit_wf(&inv.expr, &mut invariant_wf);
+        pb.emit_wf_condition(&inv.expr, &mut invariant_wf);
         let holds = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
         invariant_wf.push(BoogieCmd::Assume(holds));
     }

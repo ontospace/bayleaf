@@ -203,10 +203,17 @@ pub struct AssertMeta {
 impl AssertMeta {
     /// The kind of a check that a value has a type.
     pub const TYPE_CHECK: &'static str = "type check";
-    /// The kind of a check of the `reads` clause. It is not a fact after the check.
+    /// The kind of a check of the `reads` clause.
     pub const READS_CHECK: &'static str = "reads check";
+    /// The kind of a check of the `reads` clause that is not a fact after the check.
+    pub const READS_CHECK_ONLY: &'static str = "reads check without a fact";
     /// The kind of a check of a loop invariant.
     pub const INVARIANT: &'static str = "invariant violation";
+
+    #[must_use]
+    pub fn is_reads_check(&self) -> bool {
+        self.kind == Self::READS_CHECK || self.kind == Self::READS_CHECK_ONLY
+    }
 
     /// Boogie sees a type test or an implication here, not the condition.
     #[must_use]
