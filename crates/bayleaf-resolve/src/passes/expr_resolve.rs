@@ -3415,6 +3415,23 @@ struct NewObject<'a> {
     span: Span,
 }
 
+/// As in Dafny, `new array<int>` is no error, but the type has no constructor.
+fn check_new_array_without_size(ctx: &mut ResolverCtx, dims: usize, new: &NewObject<'_>) {
+    let at = match new.ty {
+        _ if !new.has_args => return,
+        TypeExpr::Named { path, .. } => path.last().map(|last| last.span),
+        _ => None,
+    };
+    let at = at.unwrap_or_else(|| new.ty.span());
+    let dims = if dims == 1 {
+        String::new()
+    } else {
+        dims.to_string()
+    };
+    let message = format!("array type array{dims} does not have an anonymous constructor");
+    ctx.error(at, message);
+}
+
 /// The type must be a class with the wanted constructor or initialization method.
 fn check_new_object(
     ctx: &mut ResolverCtx,
@@ -3422,6 +3439,17 @@ fn check_new_object(
     new: &NewObject<'_>,
     callee: Option<&NewObjectCtor>,
 ) {
+    if let (
+        Ty::Array {
+            dims,
+            nullable: false,
+            ..
+        },
+        None,
+    ) = (out, new.name)
+    {
+        return check_new_array_without_size(ctx, *dims, new);
+    }
     let path = match new.ty {
         TypeExpr::Named { path, .. } => path.as_slice(),
         _ => &[],
@@ -3476,9 +3504,22 @@ fn check_new_object(
         ctx.error(new.span, message);
         return;
     }
-    if callee.is_some() {
-        return;
+    if callee.is_none()
+        && let Some((at, message)) = init_member_error(ctx, class, name, path)
+    {
+        ctx.error(at, message);
     }
+}
+
+/// The error for `new C.member(..)` if the member is not a constructor or initialization method.
+fn init_member_error(
+    ctx: &ResolverCtx,
+    class: &crate::hir::ClassHir,
+    name: &Ident,
+    path: &[Ident],
+) -> Option<(Span, String)> {
+    let member = &name.name;
+    let class_name = class.name.rsplit('.').next().unwrap_or(&class.name);
     let method = (class.methods.iter())
         .filter_map(|id| ctx.method(*id))
         .find(|m| m.name == *member);
@@ -3489,7 +3530,7 @@ fn check_new_object(
         || (class.consts.iter())
             .filter_map(|id| ctx.program.consts.iter().find(|c| c.id == *id))
             .any(|c| c.name == *member);
-    let (at, message) = match method {
+    Some(match method {
         Some(m) if m.is_static => (
             name.span,
             "a method called as an initialization method must not be 'static'".to_owned(),
@@ -3499,7 +3540,7 @@ fn check_new_object(
             "a method called as an initialization method must not have any result arguments"
                 .to_owned(),
         ),
-        Some(_) => return,
+        Some(_) => return None,
         None if is_member => (
             name.span,
             format!(
@@ -3507,7 +3548,7 @@ fn check_new_object(
             ),
         ),
         // A trait can have the member.
-        None if !class.extends.is_empty() => return,
+        None if !class.extends.is_empty() => return None,
         None => {
             let of_type = path.iter().rev().find(|part| part.name != *member);
             (
@@ -3515,8 +3556,7 @@ fn check_new_object(
                 format!("member '{member}' does not exist in class '{class_name}'"),
             )
         }
-    };
-    ctx.error(at, message);
+    })
 }
 
 /// The error for the number of positional arguments, as in Dafny's `ResolveActualParameters`.

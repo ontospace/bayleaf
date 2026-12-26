@@ -507,3 +507,30 @@ fn a_by_method_body_has_a_reads_clause_only_with_the_option() {
         )],
     );
 }
+
+/// The clauses of one kind are all known in the checks of what they read.
+#[test]
+fn reads_checks_come_after_the_clauses_of_the_same_kind() {
+    const CLASS: &str = "class Rep { ghost var Repr: set<object> \
+        ghost predicate Valid() reads this, Repr { this in Repr } ";
+    let own = |member: &str| format!("{CLASS}{member} }}");
+    let valid_function = own("function F(): int requires Valid() reads Repr { 0 }");
+    let valid_method = own("method M() requires Valid() reads Repr { }");
+    let not_self_framing = own("function H(): int reads Repr { 0 }");
+    let field = "insufficient reads clause to read field";
+    let call = "insufficient reads clause to invoke function";
+    let node = "class Node { var n: Node? var z: int predicate V() reads this { z > 0 } } ";
+    let lambda = |value: &str| format!("{node}function A(): Node ~> int {{ {value} }}");
+    same_as_dafny(
+        "--reads-clauses-on-methods:true",
+        &[
+            (&valid_function, &[]),
+            (&valid_method, &[]),
+            (&not_self_framing, &[field]),
+            (&lambda("(x: Node) reads x, x.n => x.z"), &[]),
+            (&lambda("(x: Node) reads x.n => 0"), &[field]),
+            (&lambda("(x: Node) requires x.V() reads x => x.z"), &[]),
+            (&lambda("(x: Node) requires x.V() => 1"), &[call]),
+        ],
+    );
+}
