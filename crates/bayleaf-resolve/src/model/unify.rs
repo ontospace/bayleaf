@@ -145,6 +145,28 @@ impl TypeUnifier {
         self.numeric_proxies.contains(&id)
     }
 
+    /// Whether a type variable, which is not for a number, has no type.
+    #[must_use]
+    pub fn has_open_proxies(&self) -> bool {
+        (0..)
+            .zip(&self.bindings)
+            .any(|(id, bound)| bound.is_none() && !self.is_numeric_proxy(id))
+    }
+
+    /// Whether `ty` has a type variable without a type, which is not for a number.
+    #[must_use]
+    pub fn is_open(&self, ty: &Ty) -> bool {
+        if let Ty::Proxy(id) = ty {
+            return match self.follow_proxies(*id) {
+                (_, Some(bound)) => self.is_open(bound),
+                (root, None) => !self.is_numeric_proxy(root),
+            };
+        }
+        let mut is_open = false;
+        ty.for_each_child(&mut |child| is_open = is_open || self.is_open(child));
+        is_open
+    }
+
     /// Resolve any bound type proxies recursively.
     #[must_use]
     pub fn resolve(&self, ty: &Ty) -> Ty {

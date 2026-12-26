@@ -30,7 +30,7 @@ use crate::passes::local_types::{
     check_method_results, declare_open_var, inferred_type, is_display_with_type, is_reference,
     is_wrong_sum, needs_downcast, number_type, resolve_body, resolve_call_args,
 };
-use crate::passes::local_types::{check_value, method_kind};
+use crate::passes::local_types::{check_value, method_kind, note_array};
 use crate::passes::mismatch::{
     Callee, Target, inferred, report, report_value, resolve_value, retarget,
 };
@@ -3536,6 +3536,9 @@ fn build_var_decl_bindings(
                 .is_some();
         let final_ty = if bv.ty.is_none() {
             let ty = declare_inferred_local(ctx, scope, id, bv.name.span, final_ty);
+            if let Some(TypedAssignRhs::Expr(value)) = rhs_state.pre_rhs.get(idx) {
+                note_array(ctx, id, value);
+            }
             let is_null = matches!(
                 rhs_state.pre_rhs.get(idx),
                 Some(TypedAssignRhs::Expr(value)) if can_be_null_literal(scope, value)

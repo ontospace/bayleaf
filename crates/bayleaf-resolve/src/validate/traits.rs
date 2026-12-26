@@ -5,7 +5,7 @@ use bayleaf_syntax::{Expr, Ident, TypeExpr};
 
 use crate::model::scope::ResolverCtx;
 use crate::model::types::Ty;
-use crate::passes::decl_resolve::PendingUnits;
+use crate::passes::decl_resolve::{PendingUnits, find_sorted};
 
 use super::meta::{ValidationMeta, has_attr, is_inc};
 use super::type_identity::refined_modules;
@@ -152,7 +152,9 @@ fn check_parent_modules(
         let Ty::Trait { id, .. } = ty.unwrap_subset_base() else {
             continue;
         };
-        let Some(parent) = pending.traits.iter().find(|t| t.id == *id) else {
+        let Some(parent) = find_sorted(&pending.traits, *id, |t| t.id)
+            .or_else(|| pending.traits.iter().find(|t| t.id == *id))
+        else {
             continue;
         };
         let need_not_terminate = parent.decl.attrs.iter().any(|a| {
@@ -245,10 +247,12 @@ fn check_traits_and_overrides(
         }
     }
 
+    let refining_newtypes: HashSet<_> = (pending.newtypes.iter())
+        .filter(|n| n.decl.is_refining)
+        .map(|n| n.id)
+        .collect();
     for nt in &ctx.program.newtypes {
-        let is_refining_owner =
-            (pending.newtypes.iter()).any(|n| n.id == nt.id && n.decl.is_refining);
-        if !is_inc(pending, nt.span) && !is_refining_owner {
+        if !is_inc(pending, nt.span) && !refining_newtypes.contains(&nt.id) {
             if matches!(nt.base.unwrap_newtype_and_subset_base(), Ty::Real) {
                 for &cid in &nt.consts {
                     if let Some(c) = ctx.const_decl(cid)

@@ -155,8 +155,8 @@ fn warn_callable(ctx: &mut ResolverCtx, callable: &Callable<'_>) -> bool {
         ctx.warning(span, format!("The {{:verify false}} attribute should only be used during development. Consider using a bodyless {kind} together with the {{:axiom}} attribute instead"));
         return false;
     }
-    let is_virtual = !callable.is_static
-        && (callable.owner).is_some_and(|id| ctx.program.traits.iter().any(|t| t.id == id));
+    let is_virtual =
+        !callable.is_static && (callable.owner).is_some_and(|id| ctx.trait_decl(id).is_some());
     let is_abstract = (ctx.modules.get(callable.module))
         .is_some_and(|module| module.is_abstract || module.is_replaceable);
     !(callable.has_body
@@ -339,7 +339,7 @@ fn is_obviously_empty(ctx: &ResolverCtx, ty: &Ty, visited: &mut HashSet<DefId>) 
         }
         Ty::Tuple(parts) => parts.iter().any(|ty| is_obviously_empty(ctx, ty, visited)),
         Ty::Datatype { id, args, .. } => {
-            let Some(datatype) = ctx.program.datatypes.iter().find(|d| d.id == *id) else {
+            let Some(datatype) = ctx.program.find_datatype(*id) else {
                 return false;
             };
             if datatype.is_codatatype {
@@ -767,15 +767,12 @@ fn is_mutable_field(ctx: &ResolverCtx, receiver: &Ty, owner: Option<DefId>, name
         _ => None,
     });
     let has = |fields: &[FieldHir]| fields.iter().any(|field| field.name == name);
-    if let Some(class) = (ctx.program.classes.iter()).find(|class| Some(class.id) == owner)
+    if let Some(class) = owner.and_then(|id| ctx.class_decl(id))
         && has(&class.fields)
     {
         return !class.immutable_fields.iter().any(|field| field == name);
     }
-    let is_reference = |id: &DefId| {
-        (ctx.program.classes.iter()).any(|class| class.id == *id)
-            || ctx.program.traits.iter().any(|t| t.id == *id)
-    };
+    let is_reference = |id: &DefId| ctx.class_decl(*id).is_some() || ctx.trait_decl(*id).is_some();
     owner.as_ref().is_some_and(is_reference) && ctx.program.traits.iter().any(|t| has(&t.fields))
 }
 

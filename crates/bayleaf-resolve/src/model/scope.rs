@@ -225,7 +225,12 @@ pub struct ResolverCtx {
     pub open_vars: HashMap<LocalId, Span>,
     /// The open variables whose base type went into the type of another variable.
     pub used_open_vars: RefCell<HashSet<LocalId>>,
-    /// The calls with written type arguments, such as `F<nat>(1)`.
+    /// The variables of `var` expressions whose value has an inferred type. See `inferred_type`.
+    pub kept_vars: HashSet<LocalId>,
+    /// The element type of an array in a local variable, if the initial values give another type
+    /// than that of the array.
+    pub array_elements: HashMap<LocalId, Ty>,
+    /// The calls and arrays with written type arguments, such as `F<nat>(1)`.
     pub explicit_type_args: HashSet<Span>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     /// Operands that must be bitvectors or integers when all types are known.
@@ -330,6 +335,8 @@ impl ResolverCtx {
             inferred_locals: HashSet::new(),
             open_vars: HashMap::new(),
             used_open_vars: RefCell::new(HashSet::new()),
+            kept_vars: HashSet::new(),
+            array_elements: HashMap::new(),
             explicit_type_args: HashSet::new(),
             deferred_in_bounds: Vec::new(),
             deferred_operands: Vec::new(),
@@ -911,74 +918,53 @@ impl ResolverCtx {
 
     #[must_use]
     pub fn datatype(&self, id: DefId) -> Option<&DatatypeHir> {
-        self.datatype_idx
-            .get(&id)
-            .and_then(|&i| self.program.datatypes.get(i))
-            .or_else(|| self.program.datatypes.iter().find(|d| d.id == id))
+        find_by_id(&self.datatype_idx, &self.program.datatypes, id, |item| {
+            item.id
+        })
     }
 
     #[must_use]
     pub fn class_decl(&self, id: DefId) -> Option<&ClassHir> {
-        self.class_idx
-            .get(&id)
-            .and_then(|&i| self.program.classes.get(i))
-            .or_else(|| self.program.classes.iter().find(|c| c.id == id))
+        find_by_id(&self.class_idx, &self.program.classes, id, |item| item.id)
     }
 
     #[must_use]
     pub fn trait_decl(&self, id: DefId) -> Option<&TraitHir> {
-        self.trait_idx
-            .get(&id)
-            .and_then(|&i| self.program.traits.get(i))
-            .or_else(|| self.program.traits.iter().find(|t| t.id == id))
+        find_by_id(&self.trait_idx, &self.program.traits, id, |item| item.id)
     }
 
     #[must_use]
     pub fn newtype(&self, id: DefId) -> Option<&NewtypeHir> {
-        self.newtype_idx
-            .get(&id)
-            .and_then(|&i| self.program.newtypes.get(i))
-            .or_else(|| self.program.newtypes.iter().find(|n| n.id == id))
+        find_by_id(&self.newtype_idx, &self.program.newtypes, id, |item| {
+            item.id
+        })
     }
 
     #[must_use]
     pub fn subset(&self, id: DefId) -> Option<&SubsetTypeHir> {
-        self.subset_idx
-            .get(&id)
-            .and_then(|&i| self.program.subsets.get(i))
-            .or_else(|| self.program.subsets.iter().find(|s| s.id == id))
+        find_by_id(&self.subset_idx, &self.program.subsets, id, |item| item.id)
     }
 
     #[must_use]
     pub fn opaque(&self, id: DefId) -> Option<&OpaqueTypeHir> {
-        self.opaque_idx
-            .get(&id)
-            .and_then(|&i| self.program.opaques.get(i))
-            .or_else(|| self.program.opaques.iter().find(|o| o.id == id))
+        find_by_id(&self.opaque_idx, &self.program.opaques, id, |item| item.id)
     }
 
     #[must_use]
     pub fn const_decl(&self, id: DefId) -> Option<&ConstHir> {
-        self.const_idx
-            .get(&id)
-            .and_then(|&i| self.program.consts.get(i))
-            .or_else(|| self.program.consts.iter().find(|c| c.id == id))
+        find_by_id(&self.const_idx, &self.program.consts, id, |item| item.id)
     }
 
     #[must_use]
     pub fn function(&self, id: DefId) -> Option<&FunctionHir> {
-        self.function_idx
-            .get(&id)
-            .and_then(|&i| self.program.functions.get(i))
-            .or_else(|| self.program.functions.iter().find(|f| f.id == id))
+        find_by_id(&self.function_idx, &self.program.functions, id, |item| {
+            item.id
+        })
     }
 
     #[must_use]
     pub fn method(&self, id: DefId) -> Option<&MethodHir> {
-        self.method_idx
-            .get(&id)
-            .and_then(|&i| self.program.methods.get(i))
-            .or_else(|| self.program.methods.iter().find(|m| m.id == id))
+        find_by_id(&self.method_idx, &self.program.methods, id, |item| item.id)
     }
 
     pub fn function_mut(&mut self, id: DefId) -> Option<&mut FunctionHir> {
@@ -1114,5 +1100,19 @@ impl LocalScope {
     #[must_use]
     pub fn lookup(&self, name: &str) -> Option<&LocalBinding> {
         self.frames.iter().rev().find_map(|frame| frame.get(name))
+    }
+}
+
+/// The item with this ID. An index with all items also knows which IDs are not there.
+fn find_by_id<'a, T>(
+    index: &HashMap<DefId, usize>,
+    items: &'a [T],
+    id: DefId,
+    id_of: impl Fn(&T) -> DefId,
+) -> Option<&'a T> {
+    match index.get(&id) {
+        Some(position) => items.get(*position),
+        None if index.len() == items.len() => None,
+        None => items.iter().find(|item| id_of(item) == id),
     }
 }

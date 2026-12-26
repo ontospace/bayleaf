@@ -684,6 +684,14 @@ method M(x: int, n: nat, b: bool, q: seq<nat>, w: set<nat>, m: map<int, nat>) re
 
 /// Values that give a variable a type with `nat`, and what this type says about each such value.
 const NATURAL_VALUES: &[(&str, &str)] = &[
+    ("seq(3, i => q[0])[0]", "r >= 0"),
+    ("map[1 := q[0]][1]", "r >= 0"),
+    ("map[1 := q[0] + 0][1]", "r >= 0"),
+    ("map[1 := Id(n)][1]", "r >= 0"),
+    ("map[1 := 2][2 := q[0]][1]", "r >= 0"),
+    ("map[1 := (q[0], 1).0][1]", "r >= 0"),
+    ("if b then q[0] else 0", "r >= 0"),
+    ("q[0] + 0", "r >= 0"),
     ("Id([n][0])", "r >= 0"),
     ("Id([n, 1][0])", "r >= 0"),
     ("m[1]", "r >= 0"),
@@ -740,6 +748,12 @@ const NATURAL_VALUES: &[(&str, &str)] = &[
 
 /// Values that give a variable a type with `int`, so that the claim does not hold.
 const INTEGER_VALUES: &[(&str, &str)] = &[
+    ("seq(3, i => n)[0]", "r >= 0"),
+    ("(seq(3, i => n) + [1])[0]", "r >= 0"),
+    ("map[1 := q[0] + n][1]", "r >= 0"),
+    ("map[1 := n, 2 := q[0]][1]", "r >= 0"),
+    ("if b then q[0] else n", "r >= 0"),
+    ("map[1 := 2][2 := n][1]", "r >= 0"),
     ("[n + 1, n][0]", "r >= 0"),
     ("[if b then n else n, n][0]", "r >= 0"),
     ("[|q|, n][0]", "r >= 0"),
@@ -830,6 +844,61 @@ const PARTIAL_ARGUMENTS: &[&str] = &[
     "method M(g: seq<int -> int> -> int, x: seq<int --> int>) { var h: seq<int --> int> --> int := g; assert h.requires(x); }",
     "method M(g: (int --> int) -> int, x: int ~> int) { var h: (int ~> int) --> int := g; assert h.requires(x); }",
     "method M(g: (nat -> int) -> int, x: int --> int) { var h: (int --> int) --> int := g; assert h.requires(x); }",
+    "datatype Ph<T> = Ph(i: int) method M(g: Ph<nat> -> int, x: Ph<int>) { var h: Ph<int> --> int := g; assert h.requires(x); }",
+    "type SP<T> = s: seq<int> | |s| < 9 method M(g: SP<nat> -> int, x: SP<int>) { var h: SP<int> --> int := g; assert h.requires(x); }",
+];
+
+/// A type variable keeps the subset type of an element of a collection, but it gets only the base
+/// type from a declaration.
+const ELEMENTS: &[Case] = &[
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(n: nat) { var a := new [1](_ => n); var r := a[0]; r := *; assert r >= 0; }",
+        &[(2, 68)],
+    ),
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(n: nat) { var a := new nat[1](_ => n); var r := a[0]; r := *; assert r >= 0; }",
+        &[],
+    ),
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(n: nat) { var a := new [2, 2]((_, _) => n); var r := a[0, 0]; r := *; assert r >= 0; }",
+        &[(2, 79)],
+    ),
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(q: seq<Even>) requires |q| > 0 { var a := new [1](_ => 2); a := new [1](i requires i == 0 => q[0]); var r := a[0]; r := *; assert r % 2 == 0; }",
+        &[],
+    ),
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(q: seq<Even>) requires |q| > 0 { var a := new [1](i requires i == 0 => q[0]); var r := a[0]; r := *; assert r % 2 == 0; }",
+        &[],
+    ),
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(q: seq<Even>) requires |q| > 0 { var r := map[1 := q[0]][1]; r := *; assert r % 2 == 0; }",
+        &[],
+    ),
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(q: seq<Even>, e: Even) requires |q| > 0 { var r := map[1 := q[0], 2 := e][1]; r := *; assert r % 2 == 0; }",
+        &[(2, 95)],
+    ),
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(e: Even) { var z := e; var r := map[1 := z][1]; r := *; assert r % 2 == 0; }",
+        &[],
+    ),
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(e: Even) { var z: Even := e; var r := map[1 := z][1]; r := *; assert r % 2 == 0; }",
+        &[(2, 71)],
+    ),
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(t: (Even, int)) { var r := map[1 := t.0][1]; r := *; assert r % 2 == 0; }",
+        &[(2, 62)],
+    ),
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(e: Even) { var r := map[1 := (e, 1).0][1]; r := *; assert r % 2 == 0; }",
+        &[],
+    ),
+    (
+        "type Even = x: int | x % 2 == 0\nmethod M(e: Even, a: array<Even>) { var b := new [1] [e]; var r := b[0]; r := *; assert r % 2 == 0; }",
+        &[],
+    ),
 ];
 
 fn error_positions(src: &str) -> Vec<(usize, usize)> {
@@ -852,6 +921,11 @@ fn check(cases: &[Case]) {
     for (src, expected) in cases {
         assert_eq!(error_positions(src), *expected, "{src}");
     }
+}
+
+#[test]
+fn an_element_of_a_collection_keeps_its_subset_type() {
+    check(ELEMENTS);
 }
 
 #[test]

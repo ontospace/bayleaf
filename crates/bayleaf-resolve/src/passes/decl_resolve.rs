@@ -3214,7 +3214,22 @@ fn build_this_param(ctx: &mut ResolverCtx, type_id: DefId, span: Span) -> Option
     })
 }
 
+/// The declaration with this ID, if the declarations are in the order of their IDs.
+pub fn find_sorted<T>(items: &[T], id: DefId, id_of: impl Fn(&T) -> DefId) -> Option<&T> {
+    let position = items.binary_search_by_key(&id, id_of).ok()?;
+    items.get(position)
+}
+
 fn type_param_map_for_owner(pending: &PendingUnits, owner: DefId) -> HashMap<String, u32> {
+    let sorted = find_sorted(&pending.datatypes, owner, |d| d.id)
+        .map(|d| &d.type_param_map)
+        .or_else(|| find_sorted(&pending.classes, owner, |d| d.id).map(|d| &d.type_param_map))
+        .or_else(|| find_sorted(&pending.traits, owner, |d| d.id).map(|d| &d.type_param_map))
+        .or_else(|| find_sorted(&pending.newtypes, owner, |d| d.id).map(|d| &d.type_param_map))
+        .or_else(|| find_sorted(&pending.opaques, owner, |d| d.id).map(|d| &d.type_param_map));
+    if let Some(map) = sorted {
+        return map.clone();
+    }
     if let Some(d) = pending.datatypes.iter().find(|d| d.id == owner) {
         return d.type_param_map.clone();
     }

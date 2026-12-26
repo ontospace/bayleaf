@@ -16,7 +16,7 @@ use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::{PendingIterator, PendingUnits};
 
 use super::ghost::{GhostFacts, assign_lhs_is_ghost, expr_references_ghost, stmts_are_erased};
-use super::meta::{TypeCharReq, ValidationMeta, is_inc};
+use super::meta::{ParamBounds, TypeCharReq, ValidationMeta, is_inc};
 use super::types::{
     contains_no_references_in_mod, supports_auto_init_in_mod, supports_equality_except,
     supports_nonempty_in_mod,
@@ -196,6 +196,7 @@ fn declarations<'a>(ctx: &'a ResolverCtx, pending: &'a PendingUnits) -> Vec<(usi
 /// Types with the positions of their first and last tokens.
 type WrittenArgs = Vec<(Span, Shape)>;
 
+#[allow(clippy::struct_excessive_bools)]
 struct TypeArgCheck<'a> {
     ctx: &'a ResolverCtx,
     pending: &'a PendingUnits,
@@ -223,6 +224,13 @@ struct TypeArgCheck<'a> {
     results_ghost: Vec<bool>,
     /// Finds the types of the local variables. No errors yet.
     is_first_pass: bool,
+    /// Only looks if the body has something that can have an error, and sets `may_fail`.
+    is_scan: bool,
+    may_fail: bool,
+    /// The declarations with a characteristic or a bound on a type parameter.
+    strict: HashSet<DefId>,
+    /// Whether there are type arguments that a `Ty` does not have: those of synonyms and newtypes.
+    has_hidden_args: bool,
     module: usize,
     errors: Vec<TypeArgError>,
 }
@@ -256,11 +264,31 @@ impl<'a> TypeArgCheck<'a> {
             .flat_map(|(id, field)| field.names.iter().map(move |name| (id, name)))
             .filter_map(|(id, (name, ty))| Some(((id, name.name.as_str()), ty.as_ref()?)))
             .collect();
+        let has_req =
+            |(req, _): &ParamBounds| req.eq || req.auto_init || req.nonempty || req.no_ref;
+        let with_reqs = (meta.type_param_reqs.iter())
+            .filter(|(_, reqs)| reqs.iter().any(has_req))
+            .map(|(id, _)| *id);
+        let bounds = &ctx.program.type_param_bounds;
+        let with_bounds = (meta.type_params.iter())
+            .filter(|(_, params)| {
+                !bounds.is_empty() && params.iter().any(|(id, _)| bounds.contains_key(id))
+            })
+            .map(|(id, _)| *id);
+        let has_hidden_args = pending.types.iter().any(|t| !t.decl.type_params.is_empty())
+            || pending
+                .newtypes
+                .iter()
+                .any(|n| !n.decl.type_params.is_empty());
         Self {
             ctx,
             pending,
             meta,
             ghost,
+            strict: with_reqs.chain(with_bounds).collect(),
+            has_hidden_args,
+            is_scan: false,
+            may_fail: false,
             names,
             results: functions.chain(consts).collect(),
             fields,
@@ -316,21 +344,29 @@ impl<'a> TypeArgCheck<'a> {
                 for (name, ty) in &field.names {
                     let hir = fields.and_then(|f| f.iter().find(|f| f.name == name.name));
                     if let (Some(hir), Some(ty)) = (hir, ty) {
-                        let shape = self.written_at(ty.span(), &hir.ty);
-                        self.visit_type(&shape, name.span, field.is_ghost);
+                        self.visit_written(ty.span(), &hir.ty, name.span, field.is_ghost);
                     }
                 }
             }
             Decl::Const(id, written) => {
-                let Some(constant) = self.ctx.program.consts.iter().find(|c| c.id == *id) else {
+                let Some(constant) = self.ctx.const_decl(*id) else {
                     return;
                 };
                 let is_ghost = self.meta.ghost_consts.contains(id);
-                self.body(|check| {
+                let init = |check: &mut Self| {
                     check.within(is_ghost, |c| {
                         constant.init.iter().for_each(|i| c.visit_expr(i));
                     });
-                });
+                };
+                if std::iter::once(&constant.ty)
+                    .chain(constant.init.iter().map(|i| &i.ty))
+                    .any(|ty| self.type_may_fail(ty))
+                {
+                    // The type below needs the types of the variables in the value.
+                    self.passes(init);
+                } else {
+                    return self.body(init);
+                }
                 let first = self.errors.len();
                 let shape = match (written, &constant.init) {
                     (Some(ty), _) => self.written_at(ty.span(), &constant.ty),
@@ -352,8 +388,7 @@ impl<'a> TypeArgCheck<'a> {
         };
         for ctor in &datatype.ctors {
             for field in &ctor.params {
-                let shape = self.written_at(field.span, &field.ty);
-                self.visit_type(&shape, field.span, field.is_ghost);
+                self.visit_written(field.span, &field.ty, field.span, field.is_ghost);
                 self.body(|check| {
                     check.within(field.is_ghost, |c| {
                         field.default.iter().for_each(|d| c.visit_expr(d));
@@ -464,12 +499,13 @@ impl<'a> TypeArgCheck<'a> {
         let is_ghost = self.meta.is_fn_ghost(id);
         self.params(&function.params, is_ghost);
         if let Some(result) = result {
-            let shape = self.written_at(result.span(), &function.return_ty);
-            self.visit_type(&shape, function.span, is_ghost);
+            self.visit_written(result.span(), &function.return_ty, function.span, is_ghost);
         }
         self.body(|check| {
             function.params.iter().for_each(|p| check.local(p));
-            if let (Some(var), Some(result)) = (&function.return_var, result) {
+            if let (Some(var), Some(result)) = (&function.return_var, result)
+                && !check.is_scan
+            {
                 let shape = check.written_at(result.span(), &var.ty);
                 check.locals.insert(var.id, shape);
             }
@@ -510,10 +546,10 @@ impl<'a> TypeArgCheck<'a> {
 
     fn params(&mut self, params: &[VarDeclHir], is_ghost: bool) {
         for param in params {
-            let shape = self.written_at(param.span, &param.ty);
-            self.visit_type(&shape, param.span, is_ghost || param.is_ghost);
+            let is_ghost = is_ghost || param.is_ghost;
+            self.visit_written(param.span, &param.ty, param.span, is_ghost);
             self.body(|check| {
-                check.within(is_ghost || param.is_ghost, |c| {
+                check.within(is_ghost, |c| {
                     param.default.iter().for_each(|d| c.visit_expr(d));
                 });
             });
@@ -549,8 +585,21 @@ impl<'a> TypeArgCheck<'a> {
         self.in_ghost = before;
     }
 
-    /// Goes through a body two times: first for the types of the variables, then for the errors.
+    /// Checks a body. Most bodies have nothing that can have an error.
     fn body(&mut self, visit: impl Fn(&mut Self)) {
+        self.may_fail = self.has_hidden_args;
+        if !self.may_fail {
+            self.is_scan = true;
+            visit(self);
+            self.is_scan = false;
+        }
+        if self.may_fail {
+            self.passes(visit);
+        }
+    }
+
+    /// Goes through a body two times: first for the types of the variables, then for the errors.
+    fn passes(&mut self, visit: impl Fn(&mut Self)) {
         self.is_first_pass = true;
         visit(self);
         self.is_first_pass = false;
@@ -563,6 +612,131 @@ impl<'a> TypeArgCheck<'a> {
             span,
             message,
         });
+    }
+
+    /// Whether `visit_type` can find an error in a shape for `ty`.
+    fn type_may_fail(&self, ty: &Ty) -> bool {
+        let any = |args: &[Ty]| args.iter().any(|arg| self.type_may_fail(arg));
+        self.has_hidden_args
+            || match ty {
+                Ty::Datatype { id, args, .. }
+                | Ty::Subset { id, args, .. }
+                | Ty::Opaque { id, args, .. }
+                | Ty::Class { id, args, .. }
+                | Ty::Trait { id, args, .. } => self.strict.contains(id) || any(args),
+                Ty::Newtype { .. } => false,
+                Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) => {
+                    !self.supports_equality(elem) || self.type_may_fail(elem)
+                }
+                Ty::Map(key, value) | Ty::IMap(key, value) => {
+                    !self.supports_equality(key)
+                        || self.type_may_fail(key)
+                        || self.type_may_fail(value)
+                }
+                _ => {
+                    let mut may_fail = false;
+                    ty.for_each_child(&mut |child| may_fail |= self.type_may_fail(child));
+                    may_fail
+                }
+            }
+    }
+
+    /// Whether a call of `callee` can have an error at its type arguments.
+    fn call_may_fail(&self, callee: DefId, type_args: &[Ty]) -> bool {
+        self.strict.contains(&callee) || type_args.iter().any(|ty| self.type_may_fail(ty))
+    }
+
+    /// `C<int>.F()` has type arguments that are not in the call.
+    fn receiver_may_fail(
+        &self,
+        receiver: Option<&TypedExpr>,
+        owner: Option<DefId>,
+        is_static: bool,
+    ) -> bool {
+        let is_generic = |id| {
+            self.meta
+                .type_params
+                .get(&id)
+                .is_some_and(|p| !p.is_empty())
+        };
+        is_static
+            && receiver.map_or_else(
+                || owner.is_some_and(is_generic),
+                |receiver| self.type_may_fail(&receiver.ty),
+            )
+    }
+
+    fn scan_stmt(&mut self, stmt: &TypedStmt) {
+        if let TypedStmtKind::MethodCall {
+            method,
+            type_args,
+            receiver,
+            ..
+        } = &stmt.kind
+            && let Some(method) = self.ctx.method(*method)
+        {
+            self.may_fail |= self.call_may_fail(method.id, type_args)
+                || self.receiver_may_fail(
+                    receiver.as_ref(),
+                    method.enclosing_datatype,
+                    method.is_static,
+                );
+        }
+        if !self.may_fail {
+            walk_stmt(self, stmt);
+        }
+    }
+
+    fn scan_expr(&mut self, expr: &TypedExpr) {
+        self.may_fail |= match &expr.kind {
+            TypedExprKind::FunctionCall {
+                func,
+                type_args,
+                receiver,
+                ..
+            } => self.ctx.function(*func).is_some_and(|function| {
+                let (receiver, owner) = (receiver.as_deref(), function.enclosing_datatype);
+                self.call_may_fail(*func, type_args)
+                    || self.receiver_may_fail(receiver, owner, function.is_static)
+            }),
+            TypedExprKind::ConstRef(id, _, None, _) => {
+                let owner = self.ctx.const_decl(*id).and_then(|c| c.enclosing_type);
+                self.receiver_may_fail(None, owner, true)
+            }
+            TypedExprKind::DatatypeUpdate {
+                receiver, updates, ..
+            } => {
+                let mut values = updates.iter().map(|(_, value)| value);
+                self.type_may_fail(&expr.ty)
+                    || self.type_may_fail(&receiver.ty)
+                    || values.any(|value| self.type_may_fail(&value.ty))
+            }
+            TypedExprKind::NewObject { ctor_id, .. } => {
+                let ctor = ctor_id.and_then(|id| self.ctx.method(id));
+                ctor.is_some_and(|ctor| !ctor.type_params.is_empty())
+                    || self.type_may_fail(&expr.ty)
+            }
+            TypedExprKind::DatatypeCtor { .. }
+            | TypedExprKind::MultiSetFrom(_)
+            | TypedExprKind::Tuple(_)
+            | TypedExprKind::SetDisplay { .. }
+            | TypedExprKind::MultiSetDisplay(_)
+            | TypedExprKind::MapDisplay { .. }
+            | TypedExprKind::SeqComprehension { .. }
+            | TypedExprKind::NewArray { .. } => self.type_may_fail(&expr.ty),
+            _ => false,
+        };
+        if !self.may_fail {
+            walk_expr(self, expr);
+        }
+    }
+
+    /// Checks the type that is written in `span`.
+    fn visit_written(&mut self, span: Span, ty: &Ty, at: Span, in_ghost: bool) {
+        if self.type_may_fail(ty) {
+            let shape = self.written_at(span, ty);
+            self.visit_type(&shape, at, in_ghost);
+        }
     }
 
     fn visit_type(&mut self, shape: &Shape, at: Span, in_ghost: bool) {
@@ -1010,7 +1184,7 @@ impl<'a> TypeArgCheck<'a> {
     }
 
     fn local(&mut self, var: &VarDeclHir) {
-        if self.is_first_pass && !self.locals.contains_key(&var.id) {
+        if self.is_first_pass && !self.is_scan && !self.locals.contains_key(&var.id) {
             let written = self.find(var.span, &var.ty);
             if written.is_none() {
                 self.untyped.insert(var.id);
@@ -1213,7 +1387,7 @@ impl<'a> TypeArgCheck<'a> {
                 })
             }
             TypedExprKind::ConstRef(id, _, receiver, _) => {
-                let constant = self.ctx.program.consts.iter().find(|c| c.id == *id)?;
+                let constant = self.ctx.const_decl(*id)?;
                 let written = self.results.get(id)?;
                 let shape = self.find(written.span(), &constant.ty)?;
                 Some(self.for_receiver(&shape, receiver.as_deref(), constant.enclosing_type))
@@ -2004,16 +2178,26 @@ fn without_binding<'s>(
 
 impl HirVisitor for TypeArgCheck<'_> {
     fn visit_var_decl(&mut self, var: &VarDeclHir) {
-        self.local(var);
+        if self.is_scan {
+            self.may_fail |= self.type_may_fail(&var.ty);
+        } else {
+            self.local(var);
+        }
     }
 
     fn visit_stmt(&mut self, stmt: &TypedStmt) {
+        if self.is_scan {
+            return self.scan_stmt(stmt);
+        }
         let is_ghost = !self.is_first_pass && !self.in_ghost && self.is_ghost_stmt(stmt);
         self.within(is_ghost, |check| check.compiled_or_ghost_stmt(stmt));
     }
 
     #[allow(clippy::too_many_lines)]
     fn visit_expr(&mut self, expr: &TypedExpr) {
+        if self.is_scan {
+            return self.scan_expr(expr);
+        }
         match &expr.kind {
             TypedExprKind::Binary {
                 op: BinOp::In | BinOp::NotIn,
@@ -2088,7 +2272,7 @@ impl HirVisitor for TypeArgCheck<'_> {
                 self.arguments(args, &function.params);
             }
             TypedExprKind::ConstRef(id, name, receiver, _) => {
-                let constant = self.ctx.program.consts.iter().find(|c| c.id == *id);
+                let constant = self.ctx.const_decl(*id);
                 if let Some(owner) = constant.and_then(|c| c.enclosing_type)
                     && receiver.is_none()
                     && !self.is_first_pass

@@ -931,3 +931,30 @@ pub struct ResolvedProgram {
     pub next_local_id: u32,
     pub next_def_id: u32,
 }
+
+/// The declaration with this ID. The program has most declarations in the order of their IDs.
+macro_rules! find_declaration {
+    ($($name:ident, $list:ident, $kind:ty;)*) => {
+        impl ResolvedProgram {
+            $(
+                #[must_use]
+                pub fn $name(&self, id: DefId) -> Option<&$kind> {
+                    let items = &self.$list;
+                    match items.binary_search_by_key(&id, |item| item.id) {
+                        Ok(position) => items.get(position),
+                        Err(_) => items.iter().find(|item| item.id == id),
+                    }
+                }
+            )*
+        }
+    };
+}
+
+find_declaration! {
+    find_class, classes, ClassHir;
+    find_trait, traits, TraitHir;
+    find_datatype, datatypes, DatatypeHir;
+    find_newtype, newtypes, NewtypeHir;
+    find_opaque, opaques, OpaqueTypeHir;
+    find_const, consts, ConstHir;
+}

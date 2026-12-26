@@ -462,7 +462,7 @@ fn parts<'a>(program: &ResolvedProgram, got: &'a Ty, want: &'a Ty) -> Vec<Part<'
                 ..
             },
         ) if id == id2 => {
-            let decl = program.datatypes.iter().find(|d| d.id == *id);
+            let decl = program.find_datatype(*id);
             for (index, (a, b)) in args.iter().zip(args2).enumerate() {
                 let name = decl
                     .and_then(|d| d.type_params.get(index))
@@ -479,7 +479,7 @@ fn parts<'a>(program: &ResolvedProgram, got: &'a Ty, want: &'a Ty) -> Vec<Part<'
             },
         ) if id == id2 => {
             is_class = true;
-            let decl = program.classes.iter().find(|c| c.id == *id);
+            let decl = program.find_class(*id);
             for (index, (a, b)) in args.iter().zip(args2).enumerate() {
                 let name = decl
                     .and_then(|d| d.type_params.get(index))
