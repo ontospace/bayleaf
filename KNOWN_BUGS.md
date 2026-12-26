@@ -12,6 +12,7 @@ The column "Dafny main" is for [dafny-lang/dafny](https://github.com/dafny-lang/
 | [Precondition of a two-state call at a label](#precondition-of-a-two-state-call-at-a-label) | unsound | different: rejects at `assert false` | still there (source, not run) |
 | [Body of a refining iterator](#body-of-a-refining-iterator) | unsound | `verify` same; `run` different: runs the program | not run, no fix found |
 | [Call of a method with `requires false` and an empty result type](#call-of-a-method-with-requires-false-and-an-empty-result-type) | unsound | different: rejects | not run, no fix found |
+| [Display with only `null` elements for a non-null class type](#display-with-only-null-elements-for-a-non-null-class-type) | unsound | same: accepts | still there (source, not run) |
 | [`null` for a function value with a non-null parameter type](#null-for-a-function-value-with-a-non-null-parameter-type) | unsound | same: accepts | not run, no fix found |
 | [`assigned(x)` for an assigned local or in-parameter](#assignedx-for-an-assigned-local-or-in-parameter) | crash | different: verifies | fixed (commit 77265816, issue 6063) |
 | [Loop without `decreases` whose guard mixes types](#loop-without-decreases-whose-guard-mixes-types) | crash | different: verifies | not run, no fix found; an internal error probably no longer crashes (d88f65c4) |
@@ -176,6 +177,31 @@ method Test() {
 
 - Dafny 4.11.0: No errors, so `assert false` is proved without a proof of the precondition of `Get`.
 - Correct: An error: the precondition of `Get` does not hold.
+
+## Display with only `null` elements for a non-null class type
+
+```dafny
+class C {
+  constructor () { }
+}
+
+lemma N(c: C)
+  ensures c != null
+{ }
+
+method M()
+  ensures false
+{
+  var r: seq<C> := [null];
+  var c: C := r[0];
+  N(c);
+}
+```
+
+`dafny verify a.dfy`
+
+- Dafny 4.11.0: No errors (only the warning that `c != null` is always true), so `false` is proved. `[g] + [null]` with `g: C` is also accepted; `[g, null]` with `g: C?` is reported. Cause: the elements of a display are checked from their own type to the element type, and `null` gets the non-null type `C` here, so no check is made. A possible fix is to give the literal `null` the type `C?` always (`PreTypeToType.cs`, `PostVisitOneExpression`: use `SansPrintablePreType` for it), so that the element check applies.
+- Correct: An error: `null` is not a `C`.
 
 ## `null` for a function value with a non-null parameter type
 
