@@ -9,13 +9,14 @@ The column "Dafny main" is for [dafny-lang/dafny](https://github.com/dafny-lang/
 | [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | still there (source, not run) |
 | [Recursive call inside `seq(n, i => F(i))`](#recursive-call-inside-seqn-i--fi) | unsound | different: rejects | not run, no fix found |
 | [Postcondition of an iterator whose body has no assertion](#postcondition-of-an-iterator-whose-body-has-no-assertion) | unsound | same: accepts | still there (source, not run) |
-| [Precondition of a two-state call at a label](#precondition-of-a-two-state-call-at-a-label) | unsound | different: rejects | still there (source, not run) |
+| [Precondition of a two-state call at a label](#precondition-of-a-two-state-call-at-a-label) | unsound | different: rejects at `assert false` | still there (source, not run) |
 | [Body of a refining iterator](#body-of-a-refining-iterator) | unsound | `verify` same; `run` different: runs the program | not run, no fix found |
 | [Call of a method with `requires false` and an empty result type](#call-of-a-method-with-requires-false-and-an-empty-result-type) | unsound | different: rejects | not run, no fix found |
 | [`assigned(x)` for an assigned local or in-parameter](#assignedx-for-an-assigned-local-or-in-parameter) | crash | different: verifies | fixed (commit 77265816, issue 6063) |
-| [Loop without `decreases` whose guard mixes types](#loop-without-decreases-whose-guard-mixes-types) | crash | different: verifies | not run, no fix found; an internal error no longer crashes (d88f65c4) |
-| [Refining iterator that adds `yield ensures`](#refining-iterator-that-adds-yield-ensures) | crash | different: accepts | not run, no fix found; an internal error no longer crashes (d88f65c4) |
-| [`break` to the label of an `if`](#break-to-the-label-of-an-if) | wrong output | different: compiles and runs | not run, no fix found |
+| [Loop without `decreases` whose guard mixes types](#loop-without-decreases-whose-guard-mixes-types) | crash | different: verifies | not run, no fix found; an internal error probably no longer crashes (d88f65c4) |
+| [Quantifier over `field`](#quantifier-over-field) | crash | different: reports a solver error | not run, no fix found; an internal error probably no longer crashes (d88f65c4) |
+| [Refining iterator that adds `yield ensures`](#refining-iterator-that-adds-yield-ensures) | crash | different: accepts | not run, no fix found; an internal error probably no longer crashes (d88f65c4) |
+| [`break` to the label of an `if`](#break-to-the-label-of-an-if) | rejects a correct program | different: compiles and runs | not run, no fix found |
 | [Index of an array target after a call](#index-of-an-array-target-after-a-call) | wrong output | same | not run, no fix found |
 | [Rust: array target of a call that changes the index](#rust-array-target-of-a-call-that-changes-the-index) | wrong output | same | not run, no fix found |
 | [JavaScript: bit operations above 31 bits](#javascript-bit-operations-above-31-bits) | wrong output | same | not run, no fix found |
@@ -23,10 +24,10 @@ The column "Dafny main" is for [dafny-lang/dafny](https://github.com/dafny-lang/
 | [JavaScript: set comprehension over all characters](#javascript-set-comprehension-over-all-characters) | wrong output | same | not run, no fix found |
 | [JavaScript: print of the arguments of `Main`](#javascript-print-of-the-arguments-of-main) | wrong output | same | not run, no fix found |
 | [`dafny test`: failure value of a subset type](#dafny-test-failure-value-of-a-subset-type) | wrong output | same | not run, no fix found |
-| [Go: rotation of `bv64`](#go-rotation-of-bv64) | wrong output | different: correct result | not run, no fix found |
-| [Go: slice of an array of characters](#go-slice-of-an-array-of-characters) | wrong output | different: correct result | not run, no fix found |
+| [Go: rotation of `bv64`](#go-rotation-of-bv64) | crash | different: correct result | not run, no fix found |
+| [Go: slice of an array of characters](#go-slice-of-an-array-of-characters) | crash | different: correct result | not run, no fix found |
 | [Go: failed `expect` in an iterator](#go-failed-expect-in-an-iterator) | wrong output | different: normal halt | not run, no fix found |
-| [Go: field with the name of its datatype](#go-field-with-the-name-of-its-datatype) | wrong output | different: compiles and runs | not run, no fix found |
+| [Go: field with the name of its datatype](#go-field-with-the-name-of-its-datatype) | rejects a correct program | different: compiles and runs | not run, no fix found |
 | [JavaScript: print of a default value of a datatype with a ghost constructor](#javascript-print-of-a-default-value-of-a-datatype-with-a-ghost-constructor) | crash | different: prints `null` | not run, no fix found |
 | [Java: statement after an endless loop](#java-statement-after-an-endless-loop) | rejects a correct program | different: compiles and runs | not run, no fix found |
 | [Rust: addition of reals](#rust-addition-of-reals) | rejects a correct program | different: compiles and runs | not run, no fix found |
@@ -77,7 +78,7 @@ lemma Wrong()
 `dafny verify a.dfy`
 
 - Dafny 4.11.0: No errors. `F` returns 3, and both its postcondition (the result is 5) and `false` are proved.
-- Correct: An error: the postcondition of `F` does not hold.
+- Correct: An error: the postcondition of `F` does not hold. (Commit 557ae981 on main repairs a related false proof through the `requires` of a lambda, not this form.)
 
 ## Postcondition of an iterator whose body has no assertion
 
@@ -205,6 +206,19 @@ method M(t: set<int>, u: set<int>) {
 - Dafny 4.11.0: Boogie type errors, then a crash. The guessed measure has branches of type `int` and `set`.
 - Correct: No errors.
 
+## Quantifier over `field`
+
+```dafny
+lemma L()
+  ensures forall f: field :: f == f
+{ }
+```
+
+`dafny verify --referrers --type-system-refresh a.dfy`
+
+- Dafny 4.11.0: Internal error in the Boogie type check, then a crash.
+- Correct: No errors.
+
 ## Refining iterator that adds `yield ensures`
 
 ```dafny
@@ -290,7 +304,7 @@ method Main() {
 
 `dafny run -t:rs --enforce-determinism a.dfy`
 
-- Dafny 4.11.0: Proves `arr[0] == 7`, then prints `0 7`. Other targets print `7 0`.
+- Dafny 4.11.0: Proves `arr[0] == 7`, then prints `0 7`. The C#, Go, JavaScript and Java targets print `7 0`.
 - Correct: Prints `7 0`.
 
 ## JavaScript: bit operations above 31 bits
@@ -357,7 +371,7 @@ method Main(args: seq<string>) {
 
 `dafny run -t:js a.dfy -- y z`
 
-- Dafny 4.11.0: The first line is `['y'],['z']`, without the outer brackets of a sequence.
+- Dafny 4.11.0: Prints `['y'],['z']`, without the outer brackets of a sequence.
 - Correct: The form of the other targets; C# prints `[['y'], ['z']]`.
 
 ## `dafny test`: failure value of a subset type
@@ -503,7 +517,7 @@ method Main() {
 
 `dafny run -t:rs --enforce-determinism a.dfy`
 
-- Dafny 4.11.0: Exit code 3 with no message, and no program output.
+- Dafny 4.11.0: Exit code 3 with no message. The generated code does not compile (`unresolved import dafny_runtime::BigRational`). Commit 86f1ee48 on main prints such errors.
 - Correct: Prints `3.0`.
 
 ## C#: replaced abstract type
