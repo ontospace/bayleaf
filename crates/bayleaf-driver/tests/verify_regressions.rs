@@ -3981,7 +3981,11 @@ function InCalc(): int { calc { 1; { var y := 1 by { assert false; } } 1; } 3 }
 #[test]
 fn the_type_cast_bounds_and_ghost_rules_apply_in_a_proof() {
     let rules = [
-        ("type", "var z: int := 1.5;", "expected 'int', got 'real'"),
+        (
+            "type",
+            "var z: int := 1.5;",
+            "RHS (of type real) not assignable to LHS (of type int)",
+        ),
         (
             "cast",
             "var z := 3 as string;",

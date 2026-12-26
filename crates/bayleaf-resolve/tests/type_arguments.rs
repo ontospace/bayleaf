@@ -479,3 +479,21 @@ method M() { var v := *; var i := new C(v); P(i); }",
         ],
     );
 }
+
+#[test]
+fn a_type_in_its_own_right_side_has_one_error() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "type S<T> = x: S<(T, T)> | true
+method M<T(==)>(a: S<T>) { }",
+            &["1,5: recursive constraint dependency involving a subset type: S -> S"],
+        ),
+        (
+            "type S<T(==)> = x: seq<S<T>> | true
+datatype D<T> = D(s: S<T>, t: set<T>)
+method M<T>(a: S<T>, d: D<T>) { var s: set<S<int>> := {}; }",
+            &["1,5: recursive constraint dependency involving a subset type: S -> S"],
+        ),
+    ];
+    check(false, cases);
+}

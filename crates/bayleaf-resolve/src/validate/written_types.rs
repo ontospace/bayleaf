@@ -219,6 +219,13 @@ impl WrittenTypes {
                 right_sides.insert(subset.id, (params, index.at(span, &decl.base)));
             }
         }
+        // A type in its own right side has no end. Another check reports it.
+        let endless: Vec<DefId> = (right_sides.keys().copied())
+            .filter(|id| is_in_right_side(&right_sides, *id))
+            .collect();
+        for id in endless {
+            right_sides.remove(&id);
+        }
         index.right_sides = right_sides;
         index
     }
@@ -314,4 +321,26 @@ impl WrittenTypes {
             origin: written.name_span,
         }
     }
+}
+
+/// Whether the right side of `id` contains `id`, also through other right sides.
+fn is_in_right_side(right_sides: &HashMap<DefId, (Vec<u32>, Shape)>, id: DefId) -> bool {
+    let mut seen = HashSet::new();
+    let mut open: Vec<&Shape> = right_sides
+        .get(&id)
+        .map(|(_, rhs)| rhs)
+        .into_iter()
+        .collect();
+    while let Some(shape) = open.pop() {
+        open.extend(&shape.args);
+        if let Some((part, _)) = &shape.def {
+            if *part == id {
+                return true;
+            }
+            if seen.insert(*part) {
+                open.extend(right_sides.get(part).map(|(_, rhs)| rhs));
+            }
+        }
+    }
+    false
 }
