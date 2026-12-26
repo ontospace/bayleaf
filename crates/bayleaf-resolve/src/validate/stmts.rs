@@ -118,6 +118,34 @@ impl HirVisitor for StmtHirValidator<'_> {
     }
 }
 
+fn check_iterator_bodies(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    meta: &ValidationMeta,
+    diags: &mut Vec<(Span, String)>,
+) {
+    for c in &ctx.program.classes {
+        if is_inc(pending, c.span) {
+            continue;
+        }
+        if let Some(stmts) = &c.iterator_body {
+            let bctx = BodyContext {
+                in_first_division: Cell::new(false),
+                pure_lambda_locals: collect_pure_lambda_locals(stmts, meta),
+            };
+            let mut validator = StmtHirValidator {
+                ctx,
+                meta,
+                bctx: &bctx,
+                diags,
+            };
+            for s in stmts {
+                validator.visit_stmt(s);
+            }
+        }
+    }
+}
+
 fn check_resolved_stmts(
     ctx: &ResolverCtx,
     pending: &PendingUnits,
@@ -189,26 +217,7 @@ fn check_resolved_stmts(
             }
         }
     }
-    for c in &ctx.program.classes {
-        if is_inc(pending, c.span) {
-            continue;
-        }
-        if let Some(stmts) = &c.iterator_body {
-            let bctx = BodyContext {
-                in_first_division: Cell::new(false),
-                pure_lambda_locals: collect_pure_lambda_locals(stmts, meta),
-            };
-            let mut validator = StmtHirValidator {
-                ctx,
-                meta,
-                bctx: &bctx,
-                diags,
-            };
-            for s in stmts {
-                validator.visit_stmt(s);
-            }
-        }
-    }
+    check_iterator_bodies(ctx, pending, meta, diags);
     for m in &ctx.program.methods {
         if m.is_included || is_inc(pending, m.span) {
             continue;

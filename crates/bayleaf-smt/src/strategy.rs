@@ -396,6 +396,17 @@ impl<B: Backend> Run<'_, B> {
 
     fn split(&mut self, flag_count: usize) -> Split {
         let mut split = Split::default();
+        if (2..=4).contains(&flag_count) {
+            // The terms of one assertion can help to prove another one. Dafny gets that help only
+            // from the whole VC, so after a failed query each assertion must hold alone.
+            if self.check(Query::Range(0, flag_count), self.range_rlimit) == Answer::Unsat {
+                return split;
+            }
+            for idx in 0..flag_count {
+                self.split_range(idx, idx + 1, &mut split);
+            }
+            return split;
+        }
         for (lo, hi) in split_chunks(flag_count) {
             self.split_range(lo, hi, &mut split);
         }
