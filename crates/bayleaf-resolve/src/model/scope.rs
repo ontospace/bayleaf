@@ -225,6 +225,8 @@ pub struct ResolverCtx {
     pub open_vars: HashMap<LocalId, Span>,
     /// The open variables whose base type went into the type of another variable.
     pub used_open_vars: RefCell<HashSet<LocalId>>,
+    /// The calls with written type arguments, such as `F<nat>(1)`.
+    pub explicit_type_args: HashSet<Span>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     /// Operands that must be bitvectors or integers when all types are known.
     pub deferred_operands: Vec<OperandCheck>,
@@ -328,6 +330,7 @@ impl ResolverCtx {
             inferred_locals: HashSet::new(),
             open_vars: HashMap::new(),
             used_open_vars: RefCell::new(HashSet::new()),
+            explicit_type_args: HashSet::new(),
             deferred_in_bounds: Vec::new(),
             deferred_operands: Vec::new(),
             mismatches: Vec::new(),

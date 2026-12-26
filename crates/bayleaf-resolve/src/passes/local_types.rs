@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use bayleaf_core::{Diagnostic, Span};
 use bayleaf_syntax::{BinOp, BlockStmt, Expr, MethodKind, TypeVariance, UnOp};
 
+use crate::model::datatypes::without_constraints;
 use crate::model::hir::{
     ResolvedProgram, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind,
     TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
@@ -19,7 +20,7 @@ use crate::model::unify::UnifierCheckpoint;
 use crate::model::visitor::{HirVisitor, walk_assign_lhs, walk_expr, walk_stmt};
 use crate::passes::expr_resolve::{
     apply_mod_opaque_substs, is_assignable_subtype, is_assignable_subtype_opts, join_types,
-    needs_expected_context, resolve_expr, resolve_failed_ty,
+    needs_expected_context, owner_type_param_ids, resolve_expr, resolve_failed_ty,
 };
 use crate::passes::mismatch::{Callee, report_value, resolve_value, retarget};
 use crate::passes::pretype::implements_trait;
@@ -275,91 +276,258 @@ impl HirVisitor for SubsetUses<'_> {
 
 /// The type that a variable without a declared type gets from a value.
 ///
-/// Dafny gives the type `nat` or another subset type only to a value whose type a declaration
-/// states. An operation such as `|s|` or `n + 1` has the type `int`, and a bound variable without a
-/// declared type has the base type.
+/// This follows the constraints of the old type system of Dafny on type variables:
+///
+/// - The type of a number is flexible: it is the type of the other values of the same type variable,
+///   or else `int`. The same is true for a bound variable without a declared type.
+/// - Arithmetic, `|s|`, `if` and `match` have the base type, and so do the parts of a map display.
+/// - The element type of another display, and a type argument that the arguments of a call give,
+///   have all values of their parts.
 #[must_use]
 pub fn inferred_type(ctx: &ResolverCtx, value: &TypedExpr) -> Ty {
-    let ty = ctx.unifier.resolve(&value.ty);
-    let part = |part: &TypedExpr| inferred_type(ctx, part);
-    let variable = |var: &VarDeclHir| inferred_variable(ctx, var.id, ctx.unifier.resolve(&var.ty));
-    match (&value.kind, &ty) {
-        (TypedExprKind::Local(id, _), _) => inferred_variable(ctx, *id, ty),
-        (
-            TypedExprKind::IntLit(_)
-            | TypedExprKind::Cardinality(_)
-            | TypedExprKind::Unary { .. }
-            | TypedExprKind::Binary { .. },
-            Ty::Nat,
-        ) => Ty::Int,
-        (TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. }, _) => {
-            part(body)
-        }
-        (
-            TypedExprKind::If {
-                then_branch,
-                else_branch,
-                ..
-            },
-            _,
-        ) => common_type(ctx, ty, [&**then_branch, &**else_branch].map(part)),
-        (TypedExprKind::Match { cases, .. }, _) => {
-            common_type(ctx, ty, cases.iter().map(|case| part(&case.body)))
-        }
-        (TypedExprKind::Tuple(parts), Ty::Tuple(_)) => Ty::Tuple(parts.iter().map(part).collect()),
-        (TypedExprKind::SeqDisplay(elems), Ty::Seq(elem)) => {
-            Ty::Seq(Box::new(element_type(ctx, elem, elems)))
-        }
-        (TypedExprKind::SetDisplay { elems, .. }, Ty::Set(elem)) => {
-            Ty::Set(Box::new(element_type(ctx, elem, elems)))
-        }
-        (TypedExprKind::SetDisplay { elems, .. }, Ty::ISet(elem)) => {
-            Ty::ISet(Box::new(element_type(ctx, elem, elems)))
-        }
-        (TypedExprKind::MultiSetDisplay(elems), Ty::MultiSet(elem)) => {
-            Ty::MultiSet(Box::new(element_type(ctx, elem, elems)))
-        }
-        (TypedExprKind::MapDisplay { entries, .. }, Ty::Map(key, value)) => {
-            let (key, value) = entry_types(ctx, key, value, entries);
-            Ty::Map(Box::new(key), Box::new(value))
-        }
-        (TypedExprKind::MapDisplay { entries, .. }, Ty::IMap(key, value)) => {
-            let (key, value) = entry_types(ctx, key, value, entries);
-            Ty::IMap(Box::new(key), Box::new(value))
-        }
-        (
-            TypedExprKind::SetComprehension {
-                binders,
-                term,
-                map_val,
-                ..
-            },
-            _,
-        ) => {
-            let key = match (term, binders.as_slice()) {
-                (Some(term), _) => Some(part(term)),
-                (None, [binder]) => Some(variable(binder)),
-                (None, _) => None,
-            };
-            let value = map_val.as_ref().map(|value| part(value));
-            match (&ty, key, value) {
-                (Ty::Set(_), Some(key), _) => Ty::Set(Box::new(key)),
-                (Ty::ISet(_), Some(key), _) => Ty::ISet(Box::new(key)),
-                (Ty::Map(..), Some(key), Some(value)) => Ty::Map(Box::new(key), Box::new(value)),
-                (Ty::IMap(..), Some(key), Some(value)) => Ty::IMap(Box::new(key), Box::new(value)),
-                _ => ty,
-            }
-        }
-        _ => ty,
+    settle(&part_type(ctx, value))
+}
+
+/// The flexible type of a number, before another value or [`settle`] decides it.
+const FLEXIBLE_INT: Ty = Ty::Proxy(u32::MAX);
+const FLEXIBLE_REAL: Ty = Ty::Proxy(u32::MAX - 1);
+
+fn settle(ty: &Ty) -> Ty {
+    match ty {
+        ty if *ty == FLEXIBLE_INT => Ty::Int,
+        ty if *ty == FLEXIBLE_REAL => Ty::Real,
+        _ => ty.map_children(&mut settle),
     }
 }
 
-fn inferred_variable(ctx: &ResolverCtx, id: LocalId, ty: Ty) -> Ty {
+/// The type of `value` as in [`inferred_type`], with flexible types in it.
+fn part_type(ctx: &ResolverCtx, value: &TypedExpr) -> Ty {
+    let ty = ctx.unifier.resolve(&value.ty);
+    let plain = without_constraints(&ty);
+    let found = match flexible_number(value, &ty) {
+        Some(flexible) => flexible,
+        // No constraint can go away.
+        None if ty == plain => return ty,
+        None => part_type_of_kind(ctx, value, &ty),
+    };
+    if without_constraints(&settle(&found)) == plain {
+        found
+    } else {
+        ty
+    }
+}
+
+/// The flexible type of a number without variables, such as `-1` or `1 - 2`.
+fn flexible_number(value: &TypedExpr, ty: &Ty) -> Option<Ty> {
+    fn is_number(value: &TypedExpr) -> bool {
+        match &value.kind {
+            TypedExprKind::IntLit(_) | TypedExprKind::RealLit(_) => true,
+            TypedExprKind::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => is_number(expr),
+            TypedExprKind::Binary {
+                op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+                left,
+                right,
+            } => is_number(left) && is_number(right),
+            _ => false,
+        }
+    }
+    match ty {
+        Ty::Int | Ty::Nat if is_number(value) => Some(FLEXIBLE_INT),
+        Ty::Real if is_number(value) => Some(FLEXIBLE_REAL),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn part_type_of_kind(ctx: &ResolverCtx, value: &TypedExpr, ty: &Ty) -> Ty {
+    let part = |value: &TypedExpr| part_type(ctx, value);
+    // The new type system does not go to the base type here.
+    let base = |ty: Ty| {
+        if ctx.type_system_refresh {
+            ty
+        } else {
+            scalar_base_type(&ty)
+        }
+    };
+    let join = |values: Vec<Ty>| common_type(ctx, ty, values);
+    match &value.kind {
+        TypedExprKind::Local(id, _) => variable_type(ctx, *id, ty),
+        TypedExprKind::Binary { left, right, .. } if element_of(ty).is_some() => {
+            join(vec![part(left), part(right)])
+        }
+        TypedExprKind::Cardinality(_)
+        | TypedExprKind::Unary { .. }
+        | TypedExprKind::Binary { .. } => scalar_base_type(ty),
+        TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. } => part(body),
+        TypedExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => base(join(vec![part(then_branch), part(else_branch)])),
+        TypedExprKind::Match { cases, .. } => {
+            base(join(cases.iter().map(|case| part(&case.body)).collect()))
+        }
+        TypedExprKind::Tuple(parts) => Ty::Tuple(parts.iter().map(part).collect()),
+        TypedExprKind::TupleIndex { receiver, index } => match part(receiver) {
+            Ty::Tuple(parts) => parts.get(*index).unwrap_or(ty).clone(),
+            _ => ty.clone(),
+        },
+        TypedExprKind::SeqDisplay(elems)
+        | TypedExprKind::SetDisplay { elems, .. }
+        | TypedExprKind::MultiSetDisplay(elems) => match element_of(ty) {
+            // The display has the kind of all its functions.
+            None | Some(Ty::Arrow { .. }) => ty.clone(),
+            Some(elem) => {
+                let elem = common_type(ctx, elem, elems.iter().map(part));
+                with_element(ty, elem)
+            }
+        },
+        TypedExprKind::MapDisplay { entries, .. } => match ty {
+            Ty::Map(key, value) | Ty::IMap(key, value) => {
+                let key = entry_type(ctx, key, entries.iter().map(|(key, _)| key));
+                let value = entry_type(ctx, value, entries.iter().map(|(_, value)| value));
+                with_entry(ty, key, value)
+            }
+            _ => ty.clone(),
+        },
+        TypedExprKind::Index { receiver, .. } => match part(receiver) {
+            Ty::Seq(elem) => *elem,
+            Ty::Map(_, value) | Ty::IMap(_, value) => {
+                if matches!(receiver.kind, TypedExprKind::MapDisplay { .. }) {
+                    base(*value)
+                } else {
+                    *value
+                }
+            }
+            _ => ty.clone(),
+        },
+        TypedExprKind::SetComprehension {
+            binders,
+            term,
+            map_val,
+            ..
+        } => {
+            let key = match (term, binders.as_slice()) {
+                (Some(term), _) => part(term),
+                (None, [binder]) => variable_type(ctx, binder.id, &ctx.unifier.resolve(&binder.ty)),
+                (None, _) => return ty.clone(),
+            };
+            match map_val {
+                Some(value) => with_entry(ty, key, part(value)),
+                None => with_element(ty, key),
+            }
+        }
+        TypedExprKind::FunctionCall {
+            func,
+            owner_args,
+            type_args,
+            args,
+            ..
+        } if !ctx.explicit_type_args.contains(&value.span) => {
+            let Some(function) = ctx.function(*func) else {
+                return ty.clone();
+            };
+            let formals = function.params.iter().map(|param| &param.ty);
+            let given = type_arguments(ctx, &function.type_params, type_args, formals, args);
+            let owner = function.enclosing_datatype;
+            let owner_params = owner.map_or_else(Vec::new, |id| owner_type_param_ids(ctx, id));
+            let mapping: Vec<(u32, Ty)> = (owner_params.into_iter())
+                .zip(owner_args.iter().map(|arg| ctx.unifier.resolve(arg)))
+                .chain(given)
+                .collect();
+            function.return_ty.substitute_params(&mapping)
+        }
+        TypedExprKind::DatatypeCtor {
+            datatype,
+            ctor_idx,
+            type_args,
+            args,
+        } if !ctx.explicit_type_args.contains(&value.span) => {
+            let ctor = ctx
+                .datatype(*datatype)
+                .and_then(|datatype| Some((&datatype.type_params, datatype.ctors.get(*ctor_idx)?)));
+            let (Some((params, ctor)), Ty::Datatype { id, name, .. }) = (ctor, ty) else {
+                return ty.clone();
+            };
+            let formals = ctor.params.iter().map(|param| &param.ty);
+            let given = type_arguments(ctx, params, type_args, formals, args);
+            Ty::Datatype {
+                id: *id,
+                name: name.clone(),
+                args: given.into_iter().map(|(_, arg)| arg).collect(),
+            }
+        }
+        TypedExprKind::DatatypeDestructor {
+            receiver,
+            datatype,
+            field_name,
+        } => {
+            let field = ctx.datatype(*datatype).and_then(|datatype| {
+                let mut fields = datatype.ctors.iter().flat_map(|ctor| &ctor.params);
+                let field = fields.find(|field| field.name == *field_name)?;
+                Some((&datatype.type_params, &field.ty))
+            });
+            match (field, part(receiver)) {
+                (Some((params, field)), Ty::Datatype { args, .. }) => {
+                    let mapping: Vec<(u32, Ty)> = params.iter().map(|tp| tp.id).zip(args).collect();
+                    field.substitute_params(&mapping)
+                }
+                _ => ty.clone(),
+            }
+        }
+        _ => ty.clone(),
+    }
+}
+
+/// The type arguments that the arguments of a call give.
+fn type_arguments<'t>(
+    ctx: &ResolverCtx,
+    params: &[TypeParamHir],
+    current: &[Ty],
+    formals: impl Iterator<Item = &'t Ty>,
+    args: &[TypedExpr],
+) -> Vec<(u32, Ty)> {
+    let open: HashSet<u32> = params.iter().map(|param| param.id).collect();
+    let variables: Vec<(u32, Ty)> = open.iter().map(|id| (*id, Ty::Proxy(*id))).collect();
+    let mut bounds = Bounds::default();
+    let mut mentioned = HashSet::new();
+    for (formal, arg) in formals.zip(args) {
+        let formal = formal.substitute_params(&variables);
+        formal.collect_proxy_ids(&mut mentioned);
+        let actual = part_type(ctx, arg);
+        bounds.collect(&ctx.program, &open, &formal, &actual, Position::Lower);
+    }
+    let chosen = bounds.choose(ctx);
+    (params.iter().zip(current))
+        .map(|(param, current)| {
+            let current = ctx.unifier.resolve(current);
+            let found = chosen.iter().find(|(id, _)| *id == param.id);
+            let ty = match (found, scalar_base_type(&current)) {
+                (Some((_, ty)), _) => ty.clone(),
+                // All arguments are numbers.
+                (None, Ty::Int) if mentioned.contains(&param.id) => FLEXIBLE_INT,
+                (None, Ty::Real) if mentioned.contains(&param.id) => FLEXIBLE_REAL,
+                _ => return (param.id, current),
+            };
+            let is_same = without_constraints(&settle(&ty)) == without_constraints(&current);
+            (param.id, if is_same { ty } else { current })
+        })
+        .collect()
+}
+
+fn variable_type(ctx: &ResolverCtx, id: LocalId, ty: &Ty) -> Ty {
     if !matches!(ty, Ty::Nat | Ty::Subset { .. }) || !ctx.open_vars.contains_key(&id) {
-        return ty;
+        return ty.clone();
     }
     ctx.used_open_vars.borrow_mut().insert(id);
-    base_type(&ty)
+    match base_type(ty) {
+        Ty::Int => FLEXIBLE_INT,
+        Ty::Real => FLEXIBLE_REAL,
+        base => base,
+    }
 }
 
 fn base_type(ty: &Ty) -> Ty {
@@ -369,8 +537,22 @@ fn base_type(ty: &Ty) -> Ty {
     }
 }
 
-/// The type of an expression with one of several values.
-fn common_type(ctx: &ResolverCtx, ty: Ty, values: impl IntoIterator<Item = Ty>) -> Ty {
+/// The base type of a type of numbers, bitvectors, characters or `bool`.
+fn scalar_base_type(ty: &Ty) -> Ty {
+    match base_type(ty) {
+        base @ (Ty::Bool
+        | Ty::Int
+        | Ty::Real
+        | Ty::Char
+        | Ty::BitVec(_)
+        | Ty::Ordinal
+        | Ty::Newtype { .. }) => base,
+        _ => ty.clone(),
+    }
+}
+
+/// The type of an expression with one of several values, or `ty` if there is none.
+fn common_type(ctx: &ResolverCtx, ty: &Ty, values: impl IntoIterator<Item = Ty>) -> Ty {
     let mut values = values.into_iter();
     let first = values.next();
     let joined = first.and_then(|first| {
@@ -378,32 +560,53 @@ fn common_type(ctx: &ResolverCtx, ty: Ty, values: impl IntoIterator<Item = Ty>) 
             join_types(&ctx.program, ctx.type_system_refresh, &a, &b)
         })
     });
-    joined.unwrap_or(ty)
+    joined.unwrap_or_else(|| ty.clone())
 }
 
-fn entry_types(
+/// The type of the keys or the values of a map display. In the old type system, it is the base type,
+/// unless a part is an element of a collection: such an element keeps its subset type.
+fn entry_type<'e>(
     ctx: &ResolverCtx,
-    key: &Ty,
-    value: &Ty,
-    entries: &[(TypedExpr, TypedExpr)],
-) -> (Ty, Ty) {
-    (
-        element_type(ctx, key, entries.iter().map(|(key, _)| key)),
-        element_type(ctx, value, entries.iter().map(|(_, value)| value)),
-    )
-}
-
-/// The type of the elements of a display. One element with a declared type decides it.
-fn element_type<'e>(
-    ctx: &ResolverCtx,
-    elem: &Ty,
-    elems: impl IntoIterator<Item = &'e TypedExpr>,
+    ty: &Ty,
+    parts: impl Iterator<Item = &'e TypedExpr> + Clone,
 ) -> Ty {
-    let types: Vec<Ty> = (elems.into_iter()).map(|e| inferred_type(ctx, e)).collect();
-    if types.contains(elem) {
-        return elem.clone();
+    let is_element = |part: &TypedExpr| matches!(part.kind, TypedExprKind::Index { .. });
+    let keeps = ctx.type_system_refresh || parts.clone().any(is_element);
+    let joined = common_type(ctx, ty, parts.map(|part| part_type(ctx, part)));
+    if keeps {
+        joined
+    } else {
+        scalar_base_type(&joined)
     }
-    common_type(ctx, elem.clone(), types)
+}
+
+fn element_of(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) => Some(elem),
+        _ => None,
+    }
+}
+
+/// `ty` with another element type.
+fn with_element(ty: &Ty, elem: Ty) -> Ty {
+    let elem = Box::new(elem);
+    match ty {
+        Ty::Seq(_) => Ty::Seq(elem),
+        Ty::Set(_) => Ty::Set(elem),
+        Ty::ISet(_) => Ty::ISet(elem),
+        Ty::MultiSet(_) => Ty::MultiSet(elem),
+        _ => ty.clone(),
+    }
+}
+
+/// The map type `ty` with other types of keys and values.
+fn with_entry(ty: &Ty, key: Ty, value: Ty) -> Ty {
+    let (key, value) = (Box::new(key), Box::new(value));
+    match ty {
+        Ty::Map(..) => Ty::Map(key, value),
+        Ty::IMap(..) => Ty::IMap(key, value),
+        _ => ty.clone(),
+    }
 }
 
 fn final_types(

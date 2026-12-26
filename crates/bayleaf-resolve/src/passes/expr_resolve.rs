@@ -3945,7 +3945,7 @@ fn resolve_value_def(
     resolve_value_def_in_mod(ctx, None, val, type_args, span, expected)
 }
 
-fn owner_type_param_ids(ctx: &ResolverCtx, owner_id: DefId) -> Vec<u32> {
+pub(crate) fn owner_type_param_ids(ctx: &ResolverCtx, owner_id: DefId) -> Vec<u32> {
     ctx.datatype(owner_id)
         .map(|d| &d.type_params)
         .or_else(|| ctx.class_decl(owner_id).map(|c| &c.type_params))
@@ -6073,6 +6073,38 @@ pub(crate) fn widen_type_args(
     out
 }
 
+fn inferred_args(ctx: &ResolverCtx, targs: &[Ty]) -> Vec<Ty> {
+    targs.iter().map(|t| ctx.unifier.resolve(t)).collect()
+}
+
+/// In `Ap(F, null)`, with a function `F` that takes a `C` and `Ap<T>(f: T -> int, x: T)`, the type
+/// argument is `C?`. Dafny then has no obligation for `F`, so `F` gets the type `C? -> int`.
+fn accept_null(tp_ids: &[u32], params: &[Ty], args: &mut [TypedExpr], targs: &[Ty]) {
+    for (tp, targ) in tp_ids.iter().zip(targs) {
+        let is_param = |ty: &Ty| matches!(ty, Ty::TypeParam { id, .. } if id == tp);
+        let nullable = into_nullable(targ.clone());
+        let mut pairs = params.iter().zip(args.iter());
+        if nullable == *targ
+            || !pairs.any(|(param, arg)| is_param(param) && matches!(arg.kind, TypedExprKind::Null))
+        {
+            continue;
+        }
+        for (param, arg) in params.iter().zip(args.iter_mut()) {
+            if let (
+                Ty::Arrow {
+                    params: formals, ..
+                },
+                Ty::Arrow { params: own, .. },
+            ) = (param, &mut arg.ty)
+            {
+                for (_, own) in (formals.iter().zip(own)).filter(|(formal, _)| is_param(formal)) {
+                    *own = nullable.clone();
+                }
+            }
+        }
+    }
+}
+
 fn is_int_or_nat(ty: &Ty) -> bool {
     matches!(ty.unwrap_subset_base(), Ty::Int | Ty::Nat)
 }
@@ -6169,7 +6201,7 @@ fn resolve_fn_call_target_in_mod(
     if let Some(exp) = spec.expected {
         let _ = ctx.unifier.unify(&ret_ty, exp);
     }
-    let r_args = resolve_positional_or_named_args_in_mod(
+    let mut r_args = resolve_positional_or_named_args_in_mod(
         ctx,
         scope,
         spec.target_mod,
@@ -6187,6 +6219,7 @@ fn resolve_fn_call_target_in_mod(
     let inferred: Vec<Ty> = targs.iter().map(|t| ctx.unifier.resolve(t)).collect();
     let (final_targs, final_ret) = if spec.type_args.is_empty() {
         let param_tys: Vec<Ty> = subst_params.iter().map(|p| p.ty.clone()).collect();
+        accept_null(&tp_ids, &param_tys, &mut r_args, &inferred);
         let widened = widen_type_args(ctx, &tp_ids, &param_tys, &r_args, &targs);
         let ret_ty = if widened == inferred {
             ret_ty
@@ -6197,6 +6230,7 @@ fn resolve_fn_call_target_in_mod(
         };
         (widened, ctx.unifier.resolve(&ret_ty))
     } else {
+        ctx.explicit_type_args.insert(spec.span);
         (inferred, ctx.unifier.resolve(&ret_ty))
     };
     TypedExpr {
@@ -6272,7 +6306,7 @@ fn resolve_ctor_call_target(
         }
     }
     let mapping = type_param_mapping(&type_params, &targs);
-    let r_args = resolve_positional_or_named_args_in_mod(
+    let mut r_args = resolve_positional_or_named_args_in_mod(
         ctx,
         scope,
         None,
@@ -6285,8 +6319,15 @@ fn resolve_ctor_call_target(
     let final_targs: Vec<Ty> = if spec.type_args.is_empty() {
         let tp_ids: Vec<u32> = type_params.iter().map(|tp| tp.id).collect();
         let param_tys: Vec<Ty> = ctor_params.iter().map(|p| p.ty.clone()).collect();
+        accept_null(
+            &tp_ids,
+            &param_tys,
+            &mut r_args,
+            &inferred_args(ctx, &targs),
+        );
         widen_type_args(ctx, &tp_ids, &param_tys, &r_args, &targs)
     } else {
+        ctx.explicit_type_args.insert(spec.span);
         targs.iter().map(|t| ctx.unifier.resolve(t)).collect()
     };
     instantiate_ctor(ctx, datatype, ctor_idx, &final_targs, r_args, spec.span)
@@ -7552,11 +7593,14 @@ fn resolve_display_elements(
             let cur_res = ctx.unifier.resolve(&cur_elem);
             let re_res = ctx.unifier.resolve(&re.ty);
             if ctx.unifier.unify(&cur_res, &re_res) {
-                // An element with a precondition makes the type of all elements partial.
-                if let (Ty::Arrow { kind, .. }, Ty::Arrow { kind: later, .. }) = (&cur_res, &re_res)
-                    && arrow_generality(*later) > arrow_generality(*kind)
+                // An element with a precondition makes the type of all elements partial. The first
+                // element decides the types of the parameters.
+                if let (Ty::Arrow { kind, params, ret }, Ty::Arrow { kind: later, .. }) =
+                    (cur_res, &re_res)
+                    && arrow_generality(*later) > arrow_generality(kind)
                 {
-                    cur_elem = re_res;
+                    let kind = *later;
+                    cur_elem = Ty::Arrow { kind, params, ret };
                 }
             } else {
                 let cur_res = resolve_failed_ty(&ctx.unifier, &cur_res);

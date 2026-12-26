@@ -495,6 +495,97 @@ function P(x: int): int requires x > 0 { x } method M() { var f: nat -> int := P
 method M() { var f: seq<int -> int> := [N]; }",
         &[(2, 39)],
     ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var r := [n, f]; }",
+        &[],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var r := [n, g]; }",
+        &[],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var r := [p, g]; }",
+        &[],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var r := [n, f]; r := [p]; }",
+        &[],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var r := [n, g]; r := [n]; }",
+        &[],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var r := Ap(Cn, null); }",
+        &[],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var r := Ap(Cn, cq); }",
+        &[(4, 117)],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var r := Ap(Cn, c); }",
+        &[],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var r := Ap(Tn, null); }",
+        &[],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var k: C0? -> int := Cn; }",
+        &[(4, 126)],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var k: C0 -> int := Tn; }",
+        &[],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var k: C0 --> int := Cn; assert k.requires(c); }",
+        &[],
+    ),
+    (
+        "trait T0 extends object {} class C0 extends T0 { constructor() {} }
+datatype O<T> = N0 | S0(v: T)
+function Cn(o: C0): int { 0 } function Ap<A, B>(f: A -> B, s: A): B { f(s) } function Tn(a: T0): int { 1 }
+method M(f: int --> int, g: int -> int, n: nat -> int, p: nat --> int, c: C0, cq: C0?, t: T0, b: bool) { var k: O<int> --> int := (o: O<int>) => 1; assert k.requires(N0); }",
+        &[],
+    ),
 ];
 
 /// A number as an argument takes the type of the other arguments.
@@ -585,6 +676,162 @@ method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Ap(N, (-1)); }",
     ),
 ];
 
+/// The declarations for [`NATURAL_VALUES`] and [`INTEGER_VALUES`].
+const VALUE_DECLARATIONS: &str = "datatype O<T> = N0 | S0(v: T)
+function Id<T>(x: T): T { x } function P2<T>(a: T, b: T): T { a } function Sq<T>(x: T): seq<T> { [x] } function Hd<T>(s: seq<T>): T requires |s| > 0 { s[0] }
+method Put<T>(x: T) returns (r: T) ensures r == x { r := x; }
+method M(x: int, n: nat, b: bool, q: seq<nat>, w: set<nat>, m: map<int, nat>) requires w != {} && |q| > 0 && 1 in m { ";
+
+/// Values that give a variable a type with `nat`, and what this type says about each such value.
+const NATURAL_VALUES: &[(&str, &str)] = &[
+    ("Id([n][0])", "r >= 0"),
+    ("Id([n, 1][0])", "r >= 0"),
+    ("m[1]", "r >= 0"),
+    ("[n][0]", "r >= 0"),
+    ("P2(n, 1)", "r >= 0"),
+    ("P2(1, n)", "r >= 0"),
+    ("Id(Id(n))", "r >= 0"),
+    ("var k := Id(n); k", "r >= 0"),
+    ("Id(var k := n; k)", "r >= 0"),
+    ("Id(m[1])", "r >= 0"),
+    ("Id(q[0])", "r >= 0"),
+    ("Hd([n])", "r >= 0"),
+    ("Hd(q)", "r >= 0"),
+    ("Hd([n, 1])", "r >= 0"),
+    ("m[1 := n][1]", "r >= 0"),
+    ("q[0 := 3][0]", "r >= 0"),
+    ("([n] + [1])[0]", "r >= 0"),
+    ("[Id(n)][0]", "r >= 0"),
+    ("[n, 1]", "|r| > 0 ==> r[0] >= 0"),
+    ("[1, n]", "|r| > 0 ==> r[0] >= 0"),
+    ("Sq(n)", "|r| > 0 ==> r[0] >= 0"),
+    ("if b then [n] else [n]", "|r| > 0 ==> r[0] >= 0"),
+    ("if b then [n] else []", "|r| > 0 ==> r[0] >= 0"),
+    ("if b then q else [1]", "|r| > 0 ==> r[0] >= 0"),
+    ("if b then q else q", "|r| > 0 ==> r[0] >= 0"),
+    ("Id([n])", "|r| > 0 ==> r[0] >= 0"),
+    ("[n] + [1]", "|r| > 0 ==> r[0] >= 0"),
+    ("q + [1]", "|r| > 0 ==> r[0] >= 0"),
+    ("q[0 := 1]", "|r| > 0 ==> r[0] >= 0"),
+    ("Id(q)", "|r| > 0 ==> r[0] >= 0"),
+    (
+        "match b case true => q case false => q",
+        "|r| > 0 ==> r[0] >= 0",
+    ),
+    ("[Id(n)]", "|r| > 0 ==> r[0] >= 0"),
+    ("[P2(n, 1)]", "|r| > 0 ==> r[0] >= 0"),
+    ("[m[1]]", "|r| > 0 ==> r[0] >= 0"),
+    ("[S0(n).v]", "|r| > 0 ==> r[0] >= 0"),
+    ("if b then m else m", "1 in r ==> r[1] >= 0"),
+    ("m[2 := 1]", "1 in r ==> r[1] >= 0"),
+    ("{n}", "forall e :: e in r ==> e >= 0"),
+    ("{n, 1}", "forall e :: e in r ==> e >= 0"),
+    ("multiset{n}", "forall e :: e in r ==> e >= 0"),
+    ("(n, 1)", "r.0 >= 0"),
+    ("(Id(n), 1)", "r.0 >= 0"),
+    ("([n][0], 1)", "r.0 >= 0"),
+    ("(m[1], 1)", "r.0 >= 0"),
+    ("S0(n)", "r.S0? ==> r.v >= 0"),
+    ("S0(Id(n))", "r.S0? ==> r.v >= 0"),
+    ("Put(n)", "r >= 0"),
+    ("Put([n][0])", "r >= 0"),
+    ("Put(Id(n))", "r >= 0"),
+];
+
+/// Values that give a variable a type with `int`, so that the claim does not hold.
+const INTEGER_VALUES: &[(&str, &str)] = &[
+    ("[n + 1, n][0]", "r >= 0"),
+    ("[if b then n else n, n][0]", "r >= 0"),
+    ("[|q|, n][0]", "r >= 0"),
+    ("if b then n else n", "r >= 0"),
+    ("if b then n else 1", "r >= 0"),
+    ("match b case true => n case false => n", "r >= 0"),
+    ("P2(n, x)", "r >= 0"),
+    ("P2(x, n)", "r >= 0"),
+    ("P2(n + 1, n)", "r >= 0"),
+    ("P2(n, n + 1)", "r >= 0"),
+    ("P2(n, |q|)", "r >= 0"),
+    ("P2(1, 1)", "r >= 0"),
+    ("P2(n, if b then n else n)", "r >= 0"),
+    ("P2(if b then n else n, n)", "r >= 0"),
+    ("Id(Id(n + 1))", "r >= 0"),
+    ("S0(n + 1).v", "r >= 0"),
+    ("S0(if b then n else n).v", "r >= 0"),
+    ("S0(1).v", "r >= 0"),
+    ("Id(-n)", "r >= 0"),
+    ("(n + 1, n).0", "r >= 0"),
+    ("var k := n + 1; k", "r >= 0"),
+    ("var k := if b then n else n; k", "r >= 0"),
+    ("Id(|q|)", "r >= 0"),
+    ("Hd([n + 1])", "r >= 0"),
+    ("Hd([n, x])", "r >= 0"),
+    ("Hd([if b then n else n])", "r >= 0"),
+    ("map[1 := n, 2 := n][2]", "r >= 0"),
+    ("Id(map[1 := n][1])", "r >= 0"),
+    ("map[1 := n + 1][1]", "r >= 0"),
+    ("([n] + [x])[0]", "r >= 0"),
+    ("[if b then n else 1][0]", "r >= 0"),
+    ("[map[1 := n][1]][0]", "r >= 0"),
+    ("Id(if b then q[0] else n)", "r >= 0"),
+    ("[n + 1, n]", "|r| > 0 ==> r[0] >= 0"),
+    ("[n, n + 1]", "|r| > 0 ==> r[0] >= 0"),
+    ("[if b then n else n, n]", "|r| > 0 ==> r[0] >= 0"),
+    ("[|q|, n]", "|r| > 0 ==> r[0] >= 0"),
+    ("[n, x]", "|r| > 0 ==> r[0] >= 0"),
+    ("[x, n]", "|r| > 0 ==> r[0] >= 0"),
+    ("[1]", "|r| > 0 ==> r[0] >= 0"),
+    ("[n + 1]", "|r| > 0 ==> r[0] >= 0"),
+    ("[if b then n else n]", "|r| > 0 ==> r[0] >= 0"),
+    ("Sq(n + 1)", "|r| > 0 ==> r[0] >= 0"),
+    ("Sq(1)", "|r| > 0 ==> r[0] >= 0"),
+    ("Sq(if b then n else n)", "|r| > 0 ==> r[0] >= 0"),
+    ("if b then q else [x]", "|r| > 0 ==> r[0] >= 0"),
+    ("Id([n, x])", "|r| > 0 ==> r[0] >= 0"),
+    ("Id([n + 1])", "|r| > 0 ==> r[0] >= 0"),
+    ("[n] + [x]", "|r| > 0 ==> r[0] >= 0"),
+    ("[n] + [n + 1]", "|r| > 0 ==> r[0] >= 0"),
+    ("q + [x]", "|r| > 0 ==> r[0] >= 0"),
+    ("q[0 := x]", "|r| > 0 ==> r[0] >= 0"),
+    ("[Id(n + 1)]", "|r| > 0 ==> r[0] >= 0"),
+    ("[map[1 := n][1]]", "|r| > 0 ==> r[0] >= 0"),
+    ("map[1 := n]", "1 in r ==> r[1] >= 0"),
+    ("map[1 := n, 2 := 1]", "1 in r ==> r[1] >= 0"),
+    ("map[1 := 1, 2 := n]", "1 in r ==> r[1] >= 0"),
+    ("map[1 := n, 2 := x]", "1 in r ==> r[1] >= 0"),
+    ("map[1 := n + 1]", "1 in r ==> r[1] >= 0"),
+    ("map[1 := if b then n else n]", "1 in r ==> r[1] >= 0"),
+    ("map[1 := n + 1, 2 := n]", "1 in r ==> r[1] >= 0"),
+    ("Id(map[1 := n])", "1 in r ==> r[1] >= 0"),
+    ("m[2 := x]", "1 in r ==> r[1] >= 0"),
+    ("map[n := 1]", "forall e :: e in r.Keys ==> e >= 0"),
+    ("map[n := 1, 1 := 1]", "forall e :: e in r.Keys ==> e >= 0"),
+    ("map[n := 1, x := 1]", "forall e :: e in r.Keys ==> e >= 0"),
+    ("map[n + 1 := 1]", "forall e :: e in r.Keys ==> e >= 0"),
+    ("{n, x}", "forall e :: e in r ==> e >= 0"),
+    ("{n + 1}", "forall e :: e in r ==> e >= 0"),
+    ("{if b then n else n}", "forall e :: e in r ==> e >= 0"),
+    ("multiset{n, x}", "forall e :: e in r ==> e >= 0"),
+    ("multiset{n + 1}", "forall e :: e in r ==> e >= 0"),
+    ("(n + 1, 1)", "r.0 >= 0"),
+    ("(if b then n else n, 1)", "r.0 >= 0"),
+    ("(Id(n + 1), 1)", "r.0 >= 0"),
+    ("S0(1)", "r.S0? ==> r.v >= 0"),
+    ("S0(n + 1)", "r.S0? ==> r.v >= 0"),
+    ("S0(if b then n else n)", "r.S0? ==> r.v >= 0"),
+    ("S0([n, x][0])", "r.S0? ==> r.v >= 0"),
+    ("Put(1)", "r >= 0"),
+];
+
+/// `h` accepts a function that `g` does not accept, so `g` has no precondition only for a part of
+/// the arguments of `h`. Dafny also reports the value of `h`.
+const PARTIAL_ARGUMENTS: &[&str] = &[
+    "method M(g: (int -> int) -> int, x: int --> int) { var h: (int --> int) --> int := g; assert h.requires(x); }",
+    "method M(g: O<int -> int> -> int, x: O<int --> int>) { var h: O<int --> int> --> int := g; assert h.requires(x); }",
+    "method M(g: seq<int -> int> -> int, x: seq<int --> int>) { var h: seq<int --> int> --> int := g; assert h.requires(x); }",
+    "method M(g: (int --> int) -> int, x: int ~> int) { var h: (int ~> int) --> int := g; assert h.requires(x); }",
+    "method M(g: (nat -> int) -> int, x: int --> int) { var h: (int --> int) --> int := g; assert h.requires(x); }",
+];
+
 fn error_positions(src: &str) -> Vec<(usize, usize)> {
     let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse verify args");
     let mut out = Vec::new();
@@ -625,4 +872,25 @@ fn an_arrow_type_with_more_arguments_is_a_proof_obligation() {
 #[test]
 fn a_number_does_not_decide_a_type_argument() {
     check(NUMBER_ARGUMENTS);
+}
+
+#[test]
+fn a_value_gives_a_variable_its_type() {
+    for (values, is_natural) in [(NATURAL_VALUES, true), (INTEGER_VALUES, false)] {
+        for (value, claim) in values {
+            let src = format!("{VALUE_DECLARATIONS}var r := {value}; r := *; assert {claim}; }}");
+            assert_eq!(error_positions(&src).is_empty(), is_natural, "{value}");
+        }
+    }
+}
+
+#[test]
+fn a_total_function_accepts_only_its_own_arguments() {
+    for method in PARTIAL_ARGUMENTS {
+        let column = method.find("assert").expect("an assertion");
+        let src = format!("datatype O<T> = N0 | S0(v: T)\n{method}");
+        let errors = error_positions(&src);
+        let is_in_assert = |(line, at): &(usize, usize)| *line == 2 && *at >= column;
+        assert!(errors.iter().any(is_in_assert), "{method}: {errors:?}");
+    }
 }
