@@ -3681,7 +3681,7 @@ struct NewObjectCtor {
 }
 
 fn find_new_object_ctor(
-    ctx: &mut ResolverCtx,
+    ctx: &ResolverCtx,
     out: &Ty,
     wanted_ctor: Option<&str>,
     has_init: bool,

@@ -29,7 +29,8 @@ use crate::go_domain::{
     emit_go_forall, emit_go_such_that_stmt, go_comprehension, go_let_such_that, go_quantifier,
 };
 use crate::go_runtime::{
-    GO_PRELUDE, clean_go_int_lit, go_arrow_display_name, go_field_ident, go_ident, go_string_lit,
+    GO_FP_PRELUDE, GO_PRELUDE, clean_go_int_lit, go_arrow_display_name, go_field_ident, go_ident,
+    go_string_lit,
 };
 use crate::native_ints;
 use crate::test_main::{TestSyntax, TestTarget, emit_tests};
@@ -375,10 +376,26 @@ pub fn emit_go(cp: &CompiledProgram<'_>, opts: &CodegenOptions) -> Result<String
 
     emit_go_main(&mut g, opts)?;
     let mut out = g.ctx.writer.finish();
-    // Only import "math" when referenced (Go rejects unused imports).
-    if let Some(body_start) = out.find(")\n")
-        && out.get(body_start..).is_some_and(|b| b.contains("math."))
-    {
+    // Only emit GO_FP_PRELUDE and import "math" when generated user code uses FP helpers
+    // (Go rejects unused imports).
+    let needs_fp = out
+        .find(GO_PRELUDE)
+        .and_then(|pos| out.get(pos + GO_PRELUDE.len()..))
+        .is_some_and(|user| {
+            [
+                "math.",
+                "DafnyF32(",
+                "DafnyF64(",
+                "DafnyRealFromF64(",
+                "DafnyRealToF",
+                "DafnyIntToF",
+                "DafnyFpToInt(",
+            ]
+            .iter()
+            .any(|needle| user.contains(needle))
+        });
+    if needs_fp && let Some(pos) = out.find(GO_PRELUDE) {
+        out.insert_str(pos + GO_PRELUDE.len(), GO_FP_PRELUDE);
         out = out.replacen("\"fmt\"\n", "\"fmt\"\n\t\"math\"\n", 1);
     }
     Ok(out)

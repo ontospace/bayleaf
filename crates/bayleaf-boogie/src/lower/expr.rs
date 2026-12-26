@@ -9464,41 +9464,6 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
             "insufficient reads clause to invoke function".to_owned(),
             BoogieExpr::BoolLit(false),
         ));
-    } else if !callee.reads.is_empty()
-        && !ctx.skips_reads_checks
-        && !ctx.cur_reads_star_star
-        && current_fn.is_none()
-        && let Some(frames) = ctx.cur_reads_frames.clone()
-    {
-        let mut callee_env = HashMap::new();
-        for (p, a) in callee.params.iter().zip(args.iter()) {
-            let la = lower_expr(ctx, a, env, fuel.cloned());
-            callee_env.insert(p.id, ctx.coerce_to_expected_sort(la, &a.ty, &p.ty));
-        }
-        let prev_this = ctx.cur_this.clone();
-        if let Some(r) = receiver
-            && !callee.is_static
-        {
-            ctx.cur_this = Some(lower_expr(ctx, r, env, fuel.cloned()));
-        }
-        let mut callee_frames = Vec::with_capacity(callee.reads.len());
-        for fr in &callee.reads {
-            callee_frames.push(lower_frame_expr(ctx, fr, &callee_env, fuel.cloned()));
-        }
-        ctx.cur_this = prev_this;
-        let o = BoogieExpr::var("$o");
-        let in_callee = obj_in_lowered_frames(ctx, &o, &callee_frames);
-        let in_self = frames.includes(ctx, &o, super::stmt::FrameTarget::SomeField);
-        out.push(WfItem::Assert(
-            sp,
-            "insufficient reads clause to invoke function".to_owned(),
-            BoogieExpr::forall(
-                vec![("$o".to_owned(), BoogieSort::Ref)],
-                Vec::new(),
-                None,
-                BoogieExpr::implies(in_callee, in_self),
-            ),
-        ));
     }
     if !callee.requires.is_empty() {
         let req = BoogieExpr::app(format!("{}#pre", callee.boogie_name), call_args.clone());
