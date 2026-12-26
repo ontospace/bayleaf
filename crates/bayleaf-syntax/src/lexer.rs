@@ -226,6 +226,7 @@ impl<'a> Lexer<'a> {
             b'|' if self.peek(1) == Some(b'|') => Some((2, TokenKind::OrOr)),
             b'|' => Some((1, TokenKind::Pipe)),
             b'~' if self.peek(1) == Some(b'>') => Some((2, TokenKind::TotalArrow)),
+            b'~' => Some((1, TokenKind::Tilde)),
             _ => None,
         }
     }
@@ -523,5 +524,20 @@ mod tests {
         assert_eq!(d2.len(), 1);
         let (_t3, d3) = lex(id2, "const c := '\\u0041';", false);
         assert_eq!(d3, [] as [bayleaf_core::Diagnostic; 0]);
+    }
+
+    #[test]
+    fn all_operators_lex_to_expected_kind() {
+        let mut sm = SourceMap::new();
+        for (text, expected) in crate::model::token::OPERATORS {
+            let id = sm.add_file("op.dfy", false, (*text).to_owned());
+            let (toks, diags) = lex(id, text, true);
+            assert!(diags.is_empty(), "operator {text:?} diags: {diags:?}");
+            assert_eq!(
+                toks.first().map(|t| &t.kind),
+                Some(expected),
+                "operator {text:?} lexed to wrong token"
+            );
+        }
     }
 }

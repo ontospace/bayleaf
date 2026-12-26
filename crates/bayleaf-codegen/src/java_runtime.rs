@@ -400,6 +400,11 @@ pub const JAVA_PRELUDE: &str = r#"
     private static int DafnyKeyHash(Object v) {
         v = DafnyForce(v);
         if (v == null) return 0;
+        if (v instanceof Float || v instanceof Double) {
+            double d = ((Number) v).doubleValue();
+            if (d == 0.0) d = 0.0;
+            return Double.hashCode(d);
+        }
         if (v instanceof BigInteger || v instanceof java.lang.Integer || v instanceof Long || v instanceof DafnyUnsigned) {
             return DafnyInt(v).hashCode();
         }
