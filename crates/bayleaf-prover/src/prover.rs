@@ -1472,7 +1472,33 @@ fn as_eq_parts(expr: &BoogieExpr) -> Option<(&BoogieExpr, &BoogieExpr)> {
 #[allow(clippy::too_many_lines)]
 fn try_euf_contradiction(state: &mut BranchState, budget: &mut Budget) -> Option<RefutationEnd> {
     let mut adj: HashMap<u64, Vec<(u64, BoogieExpr, FactId, bool)>> = HashMap::new();
+    let mut uf: HashMap<u64, u64> = HashMap::new();
     let mut neqs: Vec<(FactId, BoogieExpr, BoogieExpr, bool)> = Vec::new();
+
+    let uf_find = |uf: &mut HashMap<u64, u64>, mut x: u64| -> u64 {
+        let mut root = x;
+        while let Some(&p) = uf.get(&root) {
+            if p == root {
+                break;
+            }
+            root = p;
+        }
+        while let Some(&p) = uf.get(&x) {
+            if p == root {
+                break;
+            }
+            uf.insert(x, root);
+            x = p;
+        }
+        root
+    };
+    let uf_union = |uf: &mut HashMap<u64, u64>, a: u64, b: u64| {
+        let ra = uf_find(uf, a);
+        let rb = uf_find(uf, b);
+        if ra != rb {
+            uf.insert(ra, rb);
+        }
+    };
 
     for (fi, f) in state.facts.iter().enumerate() {
         if is_decomposed_prop(f) {
@@ -1482,6 +1508,9 @@ fn try_euf_contradiction(state: &mut BranchState, budget: &mut Budget) -> Option
             BoogieExpr::Binary(BBinOp::Eq, l, r) => {
                 let lk = hash_expr(l);
                 let rk = hash_expr(r);
+                uf.entry(lk).or_insert(lk);
+                uf.entry(rk).or_insert(rk);
+                uf_union(&mut uf, lk, rk);
                 adj.entry(lk)
                     .or_default()
                     .push((rk, (**r).clone(), FactId(fi), false));
@@ -1556,9 +1585,9 @@ fn try_euf_contradiction(state: &mut BranchState, budget: &mut Budget) -> Option
                 let rhs_app = BoogieExpr::App(func.clone(), b.clone());
                 let lk = hash_expr(&lhs_app);
                 let rk = hash_expr(&rhs_app);
-                if adj.contains_key(&lk)
-                    && adj.contains_key(&rk)
-                    && bfs_eq_path(&adj, lk, rk).is_some()
+                if uf.contains_key(&lk)
+                    && uf.contains_key(&rk)
+                    && uf_find(&mut uf, lk) == uf_find(&mut uf, rk)
                 {
                     continue;
                 }
@@ -1571,8 +1600,9 @@ fn try_euf_contradiction(state: &mut BranchState, budget: &mut Budget) -> Option
                         let refl = BoogieExpr::bin(BBinOp::Eq, ea.clone(), ea.clone());
                         let rid = state.add(budget, ProofStep::Refl(ea.clone()), refl)?.0;
                         eq_fids.push(rid);
-                    } else if adj.contains_key(&ek_a)
-                        && adj.contains_key(&ek_b)
+                    } else if uf.contains_key(&ek_a)
+                        && uf.contains_key(&ek_b)
+                        && uf_find(&mut uf, ek_a) == uf_find(&mut uf, ek_b)
                         && let Some(path) = bfs_eq_path(&adj, ek_a, ek_b)
                     {
                         let Some(eid) = replay_eq_path(ea, path, state, budget) else {
@@ -1592,6 +1622,9 @@ fn try_euf_contradiction(state: &mut BranchState, budget: &mut Budget) -> Option
                         eqs: eq_fids,
                     };
                     let cid = state.add(budget, congruence, eq_expr)?.0;
+                    uf.entry(lk).or_insert(lk);
+                    uf.entry(rk).or_insert(rk);
+                    uf_union(&mut uf, lk, rk);
                     adj.entry(lk).or_default().push((rk, rhs_app, cid, false));
                     adj.entry(rk).or_default().push((lk, lhs_app, cid, true));
                 }
@@ -1608,7 +1641,10 @@ fn try_euf_contradiction(state: &mut BranchState, budget: &mut Budget) -> Option
             }
             return Some(RefutationEnd::NotEqRefl(neq_id));
         }
-        if !adj.contains_key(&lk) || !adj.contains_key(&rk) {
+        if !uf.contains_key(&lk)
+            || !uf.contains_key(&rk)
+            || uf_find(&mut uf, lk) != uf_find(&mut uf, rk)
+        {
             continue;
         }
         if let Some(path) = bfs_eq_path(&adj, lk, rk) {

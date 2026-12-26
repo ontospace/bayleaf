@@ -1525,14 +1525,16 @@ fn check_stmt_sem(
             then_branch,
             else_branch,
         } => {
-            let cond_ghost = cond
-                .as_ref()
-                .is_some_and(|c| expr_references_ghost(ctx, meta, ghosts, c));
-            let ghost_body = cond_ghost
-                && stmts_are_ghost_only(ctx, meta, ghosts, then_branch)
-                && else_branch
-                    .as_deref()
-                    .is_none_or(|eb| stmt_is_ghost_only(ctx, meta, ghosts, eb));
+            let ghost_body = if sc.in_ghost {
+                true
+            } else {
+                cond.as_ref()
+                    .is_some_and(|c| expr_references_ghost(ctx, meta, ghosts, c))
+                    && stmts_are_ghost_only(ctx, meta, ghosts, then_branch)
+                    && else_branch
+                        .as_deref()
+                        .is_none_or(|eb| stmt_is_ghost_only(ctx, meta, ghosts, eb))
+            };
             let eff_sc = if ghost_body {
                 SemCtx {
                     in_ghost: true,
@@ -1543,10 +1545,11 @@ fn check_stmt_sem(
                 sc
             };
             if let Some(c) = cond {
-                let is_erased = stmts_are_erased(ctx, meta, ghosts, then_branch)
-                    && else_branch
-                        .as_deref()
-                        .is_none_or(|eb| stmts_are_erased(ctx, meta, ghosts, from_ref(eb)));
+                let is_erased = eff_sc.in_ghost
+                    || (stmts_are_erased(ctx, meta, ghosts, then_branch)
+                        && else_branch
+                            .as_deref()
+                            .is_none_or(|eb| stmts_are_erased(ctx, meta, ghosts, from_ref(eb))));
                 check_expr_sem(ctx, meta, guard_sc(eff_sc, is_erased), ghosts, c, diags);
             }
             for s in then_branch {
@@ -1557,14 +1560,17 @@ fn check_stmt_sem(
             }
         }
         TypedStmtKind::IfCase { cases } => {
-            let is_erased = cases
-                .iter()
-                .all(|(_, body, _)| stmts_are_erased(ctx, meta, ghosts, body));
-            let has_ghost_guard = cases
-                .iter()
-                .any(|(g, ..)| expr_references_ghost(ctx, meta, ghosts, g));
+            let is_erased = sc.in_ghost
+                || cases
+                    .iter()
+                    .all(|(_, body, _)| stmts_are_erased(ctx, meta, ghosts, body));
+            let has_ghost_guard = !sc.in_ghost
+                && cases
+                    .iter()
+                    .any(|(g, ..)| expr_references_ghost(ctx, meta, ghosts, g));
             for (g, body, _) in cases {
-                let ghost_body = has_ghost_guard && stmts_are_ghost_only(ctx, meta, ghosts, body);
+                let ghost_body = sc.in_ghost
+                    || (has_ghost_guard && stmts_are_ghost_only(ctx, meta, ghosts, body));
                 let eff_sc = if ghost_body {
                     SemCtx {
                         in_ghost: true,

@@ -544,8 +544,35 @@ pub fn expand_project_includes(project_dir: &Path, project: &ProjectConfigFile) 
     } else {
         &everything[..]
     };
+    let compiled_includes: Vec<Vec<String>> =
+        includes.iter().map(|p| compile_glob_segments(p)).collect();
+    let compiled_excludes: Vec<Vec<String>> = project
+        .excludes
+        .iter()
+        .map(|p| compile_glob_segments(p))
+        .collect();
+    let matches_compiled = |patterns: &[Vec<String>], file: &Path| {
+        let file = file.to_string_lossy();
+        let rel_segs: Vec<&str> = file.split('/').filter(|s| !s.is_empty()).collect();
+        patterns.iter().any(|pat| {
+            let pat_refs: Vec<&str> = pat.iter().map(String::as_str).collect();
+            glob_match_segments(&pat_refs, &rel_segs)
+        })
+    };
     let mut files = Vec::new();
+    let mut seen_roots = std::collections::HashSet::new();
     for include in includes {
+        if !include.contains('*') {
+            let direct = PathBuf::from(include);
+            if direct.is_file()
+                && direct
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dfy"))
+            {
+                files.push(direct);
+                continue;
+            }
+        }
         // The search starts at the last folder without a wildcard.
         let folder: PathBuf = Path::new(include)
             .parent()
@@ -553,22 +580,53 @@ pub fn expand_project_includes(project_dir: &Path, project: &ProjectConfigFile) 
             .flat_map(Path::components)
             .take_while(|part| !part.as_os_str().to_string_lossy().contains('*'))
             .collect();
-        collect_dfy_recursive(&folder, &mut files);
+        if !seen_roots.insert(folder.clone()) {
+            continue;
+        }
+        collect_dfy_recursive_pruned(&folder, &compiled_excludes, &mut files);
     }
     files.sort();
     files.dedup();
-    let matches = |patterns: &[String], file: &Path| {
-        let file = file.to_string_lossy();
-        (patterns.iter()).any(|pattern| simple_glob_match(pattern, &file))
-    };
     files.retain(|file| {
-        // An excluded folder excludes all its files.
         let is_excluded = file
             .ancestors()
-            .any(|part| matches(&project.excludes, part));
-        matches(includes, file) && !is_excluded
+            .any(|part| matches_compiled(&compiled_excludes, part));
+        matches_compiled(&compiled_includes, file) && !is_excluded
     });
     files
+}
+
+fn compile_glob_segments(pattern: &str) -> Vec<String> {
+    let clean = pattern.trim_start_matches("./").replace('\\', "/");
+    clean
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn collect_dfy_recursive_pruned(dir: &Path, excludes: &[Vec<String>], out: &mut Vec<PathBuf>) {
+    if !excludes.is_empty() {
+        let dir_s = dir.to_string_lossy();
+        let segs: Vec<&str> = dir_s.split('/').filter(|s| !s.is_empty()).collect();
+        if excludes.iter().any(|pat| {
+            let pat_refs: Vec<&str> = pat.iter().map(String::as_str).collect();
+            glob_match_segments(&pat_refs, &segs)
+        }) {
+            return;
+        }
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_dfy_recursive_pruned(&p, excludes, out);
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dfy")) {
+            out.push(p);
+        }
+    }
 }
 
 /// The source files in `folder` and in the folders below it, sorted.
@@ -594,11 +652,12 @@ fn collect_dfy_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+#[cfg(test)]
 fn simple_glob_match(pattern: &str, rel: &str) -> bool {
-    let clean = pattern.trim_start_matches("./").replace('\\', "/");
-    let pat_segs: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    let pat_segs = compile_glob_segments(pattern);
+    let pat_refs: Vec<&str> = pat_segs.iter().map(String::as_str).collect();
     let rel_segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-    glob_match_segments(&pat_segs, &rel_segs)
+    glob_match_segments(&pat_refs, &rel_segs)
 }
 
 fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
@@ -794,14 +853,30 @@ fn read_zip_entry(
     Ok((entry_name, decoded, next_cur))
 }
 
+const fn build_crc32_table() -> [u32; 256] {
+    let mut table = [0_u32; 256];
+    let mut i = 0_u32;
+    while i < 256 {
+        let mut crc = i;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            bit += 1;
+        }
+        table[i as usize] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = build_crc32_table();
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffff_u32;
     for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
+        let idx = ((crc ^ u32::from(byte)) & 0xff) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
@@ -1121,9 +1196,14 @@ fn inflate_huffman_block(
                     return Err(zip_err(name, "DEFLATE back-reference out of range"));
                 }
                 check_inflate_limit(name, out.len(), copy_len)?;
-                for _ in 0..copy_len {
-                    let b = out[out.len() - dist];
-                    out.push(b);
+                if dist >= copy_len {
+                    let start = out.len() - dist;
+                    out.extend_from_within(start..start + copy_len);
+                } else {
+                    for _ in 0..copy_len {
+                        let b = out[out.len() - dist];
+                        out.push(b);
+                    }
                 }
             }
         }

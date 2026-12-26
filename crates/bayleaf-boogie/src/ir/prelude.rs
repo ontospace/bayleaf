@@ -2159,7 +2159,11 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
             params: params.into_iter().map(|(n, s)| (n.to_owned(), s)).collect(),
             ret,
             body: None,
-            uses: uses.clone(),
+            uses: if matches!(name, "MultiSet#FromSeq" | "MultiSet#FromSet") {
+                vec![name.to_owned()]
+            } else {
+                uses.clone()
+            },
         });
     }
 
@@ -2252,6 +2256,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
         ),
         uses: uses.clone(),
     });
+    let from_seq_uses = vec!["MultiSet#FromSeq".to_owned()];
     let from_seq = BoogieExpr::app("MultiSet#FromSeq", vec![vs.clone()]);
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::eq(
@@ -2261,7 +2266,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
             ),
             BoogieExpr::app("MultiSet#Empty", Vec::new()),
         ),
-        uses: uses.clone(),
+        uses: from_seq_uses.clone(),
     });
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
@@ -2276,14 +2281,15 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 BoogieExpr::app("Seq#Length", vec![vs.clone()]),
             ),
         ),
-        uses: uses.clone(),
+        uses: from_seq_uses.clone(),
     });
     let vv = BoogieExpr::var("v");
     let from_seq_build = BoogieExpr::app(
         "MultiSet#FromSeq",
         vec![BoogieExpr::app("Seq#Build", vec![vs.clone(), vv.clone()])],
     );
-    decls.push(BoogieDecl::Axiom {
+    decls.push(BoogieDecl::GatedAxiom {
+        gate: "MultiSet#FromSeq".to_owned(),
         expr: BoogieExpr::forall(
             vec![
                 ("s".to_owned(), BoogieSort::Seq),
@@ -2296,7 +2302,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 BoogieExpr::app("MultiSet#UnionOne", vec![from_seq.clone(), vv]),
             ),
         ),
-        uses: uses.clone(),
+        uses: vec!["Seq#Build".to_owned()],
     });
     let vs_a = BoogieExpr::var("sa");
     let vs_b = BoogieExpr::var("sb");
@@ -2307,7 +2313,8 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
             vec![vs_a.clone(), vs_b.clone()],
         )],
     );
-    decls.push(BoogieDecl::Axiom {
+    decls.push(BoogieDecl::GatedAxiom {
+        gate: "MultiSet#FromSeq".to_owned(),
         expr: BoogieExpr::forall(
             vec![
                 ("sa".to_owned(), BoogieSort::Seq),
@@ -2326,7 +2333,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 ),
             ),
         ),
-        uses: uses.clone(),
+        uses: vec!["Seq#Append".to_owned()],
     });
     let upd_idx = BoogieExpr::var("i");
     let upd_val = BoogieExpr::var("v");
@@ -2350,7 +2357,8 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
         Box::new(BoogieExpr::int(1)),
         Box::new(BoogieExpr::int(0)),
     );
-    decls.push(BoogieDecl::Axiom {
+    decls.push(BoogieDecl::GatedAxiom {
+        gate: "MultiSet#FromSeq".to_owned(),
         expr: BoogieExpr::forall(
             vec![
                 ("s".to_owned(), BoogieSort::Seq),
@@ -2379,7 +2387,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 ),
             ),
         ),
-        uses: uses.clone(),
+        uses: vec!["Seq#Update".to_owned()],
     });
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
@@ -2402,7 +2410,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 ),
             ),
         ),
-        uses: uses.clone(),
+        uses: from_seq_uses,
     });
     let msub = BoogieExpr::app("MultiSet#Subset", vec![va.clone(), vb.clone()]);
     let vo_sub = BoogieExpr::var("o");
@@ -2539,6 +2547,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
         ),
         uses: uses.clone(),
     });
+    let set_to_ms_uses = vec!["MultiSet#FromSet".to_owned()];
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![
@@ -2556,7 +2565,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 ),
             ),
         ),
-        uses: uses.clone(),
+        uses: set_to_ms_uses.clone(),
     });
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
@@ -2565,7 +2574,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
             None,
             BoogieExpr::eq(mcard(set_ms), BoogieExpr::app("Set#Card", vec![vs2])),
         ),
-        uses: uses.clone(),
+        uses: set_to_ms_uses,
     });
     let vm3 = BoogieExpr::var("m");
     let vx3 = BoogieExpr::var("x");
@@ -3641,6 +3650,7 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         });
     }
 
+    let from_arr_uses = vec!["Seq#FromArray".to_owned()];
     d.push(BoogieDecl::Function {
         name: "Seq#FromArray".to_owned(),
         params: vec![
@@ -3649,7 +3659,7 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         ],
         ret: BoogieSort::Seq,
         body: None,
-        uses: uses.clone(),
+        uses: from_arr_uses.clone(),
     });
     let va = BoogieExpr::var("a");
     let from_arr = BoogieExpr::app("Seq#FromArray", vec![h.clone(), va.clone()]);
@@ -3665,7 +3675,7 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
             None,
             BoogieExpr::eq(seq_len_arr, arr_len.clone()),
         ),
-        uses: uses.clone(),
+        uses: from_arr_uses.clone(),
     });
     let seq_idx_arr = BoogieExpr::app("Seq#Index", vec![from_arr.clone(), vi.clone()]);
     d.push(BoogieDecl::Axiom {
@@ -3698,7 +3708,7 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
                 ),
             ),
         ),
-        uses: uses.clone(),
+        uses: from_arr_uses.clone(),
     });
     let upd_arr = BoogieExpr::app(
         "update",
@@ -3731,7 +3741,7 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
                 ),
             ),
         ),
-        uses: uses.clone(),
+        uses: from_arr_uses.clone(),
     });
 
     let h0 = BoogieExpr::var("h0");
@@ -3765,6 +3775,6 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
                 BoogieExpr::eq(fa0, fa1),
             ),
         ),
-        uses,
+        uses: from_arr_uses,
     });
 }

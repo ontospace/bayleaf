@@ -1,6 +1,6 @@
 use bayleaf_core::{Diagnostic, FileId, Span};
 
-use crate::model::token::{OPERATORS, Token, TokenKind};
+use crate::model::token::{Token, TokenKind};
 
 /// Lex a Dafny source string into tokens and diagnostics.
 #[must_use]
@@ -31,7 +31,7 @@ impl<'a> Lexer<'a> {
             pos,
             last_token_end: pos,
             unicode_char,
-            tokens: Vec::new(),
+            tokens: Vec::with_capacity(text.len() / 5 + 1),
             diagnostics: Vec::new(),
         }
     }
@@ -137,13 +137,9 @@ impl<'a> Lexer<'a> {
             }
 
             let start = self.pos;
-            let operator = OPERATORS.iter().find(|(op, _)| {
-                self.starts_with(op)
-                    && !(*op == "!in" && self.peek(3).is_some_and(is_ident_continue))
-            });
-            if let Some((op, kind)) = operator {
-                self.pos += op.len();
-                self.push(kind.clone(), start, self.pos);
+            if let Some((len, kind)) = self.match_operator(b) {
+                self.pos += len;
+                self.push(kind, start, self.pos);
             } else {
                 self.pos += self.current_char().map_or(1, char::len_utf8);
                 self.push(TokenKind::Invalid, start, self.pos);
@@ -151,6 +147,88 @@ impl<'a> Lexer<'a> {
         }
 
         self.push(TokenKind::Eof, self.pos, self.pos);
+    }
+
+    fn match_operator(&self, b: u8) -> Option<(usize, TokenKind)> {
+        match b {
+            b'(' => Some((1, TokenKind::LParen)),
+            b')' => Some((1, TokenKind::RParen)),
+            b'{' => {
+                if self.peek(1) == Some(b':') {
+                    Some((2, TokenKind::LBraceColon))
+                } else {
+                    Some((1, TokenKind::LBrace))
+                }
+            }
+            b'}' => Some((1, TokenKind::RBrace)),
+            b'[' => Some((1, TokenKind::LBracket)),
+            b']' => Some((1, TokenKind::RBracket)),
+            b',' => Some((1, TokenKind::Comma)),
+            b';' => Some((1, TokenKind::Semi)),
+            b'+' => Some((1, TokenKind::Plus)),
+            b'*' => Some((1, TokenKind::Star)),
+            b'/' => Some((1, TokenKind::Slash)),
+            b'%' => Some((1, TokenKind::Percent)),
+            b'^' => Some((1, TokenKind::Caret)),
+            b'@' => Some((1, TokenKind::At)),
+            b'#' => Some((1, TokenKind::Hash)),
+            b'`' => Some((1, TokenKind::Backtick)),
+            b'.' => match self.peek(1) {
+                Some(b'.') if self.peek(2) == Some(b'.') => Some((3, TokenKind::Ellipsis)),
+                Some(b'.') => Some((2, TokenKind::DotDot)),
+                _ => Some((1, TokenKind::Dot)),
+            },
+            b':' => match self.peek(1) {
+                Some(b'=') => Some((2, TokenKind::ColonEq)),
+                Some(b'|') => Some((2, TokenKind::ColonBar)),
+                Some(b'-') => Some((2, TokenKind::ColonMinus)),
+                Some(b':') => Some((2, TokenKind::ColonColon)),
+                _ => Some((1, TokenKind::Colon)),
+            },
+            b'=' => match self.peek(1) {
+                Some(b'=') if self.peek(2) == Some(b'>') => Some((3, TokenKind::Implies)),
+                Some(b'=') => Some((2, TokenKind::EqEq)),
+                Some(b'>') => Some((2, TokenKind::FatArrow)),
+                _ => Some((1, TokenKind::Eq)),
+            },
+            b'<' => match self.peek(1) {
+                Some(b'=') if self.peek(2) == Some(b'=') && self.peek(3) == Some(b'>') => {
+                    Some((4, TokenKind::Equiv))
+                }
+                Some(b'=') if self.peek(2) == Some(b'=') => Some((3, TokenKind::Explies)),
+                Some(b'=') => Some((2, TokenKind::Le)),
+                Some(b'<') => Some((2, TokenKind::ShiftLeft)),
+                _ => Some((1, TokenKind::Lt)),
+            },
+            b'>' => match self.peek(1) {
+                Some(b'=') => Some((2, TokenKind::Ge)),
+                Some(b'>') => Some((2, TokenKind::ShiftRight)),
+                _ => Some((1, TokenKind::Gt)),
+            },
+            b'!' => match self.peek(1) {
+                Some(b'i')
+                    if self.peek(2) == Some(b'n')
+                        && !self.peek(3).is_some_and(is_ident_continue) =>
+                {
+                    Some((3, TokenKind::BangIn))
+                }
+                Some(b'=') => Some((2, TokenKind::Neq)),
+                Some(b'!') => Some((2, TokenKind::BangBang)),
+                _ => Some((1, TokenKind::Bang)),
+            },
+            b'-' => match self.peek(1) {
+                Some(b'-') if self.peek(2) == Some(b'>') => Some((3, TokenKind::PartialArrow)),
+                Some(b'>') => Some((2, TokenKind::Arrow)),
+                _ => Some((1, TokenKind::Minus)),
+            },
+            b'&' if self.peek(1) == Some(b'&') => Some((2, TokenKind::AndAnd)),
+            b'&' => Some((1, TokenKind::Amp)),
+            b'|' if self.peek(1) == Some(b'|') => Some((2, TokenKind::OrOr)),
+            b'|' => Some((1, TokenKind::Pipe)),
+            b'~' if self.peek(1) == Some(b'>') => Some((2, TokenKind::TotalArrow)),
+            b'~' => Some((1, TokenKind::Tilde)),
+            _ => None,
+        }
     }
 
     fn lex_ident_or_keyword(&mut self) {
@@ -446,5 +524,20 @@ mod tests {
         assert_eq!(d2.len(), 1);
         let (_t3, d3) = lex(id2, "const c := '\\u0041';", false);
         assert_eq!(d3, [] as [bayleaf_core::Diagnostic; 0]);
+    }
+
+    #[test]
+    fn all_operators_lex_to_expected_kind() {
+        let mut sm = SourceMap::new();
+        for (text, expected) in crate::model::token::OPERATORS {
+            let id = sm.add_file("op.dfy", false, (*text).to_owned());
+            let (toks, diags) = lex(id, text, true);
+            assert!(diags.is_empty(), "operator {text:?} diags: {diags:?}");
+            assert_eq!(
+                toks.first().map(|t| &t.kind),
+                Some(expected),
+                "operator {text:?} lexed to wrong token"
+            );
+        }
     }
 }

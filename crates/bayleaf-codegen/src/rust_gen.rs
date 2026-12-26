@@ -4119,6 +4119,15 @@ fn rust_tuple_expr(g: &mut RustGen<'_>, elems: &[TypedExpr], ty: &Ty) -> Result<
     }
 }
 
+fn rust_borrow_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
+    match &expr.kind {
+        TypedExprKind::Local(id, name) if !g.hoisted_locals.contains_key(id) => {
+            Ok(g.ctx.lookup_local(*id, name))
+        }
+        _ => rust_expr(g, expr),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
@@ -4233,7 +4242,7 @@ pub(crate) fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String,
         | TypedExprKind::MultiSetFrom(_)
         | TypedExprKind::MapDisplay { .. } => rust_collection_expr(g, expr),
         TypedExprKind::Cardinality(inner) => {
-            let ins = rust_expr(g, inner)?;
+            let ins = rust_borrow_expr(g, inner)?;
             match g.ctx.cp.unwrap_ty(&inner.ty) {
                 Ty::MultiSet(_) => Ok(format!("{ins}.len()")),
                 _ => Ok(format!("DafnyInt::len_of({ins}.len())")),
@@ -5487,7 +5496,10 @@ fn rust_new_obj_or_array_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
 fn rust_index_and_member_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::Index { receiver, indices } => {
-            let rs = rust_expr(g, receiver)?;
+            let rs = match g.ctx.cp.unwrap_ty(&receiver.ty) {
+                Ty::Array { .. } => rust_expr(g, receiver)?,
+                _ => rust_borrow_expr(g, receiver)?,
+            };
             let is_md = indices.len() >= 2
                 || matches!(
                     g.ctx.cp.unwrap_ty(&receiver.ty),
@@ -5645,8 +5657,44 @@ fn rust_binary_expr(
     right: &TypedExpr,
     expr_ty: &Ty,
 ) -> Result<String, String> {
-    let ls = rust_expr(g, left)?;
-    let rs = rust_expr(g, right)?;
+    let lty_unwrapped = g.ctx.cp.unwrap_ty(&left.ty);
+    let rty_unwrapped = g.ctx.cp.unwrap_ty(&right.ty);
+    let same_ty = lty_unwrapped == rty_unwrapped;
+    let ls = if same_ty
+        && matches!(op, BinOp::Disjoint | BinOp::Sub | BinOp::Mul)
+        && matches!(lty_unwrapped, Ty::Set(_) | Ty::ISet(_) | Ty::MultiSet(_))
+    {
+        rust_borrow_expr(g, left)?
+    } else {
+        rust_expr(g, left)?
+    };
+    let rs = if matches!(
+        op,
+        BinOp::In | BinOp::NotIn | BinOp::Disjoint | BinOp::Sub | BinOp::Mul
+    ) && matches!(
+        rty_unwrapped,
+        Ty::Seq(_) | Ty::Set(_) | Ty::ISet(_) | Ty::MultiSet(_) | Ty::Map(_, _) | Ty::IMap(_, _)
+    ) && !(op == BinOp::Sub && matches!(lty_unwrapped, Ty::Map(_, _) | Ty::IMap(_, _)))
+        && (matches!(op, BinOp::In | BinOp::NotIn) || same_ty)
+    {
+        // Only borrow when `rust_coerce` won't run `into_iter()` on the operand.
+        let elem_matches = match (op, rty_unwrapped) {
+            (BinOp::In | BinOp::NotIn, Ty::Seq(e) | Ty::Set(e) | Ty::ISet(e) | Ty::MultiSet(e)) => {
+                lty_unwrapped == g.ctx.cp.unwrap_ty(e)
+            }
+            (BinOp::In | BinOp::NotIn, Ty::Map(k, _) | Ty::IMap(k, _)) => {
+                lty_unwrapped == g.ctx.cp.unwrap_ty(k)
+            }
+            _ => same_ty,
+        };
+        if elem_matches {
+            rust_borrow_expr(g, right)?
+        } else {
+            rust_expr(g, right)?
+        }
+    } else {
+        rust_expr(g, right)?
+    };
     let (ls, lty, rs, rty) =
         crate::rust_poly::coerce_binary_operands(g, op, &ls, &left.ty, &rs, &right.ty)?;
     let raw = rust_binary_parts(g.ctx.cp, op, &ls, &lty, &rs, &rty)?;

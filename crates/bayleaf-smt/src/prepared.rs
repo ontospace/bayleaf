@@ -8,9 +8,8 @@ use bayleaf_core::DafnyOptions;
 use bayleaf_vc::{PreparedVerification, PrunedDecls, VcPlan, VerificationCondition};
 
 use crate::pool::{
-    CachedSolveOutcome, SolveReport, can_use_ast_path, lookup_structural_vc_cache,
-    parallel_map_with, solve_vc_batches, solve_vcs_cached, solve_vcs_detailed,
-    store_structural_vc_unsat,
+    CachedSolveOutcome, SolveReport, StructuralCacheCtx, can_use_ast_path, parallel_map_with,
+    solve_vc_batches, solve_vcs_cached_with, solve_vcs_detailed,
 };
 use crate::{SolverVerdict, VcSolveResult, Z3Status};
 
@@ -52,14 +51,18 @@ pub fn solve_prepared_vcs(
 ) -> (SolveReport, PreparedSolveStats) {
     let mut stats = PreparedSolveStats::default();
     let use_ast = can_use_ast_path(opts);
+    let cache_ctx =
+        use_ast.then(|| StructuralCacheCtx::new(prepared.boogie_decls(), prepared.vcs.len(), opts));
     if prepared.batches.is_empty() {
         let started = Instant::now();
         stats.fallback_vcs = prepared.vcs.len();
-        let report = if use_ast && !prepared.vcs.is_empty() {
-            let mut results = solve_without_z3(prepared, opts, fast_prove, &mut stats);
+        let report = if let Some(ref cctx) = cache_ctx
+            && !prepared.vcs.is_empty()
+        {
+            let mut results = solve_without_z3(prepared, opts, cctx, fast_prove, &mut stats);
             let remaining = unsolved_indices(&results);
             if !remaining.is_empty() {
-                let ast = solve_with_smt_fallback(prepared, remaining, opts, &mut results);
+                let ast = solve_with_smt_fallback(prepared, remaining, opts, cctx, &mut results);
                 stats.add_ast_outcome(&ast);
             }
             finalize_solve_report(results)
@@ -70,31 +73,15 @@ pub fn solve_prepared_vcs(
         return (report, stats);
     }
 
-    let mut results = if use_ast {
-        solve_without_z3(prepared, opts, fast_prove, &mut stats)
+    let mut results = if let Some(ref cctx) = cache_ctx {
+        solve_without_z3(prepared, opts, cctx, fast_prove, &mut stats)
     } else {
         vec![None; prepared.vcs.len()]
     };
 
     // Partition out solo batches and batches containing solved VCs.
-    let mut multi_batches = Vec::new();
-    let mut fallback_indices: Vec<usize> = Vec::new();
-    for batch in std::mem::take(&mut prepared.batches) {
-        let unsolved: Vec<usize> = batch
-            .vc_indices
-            .iter()
-            .copied()
-            .filter(|&vi| results[vi].is_none())
-            .collect();
-        if unsolved.is_empty() {
-            continue;
-        }
-        if unsolved.len() == 1 || unsolved.len() != batch.vc_indices.len() {
-            fallback_indices.extend(unsolved);
-        } else {
-            multi_batches.push(batch);
-        }
-    }
+    let (multi_batches, mut fallback_indices) =
+        partition_batches(std::mem::take(&mut prepared.batches), &results);
     prepared.batches = multi_batches;
     if !prepared.batches.is_empty() {
         let started = Instant::now();
@@ -118,16 +105,67 @@ pub fn solve_prepared_vcs(
                 fallback_indices.extend_from_slice(&batch.vc_indices);
             }
         }
-        store_structural_vc_unsat(prepared, &batch_unsat_entries, opts);
+        if let Some(ref cctx) = cache_ctx {
+            cctx.store_unsat(prepared, &batch_unsat_entries, opts);
+        }
     }
     stats.fallback_vcs = fallback_indices.len();
     if !fallback_indices.is_empty() {
         let started = Instant::now();
-        let ast = solve_with_smt_fallback(prepared, fallback_indices, opts, &mut results);
-        stats.add_ast_outcome(&ast);
+        if let Some(ref cctx) = cache_ctx {
+            let ast = solve_with_smt_fallback(prepared, fallback_indices, opts, cctx, &mut results);
+            stats.add_ast_outcome(&ast);
+        } else {
+            for idx in &fallback_indices {
+                prepared.materialize_vc_smt2(*idx, opts);
+            }
+            let fallback_vcs: Vec<VerificationCondition> = fallback_indices
+                .iter()
+                .map(|&idx| prepared.vcs[idx].clone())
+                .collect();
+            let fb_report = solve_vcs_detailed(&fallback_vcs, opts);
+            for (orig_idx, mut res) in fallback_indices.into_iter().zip(fb_report.results) {
+                res.vc_index = orig_idx;
+                results[orig_idx] = Some(res);
+            }
+        }
         stats.fallback_solve_us = started.elapsed().as_micros();
     }
     (finalize_solve_report(results), stats)
+}
+
+fn partition_batches(
+    batches: Vec<bayleaf_vc::VcBatch>,
+    results: &[Option<VcSolveResult>],
+) -> (Vec<bayleaf_vc::VcBatch>, Vec<usize>) {
+    let mut multi_batches = Vec::new();
+    let mut fallback_indices = Vec::new();
+    for batch in batches {
+        let unsolved: Vec<usize> = batch
+            .vc_indices
+            .iter()
+            .copied()
+            .filter(|&vi| results[vi].is_none())
+            .collect();
+        if unsolved.is_empty() {
+            continue;
+        }
+        if unsolved.len() == 1
+            || (unsolved.len() != batch.vc_indices.len() && !batch.smt2.is_empty())
+        {
+            fallback_indices.extend(unsolved);
+        } else if unsolved.len() != batch.vc_indices.len() {
+            multi_batches.push(bayleaf_vc::VcBatch {
+                vc_indices: unsolved,
+                smt2: String::new(),
+                uses_shared: batch.uses_shared,
+                smt2_delta: String::new(),
+            });
+        } else {
+            multi_batches.push(batch);
+        }
+    }
+    (multi_batches, fallback_indices)
 }
 
 fn unsolved_indices(results: &[Option<VcSolveResult>]) -> Vec<usize> {
@@ -142,11 +180,12 @@ fn unsolved_indices(results: &[Option<VcSolveResult>]) -> Vec<usize> {
 fn solve_without_z3(
     prepared: &PreparedVerification<'_>,
     opts: &DafnyOptions,
+    cache_ctx: &StructuralCacheCtx,
     fast_prove: impl Fn(&[BoogieDecl], &VcPlan, &PrunedDecls<'_>) -> bool + Sync,
     stats: &mut PreparedSolveStats,
 ) -> Vec<Option<VcSolveResult>> {
     let all_idxs: Vec<usize> = (0..prepared.vcs.len()).collect();
-    let mut results = lookup_structural_vc_cache(prepared, &all_idxs, opts);
+    let mut results = cache_ctx.lookup(prepared, &all_idxs, opts);
     let misses = unsolved_indices(&results);
     stats.cache_hits += results.len() - misses.len();
 
@@ -171,7 +210,7 @@ fn solve_without_z3(
         }
     }
     stats.prover_unsat = proved_entries.len();
-    store_structural_vc_unsat(prepared, &proved_entries, opts);
+    cache_ctx.store_unsat(prepared, &proved_entries, opts);
     results
 }
 
@@ -180,9 +219,10 @@ fn solve_with_smt_fallback(
     prepared: &mut PreparedVerification<'_>,
     indices: Vec<usize>,
     opts: &DafnyOptions,
+    cache_ctx: &StructuralCacheCtx,
     results: &mut [Option<VcSolveResult>],
 ) -> CachedSolveOutcome {
-    let mut ast = solve_vcs_cached(prepared, &indices, opts);
+    let mut ast = solve_vcs_cached_with(prepared, &indices, opts, cache_ctx, true);
     let mut smt_indices: Vec<usize> = Vec::new();
     for (orig_idx, solved) in indices.into_iter().zip(std::mem::take(&mut ast.results)) {
         if let Some(res) = solved {

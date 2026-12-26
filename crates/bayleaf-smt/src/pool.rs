@@ -382,6 +382,100 @@ pub struct CachedSolveOutcome {
     pub cache_misses: usize,
 }
 
+/// Context holding a single shared [`UnsatCache`] and [`DeclHashCache`] for one solve call.
+pub struct StructuralCacheCtx<'a> {
+    cache: UnsatCache,
+    decl_hashes: Option<DeclHashCache<'a>>,
+    allow_sat: bool,
+    keys: Vec<OnceLock<Option<String>>>,
+}
+
+impl<'a> StructuralCacheCtx<'a> {
+    /// Build a shared cache context for `decls` and `vc_count` VCs.
+    #[must_use]
+    pub fn new(
+        decls: &'a [bayleaf_boogie::BoogieDecl],
+        vc_count: usize,
+        opts: &DafnyOptions,
+    ) -> Self {
+        let cache = UnsatCache::new(&inproc_z3_version(), opts);
+        let decl_hashes = cache.is_enabled().then(|| DeclHashCache::new(decls));
+        Self {
+            cache,
+            decl_hashes,
+            allow_sat: !opts.extract_counterexample,
+            keys: (0..vc_count).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    fn key_for(
+        &self,
+        prepared: &bayleaf_vc::PreparedVerification<'_>,
+        vc_idx: usize,
+    ) -> Option<&str> {
+        let decl_hashes = self.decl_hashes.as_ref()?;
+        self.keys
+            .get(vc_idx)?
+            .get_or_init(|| {
+                let (plan, pruned) = prepared.plan_and_pruned(vc_idx)?;
+                (plan.resource_limit.is_none())
+                    .then(|| self.cache.structural_key_for(plan, pruned, decl_hashes))
+            })
+            .as_deref()
+    }
+
+    /// Look up cached verdicts for `vc_indices` in parallel using the shared cache context.
+    #[must_use]
+    pub fn lookup(
+        &self,
+        prepared: &bayleaf_vc::PreparedVerification<'_>,
+        vc_indices: &[usize],
+        opts: &DafnyOptions,
+    ) -> Vec<Option<VcSolveResult>> {
+        if self.decl_hashes.is_none() {
+            return vec![None; vc_indices.len()];
+        }
+        map_on_workers(
+            choose_worker_count(opts, vc_indices.len()),
+            vc_indices.len(),
+            || (),
+            |(), pos| {
+                let vc_idx = vc_indices[pos];
+                let key = self.key_for(prepared, vc_idx)?;
+                let cached = self.cache.lookup_cached(key, self.allow_sat)?;
+                Some(VcSolveResult::from_cached(vc_idx, cached, 0))
+            },
+        )
+    }
+
+    /// Persist `Unsat` entries in parallel using the shared cache context and memoized keys.
+    pub fn store_unsat(
+        &self,
+        prepared: &bayleaf_vc::PreparedVerification<'_>,
+        entries: &[(usize, u64)],
+        opts: &DafnyOptions,
+    ) {
+        if entries.is_empty()
+            || self.decl_hashes.is_none()
+            || !can_use_ast_path(opts)
+            || is_cancelled()
+        {
+            return;
+        }
+        let _ = map_on_workers(
+            choose_worker_count(opts, entries.len()),
+            entries.len(),
+            || (),
+            |(), pos| {
+                let (vc_idx, rlimit) = entries[pos];
+                if let Some(key) = self.key_for(prepared, vc_idx) {
+                    self.cache.store_unsat(key, rlimit);
+                }
+            },
+        );
+    }
+}
+
 /// Look up Tier 3 structural cache entries for `vc_indices` without invoking Z3.
 #[must_use]
 pub fn lookup_structural_vc_cache(
@@ -395,15 +489,18 @@ pub fn lookup_structural_vc_cache(
     }
     let decl_hashes = DeclHashCache::new(prepared.boogie_decls());
     let allow_sat = !opts.extract_counterexample;
-    vc_indices
-        .iter()
-        .map(|&vc_idx| {
+    map_on_workers(
+        choose_worker_count(opts, vc_indices.len()),
+        vc_indices.len(),
+        || (),
+        |(), pos| {
+            let vc_idx = vc_indices[pos];
             let (plan, pruned) = prepared.plan_and_pruned(vc_idx)?;
             let key = cache.structural_key_for(plan, pruned, &decl_hashes);
             let cached = cache.lookup_cached(&key, allow_sat)?;
             Some(VcSolveResult::from_cached(vc_idx, cached, 0))
-        })
-        .collect()
+        },
+    )
 }
 
 /// Persist `Unsat` results discovered via disjunctive batching into the Tier 3 structural cache.
@@ -422,14 +519,20 @@ pub fn store_structural_vc_unsat(
         return;
     }
     let decl_hashes = DeclHashCache::new(prepared.boogie_decls());
-    for &(vc_idx, rlimit) in entries {
-        if let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx)
-            && plan.resource_limit.is_none()
-        {
-            let key = cache.structural_key_for(plan, pruned, &decl_hashes);
-            cache.store_unsat(&key, rlimit);
-        }
-    }
+    let _ = map_on_workers(
+        choose_worker_count(opts, entries.len()),
+        entries.len(),
+        || (),
+        |(), pos| {
+            let (vc_idx, rlimit) = entries[pos];
+            if let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx)
+                && plan.resource_limit.is_none()
+            {
+                let key = cache.structural_key_for(plan, pruned, &decl_hashes);
+                cache.store_unsat(&key, rlimit);
+            }
+        },
+    );
 }
 
 /// Whether the options allow the default path: in-process Z3 and the structural cache.
@@ -505,15 +608,15 @@ pub fn solve_vc_batches(
     )
 }
 
-/// Solve single VCs in process, with the structural cache.
-///
-/// Each VC runs on the first solver of a new Z3 context, as in a new Z3 process.
+/// Solve single VCs in process, reusing a shared [`StructuralCacheCtx`].
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn solve_vcs_cached(
+pub fn solve_vcs_cached_with(
     prepared: &bayleaf_vc::PreparedVerification<'_>,
     vc_indices: &[usize],
     opts: &DafnyOptions,
+    cache_ctx: &StructuralCacheCtx,
+    already_looked_up: bool,
 ) -> CachedSolveOutcome {
     if vc_indices.is_empty() || !can_use_ast_path(opts) {
         return CachedSolveOutcome {
@@ -524,10 +627,6 @@ pub fn solve_vcs_cached(
             cache_misses: 0,
         };
     }
-    let all_decls = prepared.boogie_decls();
-    let cache = UnsatCache::new(&inproc_z3_version(), opts);
-    let decl_hashes = DeclHashCache::new(all_decls);
-    let allow_sat = !opts.extract_counterexample;
     let mut order: Vec<usize> = (0..vc_indices.len()).collect();
     order.sort_by_key(|&i| {
         Reverse(
@@ -553,7 +652,7 @@ pub fn solve_vcs_cached(
             };
             let vc_idx = vc_indices[local_idx];
             let started = Instant::now();
-            let Some((plan, pruned)) = prepared.plan_and_pruned(vc_idx) else {
+            let Some((plan, _)) = prepared.plan_and_pruned(vc_idx) else {
                 fb_cnt.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
@@ -561,11 +660,11 @@ pub fn solve_vcs_cached(
                 fb_cnt.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let cache_key = cache
-                .is_enabled()
-                .then(|| cache.structural_key_for(plan, pruned, &decl_hashes));
-            if let Some(ref k) = cache_key {
-                if let Some(cached) = cache.lookup_cached(k, allow_sat) {
+            let cache_key = cache_ctx.key_for(prepared, vc_idx);
+            if let Some(k) = cache_key {
+                if !already_looked_up
+                    && let Some(cached) = cache_ctx.cache.lookup_cached(k, cache_ctx.allow_sat)
+                {
                     hit_cnt.fetch_add(1, Ordering::Relaxed);
                     let res = VcSolveResult::from_cached(vc_idx, cached, elapsed_micros(started));
                     let _ = slots[local_idx].set(res);
@@ -583,14 +682,16 @@ pub fn solve_vcs_cached(
                 InProcZ3Worker::new().eval_vc(&smt2, flag_names, extract_ce)
             });
             ok_cnt.fetch_add(1, Ordering::Relaxed);
-            if let Some(ref k) = cache_key
+            if let Some(k) = cache_key
                 && eval.error_detail.is_none()
                 && !is_cancelled()
             {
                 if eval.status == Z3Status::Unsat {
-                    cache.store_unsat(k, eval.resource_count);
-                } else if eval.status == Z3Status::Sat && allow_sat && !eval.uncertain {
-                    cache.store_sat(k, &eval.failing_flags, eval.resource_count);
+                    cache_ctx.cache.store_unsat(k, eval.resource_count);
+                } else if eval.status == Z3Status::Sat && cache_ctx.allow_sat && !eval.uncertain {
+                    cache_ctx
+                        .cache
+                        .store_sat(k, &eval.failing_flags, eval.resource_count);
                 }
             }
             let res = VcSolveResult::from_eval(vc_idx, eval, elapsed_micros(started));
@@ -607,6 +708,19 @@ pub fn solve_vcs_cached(
         cache_hits: hit_cnt.load(Ordering::Relaxed),
         cache_misses: miss_cnt.load(Ordering::Relaxed),
     }
+}
+
+/// Solve single VCs in process, with the structural cache.
+///
+/// Each VC runs on the first solver of a new Z3 context, as in a new Z3 process.
+#[must_use]
+pub fn solve_vcs_cached(
+    prepared: &bayleaf_vc::PreparedVerification<'_>,
+    vc_indices: &[usize],
+    opts: &DafnyOptions,
+) -> CachedSolveOutcome {
+    let cache_ctx = StructuralCacheCtx::new(prepared.boogie_decls(), prepared.vcs.len(), opts);
+    solve_vcs_cached_with(prepared, vc_indices, opts, &cache_ctx, false)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! The warnings of Dafny about members without a proof, loops without a body, and values of `old`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, FileId, Span};
 use bayleaf_syntax::{
@@ -311,6 +311,10 @@ pub fn warn_assert(ctx: &mut ResolverCtx, attrs: &[Attribute], expr: &Expr, span
 #[must_use]
 pub fn find_empty_datatypes(ctx: &ResolverCtx) -> HashSet<Span> {
     let datatypes = &ctx.program.datatypes;
+    // Memoize datatypes proven non-empty (monotone under cycle-breaking) so layered DAGs
+    // do not explode exponentially in O(K^L).
+    let mut memo: HashMap<(DefId, Vec<Ty>), bool> = HashMap::new();
+    let mut non_empty_ids: HashSet<DefId> = HashSet::new();
     (datatypes.iter())
         .filter(|d| !d.is_codatatype && !d.ctors.is_empty())
         .filter(|d| {
@@ -326,40 +330,98 @@ pub fn find_empty_datatypes(ctx: &ResolverCtx) -> HashSet<Span> {
                 name: d.name.clone(),
                 args,
             };
-            is_obviously_empty(ctx, &ty, &mut HashSet::new())
+            is_obviously_empty(ctx, &ty, &mut HashSet::new(), &mut memo, &mut non_empty_ids).0
         })
         .map(|d| d.span)
         .collect()
 }
 
-fn is_obviously_empty(ctx: &ResolverCtx, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
+fn is_obviously_empty(
+    ctx: &ResolverCtx,
+    ty: &Ty,
+    visited: &mut HashSet<DefId>,
+    memo: &mut HashMap<(DefId, Vec<Ty>), bool>,
+    non_empty_ids: &mut HashSet<DefId>,
+) -> (bool, bool) {
     match ty {
         Ty::Subset { base, .. } | Ty::Newtype { base, .. } | Ty::Ghost(base) => {
-            is_obviously_empty(ctx, base, visited)
+            is_obviously_empty(ctx, base, visited, memo, non_empty_ids)
         }
-        Ty::Tuple(parts) => parts.iter().any(|ty| is_obviously_empty(ctx, ty, visited)),
+        Ty::Tuple(parts) => {
+            let mut hit_cycle = false;
+            for part in parts {
+                let (empty, cyc) = is_obviously_empty(ctx, part, visited, memo, non_empty_ids);
+                if empty {
+                    return (true, cyc);
+                }
+                hit_cycle |= cyc;
+            }
+            (false, hit_cycle)
+        }
         Ty::Datatype { id, args, .. } => {
+            if args.is_empty() && non_empty_ids.contains(id) {
+                return (false, false);
+            }
+            let key = (!args.is_empty()).then(|| (*id, args.clone()));
+            if let Some(ref k) = key
+                && let Some(&cached) = memo.get(k)
+            {
+                return (cached, false);
+            }
             let Some(datatype) = ctx.program.find_datatype(*id) else {
-                return false;
+                return (false, false);
             };
             if datatype.is_codatatype {
-                return false;
+                if args.is_empty() {
+                    non_empty_ids.insert(*id);
+                }
+                return (false, false);
             }
             if !visited.insert(*id) {
-                return true;
+                return (true, true);
             }
             let mapping: Vec<(u32, Ty)> = (datatype.type_params.iter())
                 .map(|param| param.id)
                 .zip(args.iter().cloned())
                 .collect();
-            let is_empty = datatype.ctors.iter().all(|ctor| {
-                (ctor.params.iter())
-                    .any(|p| is_obviously_empty(ctx, &p.ty.substitute_params(&mapping), visited))
-            });
+            let mut all_empty = true;
+            let mut any_cycle = false;
+            for ctor in &datatype.ctors {
+                let mut ctor_empty = false;
+                let mut ctor_cycle = false;
+                for p in &ctor.params {
+                    let (empty, cyc) = is_obviously_empty(
+                        ctx,
+                        &p.ty.substitute_params(&mapping),
+                        visited,
+                        memo,
+                        non_empty_ids,
+                    );
+                    ctor_cycle |= cyc;
+                    if empty {
+                        ctor_empty = true;
+                        break;
+                    }
+                }
+                if !ctor_empty {
+                    all_empty = false;
+                    any_cycle |= ctor_cycle;
+                    break;
+                }
+                any_cycle |= ctor_cycle;
+            }
             visited.remove(id);
-            is_empty
+            if !all_empty && args.is_empty() {
+                non_empty_ids.insert(*id);
+            }
+            if (!all_empty || !any_cycle)
+                && let Some(k) = key
+            {
+                memo.insert(k, all_empty);
+            }
+            (all_empty, any_cycle)
         }
-        _ => false,
+        _ => (false, false),
     }
 }
 
@@ -840,5 +902,149 @@ impl HirVisitor for FreeVars<'_> {
             self.uses_heap |= matches!(stmt.kind, TypedStmtKind::MethodCall { .. });
             walk_stmt(self, stmt);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_empty_datatypes;
+    use crate::model::hir::{DatatypeCtorHir, DatatypeFieldHir, DatatypeHir};
+    use crate::model::scope::ResolverCtx;
+    use crate::model::types::{DefId, LocalId, Ty};
+    use bayleaf_core::{FileId, Span};
+
+    fn dt(id: u32, name: &str, ctors: Vec<DatatypeCtorHir>) -> DatatypeHir {
+        DatatypeHir {
+            id: DefId(id),
+            module_path: Vec::new(),
+            name: name.to_owned(),
+            boogie_name: name.to_owned(),
+            is_codatatype: false,
+            type_params: Vec::new(),
+            extends: Vec::new(),
+            ctors,
+            consts: Vec::new(),
+            methods: Vec::new(),
+            functions: Vec::new(),
+            span: Span::new(FileId(0), id, id + 1),
+        }
+    }
+
+    fn param(ty: Ty) -> DatatypeFieldHir {
+        DatatypeFieldHir {
+            id: LocalId(0),
+            name: "x".to_owned(),
+            ty,
+            is_ghost: false,
+            is_declared_ghost: false,
+            default: None,
+            span: Span::dummy(),
+        }
+    }
+
+    fn dt_ref(id: u32, name: &str) -> Ty {
+        Ty::Datatype {
+            id: DefId(id),
+            name: name.to_owned(),
+            args: Vec::new(),
+        }
+    }
+
+    fn ctor(name: &str, params: Vec<DatatypeFieldHir>) -> DatatypeCtorHir {
+        DatatypeCtorHir {
+            is_ghost: false,
+            name: name.to_owned(),
+            params,
+            span: Span::dummy(),
+        }
+    }
+
+    #[test]
+    fn find_empty_datatypes_handles_cycles_and_inhabited_mutual_recursion() {
+        let mut ctx = ResolverCtx::new();
+        ctx.program
+            .datatypes
+            .push(dt(1, "A", vec![ctor("MkA", vec![param(dt_ref(2, "B"))])]));
+        ctx.program
+            .datatypes
+            .push(dt(2, "B", vec![ctor("MkB", vec![param(dt_ref(1, "A"))])]));
+        ctx.program
+            .datatypes
+            .push(dt(3, "C", vec![ctor("MkC", vec![param(dt_ref(4, "D"))])]));
+        ctx.program.datatypes.push(dt(
+            4,
+            "D",
+            vec![
+                ctor("MkD", vec![param(dt_ref(3, "C"))]),
+                ctor("Base", Vec::new()),
+            ],
+        ));
+        let empty = find_empty_datatypes(&ctx);
+        assert!(empty.contains(&Span::new(FileId(0), 1, 2)));
+        assert!(empty.contains(&Span::new(FileId(0), 2, 3)));
+        assert!(!empty.contains(&Span::new(FileId(0), 3, 4)));
+        assert!(!empty.contains(&Span::new(FileId(0), 4, 5)));
+    }
+
+    #[test]
+    fn find_empty_datatypes_memoizes_generic_instantiations() {
+        let mut ctx = ResolverCtx::new();
+        ctx.program
+            .datatypes
+            .push(dt(1, "A", vec![ctor("MkA", vec![param(dt_ref(1, "A"))])]));
+        ctx.program.datatypes.push(DatatypeHir {
+            type_params: vec![crate::model::hir::TypeParamHir {
+                id: 1,
+                name: "T".to_owned(),
+                is_no_ref: false,
+                is_auto_init: false,
+                is_nonempty: false,
+            }],
+            ..dt(
+                5,
+                "Box",
+                vec![ctor(
+                    "MkBox",
+                    vec![param(Ty::TypeParam {
+                        id: 1,
+                        name: "T".to_owned(),
+                    })],
+                )],
+            )
+        });
+        let box_int = Ty::Datatype {
+            id: DefId(5),
+            name: "Box".to_owned(),
+            args: vec![Ty::Int],
+        };
+        let box_a = Ty::Datatype {
+            id: DefId(5),
+            name: "Box".to_owned(),
+            args: vec![dt_ref(1, "A")],
+        };
+        let mut memo = std::collections::HashMap::new();
+        let mut non_empty_ids = std::collections::HashSet::new();
+        assert!(
+            !super::is_obviously_empty(
+                &ctx,
+                &box_int,
+                &mut std::collections::HashSet::new(),
+                &mut memo,
+                &mut non_empty_ids,
+            )
+            .0
+        );
+        assert!(memo.contains_key(&(DefId(5), vec![Ty::Int])));
+        assert!(
+            super::is_obviously_empty(
+                &ctx,
+                &box_a,
+                &mut std::collections::HashSet::new(),
+                &mut memo,
+                &mut non_empty_ids,
+            )
+            .0
+        );
+        assert!(!find_empty_datatypes(&ctx).contains(&Span::new(FileId(0), 5, 6)));
     }
 }

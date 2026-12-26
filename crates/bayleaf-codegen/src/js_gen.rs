@@ -88,25 +88,45 @@ const _dafny = {
     return "\"" + chars.map(_dafny.escapeChar).join("") + "\"";
   },
   // A string holds a seq<char>. Its elements are code points, or UTF-16 code units with
-  // --unicode-char:false.
-  units(s) { return _dafny._unicodeChar ? Array.from(s) : s.split(""); },
+  // --unicode-char:false. Cache code-point arrays in a bounded Map for O(1) indexing/slicing/length.
+  _strUnitsCache: new Map(),
+  units(s) {
+    if (!_dafny._unicodeChar) return s.split("");
+    let cached = _dafny._strUnitsCache.get(s);
+    if (cached === undefined && s.length >= 32) {
+      cached = Array.from(s);
+      if (_dafny._strUnitsCache.size >= 256) _dafny._strUnitsCache.clear();
+      _dafny._strUnitsCache.set(s, cached);
+    }
+    return cached !== undefined ? cached : Array.from(s);
+  },
   // The elements of a sequence, which can be a string.
   elems(s) { return typeof s === "string" ? _dafny.units(s).map(_dafny.char) : s; },
   strLen(s) {
     if (typeof s !== "string" || !_dafny._unicodeChar) return BigInt(s.length);
+    const cached = _dafny._strUnitsCache.get(s);
+    if (cached !== undefined) return BigInt(cached.length);
     let n = 0;
     for (const _ of s) n++;
     return BigInt(n);
   },
   strAt(s, i) {
-    if (typeof s === "string") return _dafny.char(_dafny.units(s)[Number(i)]);
+    if (typeof s === "string") {
+      if (!_dafny._unicodeChar) return _dafny.char(s[Number(i)]);
+      return _dafny.char(_dafny.units(s)[Number(i)]);
+    }
     return _dafny.char(s[Number(i)]);
   },
   seqAt(s, i) {
-    return typeof s === "string" ? _dafny.char(_dafny.units(s)[Number(i)]) : s[Number(i)];
+    if (typeof s === "string") {
+      if (!_dafny._unicodeChar) return _dafny.char(s[Number(i)]);
+      return _dafny.char(_dafny.units(s)[Number(i)]);
+    }
+    return s[Number(i)];
   },
   strSlice(s, lo, hi) {
     if (typeof s === "string") {
+      if (!_dafny._unicodeChar) return hi === undefined ? s.slice(lo) : s.slice(lo, hi);
       const a = _dafny.units(s);
       return (hi === undefined ? a.slice(lo) : a.slice(lo, hi)).join("");
     }

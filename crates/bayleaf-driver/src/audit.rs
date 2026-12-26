@@ -495,10 +495,21 @@ impl Auditor<'_> {
 
     fn member(&mut self, owner: Option<&str>, member: &TopDecl) {
         let entries = match member {
-            TopDecl::Function(d) => vec![self.function(d)],
-            TopDecl::Method(d) => vec![self.method(d)],
-            TopDecl::Const(d) => vec![(self.plain_member(&d.name, &d.attrs), d.is_ghost)],
+            TopDecl::Function(d) if !self.is_included(d.name.span) => {
+                vec![self.function(d, member)]
+            }
+            TopDecl::Method(d) => {
+                let name_span = d.name.as_ref().map_or(d.span, |n| n.span);
+                if self.is_included(name_span) {
+                    return;
+                }
+                vec![self.method(d, member)]
+            }
+            TopDecl::Const(d) if !self.is_included(d.name.span) => {
+                vec![(self.plain_member(&d.name, &d.attrs), d.is_ghost)]
+            }
             TopDecl::Field(d) => (d.names.iter())
+                .filter(|(name, _)| !self.is_included(name.span))
                 .map(|(name, _)| (self.plain_member(name, &d.attrs), d.is_ghost))
                 .collect(),
             _ => return,
@@ -546,7 +557,7 @@ impl Auditor<'_> {
         entry.add(is_checked && has_requires, &EXTERN_REQUIRES);
     }
 
-    fn function(&self, d: &FunctionDecl) -> (Entry, bool) {
+    fn function(&self, d: &FunctionDecl, member: &TopDecl) -> (Entry, bool) {
         let is_ghost = d.is_ghost
             || !matches!(
                 d.kind,
@@ -559,13 +570,11 @@ impl Auditor<'_> {
         self.contract(&mut entry, d.body.is_some(), &d.specs, is_ghost);
         entry.add(entry.is_extern, &EXTERN_FUNCTION);
         self.extern_contract(&mut entry, &d.specs);
-        entry
-            .findings
-            .extend(body_findings(&TopDecl::Function(d.clone()), self.sources));
+        entry.findings.extend(body_findings(member, self.sources));
         (entry, is_ghost)
     }
 
-    fn method(&self, d: &MethodDecl) -> (Entry, bool) {
+    fn method(&self, d: &MethodDecl, member: &TopDecl) -> (Entry, bool) {
         let is_ghost =
             d.is_ghost || !matches!(d.kind, MethodKind::Method | MethodKind::Constructor);
         let constructor = Ident {
@@ -582,9 +591,7 @@ impl Auditor<'_> {
         entry.add(d.specs.iter().any(reads), &CONCURRENT_READS);
         entry.add(d.specs.iter().any(modifies), &CONCURRENT_MODIFIES);
         entry.add(is_nonterminating(&d.specs), &NONTERMINATING);
-        entry
-            .findings
-            .extend(body_findings(&TopDecl::Method(d.clone()), self.sources));
+        entry.findings.extend(body_findings(member, self.sources));
         (entry, is_ghost)
     }
 }

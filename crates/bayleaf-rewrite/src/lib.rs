@@ -19,7 +19,15 @@ pub struct RewrittenProgram {
 /// `calc`/`forall`/`assert by`, quantifier normalization & auto-triggers, lemma induction).
 #[must_use]
 pub fn rewrite_program(prog: &ResolvedProgram, opts: &DafnyOptions) -> RewrittenProgram {
-    let mut rewritten = prog.clone();
+    rewrite_program_owned(prog.clone(), opts)
+}
+
+/// Owning variant of [`rewrite_program`] that avoids cloning the entire [`ResolvedProgram`].
+#[must_use]
+pub fn rewrite_program_owned(
+    mut rewritten: ResolvedProgram,
+    opts: &DafnyOptions,
+) -> RewrittenProgram {
     let mut next_local_id = rewritten.next_local_id;
     desugar_program_with_id(&mut rewritten, &mut next_local_id);
     inject_lemma_induction_with_id(

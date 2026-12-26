@@ -28,7 +28,6 @@ use bayleaf_core::{
     LogMemberOutcome, LogMemberResult, LogSpan, SourceMap, Span, format_resolve_success_summary,
     format_verify_summary, format_verify_summary_full, hash_hex, parse_cli_args,
 };
-use bayleaf_rewrite::rewrite_program;
 use bayleaf_smt::{
     PreparedSolveStats, VcSolveResult, Z3Status, active_z3_version, can_use_ast_path,
     clean_stale_cache_entries, solve_prepared_vcs, solve_vcs_detailed,
@@ -279,7 +278,7 @@ fn run_resolve_or_verify(
     }
 
     let t_rewrite = Instant::now();
-    let rewritten = rewrite_program(&resolved, opts);
+    let rewritten = bayleaf_rewrite::rewrite_program_owned(resolved, opts);
     let rewrite_us = elapsed_us(t_rewrite);
 
     let mut verify_diag_buf: Vec<u8> = Vec::new();
@@ -343,6 +342,17 @@ fn build_program_manifest(
         if f.is_stdin {
             return None;
         }
+        // Bundled standard library `.doo` archives are in-memory virtual files versioned by
+        // `CARGO_PKG_VERSION` + `opts.standard_libraries` in `ProgramCache::program_key`.
+        if opts.standard_libraries
+            && matches!(
+                f.path.to_str(),
+                Some("DafnyStandardLibraries.doo" | "DafnyStandardLibraries-notarget.doo")
+            )
+            && !f.path.exists()
+        {
+            continue;
+        }
         paths.insert(f.path.clone());
     }
     paths.extend(
@@ -391,8 +401,23 @@ fn verify_collecting_logs(
     let t_boogie = Instant::now();
     let boogie = translate_to_boogie(rewritten, opts);
     let boogie_us = prof_hdr.map_or(0, |_| t_boogie.elapsed().as_micros());
+    verify_boogie_collecting_logs(
+        rewritten, &boogie, boogie_us, sources, opts, diag_out, prof_hdr,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn verify_boogie_collecting_logs(
+    rewritten: &bayleaf_rewrite::RewrittenProgram,
+    boogie: &bayleaf_boogie::BoogieProgram,
+    boogie_us: u128,
+    sources: &SourceMap,
+    opts: &DafnyOptions,
+    diag_out: &mut impl io::Write,
+    prof_hdr: Option<(Instant, u128, u128, u128)>,
+) -> (ExitValue, String, Vec<LogMemberResult>) {
     if let Some(bprint_path) = &opts.bprint
-        && let Err(err) = write_file_creating_parents(bprint_path, &format_boogie_program(&boogie))
+        && let Err(err) = write_file_creating_parents(bprint_path, &format_boogie_program(boogie))
     {
         let _ = writeln!(
             diag_out,
@@ -408,13 +433,20 @@ fn verify_collecting_logs(
     let mut tier2_hits: HashMap<String, u64> = HashMap::new();
     let mut tier2_misses: HashMap<String, String> = HashMap::new();
     if let Some(ref mcache) = member_cache {
-        let dep_hashes = MemberDepHashes::compute(&rewritten.program, opts);
-        for proc_decl in &boogie.procs {
-            if !proc_matches_filters(proc_decl, opts, sources)
-                || proc_has_split_or_focus(&proc_decl.body)
-            {
-                continue;
-            }
+        let candidates: Vec<_> = boogie
+            .procs
+            .iter()
+            .filter(|proc_decl| {
+                proc_matches_filters(proc_decl, opts, sources)
+                    && !proc_has_split_or_focus(&proc_decl.body)
+            })
+            .collect();
+        let needed_names: HashSet<String> = candidates
+            .iter()
+            .map(|p| MemberDepHashes::strip_proc_prefix(&p.name).to_owned())
+            .collect();
+        let dep_hashes = MemberDepHashes::compute_for(&rewritten.program, opts, &needed_names);
+        for proc_decl in candidates {
             if let Some(dep_hash) = dep_hashes.lookup_proc(&proc_decl.name) {
                 let mkey = mcache.key_for(&proc_decl.name, proc_decl.kind, dep_hash);
                 if let Some(rlimit) = mcache.lookup_correct(&mkey) {
@@ -432,15 +464,11 @@ fn verify_collecting_logs(
     let t_vc = Instant::now();
     let use_ast_prep = can_use_ast_path(opts);
     let mut prepared = if use_ast_prep {
-        prepare_vcs_for_ast_subset(&boogie, opts, sources, &skip_proc_names)
+        prepare_vcs_for_ast_subset(boogie, opts, sources, &skip_proc_names)
+    } else if skip_proc_names.is_empty() {
+        prepare_vcs_batched(boogie, opts, sources)
     } else {
-        let mut p = prepare_vcs_batched(&boogie, opts, sources);
-        if !skip_proc_names.is_empty() {
-            p.vcs
-                .retain(|vc| !skip_proc_names.contains(base_proc_name(&vc.name)));
-            p.batches.clear();
-        }
-        p
+        bayleaf_vc::prepare_vcs_batched_subset(boogie, opts, sources, &skip_proc_names)
     };
     let vc_prepare_us = prof_hdr.map_or(0, |_| t_vc.elapsed().as_micros());
     let num_vcs = prepared.vcs.len();
@@ -453,7 +481,7 @@ fn verify_collecting_logs(
             && bayleaf_prover::try_prove_unsat(decls, plan, pruned).is_some()
     });
     let vcs = prepared.vcs;
-    retry_timed_out_large_vcs_isolated(&boogie, &vcs, &mut report.results, opts);
+    retry_timed_out_large_vcs_isolated(boogie, &vcs, &mut report.results, opts);
 
     // Persist newly solved deterministic Correct procs into Tier 2.
     if let Some(ref mcache) = member_cache
