@@ -12,6 +12,8 @@ pub fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr))
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(_, _)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(..)
@@ -45,6 +47,7 @@ pub fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr))
         | TypedExprKind::MultiSetDisplay(xs)
         | TypedExprKind::DatatypeCtor { args: xs, .. }
         | TypedExprKind::NewObject { args: xs, .. }
+        | TypedExprKind::FpBuiltin(_, _, xs)
         | TypedExprKind::Unchanged { exprs: xs, .. } => xs.iter().for_each(f),
         TypedExprKind::SeqComprehension { len: a, init: b }
         | TypedExprKind::Binary {

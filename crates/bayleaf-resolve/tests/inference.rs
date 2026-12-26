@@ -32,6 +32,8 @@ type Expected = (u32, &'static str);
 fn errors(source: &str, refresh: bool) -> Vec<(u32, String)> {
     let opts = DafnyOptions {
         type_system_refresh: refresh,
+        general_newtypes: false,
+        general_traits: bayleaf_core::GeneralTraits::Legacy,
         ..DafnyOptions::default()
     };
     let mut sources = SourceMap::new();

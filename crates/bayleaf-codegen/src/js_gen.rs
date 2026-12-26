@@ -127,6 +127,50 @@ const _dafny = {
     const den = 10n ** BigInt(fp.length);
     return { _dafnyReal: true, num, den };
   },
+  realFromF64(v) {
+    const buf = new ArrayBuffer(8);
+    const view = new DataView(buf);
+    view.setFloat64(0, v, false);
+    const bits = view.getBigUint64(0, false);
+    const neg = (bits >> 63n) !== 0n;
+    const expBits = Number((bits >> 52n) & 0x7ffn);
+    const frac = bits & ((1n << 52n) - 1n);
+    let mant = expBits === 0 ? frac : ((1n << 52n) | frac);
+    let exp = expBits === 0 ? -1074 : expBits - 1023 - 52;
+    if (mant === 0n) return _dafny.real(0n, 1n);
+    while ((mant & 1n) === 0n && exp < 0) { mant >>= 1n; exp++; }
+    const signed = neg ? -mant : mant;
+    return exp >= 0 ? _dafny.real(signed << BigInt(exp), 1n) : _dafny.real(signed, 1n << BigInt(-exp));
+  },
+  _ratToFp(num, den, prec, emax, minSub) {
+    if (num === 0n) return 0;
+    const neg = num < 0n;
+    const a = neg ? -num : num;
+    const b = den < 0n ? -den : den;
+    const bl = (x) => x.toString(2).length;
+    let e = bl(a) - bl(b);
+    if (!(e >= 0 ? a >= (b << BigInt(e)) : (a << BigInt(-e)) >= b)) e--;
+    if (e > emax) return neg ? -Infinity : Infinity;
+    if (e < minSub - 1) return neg ? -0 : 0;
+    const shift = Math.max(e - (prec - 1), minSub);
+    const numS = shift >= 0 ? a : (a << BigInt(-shift));
+    const denS = shift >= 0 ? (b << BigInt(shift)) : b;
+    let q = numS / denS;
+    const rem = numS % denS;
+    const twice = rem << 1n;
+    if (twice > denS || (twice === denS && (q & 1n) === 1n)) q += 1n;
+    const mag = Number(q) * Math.pow(2, shift);
+    return neg ? -mag : mag;
+  },
+  realToF64(r) { return _dafny._ratToFp(r.num, r.den, 53, 1023, -1074); },
+  realToF32(r) { return Math.fround(_dafny._ratToFp(r.num, r.den, 24, 127, -149)); },
+  fpRoundRne(x) {
+    if (!Number.isFinite(x)) return x;
+    const f = Math.floor(x);
+    const d = x - f;
+    const r = d === 0.5 ? (f % 2 === 0 ? f : f + 1) : Math.round(x);
+    return r === 0 && (Object.is(x, -0) || x < 0) ? -0 : r;
+  },
   // Uses the least common denominator and does not reduce the result, as Dafny does.
   realAdd(a, b) {
     if (a.num === 0n) return b;
@@ -2163,6 +2207,7 @@ fn js_default_at(g: &mut JsGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
         Ty::Bool => Ok("false".to_owned()),
         Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("0n".to_owned()),
         Ty::Real => Ok("_dafny.real(0n, 1n)".to_owned()),
+        Ty::Fp32 | Ty::Fp64 => Ok("0.0".to_owned()),
         Ty::Char => Ok("_dafny.char(\"D\")".to_owned()),
         Ty::TypeParam { id, .. } => Ok(g
             .type_param_defaults
@@ -2237,12 +2282,139 @@ fn js_default_at(g: &mut JsGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn js_expr(g: &mut JsGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::Assigned(_) => Ok("true".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(b.to_string()),
         TypedExprKind::IntLit(s) => Ok(format!("{}n", clean_js_int_lit(s))),
-        TypedExprKind::RealLit(s) => Ok(format!("_dafny.realFromStr(\"{}\")", decimal_digits(s))),
+        TypedExprKind::RealLit(s) => {
+            let fmt_f64 = |v: f64| {
+                if v.is_nan() {
+                    "NaN".to_owned()
+                } else if v.is_infinite() {
+                    if v.is_sign_negative() {
+                        "(-Infinity)".to_owned()
+                    } else {
+                        "Infinity".to_owned()
+                    }
+                } else {
+                    format!("({v})")
+                }
+            };
+            match g.ctx.cp.unwrap_ty(&expr.ty) {
+                Ty::Fp32 => Ok(fmt_f64(f64::from(f32::from_bits(
+                    crate::common::fp_lit_bits32(s, false),
+                )))),
+                Ty::Fp64 => Ok(fmt_f64(f64::from_bits(crate::common::fp_lit_bits64(
+                    s, false,
+                )))),
+                _ => Ok(format!("_dafny.realFromStr(\"{}\")", decimal_digits(s))),
+            }
+        }
+        TypedExprKind::ApproxLit { text, is_neg } => {
+            let fmt_lit = |v: f64, is_f32: bool| {
+                if v.is_nan() {
+                    "NaN".to_owned()
+                } else if v.is_infinite() {
+                    if v.is_sign_negative() {
+                        "(-Infinity)".to_owned()
+                    } else {
+                        "Infinity".to_owned()
+                    }
+                } else if v == 0.0 && *is_neg {
+                    "(-0.0)".to_owned()
+                } else if is_f32 {
+                    format!("Math.fround({v})")
+                } else {
+                    format!("({v})")
+                }
+            };
+            if *g.ctx.cp.unwrap_ty(&expr.ty) == Ty::Fp32 {
+                Ok(fmt_lit(
+                    f64::from(f32::from_bits(crate::common::fp_lit_bits32(text, *is_neg))),
+                    true,
+                ))
+            } else {
+                Ok(fmt_lit(
+                    f64::from_bits(crate::common::fp_lit_bits64(text, *is_neg)),
+                    false,
+                ))
+            }
+        }
+        TypedExprKind::FpConst(kind, c) => {
+            let v = match kind {
+                bayleaf_resolve::FpKind::Fp32 => {
+                    f64::from(f32::from_bits(crate::common::fp_const_bits32(*c)))
+                }
+                bayleaf_resolve::FpKind::Fp64 => f64::from_bits(crate::common::fp_const_bits64(*c)),
+            };
+            Ok(if v.is_nan() {
+                "NaN".to_owned()
+            } else if v.is_infinite() {
+                if v.is_sign_negative() {
+                    "(-Infinity)".to_owned()
+                } else {
+                    "Infinity".to_owned()
+                }
+            } else {
+                format!("({v:?})")
+            })
+        }
+        TypedExprKind::FpBuiltin(kind, op, args) => {
+            use bayleaf_resolve::{FpKind, FpOp};
+            let es: Vec<String> = args
+                .iter()
+                .map(|a| js_expr(g, a))
+                .collect::<Result<_, _>>()?;
+            let a0 = es.first().map_or("0", String::as_str);
+            let a1 = es.get(1).map_or("0", String::as_str);
+            let wrap = |s: String| match kind {
+                FpKind::Fp32 => format!("Math.fround({s})"),
+                FpKind::Fp64 => s,
+            };
+            Ok(match op {
+                FpOp::IsNaN => format!("Number.isNaN({a0})"),
+                FpOp::IsFinite => format!("Number.isFinite({a0})"),
+                FpOp::IsInfinite => format!("(!Number.isFinite({a0}) && !Number.isNaN({a0}))"),
+                FpOp::IsNormal => format!(
+                    "(Number.isFinite({a0}) && ({a0}) !== 0 && Math.abs({a0}) >= {})",
+                    match kind {
+                        FpKind::Fp32 => f64::from(f32::MIN_POSITIVE),
+                        FpKind::Fp64 => f64::MIN_POSITIVE,
+                    }
+                ),
+                FpOp::IsSubnormal => format!(
+                    "(({a0}) !== 0 && Math.abs({a0}) < {})",
+                    match kind {
+                        FpKind::Fp32 => f64::from(f32::MIN_POSITIVE),
+                        FpKind::Fp64 => f64::MIN_POSITIVE,
+                    }
+                ),
+                FpOp::IsZero => format!("(({a0}) === 0)"),
+                FpOp::IsNegative => format!("(({a0}) < 0 || Object.is({a0}, -0))"),
+                FpOp::IsPositive => format!("(({a0}) > 0 || Object.is({a0}, 0))"),
+                FpOp::Equal => format!("(({a0}) === ({a1}))"),
+                FpOp::Less => format!("(({a0}) < ({a1}))"),
+                FpOp::LessOrEqual => format!("(({a0}) <= ({a1}))"),
+                FpOp::Greater => format!("(({a0}) > ({a1}))"),
+                FpOp::GreaterOrEqual => format!("(({a0}) >= ({a1}))"),
+                FpOp::Add => wrap(format!("({a0}) + ({a1})")),
+                FpOp::Sub => wrap(format!("({a0}) - ({a1})")),
+                FpOp::Mul => wrap(format!("({a0}) * ({a1})")),
+                FpOp::Div => wrap(format!("({a0}) / ({a1})")),
+                FpOp::Min => format!("Math.min({a0}, {a1})"),
+                FpOp::Max => format!("Math.max({a0}, {a1})"),
+                FpOp::Neg => format!("(-({a0}))"),
+                FpOp::Abs => format!("Math.abs({a0})"),
+                FpOp::Sqrt => wrap(format!("Math.sqrt({a0})")),
+                FpOp::Floor => format!("Math.floor({a0})"),
+                FpOp::Ceiling => format!("Math.ceil({a0})"),
+                FpOp::Round => format!("_dafny.fpRoundRne({a0})"),
+                FpOp::Truncate => format!("Math.trunc({a0})"),
+                FpOp::ToInt => format!("BigInt(Math.trunc({a0}))"),
+            })
+        }
         TypedExprKind::CharLit(s, raw_unit) => Ok(raw_unit.as_ref().map_or_else(
             || format!("_dafny.char(\"{}\")", escape_char_lit(s, false)),
             |u| format!("_dafny.char(\"\\u{u:04x}\")"),
@@ -2530,11 +2702,20 @@ fn js_cast_expr(g: &mut JsGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String,
         (Ty::Real, Ty::Char) => Ok(format!(
             "_dafny.char(String.fromCodePoint(Number(_dafny.realFloor({ins}))))"
         )),
-        (Ty::Real, Ty::Real) => Ok(ins),
+        (Ty::Real, Ty::Real) | (Ty::Fp32 | Ty::Fp64, Ty::Fp64) => Ok(ins),
+        (Ty::Fp32 | Ty::Fp64, Ty::Real) => Ok(format!("_dafny.realFromF64({ins})")),
         (_, Ty::Real) => Ok(format!("_dafny.real(BigInt({ins}), 1n)")),
         (Ty::Real, Ty::Int | Ty::Nat | Ty::Ordinal | Ty::BitVec(_)) => {
             Ok(format!("_dafny.realFloor({ins})"))
         }
+        (Ty::Fp32 | Ty::Fp64, Ty::Fp32) => Ok(format!("Math.fround({ins})")),
+        (Ty::Fp32 | Ty::Fp64, Ty::Int | Ty::Nat | Ty::Ordinal | Ty::BitVec(_)) => {
+            Ok(format!("BigInt(Math.trunc({ins}))"))
+        }
+        (Ty::Real, Ty::Fp32) => Ok(format!("_dafny.realToF32({ins})")),
+        (Ty::Real, Ty::Fp64) => Ok(format!("_dafny.realToF64({ins})")),
+        (_, Ty::Fp32) => Ok(format!("Math.fround(Number({ins}))")),
+        (_, Ty::Fp64) => Ok(format!("Number({ins})")),
         _ => Ok(ins),
     }
 }
@@ -3152,6 +3333,8 @@ fn js_binary_parts(
             Ty::MultiSet(_) => Ok(format!("_dafny.msUnion({ls}, {rs})")),
             Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("_dafny.mapUnion({ls}, {rs})")),
             Ty::Real => Ok(format!("_dafny.realAdd({ls}, {rs})")),
+            Ty::Fp32 => Ok(format!("Math.fround(({ls}) + ({rs}))")),
+            Ty::Fp64 => Ok(format!("(({ls}) + ({rs}))")),
             _ => Ok(js_mask_bv(&format!("(({ls}) + ({rs}))"), lty_raw, cp)),
         },
         BinOp::Sub => match lty {
@@ -3159,6 +3342,8 @@ fn js_binary_parts(
                 "_dafny.char(String.fromCodePoint(Number(_dafny.charCode({ls}) - _dafny.charCode({rs}))))"
             )),
             Ty::Real => Ok(format!("_dafny.realSub({ls}, {rs})")),
+            Ty::Fp32 => Ok(format!("Math.fround(({ls}) - ({rs}))")),
+            Ty::Fp64 => Ok(format!("(({ls}) - ({rs}))")),
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("_dafny.setDiff({ls}, {rs})")),
             Ty::MultiSet(_) => Ok(format!("_dafny.msDiff({ls}, {rs})")),
             Ty::Map(_, _) | Ty::IMap(_, _) => Ok(format!("_dafny.mapDiff({ls}, {rs})")),
@@ -3166,12 +3351,16 @@ fn js_binary_parts(
         },
         BinOp::Mul => match lty {
             Ty::Real => Ok(format!("_dafny.realMul({ls}, {rs})")),
+            Ty::Fp32 => Ok(format!("Math.fround(({ls}) * ({rs}))")),
+            Ty::Fp64 => Ok(format!("(({ls}) * ({rs}))")),
             Ty::Set(_) | Ty::ISet(_) => Ok(format!("_dafny.setInter({ls}, {rs})")),
             Ty::MultiSet(_) => Ok(format!("_dafny.msInter({ls}, {rs})")),
             _ => Ok(js_mask_bv(&format!("(({ls}) * ({rs}))"), lty_raw, cp)),
         },
         BinOp::Div => match lty {
             Ty::Real => Ok(format!("_dafny.realDiv({ls}, {rs})")),
+            Ty::Fp32 => Ok(format!("Math.fround(({ls}) / ({rs}))")),
+            Ty::Fp64 => Ok(format!("(({ls}) / ({rs}))")),
             _ => Ok(format!("_dafny.div({ls}, {rs})")),
         },
         BinOp::Mod => Ok(format!("_dafny.mod({ls}, {rs})")),

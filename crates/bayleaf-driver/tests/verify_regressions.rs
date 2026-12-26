@@ -4,6 +4,15 @@ use bayleaf_driver::run_with_options;
 fn resolve_src(src: &str, extra_flags: &[&str]) -> (ExitValue, String) {
     let mut args = vec!["resolve", "--stdin"];
     args.extend_from_slice(extra_flags);
+    if !args.iter().any(|a| a.contains("type-system-refresh")) {
+        args.push("--type-system-refresh=false");
+    }
+    if !args.iter().any(|a| a.contains("general-newtypes")) {
+        args.push("--general-newtypes=false");
+    }
+    if !args.iter().any(|a| a.contains("general-traits")) {
+        args.push("--general-traits=legacy");
+    }
     let opts = parse_cli_args(args).expect("parse opts");
     let mut out = Vec::new();
     let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
@@ -14,6 +23,15 @@ fn verify_src(extra_args: &[&str], src: &str) -> (ExitValue, String) {
     // These tests are about verdicts. Without the option, a warning gives an exit code too.
     let mut args = vec!["verify", "--no-cache", "--allow-warnings"];
     args.extend_from_slice(extra_args);
+    if !args.iter().any(|a| a.contains("type-system-refresh")) {
+        args.push("--type-system-refresh=false");
+    }
+    if !args.iter().any(|a| a.contains("general-newtypes")) {
+        args.push("--general-newtypes=false");
+    }
+    if !args.iter().any(|a| a.contains("general-traits")) {
+        args.push("--general-traits=legacy");
+    }
     args.push("--stdin");
     let opts = parse_cli_args(args).expect("parse verify args");
     let mut out = Vec::new();
@@ -112,7 +130,7 @@ method Test(t: BoolSet<bool>, arr: array<int>)
   var s: IntSeq<int> := arr[..2];
 }
 ";
-    let (exit, out) = resolve_src(src, &["--general-newtypes"]);
+    let (exit, out) = resolve_src(src, &["--type-system-refresh", "--general-newtypes"]);
     assert_eq!(exit, ExitValue::Success, "out={out}");
 }
 
@@ -304,7 +322,15 @@ module Client {
 
 #[test]
 fn refinement_modifications_and_variance_and_overrides() {
-    let opts = parse_cli_args(["resolve", "--no-cache", "--stdin"]).expect("parse");
+    let opts = parse_cli_args([
+        "resolve",
+        "--no-cache",
+        "--type-system-refresh=false",
+        "--general-newtypes=false",
+        "--general-traits=legacy",
+        "--stdin",
+    ])
+    .expect("parse");
     let assert_err = |src: &str, label: &str| {
         let mut out = Vec::new();
         assert_eq!(
@@ -4394,4 +4420,155 @@ lemma P37()
 ",
         "induction over nested calls",
     );
+}
+
+#[test]
+fn nightly_general_newtypes_requires_type_system_refresh() {
+    let (exit, out) = resolve_src(
+        "method M() {}",
+        &["--general-newtypes=true", "--type-system-refresh=false"],
+    );
+    assert_eq!(exit, ExitValue::DafnyError, "{out}");
+    assert!(
+        out.contains("(0,-1): Error: use of --general-newtypes requires --type-system-refresh"),
+        "{out}"
+    );
+}
+
+#[test]
+fn fp_literals_verify_and_reject_div_by_negative_zero() {
+    let (exit, out) = resolve_src("method M() { var x: fp32 := 0.1; }", &[]);
+    assert_eq!(exit, ExitValue::DafnyError, "{out}");
+    assert!(out.contains("not exactly representable"), "{out}");
+
+    let (exit, out) = verify_src(
+        &[],
+        "method M() {\n  var x: fp64 := ~0.1;\n  var y: fp64 := 0.5;\n  assert y + y == 1.0;\n  assert fp64.Round(2.5) == 2.0;\n  assert !fp64.NaN.IsPositive && !fp64.NaN.IsNegative;\n}\n",
+    );
+    assert_eq!(exit, ExitValue::Success, "{out}");
+
+    let (exit, out) = verify_src(
+        &[],
+        "method M() {\n  var z: fp64 := -0.0;\n  var q: fp64 := 1.0 / z;\n}\n",
+    );
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert!(out.contains("possible division by zero"), "{out}");
+}
+
+#[test]
+fn arrow_reads_deferred_requires_reads_and_array_init_reads() {
+    // Function and method with `reads f.reads` calling total arrow `f`.
+    let (exit, out) = verify_src(
+        &["--reads-clauses-on-methods"],
+        r"
+function CallFn(f: int -> int, x: int): int
+  reads f.reads
+{
+  f(x)
+}
+method CallM(f: int -> int, x: int) returns (r: int)
+  reads f.reads
+{
+  r := f(x);
+}
+",
+    );
+    assert_eq!(exit, ExitValue::Success, "{out}");
+
+    // Deferred reads WF check in requires clause (matches Dafny oracle).
+    let (exit, out) = verify_src(
+        &[],
+        r"
+class C { var x: int }
+function Bad(c: C): bool reads c { c.x == 0 }
+function Ok(c: C): int requires Bad(c) && false reads {} { 0 }
+",
+    );
+    assert_eq!(exit, ExitValue::Success, "{out}");
+
+    // `reads **` caller check rejects call from non-`reads **` function.
+    let (exit, out) = verify_src(
+        &[],
+        r"
+function AnyReads(): int reads ** { 0 }
+function NoReads(): int reads {} { AnyReads() }
+",
+    );
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+
+    // Array initializer reads check quantifies over all indices, not just index 0.
+    let (exit, out) = verify_src(
+        &["--reads-clauses-on-methods"],
+        r"
+class C { var x: int }
+method BadInit(a: C, b: C) returns (arr: array<int>)
+  reads {a}
+{
+  arr := new int[2](i requires 0 <= i < 2 reads if i == 0 then {a} else {b} => if i == 0 then a.x else b.x);
+}
+",
+    );
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert!(
+        out.contains("insufficient reads clause to invoke the initialization function"),
+        "{out}"
+    );
+}
+
+#[test]
+fn fp_codegen_emits_valid_math_and_bit_helpers_across_targets() {
+    use bayleaf_core::parse_cli_args;
+    let src = "method M(a: fp64, r: real, n: int) returns (b: fp64, c: real, k: int) {\n  var x: fp64 := a + 1.5;\n  var y: fp64 := fp64.Round(x);\n  b := r as fp64;\n  c := y as real;\n  k := fp64.ToInt(y);\n}\n";
+    for target in ["rs", "js", "py", "go", "cs", "java"] {
+        let mut out_dir = std::env::temp_dir();
+        out_dir.push(format!("bayleaf_fp_cg_{target}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::create_dir_all(&out_dir);
+        let out_file = out_dir.join(format!("out.{target}"));
+        let opts = parse_cli_args([
+            "translate",
+            target,
+            "--no-verify",
+            "--stdin",
+            "--output",
+            &out_file.to_string_lossy(),
+        ])
+        .expect("parse translate opts");
+        let mut out = Vec::new();
+        let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
+        let text = String::from_utf8_lossy(&out).into_owned();
+        if target == "rs" {
+            // Rust backend matches Dafny's refusal of BigRational <-> f64 conversions.
+            assert_eq!(exit, ExitValue::CompileError, "rs: {text}");
+            assert!(
+                text.contains("No conversion available from ::dafny_runtime::BigRational to f64"),
+                "rs: {text}"
+            );
+            let _ = std::fs::remove_dir_all(&out_dir);
+            continue;
+        }
+        assert_eq!(exit, ExitValue::Success, "{target}: {text}");
+        let mut generated = String::new();
+        let mut stack = vec![out_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    let path = e.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if let Ok(s) = std::fs::read_to_string(&path) {
+                        generated.push_str(&s);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&out_dir);
+        if target == "go" {
+            assert!(generated.contains("\"math\""), "go missing math import");
+        }
+        if target == "js" {
+            assert!(generated.contains("fpRoundRne"), "js missing fpRoundRne");
+            assert!(generated.contains("realFromF64"), "js missing realFromF64");
+        }
+    }
 }

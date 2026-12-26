@@ -1,4 +1,4 @@
-/// Dafny 4.11.0 process exit codes (`DafnyDriver.ExitValue`).
+/// Upstream Dafny nightly process exit codes (`DafnyDriver.ExitValue`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ExitValue {

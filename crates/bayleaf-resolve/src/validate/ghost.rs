@@ -1176,9 +1176,16 @@ fn check_expr_sem(
                 check_expr_sem(ctx, meta, u_sc, ghosts, e, diags);
             }
         }
+        TypedExprKind::FpBuiltin(_, _, args) => {
+            for a in args {
+                check_expr_sem(ctx, meta, sc, ghosts, a, diags);
+            }
+        }
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(..)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Null
@@ -1743,12 +1750,19 @@ fn check_stmt_sem(
             };
             check_expr_sem(ctx, meta, g_sc, ghosts, expr, diags);
         }
-        TypedStmtKind::Opaque { ensures, body } => {
+        TypedStmtKind::Opaque {
+            modifies,
+            ensures,
+            body,
+        } => {
             let g_sc = SemCtx {
                 in_ghost: true,
                 in_ghost_block: true,
                 ..sc
             };
+            for m in modifies {
+                check_expr_sem(ctx, meta, g_sc, ghosts, m, diags);
+            }
             for e in ensures {
                 check_expr_sem(ctx, meta, g_sc, ghosts, &e.expr, diags);
             }

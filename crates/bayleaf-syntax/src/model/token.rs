@@ -164,6 +164,7 @@ pub enum TokenKind {
     Hash,         // `#`
     Ellipsis,     // `...`
     Backtick,     // `` ` ``
+    Tilde,        // `~`
 
     /// Text that is not a token, for example `$` or a string literal without an end.
     Invalid,
@@ -324,6 +325,7 @@ pub(crate) const OPERATORS: &[(&str, TokenKind)] = &[
     ("@", TokenKind::At),
     ("#", TokenKind::Hash),
     ("`", TokenKind::Backtick),
+    ("~", TokenKind::Tilde),
 ];
 
 /// The spelling of an operator or punctuation token.

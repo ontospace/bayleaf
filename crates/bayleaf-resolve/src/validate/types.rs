@@ -937,6 +937,8 @@ pub(super) fn supports_equality_except(
         | Ty::Int
         | Ty::Nat
         | Ty::Real
+        | Ty::Fp32
+        | Ty::Fp64
         | Ty::Char
         | Ty::BitVec(_)
         | Ty::Ordinal
@@ -1224,7 +1226,7 @@ fn trait_extends_rec(meta: &ValidationMeta, start: DefId, target: DefId) -> bool
 fn is_numeric(ty: &Ty) -> bool {
     matches!(
         ty.unwrap_newtype_and_subset_base(),
-        Ty::Int | Ty::Nat | Ty::Real | Ty::Proxy(_) | Ty::Error
+        Ty::Int | Ty::Nat | Ty::Real | Ty::Fp32 | Ty::Fp64 | Ty::Proxy(_) | Ty::Error
     )
 }
 

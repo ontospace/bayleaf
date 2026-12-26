@@ -430,8 +430,20 @@ impl Polarity {
     }
 }
 
+fn expr_calls_scc(graph: &CallGraph, self_id: DefId, expr: &TypedExpr) -> bool {
+    let mut calls = FunctionCalls(Vec::new());
+    calls.visit_expr(expr);
+    calls
+        .0
+        .into_iter()
+        .any(|(target, _)| graph.in_same_component(self_id, target))
+}
+
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn check_pred_polarity(
+    ctx: &ResolverCtx,
+    meta: &super::meta::ValidationMeta,
     graph: &CallGraph,
     self_id: DefId,
     kind_label: &str,
@@ -455,75 +467,235 @@ fn check_pred_polarity(
                 ));
             }
             if let Some(r) = receiver {
-                check_pred_polarity(graph, self_id, kind_label, r, Polarity::Neither, diags);
+                check_pred_polarity(
+                    ctx,
+                    meta,
+                    graph,
+                    self_id,
+                    kind_label,
+                    r,
+                    Polarity::Neither,
+                    diags,
+                );
             }
             for a in args {
-                check_pred_polarity(graph, self_id, kind_label, a, Polarity::Neither, diags);
+                check_pred_polarity(
+                    ctx,
+                    meta,
+                    graph,
+                    self_id,
+                    kind_label,
+                    a,
+                    Polarity::Neither,
+                    diags,
+                );
             }
         }
         TypedExprKind::Unary {
             op: UnOp::Not,
             expr: inner,
         } => {
-            check_pred_polarity(graph, self_id, kind_label, inner, polarity.flip(), diags);
+            check_pred_polarity(
+                ctx,
+                meta,
+                graph,
+                self_id,
+                kind_label,
+                inner,
+                polarity.flip(),
+                diags,
+            );
         }
         TypedExprKind::Binary {
             op: BinOp::Implies,
             left,
             right,
         } => {
-            check_pred_polarity(graph, self_id, kind_label, left, polarity.flip(), diags);
-            check_pred_polarity(graph, self_id, kind_label, right, polarity, diags);
+            check_pred_polarity(
+                ctx,
+                meta,
+                graph,
+                self_id,
+                kind_label,
+                left,
+                polarity.flip(),
+                diags,
+            );
+            check_pred_polarity(
+                ctx, meta, graph, self_id, kind_label, right, polarity, diags,
+            );
         }
         TypedExprKind::Binary {
             op: BinOp::Explies,
             left,
             right,
         } => {
-            check_pred_polarity(graph, self_id, kind_label, left, polarity, diags);
-            check_pred_polarity(graph, self_id, kind_label, right, polarity.flip(), diags);
+            check_pred_polarity(ctx, meta, graph, self_id, kind_label, left, polarity, diags);
+            check_pred_polarity(
+                ctx,
+                meta,
+                graph,
+                self_id,
+                kind_label,
+                right,
+                polarity.flip(),
+                diags,
+            );
         }
         TypedExprKind::Binary {
             op: BinOp::And | BinOp::Or,
             left,
             right,
         } => {
-            check_pred_polarity(graph, self_id, kind_label, left, polarity, diags);
-            check_pred_polarity(graph, self_id, kind_label, right, polarity, diags);
+            check_pred_polarity(ctx, meta, graph, self_id, kind_label, left, polarity, diags);
+            check_pred_polarity(
+                ctx, meta, graph, self_id, kind_label, right, polarity, diags,
+            );
         }
         TypedExprKind::Binary {
             op: BinOp::Equiv | BinOp::Eq | BinOp::Neq,
             left,
             right,
         } if matches!(left.ty, Ty::Bool) => {
-            check_pred_polarity(graph, self_id, kind_label, left, Polarity::Neither, diags);
-            check_pred_polarity(graph, self_id, kind_label, right, Polarity::Neither, diags);
+            check_pred_polarity(
+                ctx,
+                meta,
+                graph,
+                self_id,
+                kind_label,
+                left,
+                Polarity::Neither,
+                diags,
+            );
+            check_pred_polarity(
+                ctx,
+                meta,
+                graph,
+                self_id,
+                kind_label,
+                right,
+                Polarity::Neither,
+                diags,
+            );
         }
         TypedExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            check_pred_polarity(graph, self_id, kind_label, cond, Polarity::Neither, diags);
-            check_pred_polarity(graph, self_id, kind_label, then_branch, polarity, diags);
-            check_pred_polarity(graph, self_id, kind_label, else_branch, polarity, diags);
+            check_pred_polarity(
+                ctx,
+                meta,
+                graph,
+                self_id,
+                kind_label,
+                cond,
+                Polarity::Neither,
+                diags,
+            );
+            check_pred_polarity(
+                ctx,
+                meta,
+                graph,
+                self_id,
+                kind_label,
+                then_branch,
+                polarity,
+                diags,
+            );
+            check_pred_polarity(
+                ctx,
+                meta,
+                graph,
+                self_id,
+                kind_label,
+                else_branch,
+                polarity,
+                diags,
+            );
         }
         TypedExprKind::Quantifier {
             kind, range, body, ..
         } => {
+            let forbidden = matches!(
+                (kind_label, kind),
+                ("greatest", bayleaf_syntax::QuantKind::Exists)
+                    | ("least", bayleaf_syntax::QuantKind::Forall)
+            );
+            let calls_in_q = range
+                .as_deref()
+                .is_some_and(|r| expr_calls_scc(graph, self_id, r))
+                || expr_calls_scc(graph, self_id, body);
+            if forbidden
+                && calls_in_q
+                && let Some(bounds) = super::bounds::bounds_of_expr(ctx, meta, expr)
+            {
+                let mut reported = false;
+                for (var, pool) in &bounds {
+                    if !super::bounds::pool_is_finite(pool.as_ref())
+                        && (super::bounds::may_involve_ordinal(ctx, meta, &var.ty)
+                            || super::bounds::pool_is_non_finite_rank(pool.as_ref()))
+                    {
+                        let qword = if *kind == bayleaf_syntax::QuantKind::Exists {
+                            "existential"
+                        } else {
+                            "universal"
+                        };
+                        diags.push((
+                            expr.span,
+                            format!(
+                                "a {kind_label} predicate can be called recursively only in positive positions and cannot sit inside an unbounded {qword} quantifier over '{}', because values of that type may involve ORDINAL",
+                                var.ty
+                            ),
+                        ));
+                        reported = true;
+                        break;
+                    }
+                }
+                if reported {
+                    return;
+                }
+            }
             if let Some(r) = range {
                 let range_pol = match kind {
                     QuantKind::Forall => polarity.flip(),
                     QuantKind::Exists => polarity,
                 };
-                check_pred_polarity(graph, self_id, kind_label, r, range_pol, diags);
+                check_pred_polarity(ctx, meta, graph, self_id, kind_label, r, range_pol, diags);
             }
-            check_pred_polarity(graph, self_id, kind_label, body, polarity, diags);
+            check_pred_polarity(ctx, meta, graph, self_id, kind_label, body, polarity, diags);
+        }
+        TypedExprKind::SetComprehension {
+            kind: bayleaf_syntax::CompKind::Iset | bayleaf_syntax::CompKind::Imap,
+            range,
+            term,
+            map_val,
+            ..
+        } => {
+            if range
+                .as_deref()
+                .is_some_and(|r| expr_calls_scc(graph, self_id, r))
+                || term
+                    .as_deref()
+                    .is_some_and(|t| expr_calls_scc(graph, self_id, t))
+                || map_val
+                    .as_deref()
+                    .is_some_and(|m| expr_calls_scc(graph, self_id, m))
+            {
+                diags.push((
+                    expr.span,
+                    format!(
+                        "a {kind_label} predicate can be called recursively only in positive positions"
+                    ),
+                ));
+            }
         }
         TypedExprKind::Match {
             scrutinee, cases, ..
         } => {
             check_pred_polarity(
+                ctx,
+                meta,
                 graph,
                 self_id,
                 kind_label,
@@ -532,14 +704,18 @@ fn check_pred_polarity(
                 diags,
             );
             for c in cases {
-                check_pred_polarity(graph, self_id, kind_label, &c.body, polarity, diags);
+                check_pred_polarity(
+                    ctx, meta, graph, self_id, kind_label, &c.body, polarity, diags,
+                );
             }
         }
         TypedExprKind::Let { body, .. } => {
-            check_pred_polarity(graph, self_id, kind_label, body, polarity, diags);
+            check_pred_polarity(ctx, meta, graph, self_id, kind_label, body, polarity, diags);
         }
         TypedExprKind::StmtExpr { expr: inner, .. } => {
-            check_pred_polarity(graph, self_id, kind_label, inner, polarity, diags);
+            check_pred_polarity(
+                ctx, meta, graph, self_id, kind_label, inner, polarity, diags,
+            );
         }
         _ => {}
     }
@@ -550,6 +726,7 @@ fn check_pred_polarity(
 pub(super) fn check_recursion(
     ctx: &ResolverCtx,
     pending: &PendingUnits,
+    meta: &super::meta::ValidationMeta,
     graph: &CallGraph,
     diags: &mut Vec<(Span, String)>,
 ) {
@@ -601,7 +778,16 @@ pub(super) fn check_recursion(
                 FunctionKind::LeastPredicate => "least",
                 _ => "greatest",
             };
-            check_pred_polarity(graph, f.id, kind_label, body, Polarity::Positive, diags);
+            check_pred_polarity(
+                ctx,
+                meta,
+                graph,
+                f.id,
+                kind_label,
+                body,
+                Polarity::Positive,
+                diags,
+            );
         }
     }
 }

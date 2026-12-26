@@ -618,7 +618,14 @@ impl<'a> ReachBuilder<'a> {
                 }
             }
             TypedStmtKind::Label { stmt: inner, .. } => self.visit_stmt(inner),
-            TypedStmtKind::Opaque { ensures, body } => {
+            TypedStmtKind::Opaque {
+                modifies,
+                ensures,
+                body,
+            } => {
+                for m in modifies {
+                    self.visit_expr(m);
+                }
                 for e in ensures {
                     self.visit_expr(&e.expr);
                 }
@@ -1450,6 +1457,9 @@ pub(super) fn expr_uses_heap(
         | TypedExprKind::ConstRef(_, _, Some(receiver), _) => {
             expr_uses_heap(receiver, heap_funcs, heap_methods)
         }
+        TypedExprKind::FpBuiltin(_, _, args) => args
+            .iter()
+            .any(|a| expr_uses_heap(a, heap_funcs, heap_methods)),
         TypedExprKind::Index { receiver, indices } => {
             matches!(receiver.ty, Ty::Array { .. })
                 || expr_uses_heap(receiver, heap_funcs, heap_methods)
@@ -1636,6 +1646,8 @@ pub(super) fn expr_uses_heap(
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(_, _)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Local(_, _)
@@ -1659,10 +1671,17 @@ fn stmt_uses_heap(
             .iter()
             .any(|s| stmt_uses_heap(s, heap_funcs, heap_methods)),
         TypedStmtKind::Label { stmt: inner, .. } => stmt_uses_heap(inner, heap_funcs, heap_methods),
-        TypedStmtKind::Opaque { ensures, body } => {
-            ensures
+        TypedStmtKind::Opaque {
+            modifies,
+            ensures,
+            body,
+        } => {
+            modifies
                 .iter()
-                .any(|e| expr_uses_heap(&e.expr, heap_funcs, heap_methods))
+                .any(|m| expr_uses_heap(m, heap_funcs, heap_methods))
+                || ensures
+                    .iter()
+                    .any(|e| expr_uses_heap(&e.expr, heap_funcs, heap_methods))
                 || body
                     .iter()
                     .any(|s| stmt_uses_heap(s, heap_funcs, heap_methods))
@@ -2175,6 +2194,8 @@ fn collect_ty_datatypes(ty: &Ty, out: &mut HashSet<DefId>) {
         | Ty::Int
         | Ty::Nat
         | Ty::Real
+        | Ty::Fp32
+        | Ty::Fp64
         | Ty::Char
         | Ty::BitVec(_)
         | Ty::Ordinal
@@ -3521,6 +3542,8 @@ fn default_witness_expr(ctx: &LowerCtx<'_>, ty: &Ty) -> DefaultWitness {
         }
         Ty::BitVec(w) => DefaultWitness::SomeExpr(BoogieExpr::BvLit("0".to_owned(), *w)),
         Ty::Real => DefaultWitness::SomeExpr(BoogieExpr::RealLit("0.0".to_owned())),
+        Ty::Fp32 => DefaultWitness::SomeExpr(BoogieExpr::Fp32Lit(0)),
+        Ty::Fp64 => DefaultWitness::SomeExpr(BoogieExpr::Fp64Lit(0)),
         Ty::Bool => DefaultWitness::SomeExpr(BoogieExpr::BoolLit(false)),
         Ty::Char => DefaultWitness::SomeExpr(BoogieExpr::app(
             "LitChar",
@@ -3802,6 +3825,12 @@ fn emit_const_wf_proc(
     if let Some(oty) = owner_ty {
         let this = BoogieExpr::var("this");
         cmds.extend(ctx.type_constraint(&this, oty).map(BoogieCmd::Assume));
+        if const_uses_heap {
+            cmds.extend(
+                ctx.alloc_constraint(&this, oty, &BoogieExpr::var("$Heap"))
+                    .map(BoogieCmd::Assume),
+            );
+        }
     }
     let mut wf_guards = Vec::new();
     // A const has no `reads` clause, so its value cannot depend on the heap.
@@ -4505,7 +4534,8 @@ fn emit_function_frame_axiom(
     uses_heap: bool,
     type_tag_vars: &[(String, BoogieExpr)],
 ) {
-    if !uses_heap || is_twostate_fn(f) || (f.reads.is_empty() && !f.reads_star) {
+    if !uses_heap || is_twostate_fn(f) || f.reads_star_star || (f.reads.is_empty() && !f.reads_star)
+    {
         return;
     }
 

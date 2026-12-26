@@ -241,7 +241,7 @@ pub fn run_parity_benchmark(bayleaf: &Path, root: &Path) -> ExitCode {
         #[allow(clippy::cast_precision_loss)]
         let geo = (ratios.iter().map(|r| r.ln()).sum::<f64>() / ran as f64).exp();
         println!("{}", "-".repeat(72));
-        println!("Geometric mean speedup ({ran} files): {geo:.2}x (bayleaf vs dafny 4.11.0)");
+        println!("Geometric mean speedup ({ran} files): {geo:.2}x (bayleaf vs upstream dafny)");
     }
     ExitCode::SUCCESS
 }

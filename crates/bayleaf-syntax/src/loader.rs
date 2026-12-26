@@ -390,7 +390,7 @@ fn join_virtual_path(base_file: &str, relative: &str) -> String {
 /// Load a multi-file Dafny project strictly from memory (no filesystem or env access).
 ///
 /// Resolves `include` directives transitively against `files`, and loads the bundled
-/// Dafny 4.11.0 standard library when `opts.standard_libraries` is enabled.
+/// pinned upstream Dafny nightly standard library when `opts.standard_libraries` is enabled.
 #[must_use]
 pub fn load_program_in_memory(
     sources: &mut SourceMap,

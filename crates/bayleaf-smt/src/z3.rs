@@ -62,7 +62,6 @@ pub fn find_z3_binary(opts: &DafnyOptions) -> Option<PathBuf> {
         "/usr/bin/z3",
         "/opt/homebrew/opt/dafny/libexec/z3/bin/z3",
         "/usr/local/opt/dafny/libexec/z3/bin/z3",
-        "/opt/homebrew/Cellar/dafny/4.11.0/libexec/z3/bin/z3",
     ]
     .into_iter()
     .map(PathBuf::from)

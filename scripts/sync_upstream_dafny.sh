@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Sync and diff bayleaf against upstream dafny-lang/dafny.
+# Sync and diff bayleaf against upstream dafny-lang/dafny (tracking nightly by default).
 #
 # Subcommands:
 #   --check [--fail-on-update]
-#       Compare .dafny-version against the latest upstream Dafny release.
+#       Compare .dafny-version against the latest upstream Dafny nightly release.
 #   --diff [target] [--out <path>]
 #       Generate a crate-mapped Markdown report of upstream changes since .dafny-version.
-#   --apply <version|latest> [--skip-doo] [--run-parity]
+#   --apply <version|nightly|latest> [--skip-doo] [--run-parity]
 #       Refresh .dafny-tests/, DafnyPrelude.bpl, stdlib .doo archives, version constants and,
 #       last, .dafny-version, then optionally run bayleaf's compatibility suites.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version_file="$repo_root/.dafny-version"
 upstream_repo="https://github.com/dafny-lang/dafny.git"
-latest_api="https://api.github.com/repos/dafny-lang/dafny/releases/latest"
+nightly_api="https://api.github.com/repos/dafny-lang/dafny/releases/tags/nightly"
 
 usage() {
     cat <<'EOF'
 Usage:
   scripts/sync_upstream_dafny.sh --check [--fail-on-update]
   scripts/sync_upstream_dafny.sh --diff [target] [--out <path>]
-  scripts/sync_upstream_dafny.sh --apply <version|latest> [--skip-doo] [--run-parity]
+  scripts/sync_upstream_dafny.sh --apply <version|nightly|latest> [--skip-doo] [--run-parity]
 EOF
 }
 
@@ -49,25 +49,103 @@ normalize_tag() {
     fi
 }
 
-fetch_latest_tag() {
-    local auth_header=() token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
-    if [ -n "$token" ]; then
-        auth_header=(-H "Authorization: Bearer $token")
-    fi
+curl_https() {
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 "$@"
+}
 
-    local json tag=""
-    if json="$(curl -fsSL ${auth_header[@]+"${auth_header[@]}"} -H "Accept: application/vnd.github+json" "$latest_api" 2>/dev/null)"; then
-        tag="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' <<<"$json" 2>/dev/null || true)"
+curl_gh() {
+    local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+    if [ -n "$token" ]; then
+        printf 'header = "Authorization: Bearer %s"\n' "$token" | curl_https --config - -H "Accept: application/vnd.github+json" "$@"
+    else
+        curl_https -H "Accept: application/vnd.github+json" "$@"
     fi
-    if [ -z "$tag" ]; then
-        tag="$(git ls-remote --tags --sort=-v:refname "$upstream_repo" 'v[0-9]*.[0-9]*.[0-9]*' \
-            | awk -F'refs/tags/' 'NF>1 && $2 !~ /\^\{\}$/ { print $2; exit }')"
+}
+
+is_nightly_id() {
+    [[ "$1" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{7,40}$ ]]
+}
+
+nightly_short_sha() {
+    local id="$1"
+    if [[ "$id" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}-([0-9a-f]{7,40})$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return 0
     fi
+    return 1
+}
+
+fetch_latest_nightly() {
+    local tmp_json err_file tag="" detail=""
+    tmp_json="$(mktemp "${TMPDIR:-/tmp}/bayleaf-nightly-rel.XXXXXX")"
+    err_file="$(mktemp "${TMPDIR:-/tmp}/bayleaf-nightly-err.XXXXXX")"
+    if curl_gh "$nightly_api" -o "$tmp_json" 2>"$err_file"; then
+        tag="$(python3 - "$tmp_json" <<'PY' 2>>"$err_file" || true
+import json, re, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+name = data.get("name", "") or ""
+m = re.search(r"nightly-\d{4}-\d{2}-\d{2}-[0-9a-f]{7,40}", name)
+if m:
+    print(m.group(0))
+    raise SystemExit(0)
+pat = re.compile(r"^dafny-(nightly-\d{4}-\d{2}-\d{2}-[0-9a-f]{7,40})-.*\.zip$")
+matches = []
+for asset in data.get("assets", []) or []:
+    am = pat.match(asset.get("name", "") or "")
+    if am:
+        matches.append(am.group(1))
+if matches:
+    print(max(matches))
+PY
+)"
+    fi
+    detail="$(cat "$err_file" 2>/dev/null || true)"
+    rm -f "$tmp_json" "$err_file"
     if [ -z "$tag" ]; then
-        echo "Error: unable to determine latest upstream Dafny release tag." >&2
+        echo "Error: unable to determine latest upstream Dafny nightly identifier. ${detail}" >&2
         exit 1
     fi
     printf '%s\n' "$tag"
+}
+
+resolve_ref_to_sha() {
+    local spec="$1" short_sha="" full_sha=""
+    if short_sha="$(nightly_short_sha "$spec")"; then
+        full_sha="$(git ls-remote "$upstream_repo" refs/tags/nightly refs/heads/master 2>/dev/null \
+            | awk -v pfx="$short_sha" 'index($1, pfx) == 1 { print $1; exit }' || true)"
+        if [[ "$full_sha" =~ ^[0-9a-f]{40}$ ]] && [[ "$full_sha" == "$short_sha"* ]]; then
+            printf '%s\n' "$full_sha"
+            return 0
+        fi
+        local api_url="https://api.github.com/repos/dafny-lang/dafny/commits/$short_sha"
+        local err_file detail="" json
+        err_file="$(mktemp "${TMPDIR:-/tmp}/bayleaf-sha-err.XXXXXX")"
+        if json="$(curl_gh "$api_url" 2>"$err_file")"; then
+            full_sha="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("sha",""))' <<<"$json" 2>>"$err_file" || true)"
+        fi
+        detail="$(cat "$err_file" 2>/dev/null || true)"
+        rm -f "$err_file"
+        if ! [[ "$full_sha" =~ ^[0-9a-f]{40}$ ]] || [[ "$full_sha" != "$short_sha"* ]]; then
+            echo "Error: unable to resolve valid full commit SHA for '$spec'. ${detail}" >&2
+            return 1
+        fi
+        printf '%s\n' "$full_sha"
+        return 0
+    fi
+    printf '%s\n' "$spec"
+}
+
+fetch_into_ref() {
+    local repo_dir="$1" spec="$2" dest_ref="$3"
+    if is_nightly_id "$spec"; then
+        local full_sha
+        full_sha="$(resolve_ref_to_sha "$spec")"
+        git -C "$repo_dir" fetch -q --filter=blob:none origin "$full_sha:$dest_ref"
+    else
+        git -C "$repo_dir" fetch -q --filter=blob:none origin "refs/tags/$spec:$dest_ref" 2>/dev/null \
+            || git -C "$repo_dir" fetch -q --filter=blob:none origin "$spec:$dest_ref"
+    fi
 }
 
 cmd_check() {
@@ -82,7 +160,7 @@ cmd_check() {
 
     local pinned latest
     pinned="$(pinned_tag)"
-    latest="$(fetch_latest_tag)"
+    latest="$(fetch_latest_nightly)"
     echo "Pinned Dafny version: $pinned"
     echo "Latest upstream Dafny: $latest"
     if [ "$pinned" = "$latest" ]; then
@@ -119,8 +197,8 @@ cmd_diff() {
 
     local pinned
     pinned="$(pinned_tag)"
-    if [ -z "$target" ]; then
-        target="$(fetch_latest_tag)"
+    if [ -z "$target" ] || [ "$target" = "latest" ] || [ "$target" = "nightly" ]; then
+        target="$(fetch_latest_nightly)"
     else
         target="$(normalize_tag "$target")"
     fi
@@ -140,25 +218,15 @@ No upstream changes: pinned version matches target \`$target\`.
 
         git init -q "$staging/repo"
         git -C "$staging/repo" remote add origin "$upstream_repo"
-        git -C "$staging/repo" fetch -q --filter=blob:none origin "refs/tags/$pinned:refs/tags/$pinned"
-        if [[ "$target" == v* ]]; then
-            git -C "$staging/repo" fetch -q --filter=blob:none origin "refs/tags/$target:refs/tags/$target" 2>/dev/null \
-                || git -C "$staging/repo" fetch -q --filter=blob:none origin "$target:refs/heads/target_ref"
-        else
-            git -C "$staging/repo" fetch -q --filter=blob:none origin "$target:refs/heads/target_ref" 2>/dev/null \
-                || git -C "$staging/repo" fetch -q --filter=blob:none origin "refs/tags/$target:refs/tags/$target"
-        fi
-        local target_ref="$target"
-        if ! git -C "$staging/repo" rev-parse --verify -q "$target_ref^{commit}" >/dev/null; then
-            target_ref="refs/heads/target_ref"
-        fi
+        fetch_into_ref "$staging/repo" "$pinned" "refs/bayleaf/pinned"
+        fetch_into_ref "$staging/repo" "$target" "refs/bayleaf/target"
 
         local commits_file="$staging/commits.txt"
         local files_file="$staging/files.txt"
         local prelude_file="$staging/prelude.diff"
-        git -C "$staging/repo" log --oneline "$pinned..$target_ref" > "$commits_file"
-        git -C "$staging/repo" diff --name-status "$pinned..$target_ref" > "$files_file"
-        git -C "$staging/repo" diff "$pinned..$target_ref" -- Source/DafnyCore/DafnyPrelude.bpl > "$prelude_file" || true
+        git -C "$staging/repo" log --oneline "refs/bayleaf/pinned..refs/bayleaf/target" > "$commits_file"
+        git -C "$staging/repo" diff --name-status "refs/bayleaf/pinned..refs/bayleaf/target" > "$files_file"
+        git -C "$staging/repo" diff "refs/bayleaf/pinned..refs/bayleaf/target" -- Source/DafnyCore/DafnyPrelude.bpl > "$prelude_file" || true
 
         report="$(python3 - "$pinned" "$target" "$commits_file" "$files_file" "$prelude_file" <<'PY'
 import pathlib, sys
@@ -281,83 +349,209 @@ cmd_apply() {
         shift
     done
     if [ -z "$requested" ]; then
-        echo "Error: --apply requires <version|latest>" >&2
+        echo "Error: --apply requires <version|nightly|latest>" >&2
         usage
         exit 1
     fi
 
-    local tag bare
-    if [ "$requested" = "latest" ]; then
-        tag="$(fetch_latest_tag)"
+    local target is_nightly=0 short_sha="" raw_ref="" bare=""
+    if [ "$requested" = "latest" ] || [ "$requested" = "nightly" ]; then
+        target="$(fetch_latest_nightly)"
     else
-        tag="$(normalize_tag "$requested")"
-    fi
-    bare="${tag#v}"
-    if ! [[ "$bare" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        echo "Error: expected version tag vX.Y.Z or X.Y.Z, got '$tag'" >&2
-        exit 1
+        target="$(normalize_tag "$requested")"
     fi
 
-    echo "Applying upstream Dafny $tag..."
+    if is_nightly_id "$target"; then
+        is_nightly=1
+        short_sha="$(nightly_short_sha "$target")"
+        raw_ref="$(resolve_ref_to_sha "$target")"
+    else
+        bare="${target#v}"
+        if ! [[ "$bare" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: expected nightly-YYYY-MM-DD-<sha>, vX.Y.Z, X.Y.Z, nightly, or latest; got '$target'" >&2
+            exit 1
+        fi
+        raw_ref="$target"
+    fi
+
+    echo "Applying upstream Dafny $target..."
 
     # Every step that can fail works in the staging directory or in the gitignored .dafny-tests/,
     # so a failure leaves the tracked files, and first of all .dafny-version, as they were.
     apply_staging="$(mktemp -d "${TMPDIR:-/tmp}/bayleaf-upstream-sync.XXXXXX")"
     trap 'rm -rf "$apply_staging"' EXIT
 
-    local prelude_url="https://raw.githubusercontent.com/dafny-lang/dafny/$tag/Source/DafnyCore/DafnyPrelude.bpl"
+    local prelude_url="https://raw.githubusercontent.com/dafny-lang/dafny/$raw_ref/Source/DafnyCore/DafnyPrelude.bpl"
     echo "Fetching $prelude_url..."
-    curl -fsSL "$prelude_url" -o "$apply_staging/DafnyPrelude.bpl"
+    curl_https "$prelude_url" -o "$apply_staging/DafnyPrelude.bpl"
     require_non_empty "$apply_staging/DafnyPrelude.bpl"
 
-    local archive doo_archives=()
+    local archive doo_archives=() compat_ver="" bundled_ver=""
     if [ "$skip_doo" -eq 0 ]; then
         doo_archives=(DafnyStandardLibraries.doo DafnyStandardLibraries-notarget.doo)
-        local rel_api asset_url
-        rel_api="https://api.github.com/repos/dafny-lang/dafny/releases/tags/$tag"
+        local rel_api asset_prefix asset_line asset_url asset_sha256
+        if [ "$is_nightly" -eq 1 ]; then
+            rel_api="$nightly_api"
+            asset_prefix="dafny-${target}-"
+        else
+            rel_api="https://api.github.com/repos/dafny-lang/dafny/releases/tags/$target"
+            asset_prefix="dafny-${bare}-"
+        fi
         echo "Querying release assets at $rel_api..."
-        local rel_json
-        rel_json="$(curl -fsSL -H "Accept: application/vnd.github+json" "$rel_api")"
-        asset_url="$(REL_JSON="$rel_json" python3 - "$bare" <<'PY'
-import json, os, sys
-bare = sys.argv[1]
-assets = json.loads(os.environ["REL_JSON"]).get("assets", [])
+        local rel_json_file="$apply_staging/release.json"
+        curl_gh "$rel_api" -o "$rel_json_file"
+        asset_line="$(python3 - "$rel_json_file" "$asset_prefix" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    assets = json.load(fh).get("assets", [])
+prefix = sys.argv[2]
+chosen = None
 for a in assets:
     name = a.get("name", "")
-    if name.startswith(f"dafny-{bare}-") and name.endswith(".zip"):
-        print(a["browser_download_url"])
-        break
+    if name.startswith(prefix) and name.endswith(".zip"):
+        if name.endswith("-x64-ubuntu-22.04.zip"):
+            chosen = a
+            break
+        if chosen is None:
+            chosen = a
+if chosen is not None:
+    url = chosen.get("browser_download_url", "")
+    digest = chosen.get("digest") or ""
+    sha = digest[len("sha256:"):].lower() if digest.startswith("sha256:") else ""
+    print(f"{url}\t{sha}")
 PY
 )"
+        IFS=$'\t' read -r asset_url asset_sha256 <<< "$asset_line"
         if [ -z "$asset_url" ]; then
-            echo "Error: no release zip found matching dafny-$bare-*.zip for $tag" >&2
+            echo "Error: no release zip found matching ${asset_prefix}*.zip for $target" >&2
+            exit 1
+        fi
+        if [[ "$asset_url" != "https://github.com/dafny-lang/dafny/releases/download/"* ]]; then
+            echo "Error: unexpected release asset URL '$asset_url'" >&2
             exit 1
         fi
         echo "Downloading $asset_url..."
-        curl -fsSL "$asset_url" -o "$apply_staging/dafny.zip"
+        curl_https "$asset_url" -o "$apply_staging/dafny.zip"
+        if [ -n "$asset_sha256" ]; then
+            python3 - "$apply_staging/dafny.zip" "$asset_sha256" <<'PY'
+import hashlib, sys
+path, expected = sys.argv[1:3]
+h = hashlib.sha256()
+with open(path, "rb") as fh:
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        h.update(chunk)
+got = h.hexdigest().lower()
+if got != expected.lower():
+    raise SystemExit(f"Error: SHA-256 mismatch for {path}: expected {expected}, got {got}")
+PY
+        fi
+        python3 - "$apply_staging/dafny.zip" "$apply_staging" "${doo_archives[@]}" <<'PY'
+import os, pathlib, stat, sys, zipfile
+zip_path, staging = sys.argv[1], pathlib.Path(sys.argv[2])
+wanted = set(sys.argv[3:])
+found = set()
+with zipfile.ZipFile(zip_path) as zf:
+    for info in zf.infolist():
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == stat.S_IFLNK:
+            raise SystemExit(f"Error: refusing symlink entry '{info.filename}' in archive")
+        base = pathlib.PurePosixPath(info.filename).name
+        if base in wanted and not info.is_dir():
+            if os.path.isabs(info.filename) or ".." in pathlib.PurePosixPath(info.filename).parts:
+                raise SystemExit(f"Error: unsafe archive member path '{info.filename}'")
+            (staging / base).write_bytes(zf.read(info))
+            found.add(base)
+missing = sorted(wanted - found)
+if missing:
+    raise SystemExit(f"Error: missing stdlib archive(s) in zip: {', '.join(missing)}")
+PY
         for archive in "${doo_archives[@]}"; do
-            unzip -oqj "$apply_staging/dafny.zip" "*/$archive" -d "$apply_staging"
             require_non_empty "$apply_staging/$archive"
         done
+
+        if [ "$is_nightly" -eq 1 ]; then
+            bundled_ver="$(python3 - "$apply_staging/DafnyStandardLibraries.doo" <<'PY'
+import re, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    text = zf.read("manifest.toml").decode("utf-8")
+m = re.search(r'(?m)^dafny_version\s*=\s*"([^"]+)"', text)
+if not m:
+    raise SystemExit("Error: dafny_version not found in DafnyStandardLibraries.doo manifest.toml")
+ver = m.group(1)
+if not re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", ver):
+    raise SystemExit(f"Error: invalid dafny_version '{ver}'")
+print(ver)
+PY
+)"
+            local prefix
+            prefix="$(python3 - "$bundled_ver" <<'PY'
+import re, sys
+parts = sys.argv[1].split(".")
+if len(parts) < 3:
+    raise SystemExit(f"Error: unexpected dafny_version '{sys.argv[1]}'")
+prefix = ".".join(parts[:3])
+if not re.fullmatch(r"\d+\.\d+\.\d+", prefix):
+    raise SystemExit(f"Error: invalid version prefix '{prefix}'")
+print(prefix)
+PY
+)"
+            compat_ver="${prefix}+${short_sha}"
+        else
+            compat_ver="$bare"
+            bundled_ver="${bare}.0"
+        fi
+    else
+        if [ "$is_nightly" -eq 1 ]; then
+            local props_url="https://raw.githubusercontent.com/dafny-lang/dafny/$raw_ref/Source/Directory.Build.props"
+            echo "Fetching $props_url..."
+            curl_https "$props_url" -o "$apply_staging/Directory.Build.props"
+            require_non_empty "$apply_staging/Directory.Build.props"
+            local prefix
+            prefix="$(python3 - "$apply_staging/Directory.Build.props" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"<VersionPrefix>([^<]+)</VersionPrefix>", text)
+if not m:
+    raise SystemExit("Error: <VersionPrefix> not found in Source/Directory.Build.props")
+prefix = m.group(1).strip()
+if not re.fullmatch(r"\d+\.\d+\.\d+", prefix):
+    raise SystemExit(f"Error: invalid <VersionPrefix> '{prefix}'")
+print(prefix)
+PY
+)"
+            compat_ver="${prefix}+${short_sha}"
+            bundled_ver="${prefix}.0"
+        else
+            compat_ver="$bare"
+            bundled_ver="${bare}.0"
+        fi
     fi
 
     local driver_src="$repo_root/crates/bayleaf-driver/src/lib.rs"
     local doo_src="$repo_root/crates/bayleaf-syntax/src/doo.rs"
-    python3 - "$bare" "$driver_src" "$doo_src" "$apply_staging" <<'PY'
+    python3 - "$compat_ver" "$bundled_ver" "$driver_src" "$doo_src" "$apply_staging" <<'PY'
 import pathlib, re, sys
-bare, driver_p, doo_p, staging = sys.argv[1:5]
+compat_ver, bundled_ver, driver_p, doo_p, staging = sys.argv[1:6]
+if not re.fullmatch(r"\d+\.\d+\.\d+(?:\+[0-9a-f]{7,40})?", compat_ver):
+    raise SystemExit(f"invalid DAFNY_COMPAT_VERSION: {compat_ver}")
+if not re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", bundled_ver):
+    raise SystemExit(f"invalid BUNDLED_DAFNY_VERSION: {bundled_ver}")
 
 def bump(source_p, decl, value, staged_name):
-    source, count = re.subn(rf'({decl}: &str = ")[^"]+(";)', rf'\g<1>{value}\g<2>', pathlib.Path(source_p).read_text())
+    source, count = re.subn(
+        rf'({decl}: &str = ")[^"]+(";)',
+        lambda m: f"{m.group(1)}{value}{m.group(2)}",
+        pathlib.Path(source_p).read_text(),
+    )
     if count != 1:
         raise SystemExit(f"failed to update {decl.split()[-1]}")
     (pathlib.Path(staging) / staged_name).write_text(source)
 
-bump(driver_p, "const DAFNY_COMPAT_VERSION", bare, "driver_lib.rs")
-bump(doo_p, "pub const BUNDLED_DAFNY_VERSION", f"{bare}.0", "doo.rs")
+bump(driver_p, "const DAFNY_COMPAT_VERSION", compat_ver, "driver_lib.rs")
+bump(doo_p, "pub const BUNDLED_DAFNY_VERSION", bundled_ver, "doo.rs")
 PY
 
-    "$repo_root/scripts/setup_dafny_tests.sh" "$tag"
+    "$repo_root/scripts/setup_dafny_tests.sh" "$target"
 
     cat "$apply_staging/DafnyPrelude.bpl" > "$repo_root/crates/bayleaf-boogie/assets/DafnyPrelude.bpl"
     for archive in ${doo_archives[@]+"${doo_archives[@]}"}; do
@@ -365,9 +559,9 @@ PY
     done
     cat "$apply_staging/driver_lib.rs" > "$driver_src"
     cat "$apply_staging/doo.rs" > "$doo_src"
-    printf '%s\n' "$tag" > "$version_file"
+    printf '%s\n' "$target" > "$version_file"
 
-    echo "Updated workspace assets and version constants to $tag."
+    echo "Updated workspace assets and version constants to $target ($compat_ver / $bundled_ver)."
     git -C "$repo_root" status --short
     git -C "$repo_root" diff --stat
 
@@ -383,7 +577,8 @@ PY
         )
     else
         echo "Next steps:"
-        echo "  just upstream-diff $tag"
+        echo "  just setup-dafny"
+        echo "  just upstream-diff $target"
         echo "  just parity"
     fi
 }

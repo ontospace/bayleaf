@@ -27,11 +27,14 @@ type Vars = Vec<LocalId>;
 
 /// `BoundedPool` in Dafny.
 #[derive(Clone, Default)]
-struct Pool {
+#[allow(clippy::struct_excessive_bools)]
+pub(super) struct Pool {
     preference: u8,
     finite: bool,
     enumerable: bool,
     alloc_independent: bool,
+    /// True when the bound came from a rank relation `x < y` whose upper bound may hold an `imap`/`iset`.
+    non_finite_rank: bool,
     /// The variables in the lower and the upper limit of an integer range.
     int_range: Option<(Option<Vars>, Option<Vars>)>,
 }
@@ -43,6 +46,7 @@ impl Pool {
             finite,
             enumerable,
             alloc_independent: true,
+            non_finite_rank: false,
             int_range: None,
         }
     }
@@ -83,7 +87,7 @@ impl Pool {
                     lo.clone().or_else(|| other_lo.clone()),
                     hi.clone().or_else(|| other_hi.clone()),
                 ),
-                _ if pool.preference > best.preference => pool,
+                _ if (pool.preference, pool.finite) > (best.preference, best.finite) => pool,
                 _ => best,
             })
     }
@@ -350,13 +354,17 @@ impl<'a> Discovery<'a> {
                 ..Pool::default()
             }),
             RelOp::Rank => side.var_is_left.then(|| {
+                let holds_inf = may_hold_infinite_collection(self.ctx, self.meta, &right.ty);
                 let is_inductive = match left.ty.unwrap_newtype_and_subset_base() {
                     Ty::Datatype { id, .. } => {
-                        self.ctx.datatype(*id).is_some_and(|d| !d.is_codatatype)
+                        self.ctx.datatype(*id).is_some_and(|d| !d.is_codatatype) && !holds_inf
                     }
                     _ => false,
                 };
-                Pool::new(2, is_inductive, false)
+                Pool {
+                    non_finite_rank: holds_inf,
+                    ..Pool::new(2, is_inductive, false)
+                }
             }),
         }
     }
@@ -514,10 +522,89 @@ impl HirVisitor for FreeVars<'_> {
     }
 }
 
-type Bounds<'a> = Vec<(&'a VarDeclHir, Option<Pool>)>;
+pub(super) fn pool_is_finite(pool: Option<&Pool>) -> bool {
+    pool.is_some_and(|p| p.finite)
+}
+
+pub(super) fn pool_is_non_finite_rank(pool: Option<&Pool>) -> bool {
+    pool.is_some_and(|p| p.non_finite_rank)
+}
+
+/// True when `ty` may hold an `imap` or `iset` (or an opaque/generic/non-reference-trait type
+/// that could stand for one). A rank bound `t < s` below such a value is not finite.
+pub(super) fn may_hold_infinite_collection(
+    ctx: &ResolverCtx,
+    meta: &ValidationMeta,
+    ty: &Ty,
+) -> bool {
+    let mut seen = HashSet::new();
+    may_hold_ty_rec(ctx, meta, ty, false, &mut seen)
+}
+
+/// True when values of `ty` may involve `ORDINAL` (directly, inside a type, or via a type
+/// parameter, opaque type, non-reference trait, `iset`, or `imap`).
+pub(super) fn may_involve_ordinal(ctx: &ResolverCtx, meta: &ValidationMeta, ty: &Ty) -> bool {
+    let mut seen = HashSet::new();
+    may_hold_ty_rec(ctx, meta, ty, true, &mut seen)
+}
+
+fn may_hold_ty_rec(
+    ctx: &ResolverCtx,
+    meta: &ValidationMeta,
+    ty: &Ty,
+    include_ordinal: bool,
+    seen: &mut HashSet<DefId>,
+) -> bool {
+    match ty.unwrap_newtype_and_subset_base() {
+        Ty::Ordinal => include_ordinal,
+        Ty::IMap(..) | Ty::ISet(_) | Ty::TypeParam { .. } | Ty::Opaque { .. } => true,
+        Ty::Trait { id, .. } => !meta.datatype_rules.is_reference_trait(*id),
+        Ty::Seq(t) | Ty::Set(t) | Ty::MultiSet(t) => {
+            may_hold_ty_rec(ctx, meta, t, include_ordinal, seen)
+        }
+        Ty::Map(k, v) => {
+            may_hold_ty_rec(ctx, meta, k, include_ordinal, seen)
+                || may_hold_ty_rec(ctx, meta, v, include_ordinal, seen)
+        }
+        Ty::Tuple(ts) => ts
+            .iter()
+            .any(|t| may_hold_ty_rec(ctx, meta, t, include_ordinal, seen)),
+        Ty::Datatype { id, args, .. } => {
+            if args
+                .iter()
+                .any(|a| may_hold_ty_rec(ctx, meta, a, include_ordinal, seen))
+            {
+                return true;
+            }
+            if !seen.insert(*id) {
+                return false;
+            }
+            let Some(dt) = ctx.datatype(*id) else {
+                return false;
+            };
+            let subst: Vec<(u32, Ty)> = dt
+                .type_params
+                .iter()
+                .zip(args.iter())
+                .map(|(tp, arg)| (tp.id, arg.clone()))
+                .collect();
+            dt.ctors.iter().flat_map(|c| &c.params).any(|p| {
+                let p_ty = if subst.is_empty() {
+                    p.ty.clone()
+                } else {
+                    p.ty.substitute_params(&subst)
+                };
+                may_hold_ty_rec(ctx, meta, &p_ty, include_ordinal, seen)
+            })
+        }
+        _ => false,
+    }
+}
+
+pub(super) type Bounds<'a> = Vec<(&'a VarDeclHir, Option<Pool>)>;
 
 /// The bounds of the variables of a quantifier or a comprehension.
-fn bounds_of_expr<'a>(
+pub(super) fn bounds_of_expr<'a>(
     ctx: &ResolverCtx,
     meta: &ValidationMeta,
     expr: &'a TypedExpr,
@@ -732,13 +819,17 @@ struct BoundsCheck<'a> {
 
 impl BoundsCheck<'_> {
     fn function(&mut self, function: &FunctionHir) {
-        self.owners = match function.kind {
-            FunctionKind::Function | FunctionKind::FunctionMethod => &["function"],
-            FunctionKind::Predicate | FunctionKind::PredicateMethod => &["predicate"],
-            FunctionKind::LeastPredicate => &["least predicate", "prefix predicate"],
-            FunctionKind::GreatestPredicate => &["greatest predicate", "prefix predicate"],
-            FunctionKind::TwostateFunction => &["twostate function"],
-            FunctionKind::TwostatePredicate => &["twostate predicate"],
+        self.owners = if function.reads_star_star {
+            &[]
+        } else {
+            match function.kind {
+                FunctionKind::Function | FunctionKind::FunctionMethod => &["function"],
+                FunctionKind::Predicate | FunctionKind::PredicateMethod => &["predicate"],
+                FunctionKind::LeastPredicate => &["least predicate", "prefix predicate"],
+                FunctionKind::GreatestPredicate => &["greatest predicate", "prefix predicate"],
+                FunctionKind::TwostateFunction => &["twostate function"],
+                FunctionKind::TwostatePredicate => &["twostate predicate"],
+            }
         };
         self.in_function = true;
         self.params(&function.params);

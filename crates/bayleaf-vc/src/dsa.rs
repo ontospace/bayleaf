@@ -262,6 +262,8 @@ fn infer_fallback_sort(expr: &BoogieExpr) -> BoogieSort {
     match expr {
         BoogieExpr::BoolLit(_) => BoogieSort::Bool,
         BoogieExpr::RealLit(_) => BoogieSort::Real,
+        BoogieExpr::Fp32Lit(_) => BoogieSort::Fp32,
+        BoogieExpr::Fp64Lit(_) => BoogieSort::Fp64,
         BoogieExpr::BvLit(_, w) | BoogieExpr::IntToBv(w, _) => BoogieSort::BitVec(*w),
         _ => BoogieSort::Int,
     }
@@ -275,6 +277,8 @@ fn subst_vars(expr: &BoogieExpr, map: &HashMap<String, String>) -> BoogieExpr {
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _) => expr.clone(),
         BoogieExpr::BvZeroExtend(k, inner) => {
             BoogieExpr::BvZeroExtend(*k, Box::new(subst_vars(inner, map)))

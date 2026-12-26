@@ -102,6 +102,8 @@ pub(super) fn validate_traits_and_overrides(
 
 /// Checks the parents of a type. `written` has the types of `extends` as they are in the program.
 fn check_extends_are_traits(
+    ctx: &ResolverCtx,
+    mod_idx: usize,
     kind: &str,
     extends: &[Ty],
     written: &[TypeExpr],
@@ -109,7 +111,8 @@ fn check_extends_are_traits(
 ) {
     for (ty, written) in extends.iter().zip(written) {
         match ty.unwrap_subset_base() {
-            Ty::Trait { .. } | Ty::Object { .. } | Ty::Proxy(_) | Ty::Error => {}
+            Ty::Trait { id, .. } if ctx.is_trait_revealed(mod_idx, *id) => {}
+            Ty::Object { .. } | Ty::Proxy(_) | Ty::Error => {}
             _ => {
                 let (position, name) = parent_name(ty, written);
                 let message = format!("a {kind} can only extend traits (found '{name}')");
@@ -189,7 +192,14 @@ fn check_traits_and_overrides(
         if let Some(decl) = ctx.trait_decl(pending_decl.id)
             && !is_inc(pending, decl.span)
         {
-            check_extends_are_traits("trait", &decl.extends, written, diags);
+            check_extends_are_traits(
+                ctx,
+                pending_decl.mod_idx,
+                "trait",
+                &decl.extends,
+                written,
+                diags,
+            );
         }
     }
     for pending_decl in &pending.classes {
@@ -197,7 +207,14 @@ fn check_traits_and_overrides(
         if let Some(decl) = ctx.class_decl(pending_decl.id)
             && !is_inc(pending, decl.span)
         {
-            check_extends_are_traits("class", &decl.extends, written, diags);
+            check_extends_are_traits(
+                ctx,
+                pending_decl.mod_idx,
+                "class",
+                &decl.extends,
+                written,
+                diags,
+            );
         }
     }
     for pending_decl in &pending.datatypes {
@@ -205,7 +222,14 @@ fn check_traits_and_overrides(
         if let Some(decl) = ctx.datatype(pending_decl.id)
             && !is_inc(pending, decl.span)
         {
-            check_extends_are_traits("datatype", &decl.extends, written, diags);
+            check_extends_are_traits(
+                ctx,
+                pending_decl.mod_idx,
+                "datatype",
+                &decl.extends,
+                written,
+                diags,
+            );
         }
     }
     for pending_decl in &pending.newtypes {
@@ -213,7 +237,14 @@ fn check_traits_and_overrides(
         if let Some(decl) = ctx.newtype(pending_decl.id)
             && !is_inc(pending, decl.span)
         {
-            check_extends_are_traits("newtype", &decl.extends, written, diags);
+            check_extends_are_traits(
+                ctx,
+                pending_decl.mod_idx,
+                "newtype",
+                &decl.extends,
+                written,
+                diags,
+            );
         }
     }
 

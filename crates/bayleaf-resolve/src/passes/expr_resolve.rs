@@ -210,6 +210,10 @@ fn type_args_compatible(
 
 fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Option<bool> {
     let res = match (got, want) {
+        (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => a
+            .iter()
+            .zip(b.iter())
+            .all(|(x, y)| is_assignable_subtype(program, x, y)),
         (Ty::Seq(a), Ty::Seq(b))
         | (Ty::Set(a), Ty::Set(b))
         | (Ty::ISet(a), Ty::ISet(b))
@@ -567,7 +571,13 @@ fn nearest_common_base(a: &Ty, b: &Ty) -> Option<Ty> {
 fn scalar_base(ty: &Ty) -> Option<&Ty> {
     match ty.unwrap_subset_base() {
         Ty::Nat | Ty::Int => Some(&Ty::Int),
-        base @ (Ty::Bool | Ty::Real | Ty::Char | Ty::BitVec(_) | Ty::Newtype { .. }) => Some(base),
+        base @ (Ty::Bool
+        | Ty::Real
+        | Ty::Fp32
+        | Ty::Fp64
+        | Ty::Char
+        | Ty::BitVec(_)
+        | Ty::Newtype { .. }) => Some(base),
         _ => None,
     }
 }
@@ -754,6 +764,7 @@ fn newtype_over(expected: Option<&Ty>, is_base: impl Fn(&Ty) -> bool) -> Option<
 fn is_numeric_lit_expr(expr: &Expr) -> bool {
     match expr {
         Expr::IntLit(_, _) | Expr::RealLit(_, _) => true,
+        Expr::Approximate(inner, _) => is_numeric_lit_expr(inner),
         Expr::Unary {
             op: UnOp::Neg,
             expr,
@@ -844,6 +855,7 @@ fn resolve_expr_inner(
         Expr::BoolLit(..)
         | Expr::IntLit(..)
         | Expr::RealLit(..)
+        | Expr::Approximate(..)
         | Expr::CharLit(..)
         | Expr::StringLit(..)
         | Expr::Null(_)
@@ -1125,7 +1137,10 @@ fn resolve_as_or_is_expr(ctx: &mut ResolverCtx, scope: &mut LocalScope, expr: &E
             expr, ty, op_span, ..
         } => {
             let target = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, ty);
-            let r = resolve_expr(ctx, scope, expr, None);
+            let approx_expected = (matches!(expr.as_ref(), Expr::Approximate(..))
+                && matches!(target.unwrap_newtype_and_subset_base(), Ty::Fp32 | Ty::Fp64))
+            .then_some(&target);
+            let r = resolve_expr(ctx, scope, expr, approx_expected);
             check_inferred_operand(ctx, scope, &r, &target, *op_span, false);
             infer_cast_types(ctx, &r.ty, &target, false);
             TypedExpr {
@@ -1561,7 +1576,7 @@ pub fn resolve_frame(
     frame: &FrameExpr,
 ) -> Option<TypedExpr> {
     let location = match frame {
-        FrameExpr::Star(_) => return None,
+        FrameExpr::Star(_) | FrameExpr::StarStar(_) => return None,
         FrameExpr::Expr(e) => resolve_frame_expr(ctx, scope, e),
         FrameExpr::Backtick(field) => {
             let Some((ty, _)) = scope.this_binding.clone() else {
@@ -1633,7 +1648,7 @@ fn resolve_frame_expr(ctx: &mut ResolverCtx, scope: &mut LocalScope, e: &Expr) -
 
 fn resolve_atom_expr(
     ctx: &mut ResolverCtx,
-    scope: &LocalScope,
+    scope: &mut LocalScope,
     expr: &Expr,
     expected: Option<&Ty>,
 ) -> TypedExpr {
@@ -1652,10 +1667,12 @@ fn resolve_atom_expr(
             kind: TypedExprKind::RealLit(s.clone()),
             ty: match expected.map(|ty| ctx.unifier.resolve(ty)) {
                 Some(Ty::Proxy(_)) | None => ctx.unifier.fresh_real_proxy(),
+                Some(t) if matches!(t.unwrap_newtype_and_subset_base(), Ty::Fp32 | Ty::Fp64) => t,
                 _ => coerce_lit_ty(expected, &ctx.unifier, Ty::Real),
             },
             span: *sp,
         },
+        Expr::Approximate(inner, sp) => resolve_approximate_expr(ctx, scope, inner, expected, *sp),
         Expr::CharLit(s, raw_unit, sp) => TypedExpr {
             kind: TypedExprKind::CharLit(s.clone(), *raw_unit),
             ty: coerce_lit_ty(expected, &ctx.unifier, Ty::Char),
@@ -2060,6 +2077,33 @@ fn resolve_unary_expr(
     expected: Option<&Ty>,
     span: Span,
 ) -> TypedExpr {
+    if matches!(op, UnOp::Neg)
+        && let Expr::Approximate(inner, _) = expr
+    {
+        let lit_text = match inner.as_ref() {
+            Expr::RealLit(s, _) | Expr::IntLit(s, _) => crate::model::floats::parse_decimal_lit(s)
+                .map_or_else(|| s.clone(), |d| d.canonical()),
+            _ => "...".to_owned(),
+        };
+        ctx.error(
+            span,
+            format!(
+                "The approximate literal prefix ~ cannot be used after unary negation. Use ~-{lit_text} instead of -~{lit_text} to negate an approximate literal."
+            ),
+        );
+        return TypedExpr {
+            kind: TypedExprKind::ApproxLit {
+                text: lit_text,
+                is_neg: true,
+            },
+            ty: if let Some(t) = expected {
+                ctx.unifier.resolve(t)
+            } else {
+                ctx.unifier.fresh_fp_proxy()
+            },
+            span,
+        };
+    }
     let r = resolve_expr(ctx, scope, expr, expected);
     let ty = match op {
         UnOp::Not => {
@@ -3277,7 +3321,7 @@ fn resolve_lambda_expr(
             }
             bayleaf_syntax::SpecClause::Reads { frames, .. } => {
                 for fr in frames {
-                    reads_star |= matches!(fr, FrameExpr::Star(_));
+                    reads_star |= matches!(fr, FrameExpr::Star(_) | FrameExpr::StarStar(_));
                     reads.extend(resolve_frame(ctx, scope, fr));
                 }
             }
@@ -3369,9 +3413,25 @@ fn resolve_prefix_eq_expr(
         let rr = resolve_expr(ctx, scope, right, None);
         let rl = resolve_expr(ctx, scope, left, Some(&rr.ty));
         (rl, rr)
-    } else {
+    } else if needs_expected_context(right) {
         let rl = resolve_expr(ctx, scope, left, None);
         let rr = resolve_expr(ctx, scope, right, Some(&rl.ty));
+        (rl, rr)
+    } else {
+        let rl = resolve_expr(ctx, scope, left, None);
+        let rr = resolve_expr(ctx, scope, right, None);
+        let lt = ctx.unifier.resolve(&rl.ty);
+        let rt = ctx.unifier.resolve(&rr.ty);
+        if !matches!(lt, Ty::Proxy(_) | Ty::Error)
+            && !matches!(rt, Ty::Proxy(_) | Ty::Error)
+            && !ctx.unifier.unify(&lt, &rt)
+            && !tys_eq_compat(&ctx.program, &lt, &rt)
+        {
+            ctx.error(
+                rr.span,
+                format!("type mismatch: expected '{lt}', got '{rt}'"),
+            );
+        }
         (rl, rr)
     };
     scope.in_ghost_or_spec = prev_ghost;
@@ -3545,8 +3605,9 @@ fn resolve_new_object_ty(
     scope: &LocalScope,
     ty: Option<&TypeExpr>,
     expected: Option<&Ty>,
-) -> (Ty, Option<Ident>) {
+) -> (Ty, Option<Ident>, Vec<TypeExpr>) {
     let mut stripped_ctor_name: Option<Ident> = None;
+    let mut ctor_type_args: Vec<TypeExpr> = Vec::new();
     let mut out = match ty {
         Some(t) => {
             let mut resolved = if let TypeExpr::Named {
@@ -3562,6 +3623,7 @@ fn resolve_new_object_ty(
                 ctx.report_unresolved_types = prev;
                 if matches!(attempt, Ty::Error) {
                     stripped_ctor_name = path.last().cloned();
+                    ctor_type_args.clone_from(args);
                     let stripped = TypeExpr::Named {
                         path: path[..path.len() - 1].to_vec(),
                         args: args.clone(),
@@ -3604,7 +3666,7 @@ fn resolve_new_object_ty(
         let _ = ctx.unifier.unify(&out, exp);
         out = ctx.unifier.resolve(&out);
     }
-    (out, stripped_ctor_name)
+    (out, stripped_ctor_name, ctor_type_args)
 }
 
 /// The constructor, or the method without results, that a `new` expression calls.
@@ -3619,7 +3681,7 @@ struct NewObjectCtor {
 }
 
 fn find_new_object_ctor(
-    ctx: &ResolverCtx,
+    ctx: &mut ResolverCtx,
     out: &Ty,
     wanted_ctor: Option<&str>,
     has_init: bool,
@@ -3953,7 +4015,8 @@ fn resolve_new_object_expr(
     span: Span,
     assign_span: Span,
 ) -> TypedExpr {
-    let (out, stripped_ctor_name) = resolve_new_object_ty(ctx, scope, ty, expected);
+    let (out, stripped_ctor_name, _ctor_type_args) =
+        resolve_new_object_ty(ctx, scope, ty, expected);
     let wanted_ctor = ctor.or(stripped_ctor_name.as_ref());
     let wanted_name = wanted_ctor.map(|c| c.name.as_str());
     let callee = find_new_object_ctor(ctx, &out, wanted_name, init.is_some());
@@ -5049,6 +5112,17 @@ fn resolve_member_expr(
     span: Span,
     expected: Option<&Ty>,
 ) -> TypedExpr {
+    if let Expr::Ident(id) = receiver
+        && scope.lookup(&id.name).is_none()
+        && let Some(kind) = fp_kind_from_name(&id.name)
+        && let Some(fc) = crate::model::hir::FpConst::from_name(member_name)
+    {
+        return TypedExpr {
+            kind: TypedExprKind::FpConst(kind, fc),
+            ty: kind.ty(),
+            span,
+        };
+    }
     let (type_path_opt, receiver_ta) = extract_receiver_type_path(ctx, scope, receiver, true);
     if let Some(mod_path) = type_path_opt {
         let shadowed_by_local = mod_path.len() == 1 && scope.lookup(&mod_path[0]).is_some();
@@ -5549,6 +5623,16 @@ fn resolve_builtin_member(
     span: Span,
 ) -> Option<TypedExpr> {
     match (base_rec_ty, member_name) {
+        (Ty::Fp32, name) => crate::model::hir::FpOp::from_instance_name(name).map(|op| TypedExpr {
+            kind: TypedExprKind::FpBuiltin(crate::model::hir::FpKind::Fp32, op, vec![rec.clone()]),
+            ty: Ty::Bool,
+            span,
+        }),
+        (Ty::Fp64, name) => crate::model::hir::FpOp::from_instance_name(name).map(|op| TypedExpr {
+            kind: TypedExprKind::FpBuiltin(crate::model::hir::FpKind::Fp64, op, vec![rec.clone()]),
+            ty: Ty::Bool,
+            span,
+        }),
         (Ty::Real, "Floor") => Some(TypedExpr {
             kind: TypedExprKind::RealFloor(Box::new(rec.clone())),
             ty: Ty::Int,
@@ -5644,6 +5728,7 @@ pub fn lookup_field_owner_on_ty(ctx: &ResolverCtx, rec_ty: &Ty, name: &str) -> O
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_call_expr(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -5708,22 +5793,52 @@ fn resolve_call_expr(
             member,
             span: callee_span,
             ..
-        } => resolve_member_call_expr(
-            ctx,
-            scope,
-            receiver,
-            member,
-            *callee_span,
-            CallTargetSpec {
-                target_mod: None,
-                receiver: None,
-                owner_args: &[],
-                type_args: &resolved_ta,
-                args,
-                span,
-                expected,
-            },
-        ),
+        } => {
+            if let Expr::Ident(id) = receiver.as_ref()
+                && scope.lookup(&id.name).is_none()
+                && let Some(kind) = fp_kind_from_name(&id.name)
+                && let Some(op) = crate::model::hir::FpOp::from_static_name(&member.name)
+            {
+                let want = kind.ty();
+                if args.len() != op.arity() {
+                    ctx.error(
+                        *callee_span,
+                        format!(
+                            "wrong number of arguments to {}.{} (expected {}, got {})",
+                            kind.as_str(),
+                            member.name,
+                            op.arity(),
+                            args.len()
+                        ),
+                    );
+                }
+                let r_args: Vec<TypedExpr> = args
+                    .iter()
+                    .map(|a| resolve_expr(ctx, scope, a, Some(&want)))
+                    .collect();
+                return TypedExpr {
+                    kind: TypedExprKind::FpBuiltin(kind, op, r_args),
+                    ty: op.return_ty(kind),
+                    span,
+                };
+            }
+            resolve_member_call_expr(
+                ctx,
+                scope,
+                receiver,
+                member,
+                *callee_span,
+                CallTargetSpec {
+                    target_mod: None,
+                    receiver: None,
+                    owner_args: &[],
+                    type_args: &resolved_ta,
+                    args,
+                    span,
+                    expected,
+                },
+            )
+        }
         _ => resolve_apply_expr(ctx, scope, callee, args, span, expected),
     }
 }
@@ -7555,6 +7670,8 @@ fn is_orderable_operand(ctx: &ResolverCtx, op: BinOp, ty: &Ty) -> bool {
         Ty::Int
         | Ty::Nat
         | Ty::Real
+        | Ty::Fp32
+        | Ty::Fp64
         | Ty::BitVec(_)
         | Ty::Ordinal
         | Ty::Char
@@ -7666,6 +7783,8 @@ pub(super) fn without_number_constraints(ctx: &ResolverCtx, ty: &Ty) -> Ty {
     match ty.unwrap_subset_base() {
         Ty::Int | Ty::Nat => Ty::Int,
         Ty::Real => Ty::Real,
+        Ty::Fp32 => Ty::Fp32,
+        Ty::Fp64 => Ty::Fp64,
         Ty::Seq(_)
         | Ty::Set(_)
         | Ty::ISet(_)
@@ -7724,6 +7843,73 @@ fn bind_numbers_to_base(ctx: &mut ResolverCtx, open: &Ty, other: &Ty) {
     }
 }
 
+/// True when `lt` and `rt` can be compared with `==`, `!=`, `in`, or `==#[k]` because their
+/// components or type arguments are pairwise related by subtyping in either direction.
+fn tys_eq_compat(program: &ResolvedProgram, lt: &Ty, rt: &Ty) -> bool {
+    let lt = lt.unwrap_subset_base();
+    let rt = rt.unwrap_subset_base();
+    if lt == rt || is_assignable_subtype(program, lt, rt) || is_assignable_subtype(program, rt, lt)
+    {
+        return true;
+    }
+    match (lt, rt) {
+        (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => a
+            .iter()
+            .zip(b.iter())
+            .all(|(x, y)| tys_eq_compat(program, x, y)),
+        (Ty::Seq(a), Ty::Seq(b))
+        | (Ty::Set(a), Ty::Set(b))
+        | (Ty::ISet(a), Ty::ISet(b))
+        | (Ty::MultiSet(a), Ty::MultiSet(b)) => tys_eq_compat(program, a, b),
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) | (Ty::IMap(k1, v1), Ty::IMap(k2, v2)) => {
+            tys_eq_compat(program, k1, k2) && tys_eq_compat(program, v1, v2)
+        }
+        (
+            Ty::Arrow {
+                params: p1,
+                ret: r1,
+                ..
+            },
+            Ty::Arrow {
+                params: p2,
+                ret: r2,
+                ..
+            },
+        ) if p1.len() == p2.len() => {
+            p1.iter()
+                .zip(p2.iter())
+                .all(|(x, y)| tys_eq_compat(program, x, y))
+                && tys_eq_compat(program, r1, r2)
+        }
+        (
+            Ty::Datatype {
+                id: id1, args: a1, ..
+            },
+            Ty::Datatype {
+                id: id2, args: a2, ..
+            },
+        ) if id1 == id2 && a1.len() == a2.len() => {
+            let tps = program
+                .datatypes
+                .iter()
+                .find(|d| d.id == *id1)
+                .map_or(&[][..], |d| d.type_params.as_slice());
+            a1.iter().zip(a2.iter()).enumerate().all(|(i, (x, y))| {
+                let v = tps
+                    .get(i)
+                    .and_then(|tp| program.type_param_variances.get(&tp.id).copied())
+                    .unwrap_or(bayleaf_syntax::TypeVariance::Nonvariant);
+                matches!(
+                    v,
+                    bayleaf_syntax::TypeVariance::Covariant
+                        | bayleaf_syntax::TypeVariance::Contravariant
+                ) && tys_eq_compat(program, x, y)
+            })
+        }
+        _ => false,
+    }
+}
+
 /// Checks that `lhs` can be tested for membership in a collection of `elem`.
 fn check_membership_elem(ctx: &mut ResolverCtx, lhs: &Ty, elem: &Ty, span: Span) {
     bind_numbers_to_base(ctx, elem, lhs);
@@ -7731,8 +7917,7 @@ fn check_membership_elem(ctx: &mut ResolverCtx, lhs: &Ty, elem: &Ty, span: Span)
     if !ctx.unifier.unify(lhs, elem) {
         let lt = ctx.unifier.resolve(lhs);
         let rt = ctx.unifier.resolve(elem);
-        if !is_assignable_subtype(&ctx.program, &lt, &rt)
-            && !is_assignable_subtype(&ctx.program, &rt, &lt)
+        if !tys_eq_compat(&ctx.program, &lt, &rt)
             && !matches!(lt, Ty::Error | Ty::Proxy(_))
             && !matches!(rt, Ty::Error | Ty::Proxy(_))
         {
@@ -7809,7 +7994,8 @@ fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &T
                     ),
                     (Ty::Real, Ty::Real)
                 );
-            let arr_tp_ok = matches!(op, BinOp::Eq | BinOp::Neq) && tys_arr_tp_compat(&lt, &rt);
+            let arr_tp_ok = matches!(op, BinOp::Eq | BinOp::Neq)
+                && (tys_arr_tp_compat(&lt, &rt) || tys_eq_compat(&ctx.program, &lt, &rt));
             let legacy_nonref_trait = !ctx.type_system_refresh
                 && (matches!(
                     lt.unwrap_subset_base(),
@@ -8873,6 +9059,79 @@ pub(crate) fn needs_expected_context(expr: &Expr) -> bool {
             needs_expected_context(expr)
         }
         _ => false,
+    }
+}
+
+fn fp_kind_from_name(name: &str) -> Option<crate::model::hir::FpKind> {
+    match name {
+        "fp32" => Some(crate::model::hir::FpKind::Fp32),
+        "fp64" => Some(crate::model::hir::FpKind::Fp64),
+        _ => None,
+    }
+}
+
+fn resolve_approximate_expr(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    inner: &Expr,
+    expected: Option<&Ty>,
+    span: Span,
+) -> TypedExpr {
+    let target_ty = match expected.map(|ty| ctx.unifier.resolve(ty)) {
+        Some(t @ (Ty::Fp32 | Ty::Fp64)) => t,
+        Some(Ty::Proxy(_)) | None => ctx.unifier.fresh_fp_proxy(),
+        Some(other) => {
+            let fp = ctx.unifier.fresh_fp_proxy();
+            let _ = ctx.unifier.unify(&fp, &other);
+            fp
+        }
+    };
+    let (text, is_neg) = match inner {
+        Expr::RealLit(s, _) => (s.clone(), false),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+            ..
+        } => match expr.as_ref() {
+            Expr::RealLit(s, _) => (s.clone(), true),
+            Expr::IntLit(..) => {
+                ctx.error(span, "~ prefix not allowed on integer literals");
+                return err_expr(span);
+            }
+            _ => {
+                ctx.error(
+                    span,
+                    "~ prefix can only be applied to numeric literals, not to variables or expressions",
+                );
+                let _ = resolve_expr(ctx, scope, inner, None);
+                return err_expr(span);
+            }
+        },
+        Expr::IntLit(..) => {
+            ctx.error(span, "~ prefix not allowed on integer literals");
+            return err_expr(span);
+        }
+        Expr::CharLit(..) => {
+            ctx.error(span, "~ prefix not allowed on character literals");
+            return err_expr(span);
+        }
+        Expr::StringLit(..) => {
+            ctx.error(span, "~ prefix not allowed on string literals");
+            return err_expr(span);
+        }
+        _ => {
+            ctx.error(
+                span,
+                "~ prefix can only be applied to numeric literals, not to variables or expressions",
+            );
+            let _ = resolve_expr(ctx, scope, inner, None);
+            return err_expr(span);
+        }
+    };
+    TypedExpr {
+        kind: TypedExprKind::ApproxLit { text, is_neg },
+        ty: target_ty,
+        span,
     }
 }
 

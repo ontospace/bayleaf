@@ -59,6 +59,8 @@ fn cs_display_ty(cp: &CompiledProgram<'_>, ty: &Ty) -> String {
         Ty::Bool => "System.Boolean".to_owned(),
         Ty::Int | Ty::Nat | Ty::Ordinal => "System.Numerics.BigInteger".to_owned(),
         Ty::Real => "Dafny.BigRational".to_owned(),
+        Ty::Fp32 => "float".to_owned(),
+        Ty::Fp64 => "double".to_owned(),
         Ty::Char => "System.Char".to_owned(),
         Ty::BitVec(w) => match w {
             0..=8 => "System.Byte".to_owned(),
@@ -240,6 +242,50 @@ pub const CS_PRELUDE: &str = r#"
             var den = BigInteger.Pow(10, fp.Length);
             return new DafnyReal(num, den);
         }
+        public static DafnyReal FromF64(double v) {
+            ulong bits = (ulong)BitConverter.DoubleToInt64Bits(v);
+            bool neg = (bits >> 63) != 0;
+            int expBits = (int)((bits >> 52) & 0x7FFUL);
+            ulong frac = bits & ((1UL << 52) - 1UL);
+            ulong mant = expBits == 0 ? frac : ((1UL << 52) | frac);
+            int exp = expBits == 0 ? -1074 : expBits - 1023 - 52;
+            if (mant == 0) return new DafnyReal(BigInteger.Zero, BigInteger.One);
+            while ((mant & 1UL) == 0 && exp < 0) { mant >>= 1; exp++; }
+            BigInteger m = neg ? -new BigInteger(mant) : new BigInteger(mant);
+            return exp >= 0 ? new DafnyReal(m << exp, BigInteger.One) : new DafnyReal(m, BigInteger.One << (-exp));
+        }
+        private static int BitLen(BigInteger x) {
+            if (x.IsZero) return 0;
+            byte[] bytes = x.ToByteArray(isUnsigned: true, isBigEndian: true);
+            int b = bytes[0];
+            int bits = 0;
+            while (b != 0) { bits++; b >>= 1; }
+            return (bytes.Length - 1) * 8 + bits;
+        }
+        private static double RatToFp(BigInteger num, BigInteger den, int prec, int emax, int minSub) {
+            if (num.IsZero) return 0.0;
+            bool neg = num.Sign < 0;
+            BigInteger a = BigInteger.Abs(num);
+            BigInteger b = BigInteger.Abs(den);
+            int e = BitLen(a) - BitLen(b);
+            bool ok = e >= 0 ? a >= (b << e) : (a << (-e)) >= b;
+            if (!ok) e--;
+            if (e > emax) return neg ? double.NegativeInfinity : double.PositiveInfinity;
+            if (e < minSub - 1) return neg ? -0.0 : 0.0;
+            int shift = Math.Max(e - (prec - 1), minSub);
+            BigInteger numS = shift >= 0 ? a : (a << (-shift));
+            BigInteger denS = shift >= 0 ? (b << shift) : b;
+            BigInteger q = BigInteger.DivRem(numS, denS, out BigInteger rem);
+            BigInteger twice = rem << 1;
+            int cmp = twice.CompareTo(denS);
+            if (cmp > 0 || (cmp == 0 && !q.IsEven)) q += 1;
+            double mag = shift < -1022
+                ? BitConverter.Int64BitsToDouble((long)(ulong)q)
+                : (double)(ulong)q * BitConverter.Int64BitsToDouble((long)(((ulong)(shift + 1023)) << 52));
+            return neg ? -mag : mag;
+        }
+        public double ToF64() => RatToFp(Num, Den, 53, 1023, -1074);
+        public float ToF32() => (float)RatToFp(Num, Den, 24, 127, -149);
         // Uses the least common denominator and does not reduce the result, as Dafny does.
         public DafnyReal Add(DafnyReal b) {
             if (Num.IsZero) return b;

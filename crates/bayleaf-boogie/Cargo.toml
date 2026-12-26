@@ -8,7 +8,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "Boogie 3.5.5 AST, DafnyPrelude.bpl, and Dafny-to-Boogie lowering for bayleaf."
+description = "Boogie 3.5.8 AST, DafnyPrelude.bpl, and Dafny-to-Boogie lowering for bayleaf."
 
 [dependencies]
 bayleaf-core.workspace = true

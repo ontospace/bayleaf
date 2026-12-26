@@ -8,7 +8,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "Boogie 3.5.5 VCGen, DSA, uses-pruning, VCExpr polymorphic erasure, and SMT-LIB2 emission."
+description = "Boogie 3.5.8 VCGen, DSA, uses-pruning, VCExpr polymorphic erasure, and SMT-LIB2 emission."
 
 [dependencies]
 bayleaf-boogie.workspace = true

@@ -603,6 +603,27 @@ impl DafnyInt {
             _ => unreachable!(),
         }
     }
+    fn from_f64_trunc(v: f64) -> Self {
+        let bits = v.to_bits();
+        let neg = (bits >> 63) != 0;
+        let exp = (((bits >> 52) & 0x7ff) as i32) - 1023 - 52;
+        let mant = (1u64 << 52) | (bits & ((1u64 << 52) - 1));
+        if ((bits >> 52) & 0x7ff) == 0 || exp < -52 {
+            return Self::S(0);
+        }
+        let m = DafnyBigInt::from_i128(if neg { -(mant as i128) } else { mant as i128 });
+        if exp >= 0 {
+            Self::from_big(m.shl(exp as usize))
+        } else {
+            Self::from_big(m.shr((-exp) as usize))
+        }
+    }
+    fn to_f64_rne(&self) -> f64 {
+        DafnyReal::rat_to_fp_rne(&self.to_big(), &DafnyBigInt::from_i128(1), 53, 1023, -1074)
+    }
+    fn to_f32_rne(&self) -> f32 {
+        DafnyReal::rat_to_fp_rne(&self.to_big(), &DafnyBigInt::from_i128(1), 24, 127, -149) as f32
+    }
     fn is_neg(&self) -> bool {
         match self {
             Self::S(v) => *v < 0,
@@ -809,8 +830,71 @@ impl DafnyReal {
     fn pow10(n: usize) -> DafnyBigInt { DafnyBigInt::from_dec(false, &format!("1{}", "0".repeat(n))) }
     fn from_str(s: &str) -> Self {
         let clean: String = s.chars().filter(|&c| c != '_').collect();
-        let (ip, fp) = clean.split_once('.').unwrap_or((clean.as_str(), ""));
-        Self::new(DafnyBigInt::from_dec(false, &format!("{ip}{fp}")), Self::pow10(fp.len()))
+        let (neg, rest) = clean.strip_prefix('-').map_or((false, clean.as_str()), |r| (true, r));
+        let (ip, fp) = rest.split_once('.').unwrap_or((rest, ""));
+        Self::new(DafnyBigInt::from_dec(neg, &format!("{ip}{fp}")), Self::pow10(fp.len()))
+    }
+    fn from_f64(v: f64) -> Self {
+        let bits = v.to_bits();
+        let neg = (bits >> 63) != 0;
+        let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & ((1u64 << 52) - 1);
+        let (mut mant, mut exp) = if exp_bits == 0 {
+            (frac, -1074_i32)
+        } else {
+            ((1u64 << 52) | frac, exp_bits - 1023 - 52)
+        };
+        if mant == 0 {
+            return Self { num: DafnyBigInt::from_i128(0), den: DafnyBigInt::from_i128(1) };
+        }
+        while (mant & 1) == 0 && exp < 0 {
+            mant >>= 1;
+            exp += 1;
+        }
+        let m = DafnyBigInt::from_i128(if neg { -(mant as i128) } else { mant as i128 });
+        if exp >= 0 {
+            Self { num: m.shl(exp as usize), den: DafnyBigInt::from_i128(1) }
+        } else {
+            Self { num: m, den: DafnyBigInt::from_i128(1).shl((-exp) as usize) }
+        }
+    }
+    fn to_f64_rne(&self) -> f64 { Self::rat_to_fp_rne(&self.num, &self.den, 53, 1023, -1074) }
+    fn to_f32_rne(&self) -> f32 { Self::rat_to_fp_rne(&self.num, &self.den, 24, 127, -149) as f32 }
+    fn rat_to_fp_rne(num: &DafnyBigInt, den: &DafnyBigInt, prec: i32, emax: i32, min_sub: i32) -> f64 {
+        if num.is_zero() { return 0.0; }
+        let neg = num.neg;
+        let a = num.abs();
+        let b = den.abs();
+        let bl = |x: &DafnyBigInt| -> i32 {
+            match x.d.last() {
+                std::option::Option::None => 0,
+                std::option::Option::Some(&top) => ((x.d.len() - 1) * 32) as i32 + (32 - top.leading_zeros() as i32),
+            }
+        };
+        let mut e = bl(&a) - bl(&b);
+        let cmp_ok = if e >= 0 { a >= b.shl(e as usize) } else { a.shl((-e) as usize) >= b };
+        if !cmp_ok { e -= 1; }
+        if e > emax { return if neg { f64::NEG_INFINITY } else { f64::INFINITY }; }
+        if e < min_sub - 1 { return if neg { -0.0 } else { 0.0 }; }
+        let shift = (e - (prec - 1)).max(min_sub);
+        let (q_big, rem) = if shift >= 0 {
+            DafnyBigInt::div_rem_pos(&a, &b.shl(shift as usize))
+        } else {
+            DafnyBigInt::div_rem_pos(&a.shl((-shift) as usize), &b)
+        };
+        let mut q = q_big.to_i128().unwrap_or(0) as u64;
+        let scaled_b = if shift >= 0 { b.shl(shift as usize) } else { b };
+        let twice_rem = rem.shl(1);
+        let cmp_half = twice_rem.cmp(&scaled_b);
+        if cmp_half == Ordering::Greater || (cmp_half == Ordering::Equal && (q & 1) == 1) {
+            q += 1;
+        }
+        let mag = if shift < -1022 {
+            f64::from_bits(q)
+        } else {
+            (q as f64) * f64::from_bits(((shift + 1023) as u64) << 52)
+        };
+        if neg { -mag } else { mag }
     }
     fn is_integer(&self) -> bool { self.den.is_one() }
     fn floor(&self) -> DafnyInt { DafnyInt::from_big(self.num.div_rem_euclid(&self.den).0) }
@@ -3709,6 +3793,8 @@ pub(crate) fn rust_ty(cp: &CompiledProgram<'_>, ctx: &CodegenCtx<'_>, ty: &Ty) -
     match cp.unwrap_ty(ty) {
         Ty::Bool => "bool".to_owned(),
         Ty::Real => "DafnyReal".to_owned(),
+        Ty::Fp32 => "f32".to_owned(),
+        Ty::Fp64 => "f64".to_owned(),
         Ty::Char => "char".to_owned(),
         Ty::Seq(inner) => format!("Vec<{}>", rust_ty(cp, ctx, inner)),
         Ty::Set(inner) | Ty::ISet(inner) => format!("BTreeSet<{}>", rust_ty(cp, ctx, inner)),
@@ -3811,6 +3897,8 @@ pub(crate) fn rust_default(g: &mut RustGen<'_>, ty: &Ty) -> Result<String, Strin
         Ty::Bool => Ok("false".to_owned()),
         Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("DafnyInt::S(0)".to_owned()),
         Ty::Real => Ok("DafnyReal::default()".to_owned()),
+        Ty::Fp32 => Ok("0.0_f32".to_owned()),
+        Ty::Fp64 => Ok("0.0_f64".to_owned()),
         Ty::Char => Ok("'D'".to_owned()),
         Ty::TypeParam { id, .. } => Ok(g
             .type_param_defaults
@@ -4031,12 +4119,81 @@ fn rust_tuple_expr(g: &mut RustGen<'_>, elems: &[TypedExpr], ty: &Ty) -> Result<
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn rust_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::Assigned(_) => Ok("true".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(b.to_string()),
         TypedExprKind::IntLit(s) => Ok(rust_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!("DafnyReal::from_str(\"{}\")", decimal_digits(s))),
+        TypedExprKind::RealLit(s) => match g.ctx.cp.unwrap_ty(&expr.ty) {
+            Ty::Fp32 => Ok(format!(
+                "f32::from_bits(0x{:08x}_u32)",
+                crate::common::fp_lit_bits32(s, false)
+            )),
+            Ty::Fp64 => Ok(format!(
+                "f64::from_bits(0x{:016x}_u64)",
+                crate::common::fp_lit_bits64(s, false)
+            )),
+            _ => Ok(format!("DafnyReal::from_str(\"{}\")", decimal_digits(s))),
+        },
+        TypedExprKind::ApproxLit { text, is_neg } => match g.ctx.cp.unwrap_ty(&expr.ty) {
+            Ty::Fp32 => Ok(format!(
+                "f32::from_bits(0x{:08x}_u32)",
+                crate::common::fp_lit_bits32(text, *is_neg)
+            )),
+            _ => Ok(format!(
+                "f64::from_bits(0x{:016x}_u64)",
+                crate::common::fp_lit_bits64(text, *is_neg)
+            )),
+        },
+        TypedExprKind::FpConst(kind, c) => Ok(match kind {
+            bayleaf_resolve::FpKind::Fp32 => format!(
+                "f32::from_bits(0x{:08x}_u32)",
+                crate::common::fp_const_bits32(*c)
+            ),
+            bayleaf_resolve::FpKind::Fp64 => format!(
+                "f64::from_bits(0x{:016x}_u64)",
+                crate::common::fp_const_bits64(*c)
+            ),
+        }),
+        TypedExprKind::FpBuiltin(_, op, args) => {
+            use bayleaf_resolve::FpOp;
+            let es: Vec<String> = args
+                .iter()
+                .map(|a| rust_expr(g, a))
+                .collect::<Result<_, _>>()?;
+            let a0 = es.first().map_or("0.0", String::as_str);
+            let a1 = es.get(1).map_or("0.0", String::as_str);
+            Ok(match op {
+                FpOp::IsNaN => format!("({a0}).is_nan()"),
+                FpOp::IsFinite => format!("({a0}).is_finite()"),
+                FpOp::IsInfinite => format!("({a0}).is_infinite()"),
+                FpOp::IsNormal => format!("({a0}).is_normal()"),
+                FpOp::IsSubnormal => format!("({a0}).is_subnormal()"),
+                FpOp::IsZero => format!("(({a0}) == 0.0)"),
+                FpOp::IsNegative => format!("(!({a0}).is_nan() && ({a0}).is_sign_negative())"),
+                FpOp::IsPositive => format!("(!({a0}).is_nan() && ({a0}).is_sign_positive())"),
+                FpOp::Equal => format!("(({a0}) == ({a1}))"),
+                FpOp::Less => format!("(({a0}) < ({a1}))"),
+                FpOp::LessOrEqual => format!("(({a0}) <= ({a1}))"),
+                FpOp::Greater => format!("(({a0}) > ({a1}))"),
+                FpOp::GreaterOrEqual => format!("(({a0}) >= ({a1}))"),
+                FpOp::Add => format!("(({a0}) + ({a1}))"),
+                FpOp::Sub => format!("(({a0}) - ({a1}))"),
+                FpOp::Mul => format!("(({a0}) * ({a1}))"),
+                FpOp::Div => format!("(({a0}) / ({a1}))"),
+                FpOp::Min => format!("({a0}).min({a1})"),
+                FpOp::Max => format!("({a0}).max({a1})"),
+                FpOp::Neg => format!("(-({a0}))"),
+                FpOp::Abs => format!("({a0}).abs()"),
+                FpOp::Sqrt => format!("({a0}).sqrt()"),
+                FpOp::Floor => format!("({a0}).floor()"),
+                FpOp::Ceiling => format!("({a0}).ceil()"),
+                FpOp::Round => format!("({a0}).round_ties_even()"),
+                FpOp::Truncate => format!("({a0}).trunc()"),
+                FpOp::ToInt => format!("DafnyInt::from_f64_trunc(({a0}) as f64)"),
+            })
+        }
         TypedExprKind::CharLit(s, _) => Ok(format!("'{}'", escape_char_lit(s, true))),
         TypedExprKind::StringLit(s, _) => Ok(format!(
             "\"{}\".chars().collect::<Vec<char>>()",
@@ -4629,9 +4786,17 @@ pub(crate) fn rust_cast_str(
         (Ty::Real, Ty::Char) => Ok(format!(
             "char::from_u32(u32::try_from(({ins}).floor()).unwrap_or(0)).unwrap_or('\\0')"
         )),
+        (Ty::Fp32 | Ty::Fp64, Ty::Real) => Ok(format!("DafnyReal::from_f64(({ins}) as f64)")),
         (_, Ty::Real) => Ok(format!("DafnyReal::from_int({ins})")),
         (Ty::Real, Ty::BitVec(_)) => Ok(rust_mask_bv(&format!("({ins}).floor()"), to, g.ctx.cp)),
         (Ty::Real, Ty::Int | Ty::Nat | Ty::Ordinal) => Ok(format!("({ins}).floor()")),
+        (Ty::Fp32, Ty::Fp64) => Ok(format!("(({ins}) as f64)")),
+        (Ty::Fp64, Ty::Fp32) => Ok(format!("(({ins}) as f32)")),
+        (Ty::Fp32 | Ty::Fp64, Ty::Int | Ty::Nat | Ty::Ordinal) => {
+            Ok(format!("DafnyInt::from_f64_trunc(({ins}) as f64)"))
+        }
+        (_, Ty::Fp32) => Ok(format!("({ins}).to_f32_rne()")),
+        (_, Ty::Fp64) => Ok(format!("({ins}).to_f64_rne()")),
         (_, Ty::BitVec(_)) => Ok(rust_mask_bv(ins, to, g.ctx.cp)),
         _ => crate::rust_poly::rust_coerce(g, ins, from_ty, to),
     }
@@ -5592,7 +5757,7 @@ fn rust_binary_parts(
             _ => Ok(format!("(({ls}) * ({rs}))")),
         },
         BinOp::Div => match lty {
-            Ty::Real => Ok(format!("(({ls}) / ({rs}))")),
+            Ty::Real | Ty::Fp32 | Ty::Fp64 => Ok(format!("(({ls}) / ({rs}))")),
             _ => Ok(format!("dafny_div({ls}, {rs})")),
         },
         BinOp::Mod => Ok(format!("dafny_mod({ls}, {rs})")),
@@ -6661,6 +6826,8 @@ fn ty_safe_for_turbofish<S: std::hash::BuildHasher>(
         | Ty::BitVec(_)
         | Ty::Ordinal
         | Ty::Real
+        | Ty::Fp32
+        | Ty::Fp64
         | Ty::Char
         | Ty::Object { .. } => true,
         Ty::Seq(i) | Ty::Set(i) | Ty::ISet(i) | Ty::MultiSet(i) | Ty::Array { elem: i, .. } => {

@@ -238,6 +238,59 @@ def _dafny_real_from_str(s):
         num = -num
     return _DafnyReal(num, 10 ** len(fp))
 
+def _dafny_f32(x):
+    import struct
+    try:
+        return struct.unpack("f", struct.pack("f", float(x)))[0]
+    except OverflowError:
+        return float("inf") if x > 0 else float("-inf")
+
+def _dafny_real_from_f64(v):
+    import struct
+    bits = struct.unpack(">Q", struct.pack(">d", float(v)))[0]
+    neg = (bits >> 63) != 0
+    exp_bits = (bits >> 52) & 0x7FF
+    frac = bits & ((1 << 52) - 1)
+    mant = frac if exp_bits == 0 else ((1 << 52) | frac)
+    exp = -1074 if exp_bits == 0 else exp_bits - 1023 - 52
+    if mant == 0:
+        return _DafnyReal(0, 1)
+    while (mant & 1) == 0 and exp < 0:
+        mant >>= 1
+        exp += 1
+    signed = -mant if neg else mant
+    return _DafnyReal(signed << exp, 1) if exp >= 0 else _DafnyReal(signed, 1 << (-exp))
+
+def _dafny_rat_to_fp(num, den, prec, emax, min_sub):
+    import math
+    if num == 0:
+        return 0.0
+    neg = num < 0
+    a = -num if neg else num
+    b = -den if den < 0 else den
+    e = a.bit_length() - b.bit_length()
+    if not (a >= (b << e) if e >= 0 else (a << (-e)) >= b):
+        e -= 1
+    if e > emax:
+        return float("-inf") if neg else float("inf")
+    if e < min_sub - 1:
+        return -0.0 if neg else 0.0
+    shift = max(e - (prec - 1), min_sub)
+    num_s = a if shift >= 0 else (a << (-shift))
+    den_s = (b << shift) if shift >= 0 else b
+    q, rem = divmod(num_s, den_s)
+    twice = rem << 1
+    if twice > den_s or (twice == den_s and (q & 1) == 1):
+        q += 1
+    mag = math.ldexp(float(q), shift)
+    return -mag if neg else mag
+
+def _dafny_real_to_f64(r):
+    return _dafny_rat_to_fp(r.num, r.den, 53, 1023, -1074)
+
+def _dafny_real_to_f32(r):
+    return _dafny_f32(_dafny_rat_to_fp(r.num, r.den, 24, 127, -149))
+
 class _DafnyLazy:
     __slots__ = ("_fn", "_memo", "_done")
     def __init__(self, fn):
@@ -503,6 +556,8 @@ def _dafny_eq(a, b):
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a == b
     if isinstance(a, int) and isinstance(b, int):
+        return a == b
+    if isinstance(a, float) and isinstance(b, float):
         return a == b
     if isinstance(a, _DafnyReal) and isinstance(b, _DafnyReal):
         return a.num * b.den == b.num * a.den

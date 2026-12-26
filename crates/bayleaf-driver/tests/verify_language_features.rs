@@ -4,6 +4,15 @@ use bayleaf_driver::run_with_options;
 fn verify_src(src: &str, extra_flags: &[&str]) -> (ExitValue, String) {
     let mut args = vec!["verify", "--no-cache", "--stdin"];
     args.extend_from_slice(extra_flags);
+    if !args.iter().any(|a| a.contains("type-system-refresh")) {
+        args.push("--type-system-refresh=false");
+    }
+    if !args.iter().any(|a| a.contains("general-newtypes")) {
+        args.push("--general-newtypes=false");
+    }
+    if !args.iter().any(|a| a.contains("general-traits")) {
+        args.push("--general-traits=legacy");
+    }
     let opts = parse_cli_args(args).expect("parse opts");
     let mut out = Vec::new();
     let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);

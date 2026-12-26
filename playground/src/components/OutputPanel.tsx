@@ -778,7 +778,7 @@ export function OutputPanel({
         {activeTab === "boogie" && (
           <div className="flex h-full flex-col">
             <div className="flex items-center justify-between border-b border-stone-200 px-3 py-2 dark:border-stone-800">
-              <span className="text-[11px] font-medium text-stone-500">Boogie 3.5.5 IR</span>
+              <span className="text-[11px] font-medium text-stone-500">Boogie 3.5.8 IR</span>
               <ActionCopyDownload content={boogie} filename="program.bpl" />
             </div>
             <div className="min-h-0 flex-1 overflow-hidden">

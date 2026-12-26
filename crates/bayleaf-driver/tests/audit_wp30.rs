@@ -27,7 +27,17 @@ enum Verdict {
 use Verdict::{Accepted, Parsed, Rejected, Warned};
 
 fn run(args: &[&str], src: &str) -> (ExitValue, String) {
-    let opts = parse_cli_args(args).unwrap();
+    let mut full = args.to_vec();
+    if !full.iter().any(|a| a.contains("general-traits")) {
+        full.push("--general-traits=legacy");
+    }
+    if !full.iter().any(|a| a.contains("type-system-refresh")) {
+        full.push("--type-system-refresh=false");
+    }
+    if !full.iter().any(|a| a.contains("general-newtypes")) {
+        full.push("--general-newtypes=false");
+    }
+    let opts = parse_cli_args(&full).unwrap();
     let mut out = Vec::new();
     let exit = run_with_options(&opts, Some(src.to_owned()), &mut out);
     (exit, String::from_utf8(out).unwrap())

@@ -16,7 +16,12 @@ function Init<T(0)>(): int { 1 }
 ";
 
 fn is_accepted(decl: &str) -> bool {
-    let opts = DafnyOptions::default();
+    let opts = DafnyOptions {
+        type_system_refresh: false,
+        general_newtypes: false,
+        general_traits: bayleaf_core::GeneralTraits::Legacy,
+        ..DafnyOptions::default()
+    };
     let mut sources = SourceMap::new();
     let src = format!("{PRELUDE}{decl}\n");
     let loaded = load_program_with_includes(&mut sources, &[], Some(src), &opts);
@@ -111,7 +116,15 @@ fn elements_of_collections_support_equality_in_all_declarations() {
 }
 
 fn errors_of(program: &str) -> Vec<String> {
-    errors_with(program, &DafnyOptions::default())
+    errors_with(
+        program,
+        &DafnyOptions {
+            type_system_refresh: false,
+            general_newtypes: false,
+            general_traits: bayleaf_core::GeneralTraits::Legacy,
+            ..DafnyOptions::default()
+        },
+    )
 }
 
 fn errors_with(program: &str, opts: &DafnyOptions) -> Vec<String> {

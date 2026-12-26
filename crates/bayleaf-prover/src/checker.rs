@@ -870,6 +870,8 @@ fn apply_subst(
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _) => expr.clone(),
     })
 }
@@ -914,6 +916,8 @@ fn expr_contains_any_var<'a>(
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _) => false,
     }
 }
@@ -969,6 +973,8 @@ fn replace_subterm(expr: &BoogieExpr, lhs: &BoogieExpr, rhs: &BoogieExpr) -> Boo
         | BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
+        | BoogieExpr::Fp32Lit(_)
+        | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _)
         | BoogieExpr::Var(_) => expr.clone(),
     }

@@ -31,7 +31,7 @@ fn check(prefix: &str) {
         count += 1;
         let text = fs::read_to_string(&path).unwrap();
         let (command, expected) = text.split_once('\n').unwrap();
-        let args: Vec<String> = command
+        let mut args: Vec<String> = command
             .split(' ')
             .map(|arg| match folder.join(arg) {
                 file if file.exists() => file.to_string_lossy().into_owned(),
@@ -39,6 +39,15 @@ fn check(prefix: &str) {
             })
             .chain(["--use-basename-for-filename".to_owned()])
             .collect();
+        if !args.iter().any(|a| a.contains("type-system-refresh")) {
+            args.push("--type-system-refresh=false".to_owned());
+        }
+        if !args.iter().any(|a| a.contains("general-newtypes")) {
+            args.push("--general-newtypes=false".to_owned());
+        }
+        if !args.iter().any(|a| a.contains("general-traits")) {
+            args.push("--general-traits=legacy".to_owned());
+        }
         let opts = parse_cli_args(&args).unwrap();
         let mut out = Vec::new();
         let exit = run_with_options(&opts, None, &mut out);

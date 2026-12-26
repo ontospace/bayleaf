@@ -412,6 +412,7 @@ pub enum SpecClause {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameExpr {
     Star(Span),
+    StarStar(Span),
     Backtick(Ident),
     Expr(Expr),
 }
@@ -789,6 +790,7 @@ pub enum Expr {
     BoolLit(bool, Span),
     IntLit(String, Span),
     RealLit(String, Span),
+    Approximate(Box<Self>, Span),
     StringLit(String, Option<Vec<u16>>, Span),
     CharLit(String, Option<u16>, Span),
     Null(Span),

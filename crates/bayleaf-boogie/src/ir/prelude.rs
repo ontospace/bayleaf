@@ -44,7 +44,7 @@ pub fn preprocess_prelude(unicode_char: bool, custom_prelude: Option<&Path>) -> 
     out
 }
 
-/// Build strongly-sorted Boogie core theory declarations matching Dafny 4.11.0 `DafnyPrelude.bpl`.
+/// Build strongly-sorted Boogie core theory declarations matching pinned upstream Dafny nightly `DafnyPrelude.bpl`.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn build_core_theory(unicode_char: bool) -> Vec<BoogieDecl> {
@@ -92,6 +92,8 @@ pub fn build_core_theory(unicode_char: bool) -> Vec<BoogieDecl> {
         ("LitBool", BoogieSort::Bool),
         ("LitChar", BoogieSort::Char),
         ("LitReal", BoogieSort::Real),
+        ("LitFp32", BoogieSort::Fp32),
+        ("LitFp64", BoogieSort::Fp64),
         ("LitSeq", BoogieSort::Seq),
         ("LitSet", BoogieSort::Set),
         ("LitMultiSet", BoogieSort::MultiSet),
@@ -331,6 +333,8 @@ pub fn build_core_theory(unicode_char: bool) -> Vec<BoogieDecl> {
 
     // Boxing / Unboxing per strongly-sorted domain
     add_boxing_theory(&mut d);
+    // IEEE-754 fp32 / fp64 builtins (mapped directly to SMT-LIB2 FloatingPoint theory)
+    add_fp_theory(&mut d);
     // Datatype rank
     add_dt_rank_theory(&mut d);
     add_ordinal_theory(&mut d);
@@ -363,12 +367,115 @@ pub fn build_core_theory(unicode_char: bool) -> Vec<BoogieDecl> {
     d
 }
 
+fn add_fp_theory(d: &mut Vec<BoogieDecl>) {
+    for (prefix, sort) in [("fp32", BoogieSort::Fp32), ("fp64", BoogieSort::Fp64)] {
+        for pred in [
+            "is_nan",
+            "is_infinite",
+            "is_zero",
+            "is_normal",
+            "is_subnormal",
+            "is_positive",
+            "is_negative",
+            "is_finite",
+        ] {
+            let name = format!("{prefix}_{pred}");
+            d.push(BoogieDecl::Function {
+                name: name.clone(),
+                params: vec![("x".to_owned(), sort.clone())],
+                ret: BoogieSort::Bool,
+                body: None,
+                uses: vec![name],
+            });
+        }
+        for cmp in ["equal", "lt", "le", "gt", "ge"] {
+            let name = format!("{prefix}_{cmp}");
+            d.push(BoogieDecl::Function {
+                name: name.clone(),
+                params: vec![
+                    ("x".to_owned(), sort.clone()),
+                    ("y".to_owned(), sort.clone()),
+                ],
+                ret: BoogieSort::Bool,
+                body: None,
+                uses: vec![name],
+            });
+        }
+        for bin in ["add", "sub", "mul", "div", "min", "max"] {
+            let name = format!("{prefix}_{bin}");
+            d.push(BoogieDecl::Function {
+                name: name.clone(),
+                params: vec![
+                    ("x".to_owned(), sort.clone()),
+                    ("y".to_owned(), sort.clone()),
+                ],
+                ret: sort.clone(),
+                body: None,
+                uses: vec![name],
+            });
+        }
+        for un in [
+            "neg", "abs", "sqrt", "floor", "ceiling", "round", "truncate",
+        ] {
+            let name = format!("{prefix}_{un}");
+            d.push(BoogieDecl::Function {
+                name: name.clone(),
+                params: vec![("x".to_owned(), sort.clone())],
+                ret: sort.clone(),
+                body: None,
+                uses: vec![name],
+            });
+        }
+        for (name, params, ret) in [
+            (
+                format!("{prefix}_to_real"),
+                vec![("x".to_owned(), sort.clone())],
+                BoogieSort::Real,
+            ),
+            (
+                format!("real_to_{prefix}_RNE"),
+                vec![("r".to_owned(), BoogieSort::Real)],
+                sort.clone(),
+            ),
+            (
+                format!("{prefix}_to_int"),
+                vec![("x".to_owned(), sort)],
+                BoogieSort::Int,
+            ),
+        ] {
+            d.push(BoogieDecl::Function {
+                name: name.clone(),
+                params,
+                ret,
+                body: None,
+                uses: vec![name],
+            });
+        }
+    }
+    d.push(BoogieDecl::Function {
+        name: "fp32_to_fp64".to_owned(),
+        params: vec![("x".to_owned(), BoogieSort::Fp32)],
+        ret: BoogieSort::Fp64,
+        body: None,
+        uses: vec!["fp32_to_fp64".to_owned()],
+    });
+    d.push(BoogieDecl::Function {
+        name: "fp64_to_fp32_RNE".to_owned(),
+        params: vec![("x".to_owned(), BoogieSort::Fp64)],
+        ret: BoogieSort::Fp32,
+        body: None,
+        uses: vec!["fp64_to_fp32_RNE".to_owned()],
+    });
+}
+
 fn add_boxing_theory(d: &mut Vec<BoogieDecl>) {
     for (tag, sort) in [
         ("Int", BoogieSort::Int),
         ("Bool", BoogieSort::Bool),
         ("Char", BoogieSort::Char),
         ("Real", BoogieSort::Real),
+        ("Fp32", BoogieSort::Fp32),
+        ("Fp64", BoogieSort::Fp64),
         ("Seq", BoogieSort::Seq),
         ("Set", BoogieSort::Set),
         ("MultiSet", BoogieSort::MultiSet),

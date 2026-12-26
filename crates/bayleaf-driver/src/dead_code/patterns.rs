@@ -117,6 +117,7 @@ fn literal_text(literal: &Expr) -> String {
         | Expr::StringLit(text, ..)
         | Expr::CharLit(text, ..) => text.clone(),
         Expr::Unary { expr, .. } => format!("-{}", literal_text(expr)),
+        Expr::Approximate(expr, _) => format!("~{}", literal_text(expr)),
         _ => String::new(),
     }
 }

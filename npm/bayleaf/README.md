@@ -1,6 +1,6 @@
 # `@ontoapp/bayleaf`
 
-Pure-Rust, drop-in replacement for Dafny `4.11.0` compiled to WebAssembly (`bayleaf-wasm`).
+Pure-Rust, drop-in replacement for upstream Dafny (tracking the pinned nightly in `.dafny-version`) compiled to WebAssembly (`bayleaf-wasm`).
 
 Runs on **Cloudflare Workers (`workerd`), browsers, Bun, Node, and any JS/WASM environment** with zero filesystem, OS thread, or subprocess access. Use `@ontoapp/bayleaf` everywhere by default, and pair it with the native `bayleaf` binary when native execution is supported.
 
@@ -56,7 +56,7 @@ A program can also be too large for the 4 GB of WebAssembly memory. Then the fun
 
 ## Native binaries
 
-For CLI usage, CI, or local development where native binaries are supported, download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) (with statically bundled Z3 and the Dafny `4.11.0` standard library) or install via `cargo install bayleaf-cli`.
+For CLI usage, CI, or local development where native binaries are supported, download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) (with statically bundled Z3 and the pinned Dafny nightly standard library) or install via `cargo install bayleaf-cli`.
 
 ## License
 

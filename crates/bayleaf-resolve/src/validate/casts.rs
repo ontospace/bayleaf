@@ -53,7 +53,13 @@ impl<'a> CastRules<'a> {
                 ),
             });
         }
-        if self.are_related(from, to) {
+        if self.are_related(from, to)
+            || (self.ctx.general_newtypes
+                && self.are_related(
+                    from.unwrap_newtype_and_subset_base(),
+                    to.unwrap_newtype_and_subset_base(),
+                ))
+        {
             return self.is_hopeless(from, to).then(|| {
                 format!(
                     "a type cast to a reference type ({to}) must be from a compatible type (got {from}); this cast could never succeed"
@@ -145,7 +151,9 @@ impl<'a> CastRules<'a> {
         let a = supertype(from.unwrap_newtype_and_subset_base());
         let b = supertype(to.unwrap_newtype_and_subset_base());
         match (a, b) {
-            (Ty::Real, Ty::Real) => true,
+            (Ty::Real, Ty::Real)
+            | (Ty::Fp32 | Ty::Fp64, Ty::Fp32 | Ty::Fp64 | Ty::Real | Ty::Int)
+            | (Ty::Real | Ty::Int, Ty::Fp32 | Ty::Fp64) => true,
             (Ty::Real, Ty::Int) => !is_newtype(from),
             (Ty::Int, Ty::Real) => !is_newtype(to),
             (Ty::Real, _)
@@ -389,6 +397,8 @@ fn numeric_family(ty: &Ty) -> Option<&'static str> {
     match ty.unwrap_newtype_and_subset_base() {
         Ty::Int | Ty::Nat => Some("an int-based"),
         Ty::Real => Some("a real-based"),
+        Ty::Fp32 => Some("an fp32"),
+        Ty::Fp64 => Some("an fp64"),
         Ty::Char => Some("a char"),
         Ty::BitVec(_) => Some("a bitvector-based"),
         Ty::Ordinal => Some("an ORDINAL"),

@@ -91,7 +91,7 @@ impl SpecContext {
 
 fn first_star(frames: &[FrameExpr]) -> Option<Span> {
     frames.iter().find_map(|frame| match frame {
-        FrameExpr::Star(span) => Some(*span),
+        FrameExpr::Star(span) | FrameExpr::StarStar(span) => Some(*span),
         FrameExpr::Backtick(_) | FrameExpr::Expr(_) => None,
     })
 }
@@ -290,10 +290,17 @@ impl Parser<'_> {
         loop {
             if self.at(&TokenKind::Star) {
                 let sp = self.advance().span;
-                if !allow_wild {
-                    self.sem_err(sp, "A '*' frame expression is not permitted here");
+                let is_star_star =
+                    allow_wild && self.at(&TokenKind::Star) && self.la_span().start == sp.end;
+                if is_star_star {
+                    let sp2 = self.advance().span;
+                    frames.push(FrameExpr::StarStar(sp.merge(sp2)));
+                } else {
+                    if !allow_wild {
+                        self.sem_err(sp, "A '*' frame expression is not permitted here");
+                    }
+                    frames.push(FrameExpr::Star(sp));
                 }
-                frames.push(FrameExpr::Star(sp));
             } else if self.at(&TokenKind::Backtick) || self.at_expr() {
                 frames.push(self.parse_frame(allow_lemma, false));
             } else {
@@ -338,7 +345,7 @@ impl Parser<'_> {
                     ..
                 }) => self.check_constructor_frame_object(object),
                 FrameExpr::Expr(object) => self.check_constructor_frame_object(object),
-                FrameExpr::Star(_) => {}
+                FrameExpr::Star(_) | FrameExpr::StarStar(_) => {}
             }
         }
     }

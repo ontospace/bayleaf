@@ -284,7 +284,7 @@ fn sample_dafny_value(ty: &Ty) -> Option<String> {
     Some(match ty.unwrap_ghost() {
         Ty::Bool => "true".to_owned(),
         Ty::Int | Ty::Nat => "0".to_owned(),
-        Ty::Real => "0.0".to_owned(),
+        Ty::Real | Ty::Fp32 | Ty::Fp64 => "0.0".to_owned(),
         Ty::Char => "'a'".to_owned(),
         Ty::Seq(inner) if matches!(inner.as_ref(), Ty::Char) => "\"\"".to_owned(),
         Ty::Seq(_) => "[]".to_owned(),

@@ -1557,6 +1557,20 @@ pub fn is_ghost_stmt_in(cp: &CompiledProgram<'_>, stmt: &TypedStmt) -> bool {
     }
 }
 
+pub use bayleaf_resolve::model::floats::{fp_lit_bits32, fp_lit_bits64};
+
+/// Exact IEEE-754 `f32` bits for a named `fp32.*` constant.
+#[must_use]
+pub const fn fp_const_bits32(c: bayleaf_resolve::FpConst) -> u32 {
+    c.bits32()
+}
+
+/// Exact IEEE-754 `f64` bits for a named `fp64.*` constant.
+#[must_use]
+pub const fn fp_const_bits64(c: bayleaf_resolve::FpConst) -> u64 {
+    c.bits64()
+}
+
 /// If Dafny uses `e` again after a call instead of saving its value before the call.
 ///
 /// This is so for a local variable, also when the call assigns that variable: in `i, a[i] := M();`
@@ -1569,6 +1583,8 @@ pub fn is_stable_expr(e: &TypedExpr) -> bool {
         | TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(_, _)
         | TypedExprKind::CharLit(..)
         | TypedExprKind::StringLit(..)
         | TypedExprKind::Null
@@ -1577,6 +1593,7 @@ pub fn is_stable_expr(e: &TypedExpr) -> bool {
         | TypedExprKind::ArrayLength { receiver, .. }
         | TypedExprKind::MapMember { receiver, .. }
         | TypedExprKind::RealFloor(receiver) => is_stable_expr(receiver),
+        TypedExprKind::FpBuiltin(_, _, args) => args.iter().all(is_stable_expr),
         _ => false,
     }
 }
@@ -2135,10 +2152,13 @@ pub(crate) fn collect_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
         | TypedExprKind::NewArray { .. }
         | TypedExprKind::SetComprehension { .. }
         | TypedExprKind::Quantifier { .. }
+        | TypedExprKind::FpBuiltin(_, _, _)
         | TypedExprKind::MemLoc { .. } => collect_misc_expr_refs(expr, out),
         TypedExprKind::BoolLit(_)
         | TypedExprKind::IntLit(_)
         | TypedExprKind::RealLit(_)
+        | TypedExprKind::ApproxLit { .. }
+        | TypedExprKind::FpConst(_, _)
         | TypedExprKind::CharLit(_, _)
         | TypedExprKind::StringLit(_, _)
         | TypedExprKind::Local(_, _)
@@ -2155,6 +2175,11 @@ fn collect_misc_expr_refs(expr: &TypedExpr, out: &mut VecDeque<DefId>) {
             for (k, v) in entries {
                 collect_expr_refs(k, out);
                 collect_expr_refs(v, out);
+            }
+        }
+        TypedExprKind::FpBuiltin(_, _, args) => {
+            for a in args {
+                collect_expr_refs(a, out);
             }
         }
         TypedExprKind::ChainedRel { first, ops } => {

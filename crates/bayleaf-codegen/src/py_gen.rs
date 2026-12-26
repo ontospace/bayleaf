@@ -2023,6 +2023,7 @@ fn py_default_at(g: &mut PyGen<'_>, ty: &Ty, depth: usize) -> Result<String, Str
         Ty::Bool => Ok("False".to_owned()),
         Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal => Ok("0".to_owned()),
         Ty::Real => Ok("_dafny_real(0, 1)".to_owned()),
+        Ty::Fp32 | Ty::Fp64 => Ok("0.0".to_owned()),
         Ty::Char => Ok("_DafnyChar(\"D\")".to_owned()),
         Ty::TypeParam { id, .. } => Ok(g
             .type_param_defaults
@@ -2114,12 +2115,126 @@ fn py_default_datatype(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn py_expr(g: &mut PyGen<'_>, expr: &TypedExpr) -> Result<String, String> {
     match &expr.kind {
         TypedExprKind::Assigned(_) => Ok("True".to_owned()),
         TypedExprKind::BoolLit(b) => Ok(if *b { "True" } else { "False" }.to_owned()),
         TypedExprKind::IntLit(s) => Ok(clean_py_int_lit(s)),
-        TypedExprKind::RealLit(s) => Ok(format!("_dafny_real_from_str(\"{}\")", decimal_digits(s))),
+        TypedExprKind::RealLit(s) => {
+            let fmt_f64 = |v: f64| {
+                if v.is_nan() {
+                    "float('nan')".to_owned()
+                } else if v.is_infinite() {
+                    if v.is_sign_negative() {
+                        "float('-inf')".to_owned()
+                    } else {
+                        "float('inf')".to_owned()
+                    }
+                } else {
+                    format!("({v:?})")
+                }
+            };
+            match g.ctx.cp.unwrap_ty(&expr.ty) {
+                Ty::Fp32 => Ok(fmt_f64(f64::from(f32::from_bits(
+                    crate::common::fp_lit_bits32(s, false),
+                )))),
+                Ty::Fp64 => Ok(fmt_f64(f64::from_bits(crate::common::fp_lit_bits64(
+                    s, false,
+                )))),
+                _ => Ok(format!("_dafny_real_from_str(\"{}\")", decimal_digits(s))),
+            }
+        }
+        TypedExprKind::ApproxLit { text, is_neg } => {
+            let v = match g.ctx.cp.unwrap_ty(&expr.ty) {
+                Ty::Fp32 => f64::from(f32::from_bits(crate::common::fp_lit_bits32(text, *is_neg))),
+                _ => f64::from_bits(crate::common::fp_lit_bits64(text, *is_neg)),
+            };
+            Ok(if v.is_nan() {
+                "float('nan')".to_owned()
+            } else if v.is_infinite() {
+                if v.is_sign_negative() {
+                    "float('-inf')".to_owned()
+                } else {
+                    "float('inf')".to_owned()
+                }
+            } else if v == 0.0 && *is_neg {
+                "(-0.0)".to_owned()
+            } else {
+                format!("({v:?})")
+            })
+        }
+        TypedExprKind::FpConst(kind, c) => {
+            let v = match kind {
+                bayleaf_resolve::FpKind::Fp32 => {
+                    f64::from(f32::from_bits(crate::common::fp_const_bits32(*c)))
+                }
+                bayleaf_resolve::FpKind::Fp64 => f64::from_bits(crate::common::fp_const_bits64(*c)),
+            };
+            Ok(if v.is_nan() {
+                "float('nan')".to_owned()
+            } else if v.is_infinite() {
+                if v.is_sign_negative() {
+                    "float('-inf')".to_owned()
+                } else {
+                    "float('inf')".to_owned()
+                }
+            } else {
+                format!("({v:?})")
+            })
+        }
+        TypedExprKind::FpBuiltin(kind, op, args) => {
+            use bayleaf_resolve::{FpKind, FpOp};
+            let es: Vec<String> = args
+                .iter()
+                .map(|a| py_expr(g, a))
+                .collect::<Result<_, _>>()?;
+            let a0 = es.first().map_or("0.0", String::as_str);
+            let a1 = es.get(1).map_or("0.0", String::as_str);
+            let min_n = match kind {
+                FpKind::Fp32 => f64::from(f32::MIN_POSITIVE),
+                FpKind::Fp64 => f64::MIN_POSITIVE,
+            };
+            let wrap = |s: String| match kind {
+                FpKind::Fp32 => format!("_dafny_f32({s})"),
+                FpKind::Fp64 => s,
+            };
+            Ok(match op {
+                FpOp::IsNaN => format!("__import__('math').isnan({a0})"),
+                FpOp::IsFinite => format!("__import__('math').isfinite({a0})"),
+                FpOp::IsInfinite => format!("__import__('math').isinf({a0})"),
+                FpOp::IsNormal => format!(
+                    "(__import__('math').isfinite({a0}) and ({a0}) != 0.0 and abs({a0}) >= {min_n:?})"
+                ),
+                FpOp::IsSubnormal => format!("(({a0}) != 0.0 and abs({a0}) < {min_n:?})"),
+                FpOp::IsZero => format!("(({a0}) == 0.0)"),
+                FpOp::IsNegative => format!(
+                    "(not __import__('math').isnan({a0}) and __import__('math').copysign(1.0, {a0}) < 0.0)"
+                ),
+                FpOp::IsPositive => format!(
+                    "(not __import__('math').isnan({a0}) and __import__('math').copysign(1.0, {a0}) > 0.0)"
+                ),
+                FpOp::Equal => format!("(({a0}) == ({a1}))"),
+                FpOp::Less => format!("(({a0}) < ({a1}))"),
+                FpOp::LessOrEqual => format!("(({a0}) <= ({a1}))"),
+                FpOp::Greater => format!("(({a0}) > ({a1}))"),
+                FpOp::GreaterOrEqual => format!("(({a0}) >= ({a1}))"),
+                FpOp::Add => wrap(format!("(({a0}) + ({a1}))")),
+                FpOp::Sub => wrap(format!("(({a0}) - ({a1}))")),
+                FpOp::Mul => wrap(format!("(({a0}) * ({a1}))")),
+                FpOp::Div => wrap(format!("(({a0}) / ({a1}))")),
+                FpOp::Min => format!("min({a0}, {a1})"),
+                FpOp::Max => format!("max({a0}, {a1})"),
+                FpOp::Neg => format!("(-({a0}))"),
+                FpOp::Abs => format!("abs({a0})"),
+                FpOp::Sqrt => wrap(format!("__import__('math').sqrt({a0})")),
+                FpOp::Floor => format!("float(__import__('math').floor({a0}))"),
+                FpOp::Ceiling => format!("float(__import__('math').ceil({a0}))"),
+                FpOp::Round => format!("float(round({a0}))"),
+                FpOp::Truncate => format!("float(__import__('math').trunc({a0}))"),
+                FpOp::ToInt => format!("__import__('math').trunc({a0})"),
+            })
+        }
         TypedExprKind::CharLit(s, raw_unit) => Ok(raw_unit.as_ref().map_or_else(
             || format!("_DafnyChar('{}')", escape_char_lit(s, false)),
             |u| format!("_DafnyChar(0x{u:04x})"),
@@ -2382,11 +2497,19 @@ fn py_cast_expr(g: &mut PyGen<'_>, inner: &TypedExpr, to: &Ty) -> Result<String,
         (Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal, Ty::Char) => {
             Ok(format!("_DafnyChar({s})"))
         }
-        (Ty::Real, Ty::Real) => Ok(s),
+        (Ty::Real, Ty::Real) | (Ty::Fp32, Ty::Fp32 | Ty::Fp64) | (Ty::Fp64, Ty::Fp64) => Ok(s),
         (Ty::Char, Ty::Real) => Ok(format!("_dafny_real(_dafny_char_code({s}), 1)")),
+        (Ty::Fp32 | Ty::Fp64, Ty::Real) => Ok(format!("_dafny_real_from_f64({s})")),
         (_, Ty::Real) => Ok(format!("_dafny_real({s}, 1)")),
         (Ty::Real, Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal) => Ok(format!("({s}).floor()")),
         (Ty::Real, Ty::Char) => Ok(format!("_DafnyChar(({s}).floor())")),
+        (Ty::Fp32 | Ty::Fp64, Ty::Int | Ty::Nat | Ty::BitVec(_) | Ty::Ordinal) => {
+            Ok(format!("__import__('math').trunc({s})"))
+        }
+        (Ty::Real, Ty::Fp32) => Ok(format!("_dafny_real_to_f32({s})")),
+        (Ty::Real, Ty::Fp64) => Ok(format!("_dafny_real_to_f64({s})")),
+        (_, Ty::Fp32) => Ok(format!("_dafny_f32({s})")),
+        (_, Ty::Fp64) => Ok(format!("float({s})")),
         (_, Ty::BitVec(w)) => Ok(format!("_dafny_bv_mask({s}, {w})")),
         _ => Ok(s),
     }
@@ -3217,7 +3340,7 @@ fn py_binary_parts(
         BinOp::Sub => Ok(bv_mask(format!("(({ls}) - ({rs}))"))),
         BinOp::Mul => Ok(bv_mask(format!("(({ls}) * ({rs}))"))),
         BinOp::Div => match lty {
-            Ty::Real => Ok(format!("(({ls}) / ({rs}))")),
+            Ty::Real | Ty::Fp32 | Ty::Fp64 => Ok(format!("(({ls}) / ({rs}))")),
             _ => Ok(format!("_dafny_div({ls}, {rs})")),
         },
         BinOp::Mod => Ok(format!("_dafny_mod({ls}, {rs})")),
