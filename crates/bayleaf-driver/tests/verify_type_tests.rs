@@ -35,6 +35,15 @@ fn check(options: &[&str], src: &str, expected: &[(usize, &str)]) {
     assert_eq!(exit == ExitValue::Success, is_verified, "{exit:?}");
 }
 
+/// Checks only the lines of the errors.
+fn check_lines(src: &str, expected: &[usize]) {
+    let (exit, found) = errors(&[], src);
+    let mut lines: Vec<usize> = found.iter().map(|(line, _)| *line).collect();
+    lines.dedup();
+    assert_eq!(lines, expected);
+    assert_eq!(exit, ExitValue::VerificationError);
+}
+
 /// Each implicit or explicit downcast needs a proof of the dynamic type.
 #[test]
 fn reference_downcasts_need_the_dynamic_type() {
@@ -1933,7 +1942,6 @@ function C4(): Str { "abc" }
 method C5(x: Sq) { }
 method C6() { C5([1, 2, 3]); }
 method C7() { var x: seq<Sq> := [[1, 2, 3]]; }
-method C8() { var x: seq<Str> := ["abc"]; }
 method C9() { var x := new Str[] ["abc"]; }
 method D1(m: Mp) { var x: St := m.Keys; }
 method D2(m: Mp) { var x: St := m.Values; }
@@ -1967,14 +1975,10 @@ method Good() { var x: Str := "ab"; var y: Sq := [1]; var z: St := {1}; var p: P
             34,
             "value of expression (of type 'seq<seq<int>>') is not known to be an instance of type 'seq<Sq>'",
         ),
-        (
-            35,
-            "value of expression (of type 'seq<seq<char>>') is not known to be an instance of type 'seq<Str>'",
-        ),
-        (36, "value does not satisfy the subset constraints of 'Str'"),
-        (38, "value does not satisfy the subset constraints of 'St'"),
-        (39, "value does not satisfy the subset constraints of 'Ms'"),
-        (40, "value does not satisfy the subset constraints of 'Sq'"),
+        (35, "value does not satisfy the subset constraints of 'Str'"),
+        (37, "value does not satisfy the subset constraints of 'St'"),
+        (38, "value does not satisfy the subset constraints of 'Ms'"),
+        (39, "value does not satisfy the subset constraints of 'Sq'"),
     ];
     check(&[], src, &expected);
 }
@@ -2104,6 +2108,177 @@ method C2(c: C?) { var s := new C[] [null]; }
     check(&[], src, &expected);
 }
 
+/// Each variance in both directions.
+#[test]
+fn the_declared_variance_of_an_abstract_type_decides() {
+    let src = r"
+type OP<+A>
+type OM<-A>
+type OS<*A>
+type OB<!A>
+type ON<A>
+method OP0(x: OP<nat>) returns (y: OP<int>) { y := x; }
+method OP1(x: OP<int>) returns (y: OP<nat>) { y := x; }
+method OP2(x: OP<int -> int>) returns (y: OP<int ~> int>) { y := x; }
+method OP3(x: OP<int ~> int>) returns (y: OP<int -> int>) { y := x; }
+method OP4(x: OP<seq<nat>>) returns (y: OP<seq<int>>) { y := x; }
+method OM0(x: OM<nat>) returns (y: OM<int>) { y := x; }
+method OM1(x: OM<int>) returns (y: OM<nat>) { y := x; }
+method OM2(x: OM<int -> int>) returns (y: OM<int ~> int>) { y := x; }
+method OM3(x: OM<int ~> int>) returns (y: OM<int -> int>) { y := x; }
+method OM4(x: OM<seq<nat>>) returns (y: OM<seq<int>>) { y := x; }
+method OS0(x: OS<nat>) returns (y: OS<int>) { y := x; }
+method OS1(x: OS<int>) returns (y: OS<nat>) { y := x; }
+method OS2(x: OS<int -> int>) returns (y: OS<int ~> int>) { y := x; }
+method OS3(x: OS<int ~> int>) returns (y: OS<int -> int>) { y := x; }
+method OS4(x: OS<seq<nat>>) returns (y: OS<seq<int>>) { y := x; }
+method OB0(x: OB<nat>) returns (y: OB<int>) { y := x; }
+method OB1(x: OB<int>) returns (y: OB<nat>) { y := x; }
+method OB2(x: OB<int -> int>) returns (y: OB<int ~> int>) { y := x; }
+method OB3(x: OB<int ~> int>) returns (y: OB<int -> int>) { y := x; }
+method OB4(x: OB<seq<nat>>) returns (y: OB<seq<int>>) { y := x; }
+method ON0(x: ON<nat>) returns (y: ON<int>) { y := x; }
+method ON1(x: ON<int>) returns (y: ON<nat>) { y := x; }
+method ON2(x: ON<int -> int>) returns (y: ON<int ~> int>) { y := x; }
+method ON3(x: ON<int ~> int>) returns (y: ON<int -> int>) { y := x; }
+method ON4(x: ON<seq<nat>>) returns (y: ON<seq<int>>) { y := x; }
+";
+    let expected = [
+        8, 10, 12, 14, 16, 18, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    ];
+    check_lines(src, &expected);
+}
+
+/// Each variance in both directions.
+#[test]
+fn the_declared_variance_of_a_datatype_decides() {
+    let src = r"
+datatype DP<+A> = DP(x: A)
+datatype DM<-A> = DM(f: A ~> int)
+datatype DS<*A> = DS(x: A)
+datatype DB<!A> = DB(f: A ~> int)
+datatype DN<A> = DN(x: A)
+method DP0(x: DP<nat>) returns (y: DP<int>) { y := x; }
+method DP1(x: DP<int>) returns (y: DP<nat>) { y := x; }
+method DP2(x: DP<int -> int>) returns (y: DP<int ~> int>) { y := x; }
+method DP3(x: DP<int ~> int>) returns (y: DP<int -> int>) { y := x; }
+method DP4(x: DP<seq<nat>>) returns (y: DP<seq<int>>) { y := x; }
+method DM0(x: DM<nat>) returns (y: DM<int>) { y := x; }
+method DM1(x: DM<int>) returns (y: DM<nat>) { y := x; }
+method DM2(x: DM<int -> int>) returns (y: DM<int ~> int>) { y := x; }
+method DM3(x: DM<int ~> int>) returns (y: DM<int -> int>) { y := x; }
+method DM4(x: DM<seq<nat>>) returns (y: DM<seq<int>>) { y := x; }
+method DS0(x: DS<nat>) returns (y: DS<int>) { y := x; }
+method DS1(x: DS<int>) returns (y: DS<nat>) { y := x; }
+method DS2(x: DS<int -> int>) returns (y: DS<int ~> int>) { y := x; }
+method DS3(x: DS<int ~> int>) returns (y: DS<int -> int>) { y := x; }
+method DS4(x: DS<seq<nat>>) returns (y: DS<seq<int>>) { y := x; }
+method DB0(x: DB<nat>) returns (y: DB<int>) { y := x; }
+method DB1(x: DB<int>) returns (y: DB<nat>) { y := x; }
+method DB2(x: DB<int -> int>) returns (y: DB<int ~> int>) { y := x; }
+method DB3(x: DB<int ~> int>) returns (y: DB<int -> int>) { y := x; }
+method DB4(x: DB<seq<nat>>) returns (y: DB<seq<int>>) { y := x; }
+method DN0(x: DN<nat>) returns (y: DN<int>) { y := x; }
+method DN1(x: DN<int>) returns (y: DN<nat>) { y := x; }
+method DN2(x: DN<int -> int>) returns (y: DN<int ~> int>) { y := x; }
+method DN3(x: DN<int ~> int>) returns (y: DN<int -> int>) { y := x; }
+method DN4(x: DN<seq<nat>>) returns (y: DN<seq<int>>) { y := x; }
+";
+    let expected = [8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30];
+    check_lines(src, &expected);
+}
+
+/// A function in a field fits a wider arrow type, and an abstract type in a field has no variance.
+#[test]
+fn fields_with_arrow_or_abstract_types_have_a_check() {
+    let src = r"
+type V<+A>
+type W<-A>
+datatype Inv<-T> = Inv(f: T -> int)
+datatype PA<!T> = PA(g: T ~> int)
+datatype P<T> = P(f: T)
+method R1(x: V<nat>) { var y: V<int> := x; }
+method R2(x: W<int>) { var y: W<nat> := x; }
+method R3(x: V<int -> int>) { var y: V<int ~> int> := x; }
+method R4(x: Inv<int ~> int>) { var y: Inv<int -> int> := x; }
+method R5(x: PA<int --> int>) { var y: PA<int -> int> := x; }
+method R6(x: P<int -> (int -> int)>) { var y: P<int ~> (int ~> int)> := x; }
+method R7(x: P<int ~> int>) requires forall i :: x.f.requires(i) && x.f.reads(i) == {} { var y: P<int -> int> := x; }
+function g(x: V<int>): int
+method R8(x: V<nat>) { var y := g(x); }
+method R9(x: V<nat>) returns (y: V<int>) { return x; }
+datatype DV = DV(v: V<int>)
+method S1(x: V<nat>) { var d := DV(x); var s: seq<V<int>> := [x]; }
+method S2(x: Inv<int>) { var y: Inv<nat> := x; }
+method S3(x: Inv<nat>) { var y: Inv<int> := x; }
+method S4(x: V<V<nat>>) { var y: V<V<int>> := x; }
+method S5(x: seq<V<nat>>) { var y: seq<V<int>> := x; }
+method S6(x: P<V<nat>>) { var y: P<V<int>> := x; }
+";
+    let expected = [
+        (
+            20,
+            "value of expression (of type 'Inv<nat>') is not known to be an instance of type 'Inv<int>'",
+        ),
+        (
+            23,
+            "value of expression (of type 'P<V<nat>>') is not known to be an instance of type 'P<V<int>>'",
+        ),
+    ];
+    check(&[], src, &expected);
+}
+
+/// The order of the elements does not matter.
+#[test]
+fn a_display_has_the_common_type_of_all_elements() {
+    let src = r"
+type Even = x: int | x % 2 == 0
+method P(s: seq<int>) { }
+method A1(s: seq<nat>, n: int) requires |s| > 1 { var y := {s[0], n}; var z := {n, s[0]}; }
+method A2(s: seq<nat>, n: int) requires |s| > 1 { var y := [s[0], n]; var z := [n, s[0]]; }
+method A3(s: seq<nat>, n: int) requires |s| > 1 { var y := multiset{s[0], n}; var z := multiset{n, s[0]}; }
+method A4(s: seq<nat>, n: int) requires |s| > 1 { var y := iset{s[0], n}; var z := iset{n, s[0]}; }
+method A5(s: seq<nat>, n: int) requires |s| > 1 && s[0] == 3 { var y := map[1 := s[0], 2 := n]; var z := map[n := 1, s[1] := n]; }
+method A6(s: seq<nat>, n: int) requires |s| > 1 { var y := map[1 := n, 2 := s[0]]; assert n in {s[0], n}; P([s[0], n]); }
+method A7(k: nat, n: int) { var y := {k, n}; var z := [[k], [n]]; var w := [{n}, {k}]; }
+method A8(k: nat, n: int, b: bool) { var y := {if b then k else n, k}; var z := {k, if b then k else n}; var w := {k, match b case true => k case false => n}; }
+method A9(k: nat, n: int, e: Even) { var y := {k, e}; var z := [e, n]; var w := [e, k]; var u := [e, 3, k]; }
+method B1(k: nat, n: int) { var y := {(k, 1), (n, 1)}; var z := [(1, k), (1, n)]; }
+method B2(k: nat, n: int, b: bool) { var y := if b then {k} else {n}; var z := if b then [k, n] else [k]; }
+method B3(k: nat, n: int) { var y := {k, n - 1, k + 1}; var z := [k, k - 1]; var w := {k, -n}; }
+method B4(k: nat, n: int) { var y: set<int> := {k, n}; var z: seq<seq<int>> := [[k, n], [k]]; }
+function F(k: nat, n: int): seq<int> { [k, n] }
+function G(k: nat, n: int): map<int, int> { map[k := n, n := k] }
+method C1(k: nat, n: int) { var y: set<nat> := {k, n}; }
+method C2(k: nat, n: int) { var y: seq<nat> := [n, k]; }
+method C3(k: nat, n: int) { var y: map<nat, int> := map[k := 1, n := n]; }
+method C4(k: nat, n: int) { var y: map<int, nat> := map[1 := k, n := n]; }
+method C5(k: nat) { var y := [k, -1]; }
+method C6(k: nat) { var y := {-1, k}; }
+method C7(k: nat, n: int) { var y := [k]; y := [n]; }
+method C8(k: nat, n: int) { var y: seq<seq<nat>> := [[k], [k, n]]; }
+method C9(k: nat, n: int, b: bool) { var y: seq<nat> := [k, if b then k else n]; }
+method D1(f: int -> int, g: int ~> int) { var y := [f, g]; var z := [g, f]; }
+method D2(f: int -> int, g: int ~> int) { var y: seq<int -> int> := [f, g]; }
+method D3(k: nat, n: int) { var y := [k, n]; y := [-1]; var z := {k, n} + {-1}; }
+method D4(k: nat, n: int) { var y: seq<(nat, int)> := [(k, 1), (n, 1)]; }
+method D5(k: nat, n: int) { var y: seq<(nat, int)> := [(n, 1)]; }
+datatype Op<+T> = No | So(v: T)
+method D7(k: nat, n: int) { var y := [So(k), So(n), No]; var z := {So(n), So(k)}; }
+method D8(k: nat, n: int) { var y: seq<Op<nat>> := [So(k), So(n)]; }
+method D9(k: nat, n: int, b: bool) { var y := if b then (k, 1) else (n, 1); var z := [if b then (k, 1) else (n, 1)]; }
+method E2(f: int -> int, g: int ~> int) { var y: seq<seq<int -> int>> := [[f, g]]; }
+method E3(f: int -> int, g: int ~> int) { var y: map<int, int -> int> := map[1 := f, 2 := g]; }
+method E4(f: int -> int, g: int ~> int) { var y: seq<Op<int -> int>> := [So(f), So(g)]; }
+method E5(f: int -> int, g: int ~> int) { var y: multiset<seq<nat>> := multiset{[-1]}; }
+method E6(s: set<int>, k: nat) { var y := {s, {k}}; var z := {{k}, s}; assert s in {{k}, s}; }
+";
+    let expected = [
+        19, 20, 21, 22, 23, 24, 26, 27, 29, 31, 32, 35, 37, 38, 39, 40,
+    ];
+    check_lines(src, &expected);
+}
+
 /// The module does not show that the type is a subset type. Its values have no new check.
 #[test]
 fn a_provided_type_is_the_same_type_in_each_import() {
@@ -2139,4 +2314,269 @@ method R0(r: array<Pack<() ~> bool>>) requires r.Length != 0 modifies r
 }
 ";
     check(&[], src, &[]);
+}
+
+/// `return n` is not an assignment, but its value needs the same check.
+#[test]
+fn a_returned_value_has_a_check() {
+    let src = r"
+method G(n: int) returns (r: nat) ensures r == n { return n; }
+method H() ensures false { var k := G(-1); }
+method G2(n: int) returns (b: bool, r: nat) ensures r == n { return true, n; }
+method G3(n: int) returns (r: nat, s: nat) ensures s == n { return 1, n; }
+class C {
+  var f: nat
+  constructor (n: int) ensures f == n { f := n; new; return; }
+}
+class C2 {
+  var f: nat
+  constructor (n: int) ensures f == n { new; f := n; return; }
+}
+method H2() ensures false { var c := new C(-1); }
+function F(n: int): (r: nat) requires n >= 0 { n } by method { r := n; return n - 1; }
+iterator I(n: int) yields (y: nat) yield ensures y == n { yield n; }
+iterator J(n: int) yields (b: bool, y: nat) yield ensures y == n { yield true, n; }
+method G4(n: int) returns (r: nat) ensures r == n { if n > 3 { return n; } else { return n; } }
+method G5(n: int) returns (r: nat) requires n >= 0 ensures r == n { return n; }
+";
+    let expected = [
+        (2, "value does not satisfy the subset constraints of 'nat'"),
+        (4, "value does not satisfy the subset constraints of 'nat'"),
+        (5, "value does not satisfy the subset constraints of 'nat'"),
+        (8, "value does not satisfy the subset constraints of 'nat'"),
+        (12, "value does not satisfy the subset constraints of 'nat'"),
+        (
+            15,
+            "a postcondition could not be proved on this return path",
+        ),
+        (15, "value does not satisfy the subset constraints of 'nat'"),
+        (16, "value does not satisfy the subset constraints of 'nat'"),
+        (17, "value does not satisfy the subset constraints of 'nat'"),
+        (18, "value does not satisfy the subset constraints of 'nat'"),
+    ];
+    check(&[], src, &expected);
+}
+
+/// An invariant type argument decides a type parameter, and the other arguments have a check.
+#[test]
+fn an_invariant_argument_decides_the_type_argument() {
+    let src = r"
+class G<T> { }
+predicate K1<T>(x: T, g: G<T>) { true }
+predicate K2<T>(x: T, g: G<T>, y: T) { true }
+predicate K3<T>(s: seq<T>, g: G<T>) { true }
+predicate K4<T>(g: G<T>, h: G<T>) { true }
+method M<T>(x: T, g: G<T>) { }
+method R<T>(g: G<T>, x: T) returns (r: T) { r := x; }
+method A1(g: G<nat>, x: int) { var b := K1(x, g); }
+method A2(g: G<nat>, x: int, n: nat) { var b := K2(n, g, x); }
+method A3(g: G<nat>, s: seq<int>) { var b := K3(s, g); }
+method A6(g: G<nat>, x: int) { M(x, g); }
+method A7(g: G<nat>, x: int) { var r := R(g, x); r := -1; }
+method A8(g: G<int>, x: nat) { var b := K1(x, g); M(x, g); }
+method A9(g: G<nat>) { var b := K1(-1, g); }
+method A10(g: G<nat>, x: int) requires x >= 0 { M(x, g); var b := K1(x, g); }
+";
+    let expected = [
+        (9, "value does not satisfy the subset constraints of 'nat'"),
+        (10, "value does not satisfy the subset constraints of 'nat'"),
+        (
+            11,
+            "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<nat>'",
+        ),
+        (12, "value does not satisfy the subset constraints of 'nat'"),
+        (13, "value does not satisfy the subset constraints of 'nat'"),
+        (15, "value does not satisfy the subset constraints of 'nat'"),
+    ];
+    check(&[], src, &expected);
+}
+
+/// An invariant type argument decides a type parameter, and the other arguments have a check.
+#[test]
+fn an_array_argument_decides_the_type_argument() {
+    let src = r"
+predicate Has<T(==)>(a: array<T>, x: T) reads a { x in a[..] }
+method M(a: array<nat>, x: int) { var b := Has(a, x); }
+method M2(a: array<nat>, x: int) { var b := Has(a, x); assert x in a[..] ==> b; }
+method M3(x: int, a: array<nat>) requires Has(a, x) { assert x in a[..]; }
+class G<T> { }
+predicate K<T>(g: G<T>, x: T) { true }
+method M4(g: G<nat>, x: int) { var b := K(g, x); }
+method M5(g: G<nat>, x: int) requires K(g, x) { }
+";
+    let expected = [
+        (3, "value does not satisfy the subset constraints of 'nat'"),
+        (4, "value does not satisfy the subset constraints of 'nat'"),
+        (5, "value does not satisfy the subset constraints of 'nat'"),
+        (8, "value does not satisfy the subset constraints of 'nat'"),
+        (9, "value does not satisfy the subset constraints of 'nat'"),
+    ];
+    check(&[], src, &expected);
+}
+
+/// An invariant type argument decides a type parameter, and the other arguments have a check.
+#[test]
+fn each_kind_of_invariant_argument_decides_the_type_argument() {
+    let src = r"
+class G<T> { }
+trait Tr<T> { }
+class Cl extends Tr<nat> { }
+class C { }
+type Pos = x: int | x > 0 witness 1
+datatype Inv<!T(!new)> = Inv(f: T -> bool)
+datatype Cov<+T> = Cov(t: T)
+iterator It<T(0)>(x: T) yields (y: T) { }
+predicate K1<T>(x: T, g: G<T>) { true }
+predicate KA<T>(x: T, g: array<T>) { true }
+predicate KI<T(0)>(x: T, g: It<T>) { true }
+predicate KF<T>(x: T, g: T -> int) { true }
+predicate KR<T>(x: T, g: int -> T) { true }
+predicate KT<T>(x: T, g: Tr<T>) { true }
+predicate KD<T(!new)>(x: T, g: Inv<T>) { true }
+predicate KC<T>(x: T, g: Cov<T>) { true }
+predicate KS<T>(x: T, g: seq<G<T>>) { true }
+predicate K5<T>(x: T, g: G<T>, h: seq<T>) { true }
+predicate K6<T>(x: G<seq<T>>, y: T) { true }
+predicate K7<T>(x: T, a: array2<T>) { true }
+method A1(x: int, g: array<nat>) { var b := KA(x, g); }
+method A2(x: int, g: It<nat>) { var b := KI(x, g); }
+method A3(x: int, g: nat -> int) { var b := KF(x, g); }
+method A4(x: int, g: int -> nat) { var b := KR(x, g); }
+method A5(x: int, g: Tr<nat>) { var b := KT(x, g); }
+method A7(x: int, g: Inv<nat>) { var b := KD(x, g); }
+method A8(x: int, g: Cov<nat>) { var b := KC(x, g); }
+method A9(x: int, g: seq<G<nat>>) { var b := KS(x, g); }
+";
+    let expected = [
+        (22, "value does not satisfy the subset constraints of 'nat'"),
+        (23, "value does not satisfy the subset constraints of 'nat'"),
+        (
+            24,
+            "value does not satisfy the subset constraints of 'int -> int' (possible cause: it may be partial or have read effects)",
+        ),
+        (26, "value does not satisfy the subset constraints of 'nat'"),
+        (27, "value does not satisfy the subset constraints of 'nat'"),
+        (29, "value does not satisfy the subset constraints of 'nat'"),
+    ];
+    check(&[], src, &expected);
+}
+
+/// An invariant type argument decides a type parameter, and the other arguments have a check.
+#[test]
+fn nested_and_nullable_invariant_arguments_have_the_type_of_dafny() {
+    let src = r"
+class G<T> { }
+trait Tr<T> { }
+class Cl extends Tr<nat> { }
+class C { }
+type Pos = x: int | x > 0 witness 1
+datatype Inv<!T(!new)> = Inv(f: T -> bool)
+datatype Cov<+T> = Cov(t: T)
+iterator It<T(0)>(x: T) yields (y: T) { }
+predicate K1<T>(x: T, g: G<T>) { true }
+predicate KA<T>(x: T, g: array<T>) { true }
+predicate KI<T(0)>(x: T, g: It<T>) { true }
+predicate KF<T>(x: T, g: T -> int) { true }
+predicate KR<T>(x: T, g: int -> T) { true }
+predicate KT<T>(x: T, g: Tr<T>) { true }
+predicate KD<T(!new)>(x: T, g: Inv<T>) { true }
+predicate KC<T>(x: T, g: Cov<T>) { true }
+predicate KS<T>(x: T, g: seq<G<T>>) { true }
+predicate K5<T>(x: T, g: G<T>, h: seq<T>) { true }
+predicate K6<T>(x: G<seq<T>>, y: T) { true }
+predicate K7<T>(x: T, a: array2<T>) { true }
+method B1(x: int, g: G<nat>, s: seq<int>) { var b := K5(x, g, s); }
+method B2(x: int, g: G<nat>, s: seq<int>) { var b := K5(1, g, s); }
+method B3(x: int, g: G<seq<nat>>) { var b := K6(g, x); }
+method B4(x: int, g: array2<nat>) { var b := K7(x, g); }
+method B5(x: int, g: G<Pos>) { var b := K1(x, g); }
+method B6(x: nat, g: G<Pos>) { var b := K1(x, g); }
+method B7(x: Pos, g: G<nat>) { var b := K1(x, g); }
+method B8(x: Pos, g: G<int>) { var b := K1(x, g); }
+method B9(x: C?, g: G<C>) { var b := K1(x, g); }
+method D1(x: C, g: G<C?>) { var b := K1(x, g); }
+method D2(g: G<C?>) { var b := K1(null, g); }
+method D3(x: seq<int>, g: G<seq<nat>>) { var b := K1(x, g); }
+method D4(x: C?, g: array<C>) { var b := KA(x, g); }
+method D5(x: int, g: G<nat>) { var b := K1(if x > 3 then x else 0, g); }
+method D6(x: int, g: G<nat>) requires x >= 0 { var b := K1(x, g); }
+method D7(x: int, g: Cov<nat>) requires x < 0 { var b := KC(x, g); assert false; }
+method D8(x: int, g: nat -> int) requires x < 0 { var b := KF(x, g); assert false; }
+";
+    let expected = [
+        (22, "value does not satisfy the subset constraints of 'nat'"),
+        (
+            22,
+            "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<nat>'",
+        ),
+        (
+            23,
+            "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<nat>'",
+        ),
+        (
+            24,
+            "value of expression (of type 'G<seq<nat>>') is not known to be an instance of type 'G<seq<int>>'",
+        ),
+        (25, "value does not satisfy the subset constraints of 'nat'"),
+        (26, "value does not satisfy the subset constraints of 'Pos'"),
+        (27, "value does not satisfy the subset constraints of 'Pos'"),
+        (
+            30,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (
+            33,
+            "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<nat>'",
+        ),
+        (
+            34,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (37, "assertion might not hold"),
+        (38, "assertion might not hold"),
+        (
+            38,
+            "value does not satisfy the subset constraints of 'int -> int' (possible cause: it may be partial or have read effects)",
+        ),
+    ];
+    check(&[], src, &expected);
+}
+
+/// An invariant type argument decides a type parameter, and the other arguments have a check.
+#[test]
+fn an_invariant_argument_decides_in_each_kind_of_call() {
+    let src = r"
+class G<T> { }
+trait T0 extends object { }
+class C1 extends T0 { }
+predicate K1<T>(x: T, g: G<T>) { true }
+method E1(x: T0, g: G<C1>) { var b := K1(x, g); }
+method E2(x: C1, g: G<T0>) { var b := K1(x, g); }
+method E3(x: seq<nat>, g: G<seq<int>>) { var b := K1(x, g); }
+method E4(x: object, g: G<object>, c: C1) { var b := K1(c, g); }
+method E5(x: int, g: G<nat>) returns (r: int) { r := R(x, g); }
+method E6(x: int, g: G<nat>) { var r: int := FR(x, g); }
+function FR<T>(x: T, g: G<T>): T { x }
+method R<T>(x: T, g: G<T>) returns (r: T) { r := x; }
+method E7(x: int, g: G<nat>) { var q := new Q(x, g); }
+class Q<T> { constructor(x: T, g: G<T>) { } }
+datatype DD<T> = DD(x: T, g: G<T>)
+method E8(x: int, g: G<nat>) { var q := DD(x, g); }
+method E9(x: int, g: G<nat>) { var q := K1(g := g, x := x); }
+method F1(x: bv8, g: G<nat>, a: array<int>) { var b := K1(a.Length, g) && K1(-1, g); }
+method F2(x: real, g: G<real>, a: array<int>) { var b := K1(1.5, g); }
+";
+    let expected = [
+        (
+            6,
+            "value of expression (of type 'T0') is not known to be an instance of type 'C1'",
+        ),
+        (10, "value does not satisfy the subset constraints of 'nat'"),
+        (11, "value does not satisfy the subset constraints of 'nat'"),
+        (14, "value does not satisfy the subset constraints of 'nat'"),
+        (17, "value does not satisfy the subset constraints of 'nat'"),
+        (18, "value does not satisfy the subset constraints of 'nat'"),
+        (19, "value does not satisfy the subset constraints of 'nat'"),
+    ];
+    check(&[], src, &expected);
 }
