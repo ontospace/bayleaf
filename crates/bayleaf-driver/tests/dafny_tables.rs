@@ -5916,3 +5916,56 @@ fn predicates_are_not_inlined_below_hide() {
         ],
     );
 }
+
+/// `seq(n, f)` contains the call `f(i)` for each index `i`, also if `f` is not a lambda.
+#[test]
+fn sequences_from_function_values() {
+    same_as_dafny(
+        "function Inc(x: int): int { x + 1 } function P(x: int): int requires x < 2 { x + 5 } class C { var v: int function R(i: int): int reads this { v + i } }",
+        &[
+            (
+                0,
+                0,
+                "method M() { var s := seq(3, Inc); assert s[2] == 3; }",
+            ),
+            (
+                4,
+                1,
+                "method M() { var s := seq(3, Inc); assert s[2] == 4; }",
+            ),
+            (0, 0, "method M() { var s := seq(2, P); assert s[1] == 6; }"),
+            (4, 1, "method M() { var s := seq(3, P); }"),
+            (
+                4,
+                1,
+                "method M(n: nat) { var s := seq(n, Inc); assert n > 5 ==> s[4] == 5; assert n > 5 ==> s[4] == 6; }",
+            ),
+            (
+                0,
+                0,
+                "method M(c: C) { var s := seq(3, c.R); assert s[1] == c.v + 1; }",
+            ),
+            (
+                0,
+                0,
+                "method M(f: int -> int) { var s := seq(3, f); assert s[1] == f(1); }",
+            ),
+            (4, 1, "method M(f: int --> int) { var s := seq(3, f); }"),
+            (
+                0,
+                0,
+                "function H(n: nat): seq<int> ensures |H(n)| == n { seq(n, Inc) } method M() { assert H(3)[1] == 2; }",
+            ),
+            (
+                0,
+                0,
+                "method M() { assert seq(3, Inc)[2] == 3; assert seq(3, Inc) == [1, 2, 3]; }",
+            ),
+            (
+                4,
+                1,
+                "method M() ensures false { var s := seq(3, Inc); var t := seq(0, Inc); }",
+            ),
+        ],
+    );
+}

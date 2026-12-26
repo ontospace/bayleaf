@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort};
-use crate::lower::expr::boogie_expr_mentions_var;
+use crate::lower::expr::{boogie_expr_mentions_var, index_in_range};
 
 /// How to write `#canCall` for a function symbol.
 #[derive(Debug, Clone)]
@@ -247,6 +247,26 @@ impl CanCallSymbols {
             push_new(
                 out,
                 BoogieExpr::app(format!("Requires#{arity}"), args.to_vec()),
+            );
+            return;
+        }
+        // `seq(n, f)` contains the call `f(i)` for each index `i`.
+        if let ("Seq#FromHandle", [len, init]) = (name, args) {
+            let index = "$seqinit_i".to_owned();
+            let boxed = BoogieExpr::app("Box_Int", vec![BoogieExpr::var(&index)]);
+            let call = vec![init.clone(), boxed];
+            let fact = BoogieExpr::implies(
+                index_in_range(BoogieExpr::var(&index), len.clone()),
+                BoogieExpr::app("Requires#1", call.clone()),
+            );
+            push_new(
+                out,
+                BoogieExpr::forall(
+                    vec![(index, BoogieSort::Int)],
+                    vec![vec![BoogieExpr::app("Apply#1", call)]],
+                    None,
+                    fact,
+                ),
             );
             return;
         }
