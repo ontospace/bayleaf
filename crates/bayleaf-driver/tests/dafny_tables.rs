@@ -4756,3 +4756,1088 @@ fn a_part_of_a_sequence_has_a_smaller_rank() {
         ],
     );
 }
+
+/// A fact about a call is known only where the call is well-formed, and the postcondition of a
+/// function only below its own termination check.
+#[test]
+fn calls_are_known_only_where_they_are_well_formed() {
+    same_as_dafny(
+        "",
+        &[
+            (4, 1, "function A(s: seq<int>): int ensures false { A([]) }"),
+            (
+                4,
+                1,
+                "function A(s: seq<int>): int ensures false { if |s| == 0 then 0 else A(s[1..]) }",
+            ),
+            (
+                4,
+                1,
+                "function A(n: int): int ensures false decreases n { A(n) }",
+            ),
+            (
+                0,
+                0,
+                "function A(n: nat): int ensures A(n) == 0 { if n == 0 then 0 else A(n - 1) }",
+            ),
+            (
+                4,
+                1,
+                "function A(n: nat): int ensures A(n) == 1 { if n == 0 then 0 else A(n - 1) }",
+            ),
+            (4, 1, "function A(n: nat): int ensures A(n + 1) == 1 { 1 }"),
+            (
+                4,
+                1,
+                "function A(n: nat): int ensures forall m: nat :: A(m) == 1 { 1 }",
+            ),
+            (
+                4,
+                1,
+                "function A(n: nat, m: nat): int ensures A(m, n) == 1 { 1 }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() { var x := F(); }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() { assert F() == 1; }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() { ghost var x := forall i: int :: F() == i; }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() { ghost var s := set x: int | 0 <= x < 3 :: F(); }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() { ghost var f := (x: int) => F(); }",
+            ),
+            (
+                2,
+                0,
+                "function F(): int requires false ensures false method M() { ghost var f := (x: int) requires false => F(); }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() { ghost var f := (x: int) requires false => F(); assert false; }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() { var s := seq(3, i => F()); }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() { var s := seq(0, i requires 0 <= i < 0 => F()); assert false; }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() { var x: int :| x == F(); }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() requires F() == 1 { }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() ensures F() == 1 { assume false; }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M() { while true invariant F() == 1 { } }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false function G(): int { F() }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false function G(): int { var x := F(); x }",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false type T = x: int | x == F() witness *",
+            ),
+            (
+                4,
+                1,
+                "function F(): int requires false ensures false method M(b: bool) { assert b ==> F() == 1; }",
+            ),
+            (
+                4,
+                1,
+                "function F(b: bool): int requires b ensures b method M(b: bool) { assert b ==> F(b) == 1 || true; assert b; }",
+            ),
+            (
+                4,
+                1,
+                "function F(b: bool): int requires b ensures b method M(b: bool) { var x := if b then F(b) else 0; assert b; }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } method M(x: int) requires x > 3 && P(x) { assert x > 5; }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } method M(s: seq<int>) requires forall i :: 0 <= i < |s| ==> s[i] > 3 && P(s[i]) { if |s| > 2 { assert s[1] > 5; } }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } method M() { ghost var s := set x: int | 3 < x < 10 && P(x); assert 6 in s; assert 4 !in s; }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } method M() { ghost var s := map x: int | 3 < x < 10 :: P(x); assert s[6]; assert !s[4]; }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } method M() { ghost var f := (x: int) requires x > 3 => P(x); assert f(6); assert !f(4); }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } method M() { ghost var s := seq(9, i requires i >= 0 => P(i + 4)); assert s[3]; assert !s[0]; }",
+            ),
+            (
+                4,
+                1,
+                "function P(x: int): bool requires x > 3 { x > 5 } method M() { var x :| x > 3 && P(x) && x < 7; assert x == 6; }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } function G(): int { assert P(6); var x :| x > 3 && P(x) && x < 7; x } method M() { assert G() == 6; }",
+            ),
+            (
+                4,
+                1,
+                "function P(x: int): bool requires x > 3 { x > 5 } type T = x: int | x > 3 && P(x) witness 6 method M(t: T) { assert t > 5; var u: T := 7; }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } type T = x: int | x > 3 && P(x) witness 6 method M(t: seq<T>) { if |t| > 0 { assert t[0] > 5; } }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } type T = x: int | x > 3 && P(x) witness 6 datatype D = D(t: T) method M(d: D) { assert d.t > 5; }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } function Q(x: int): int requires x > 3 requires P(x) { x } method M() { var y := Q(6); assert y == 6; }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } const c: bool := P(6) method M() { assert c; }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool requires x > 3 { x > 5 } method M() { var f := P; assert f(6); assert !f(5); }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): bool { x > 5 } function A(f: int -> bool, x: int): bool { f(x) } method M() { assert A(P, 6); assert !A(P, 5); }",
+            ),
+            (
+                0,
+                0,
+                "trait T { function F(x: int): int requires x > 3 ensures F(x) > 1 } class C extends T { constructor () { } function F(x: int): int requires x > 2 ensures F(x) > 1 { x } } method M() { var c := new C(); assert c.F(3) == 3; var t: T := c; assert t.F(5) == 5; }",
+            ),
+            (
+                0,
+                0,
+                "class C { var x: int function F(): int reads this { x } method M() modifies this ensures F() == old(F()) + 1 { x := x + 1; } } method M(c: C) modifies c { c.M(); assert c.x == old(c.x) + 1; }",
+            ),
+            (
+                0,
+                0,
+                "least predicate L(n: nat) { n == 0 || L(n - 1) } lemma M() { assert L(0); }",
+            ),
+            (
+                0,
+                0,
+                "greatest predicate L(n: nat) { n == 0 || L(n - 1) } lemma M() { assert L(1); }",
+            ),
+            (
+                0,
+                0,
+                "least predicate L(n: int) { n == 0 || (n > 0 && L(n - 1)) } least lemma M(n: int) requires L(n) ensures n >= 0 { }",
+            ),
+            (
+                0,
+                0,
+                "function Sum(s: seq<int>): int { if |s| == 0 then 0 else s[0] + Sum(s[1..]) } method M() { assert Sum([1, 2, 3]) == 6; }",
+            ),
+            (
+                0,
+                0,
+                "function Sum(s: seq<int>): int { if |s| == 0 then 0 else s[0] + Sum(s[1..]) } lemma M(a: seq<int>, b: seq<int>) ensures Sum(a + b) == Sum(a) + Sum(b) { if |a| == 0 { assert a + b == b; } else { assert (a + b)[1..] == a[1..] + b; } }",
+            ),
+            (
+                0,
+                0,
+                "datatype N = Z | S(p: N) function D(n: N): nat { match n case Z => 0 case S(p) => 1 + D(p) } method M() { assert D(S(S(Z))) == 2; }",
+            ),
+            (
+                0,
+                0,
+                "datatype N = Z | S(p: N) { function D(): nat { match this case Z => 0 case S(p) => 1 + p.D() } } method M() { assert S(S(Z)).D() == 2; }",
+            ),
+            (
+                4,
+                1,
+                "opaque function O(x: int): int { x } method M() { assert O(3) == 3; }",
+            ),
+            (
+                0,
+                0,
+                "opaque function O(x: int): int { x } method M() { reveal O(); assert O(3) == 3; }",
+            ),
+            (
+                0,
+                0,
+                "twostate function T(c: C): int reads c { old(c.x) + c.x } class C { var x: int } method M(c: C) modifies c { c.x := 3; assert T(c) == old(c.x) + 3; }",
+            ),
+            (
+                2,
+                0,
+                "function F(x: int): int requires x > 0 { 10 / x } method M(x: int) { calc { 1; == { assume x == 10; } F(10); == 1; } }",
+            ),
+            (
+                0,
+                0,
+                "function F(x: int): int requires x > 0 { 10 / x } method M(a: array<int>) requires a.Length > 2 modifies a { forall i | 0 <= i < a.Length { a[i] := F(i + 1); } assert a[0] == 10; }",
+            ),
+            (
+                0,
+                0,
+                "function F(x: int): int requires x > 0 { x } lemma L(x: int) requires x > 0 ensures F(x) > 0 { } method M() { forall x | x > 0 ensures F(x) > 0 { L(x); } assert forall x | x > 0 :: F(x) > 0; }",
+            ),
+        ],
+    );
+}
+
+/// The same rule for calls in types, quantifiers, collections, and statements.
+#[test]
+fn calls_in_types_quantifiers_and_statements() {
+    same_as_dafny(
+        "",
+        &[
+            (
+                4,
+                1,
+                "function F(n: nat): int ensures ((m: nat) requires m <= n => F(m))(n) == 5 { 3 }",
+            ),
+            (
+                0,
+                0,
+                "function F(n: nat): int ensures ((m: nat) requires m <= n => F(m))(n) == 3 { 3 }",
+            ),
+            (
+                4,
+                1,
+                "function F(n: nat): int ensures forall m: nat | m <= n :: F(m) == 5 { 3 }",
+            ),
+            (
+                0,
+                0,
+                "function F(n: nat): int ensures forall m: nat | m <= n :: F(m) == 3 { 3 }",
+            ),
+            (
+                4,
+                1,
+                "function F(n: nat): int ensures (set m: nat | m <= n :: F(m)) == {5} { 3 }",
+            ),
+            (
+                4,
+                1,
+                "function F(n: nat): int ensures (map m: nat | m <= n :: F(m))[n] == 5 { 3 }",
+            ),
+            (
+                4,
+                1,
+                "function F(n: nat): int ensures (var y := F(n); y) == 5 { 3 }",
+            ),
+            (4, 1, "function F(n: nat): (r: int) ensures F(n) == 5 { 3 }"),
+            (0, 0, "function F(n: nat): (r: int) ensures r == F(n) { 3 }"),
+            (
+                0,
+                0,
+                "function F(n: nat): (r: int) ensures r == 3 ensures F(n) == 3 { if n == 0 then 3 else F(n - 1) }",
+            ),
+            (
+                4,
+                1,
+                "function F(n: nat): int ensures F(n) == 5 method M() { assert false; }",
+            ),
+            (
+                0,
+                0,
+                "function F(n: nat): int ensures n > 0 ==> F(n - 1) == 3 { 3 }",
+            ),
+            (
+                4,
+                1,
+                "function F(n: nat): int ensures n > 0 ==> F(n - 1) == 4 { 3 }",
+            ),
+            (
+                0,
+                0,
+                "function F(n: nat): int { if n == 0 then 0 else var f := (m: nat) requires m < n => F(m); f(n - 1) } method M() { assert F(0) == 0; assert F(1) == 0; }",
+            ),
+            (
+                0,
+                0,
+                "function F(n: nat): int ensures F(n) == 0 { if n == 0 then 0 else var f := (m: nat) requires m < n => F(m); f(n - 1) }",
+            ),
+            (
+                0,
+                0,
+                "function F(n: nat): int ensures F(n) == 0 { if n == 0 then 0 else seq(n, i requires 0 <= i < n => F(i))[n - 1] }",
+            ),
+            (
+                4,
+                1,
+                "function F(n: nat): int ensures false { F(n) } by method { return 0; }",
+            ),
+            (
+                0,
+                0,
+                "function F(n: nat): int ensures F(n) == 7 { 7 } by method { var i := 7; return i; }",
+            ),
+            (
+                4,
+                1,
+                "function F(n: nat): int ensures F(n) == 8 { 7 } by method { var i := 7; return i; }",
+            ),
+            (
+                0,
+                0,
+                "opaque function F(n: nat): int ensures F(n) == 7 { 7 } method M() { assert F(1) == 7; }",
+            ),
+            (
+                4,
+                1,
+                "opaque function F(n: nat): int { if n == 0 then 7 else F(n - 1) } method M() { assert F(0) == 7; }",
+            ),
+            (
+                0,
+                0,
+                "opaque function F(n: nat): int { if n == 0 then 7 else F(n - 1) } method M() { reveal F(); assert F(0) == 7; }",
+            ),
+            (
+                0,
+                0,
+                "trait T { function F(n: nat): int ensures F(n) == 5 } class C extends T { constructor () {} function F(n: nat): int ensures F(n) == 5 { 5 } }",
+            ),
+            (
+                4,
+                1,
+                "trait T { function F(n: nat): int ensures F(n) == 5 } class C extends T { constructor () {} function F(n: nat): int { 4 } }",
+            ),
+            (
+                4,
+                1,
+                "trait T { function F(n: nat): int ensures F(n) == 5 } class C extends T { constructor () {} function F(n: nat): int { 5 } }",
+            ),
+            (
+                4,
+                1,
+                "trait T { function F(n: nat): int ensures F(n) > 5 } method M(t: T) { assert t.F(1) > 4; assert t.F(1) == 6; }",
+            ),
+            (
+                0,
+                0,
+                "type S = x: int | x > K() witness * function K(): int { 5 } method M(s: S) { var k := K(); assert s > 5; }",
+            ),
+            (
+                0,
+                0,
+                "type S = x: int | x > K() witness * function K(): int { 5 } method M(s: seq<S>) requires |s| > 0 { assert s[0] > 5; }",
+            ),
+            (
+                0,
+                0,
+                "type S = x: int | x > K() witness * function K(): int { 5 } class C { var s: S constructor () { s := 6; } } method M(c: C) { assert c.s > 5; }",
+            ),
+            (
+                0,
+                0,
+                "type S = x: int | x > K() witness * function K(): int { 5 } const c: S := 7 method M() { assert c > 5; }",
+            ),
+            (
+                4,
+                1,
+                "type S = x: int | x > K() witness * function K(): int { 5 } method P() returns (s: S) { s := 7; } method M() { var s := P(); assert s > 5; }",
+            ),
+            (
+                4,
+                1,
+                "type S = x: int | x > K() witness * function K(): int { 5 } function P(): S { 7 } function Q(): S method M() { assert Q() > 5; }",
+            ),
+            (
+                4,
+                1,
+                "type S = x: int | x > K() witness * function K(): int { 5 } method M() { assert forall s: S :: s > 5; }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "type S = x: int | x > K() witness * function K(): int { 5 } method M(x: int) requires x is S { assert x > 5; }",
+            ),
+            (
+                4,
+                2,
+                "type S = x: int | x > K() witness * function K(): int { 5 } method M() { var s: S := *; assume s == s; assert s > 5; }",
+            ),
+            (
+                4,
+                1,
+                "type S = x: int | x > K() witness * function K(): int { 5 } method M() { var s: S := 5; }",
+            ),
+            (
+                0,
+                0,
+                "type S = x: int | x > K() witness * function K(): int { 5 } type U = s: S | s > 6 witness * method M(u: U) { assert u > 6; assert u > 5; }",
+            ),
+            (
+                0,
+                0,
+                "type S = x: seq<int> | |x| > K() witness * function K(): int { 5 } method M(s: S) { assert |s| > 5; }",
+            ),
+            (
+                0,
+                0,
+                "type S = x: char | x > K() witness * function K(): char { 'a' } method M(s: S) { assert s > 'a'; }",
+            ),
+            (
+                4,
+                1,
+                "type S = x: bool | x == K() witness * function K(): bool { true } method M(s: S) { assert s; }",
+            ),
+            (
+                4,
+                1,
+                "type S = x: real | x > K() witness * function K(): real { 1.0 } method M(s: S) { assert s > 0.5; }",
+            ),
+            (
+                0,
+                0,
+                "type S = x: bv8 | x > K() witness * function K(): bv8 { 1 } method M(s: S) { assert s > 0; }",
+            ),
+            (4, 1, "type S = x: int | 10 / x == 1 witness 10"),
+            (4, 1, "newtype S = x: int | 0 < 10 / x witness 10"),
+            (0, 0, "newtype S = x: int | x != 0 && 0 < 10 / x witness 10"),
+            (
+                4,
+                1,
+                "type S = x: int | A(x) witness 10 predicate A(x: int) requires x > 0 { true }",
+            ),
+            (
+                0,
+                0,
+                "type S<T> = x: seq<T> | |x| > K() witness * function K(): int { 5 } method M(s: S<int>) { assert |s| > 5; }",
+            ),
+        ],
+    );
+}
+
+/// A function with a precondition or a `reads` clause is not a value of each arrow type.
+#[test]
+fn function_values_as_arguments() {
+    same_as_dafny(
+        "class C { var x: int } ghost function G(f: nat -> int, n: nat): int { f(n) } ghost function H(f: nat --> int, n: nat): int { 3 }",
+        &[
+            (
+                4,
+                1,
+                "method M(c: C) { ghost var y := G((m: nat) reads c => c.x, 3); }",
+            ),
+            (
+                4,
+                1,
+                "method M(c: C) { ghost var y := G((m: nat) requires m > 0 => m, 3); }",
+            ),
+            (
+                4,
+                1,
+                "method M(c: C) { ghost var y := H((m: nat) reads c => c.x, 3); }",
+            ),
+            (
+                0,
+                0,
+                "method M(c: C) { ghost var y := H((m: nat) requires m > 0 => m, 3); }",
+            ),
+            (
+                4,
+                1,
+                "method M(c: C) { ghost var y := H((m: nat) requires m > 0 reads c => m, 3); }",
+            ),
+            (
+                4,
+                1,
+                "method M(c: C) { ghost var f: nat ~> int := (m: nat) reads c => c.x; ghost var y := G(f, 3); }",
+            ),
+            (
+                4,
+                1,
+                "method M(c: C) { ghost var f: nat -> int := (m: nat) reads c => c.x; }",
+            ),
+            (
+                4,
+                1,
+                "method M(c: C) { ghost var f: nat --> int := (m: nat) reads c => c.x; }",
+            ),
+            (
+                4,
+                1,
+                "method M(f: nat ~> int) { ghost var g: nat --> int := f; }",
+            ),
+            (
+                4,
+                1,
+                "method M(f: nat ~> int) requires forall n :: f.reads(n) == {} { ghost var g: nat --> int := f; }",
+            ),
+            (
+                4,
+                1,
+                "method M(f: nat --> int) { ghost var g: nat -> int := f; }",
+            ),
+            (
+                0,
+                0,
+                "method M(f: nat --> int) requires forall n :: f.requires(n) { ghost var g: nat -> int := f; }",
+            ),
+            (
+                4,
+                1,
+                "class D { var x: int ghost function F(n: nat): int reads this { x } ghost function K(n: nat): int reads this { G((m: nat) reads this => F(m), n) } }",
+            ),
+            (
+                4,
+                1,
+                "class D { var x: int ghost function F(n: nat): int reads this { x } ghost function K(n: nat): int reads this { G(F, n) } }",
+            ),
+            (
+                4,
+                1,
+                "class D { var x: int ghost function F(n: nat): int reads this { x } method K(n: nat) { ghost var y := G(F, n); } }",
+            ),
+        ],
+    );
+}
+
+/// The clauses of a function value decide its arrow type.
+#[test]
+fn function_values_and_their_clauses() {
+    same_as_dafny(
+        "",
+        &[
+            (
+                4,
+                1,
+                "method A(u: int) requires u == 1 { var f := () requires u == 0 => true; assert !f.requires(); }",
+            ),
+            (
+                0,
+                0,
+                "method A(u: int) requires u == 0 { var f := () requires u == 0 => true; assert f.requires(); }",
+            ),
+            (
+                4,
+                1,
+                "method A() { var f := (x: int) requires x > 0 => x; assert !f.requires(0); }",
+            ),
+            (
+                0,
+                0,
+                "method A() { var f := (x: int) requires x > 0 => x; assert f.requires(1); }",
+            ),
+            (
+                0,
+                0,
+                "method A(f: int --> int) requires !f.requires(0) { assert forall x :: f.requires(x) ==> x != 0; }",
+            ),
+            (
+                4,
+                1,
+                "method A() { var f := (x: int) requires x > 0 => x; assert forall x :: f.requires(x) ==> x > 0; }",
+            ),
+            (
+                0,
+                0,
+                "class C { var v: int } method A(c: C) { var f := (x: int) reads c => c.v; assert f.reads(0) == {c}; }",
+            ),
+            (
+                4,
+                1,
+                "class C { var v: int } method A(c: C) { var f := (x: int) reads c => c.v; assert f.reads(0) == {}; }",
+            ),
+            (
+                0,
+                0,
+                "class C { var v: int } method A(c: C) { var f := (x: int) reads c => c.v; assert c in f.reads(0); }",
+            ),
+            (
+                0,
+                0,
+                "class C { var v: int } method A(c: C, d: C) requires c != d { var f := (x: int) reads c => c.v; assert d !in f.reads(0); }",
+            ),
+            (
+                0,
+                0,
+                "method A() { var f := (x: int) => x; assert f.reads(0) == {}; assert f.requires(0); }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): int requires x > 0 { x } method A() { assert !P.requires(0); }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): int requires x > 0 { x } method A() { var f := P; assert !f.requires(0); }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): int requires x > 0 { x } method A() { assert P.requires(1); }",
+            ),
+            (
+                4,
+                1,
+                "function P(x: int): int requires x > 0 { x } method A(g: int -> int) { var f: int -> int := P; }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): int requires x > 0 { x } method A(g: int -> int) { var f: int --> int := P; }",
+            ),
+            (
+                4,
+                1,
+                "class C { var v: int function P(x: int): int reads this { v } } method A(c: C) { var f: int --> int := c.P; }",
+            ),
+            (
+                0,
+                0,
+                "class C { var v: int function P(x: int): int reads this { v } } method A(c: C) { var f: int ~> int := c.P; assert f.reads(0) == {c}; }",
+            ),
+            (
+                4,
+                1,
+                "method A(b: bool) { var f: int -> int := if b then x => x else (x: int) requires x > 0 => x; }",
+            ),
+            (
+                0,
+                0,
+                "method A(b: bool) { var f: int -> int := if b then x => x else x => x + 1; }",
+            ),
+            (
+                0,
+                0,
+                "method A(f: int --> int) requires forall x :: f.requires(x) { var g: int -> int := f; }",
+            ),
+            (
+                4,
+                1,
+                "method A(f: int ~> int) requires forall x :: f.reads(x) == {} { var g: int --> int := f; }",
+            ),
+            (4, 1, "method A(f: int ~> int) { var g: int --> int := f; }"),
+            (
+                4,
+                1,
+                "method B(f: int -> int) { } method A() { var h := (x: int) requires x > 0 => x; B(h); }",
+            ),
+            (
+                4,
+                1,
+                "method B(f: int -> int) { } method A(h: int --> int) { B(x requires h.requires(x) => h(x)); }",
+            ),
+            (
+                0,
+                0,
+                "method B(f: nat --> nat) { } method A(h: int --> nat) { B(h); }",
+            ),
+            (
+                4,
+                1,
+                "method B(f: int --> nat) { } method A(h: nat --> nat) { B(h); }",
+            ),
+            (4, 1, "function G(h: int --> int): int -> int { h }"),
+            (
+                2,
+                NOT_VERIFIED,
+                "function G(h: int --> int): int -> int { x => if h.requires(x) then h(x) else 0 }",
+            ),
+            (
+                4,
+                1,
+                "datatype D = D(f: int -> int) method A(h: int --> int) { var d := D(h); }",
+            ),
+            (
+                4,
+                1,
+                "method A(h: int --> int) { var s: seq<int -> int> := [h]; }",
+            ),
+            (
+                4,
+                1,
+                "class C { var f: int -> int constructor(h: int --> int) { f := h; } }",
+            ),
+            (
+                4,
+                1,
+                "method A(h: int --> int) returns (r: int -> int) { return h; }",
+            ),
+            (
+                4,
+                1,
+                "method A(h: int ~> int) { assert h.requires(0) ==> h.reads(0) == h.reads(0); assert h.requires(0); }",
+            ),
+            (
+                0,
+                0,
+                "predicate V(x: int) { x > 0 && x < 9 } method A(x: int) requires V(x) ensures V(x) { assert x > 0; }",
+            ),
+            (
+                4,
+                1,
+                "predicate V(x: int) { x > 0 && x < 9 } method A(x: int) requires V(x) ensures V(x + 1) { }",
+            ),
+            (
+                4,
+                1,
+                "opaque predicate V(x: int) { x > 0 } method A(x: int) requires V(x) { assert x > 0; }",
+            ),
+        ],
+    );
+}
+
+/// `requires` and `reads` of a function value.
+#[test]
+fn requires_and_reads_of_function_values() {
+    same_as_dafny(
+        "",
+        &[
+            (
+                4,
+                1,
+                "function P(x: int): int requires x > 0 { x } method A() { assert P.requires(0); }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): int requires x > 0 { x } method A() { var s := P.reads(0); }",
+            ),
+            (
+                0,
+                0,
+                "function P(x: int): int requires x > 0 { x } method A() { ghost var s := P.reads(1); assert s == {}; }",
+            ),
+            (
+                0,
+                0,
+                "method A(f: int --> int) { ghost var s := f.reads(1); }",
+            ),
+            (
+                0,
+                0,
+                "method A(f: int --> int) requires f.requires(1) { ghost var s := f.reads(1); assert s == {}; }",
+            ),
+            (
+                4,
+                1,
+                "method A(f: int ~> int) requires f.requires(1) { ghost var s := f.reads(1); assert s == {}; }",
+            ),
+            (
+                0,
+                0,
+                "method A(f: int -> int) { ghost var s := f.reads(1); assert s == {}; }",
+            ),
+            (
+                0,
+                0,
+                "method A(f: int ~> int) requires forall x :: f.requires(x) requires forall x :: f.reads(x) == {} { var g: int --> int := f; }",
+            ),
+            (
+                0,
+                0,
+                "method A(f: int ~> int) requires forall x :: f.requires(x) requires forall x :: f.reads(x) == {} { var g: int -> int := f; }",
+            ),
+            (
+                0,
+                0,
+                "function G(f: int ~> int): int requires f.requires(0) reads f.reads(0) { f(0) }",
+            ),
+            (
+                4,
+                1,
+                "function G(f: int ~> int): int requires f.requires(0) { f(0) }",
+            ),
+            (
+                0,
+                0,
+                "function G(f: int ~> int): int reads f.reads(0) requires f.requires(0) { f(0) }",
+            ),
+            (
+                4,
+                1,
+                "method A(f: int ~> int) { var g := x requires f.requires(x) reads f.reads(x) => f(x); }",
+            ),
+            (
+                4,
+                1,
+                "method A(f: int ~> int) { var g := x reads f.reads(x) requires f.requires(x) => f(x); }",
+            ),
+            (
+                0,
+                0,
+                "class C { var v: int function P(x: int): int reads this { v } } method A(c: C) { assert c.P.reads(0) == {c}; }",
+            ),
+            (
+                4,
+                1,
+                "class C { var v: int function P(x: int): int reads this { v } } method A(c: C) { assert c.P.reads(0) == {}; }",
+            ),
+            (
+                4,
+                1,
+                "class C { var v: int function P(x: int): int reads this { v } } method A(c: C) { var f := c.P; assert f.reads(0) == {}; }",
+            ),
+            (
+                4,
+                1,
+                "class C { var v: int } method A(c: C) { var f := (x: int) reads c => c.v; var g := f; assert g.reads(0) == {}; }",
+            ),
+            (
+                4,
+                1,
+                "class C { var v: int } method A(c: C) { var f := (x: int) => x; f := x reads c => c.v; assert f.reads(0) == {}; }",
+            ),
+            (
+                4,
+                1,
+                "method A() { var f := (x: int) => x; f := x requires x > 0 => x; assert f.requires(0); }",
+            ),
+            (
+                4,
+                1,
+                "method A() { var f := (x: int) => x; var s := [f, (x: int) requires x > 0 => x]; assert s[1].requires(0); }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "function F(f: int -> int): int { var g := (x: int) requires x > 0 => f(x); if g.requires(0) then 1 else 2 } lemma L(f: int -> int) ensures F(f) == 1 { }",
+            ),
+            (
+                0,
+                0,
+                "function F(c: C): int reads c { var g := (x: int) reads c => c.v; g(0) } class C { var v: int } lemma L(c: C) ensures F(c) == c.v { }",
+            ),
+            (
+                0,
+                0,
+                "method A<T>(f: T ~> int, t: T) requires f.requires(t) { ghost var o := f.reads(t); assert f.requires(t); }",
+            ),
+        ],
+    );
+}
+
+/// The `reads` clause of a function is checked below its preconditions.
+#[test]
+fn reads_clauses_know_the_preconditions() {
+    same_as_dafny(
+        "",
+        &[
+            (
+                2,
+                NOT_VERIFIED,
+                "function G(a: array<int>, i: int): int reads a, {a[i]} as set<object> requires 0 <= i < a.Length { 0 }",
+            ),
+            (
+                4,
+                1,
+                "class C { var n: C? var v: int } function G(c: C?): int reads c.n requires c != null { 0 }",
+            ),
+            (
+                0,
+                0,
+                "class C { var n: C? var v: int } function G(c: C?): int reads c, c.n requires c != null { 0 }",
+            ),
+            (
+                4,
+                1,
+                "class C { var n: C? var v: int } function G(c: C?): int reads c, c.n { 0 }",
+            ),
+            (
+                0,
+                0,
+                "class C { var n: C? var v: int } function G(c: C): int requires c.n != null reads c, c.n, c.n.n { 0 }",
+            ),
+            (
+                0,
+                0,
+                "class C { var n: C? var v: int } function G(c: C): int reads c, c.n, c.n.n requires c.n != null { 0 }",
+            ),
+            (
+                4,
+                1,
+                "class C { var n: C? var v: int } function G(c: C): int reads c, c.n, c.n.n { 0 }",
+            ),
+            (
+                0,
+                0,
+                "class C { var n: C? var v: int } function H(c: C): set<C> reads c requires c.v > 0 { {c} } function G(c: C): int reads c, H(c) requires c.v > 0 { 0 }",
+            ),
+            (
+                4,
+                1,
+                "class C { var n: C? var v: int } function H(c: C): set<C> reads c requires c.v > 0 { {c} } function G(c: C): int reads c, H(c) { 0 }",
+            ),
+            (
+                0,
+                0,
+                "class C { var n: C? var v: int } method G(c: C?) requires c != null modifies c.n { }",
+            ),
+            (
+                4,
+                1,
+                "class C { var n: C? var v: int } method G(c: C?) modifies c.n { }",
+            ),
+        ],
+    );
+}
+
+/// `requires` and `reads` of a function value are ghost functions.
+#[test]
+fn requires_and_reads_are_ghost() {
+    same_as_dafny(
+        "",
+        &[
+            (
+                2,
+                NOT_VERIFIED,
+                "function F(f: int -> int): bool { f.requires(0) }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "function F(f: int -> int): set<object> { f.reads(0) }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "method A(f: int -> int) { if f.requires(0) { print 1; } }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "method A(f: int -> int) { var b := f.requires(0); print b; }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "method A(f: int -> int) { print f.requires(0); }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "method A(f: int -> int) returns (b: bool) { b := f.requires(0); }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "method A(f: int -> int) returns (b: bool) { return f.requires(0); }",
+            ),
+            (
+                2,
+                NOT_VERIFIED,
+                "function P(x: int): int requires x > 0 { x } method A() { if P.requires(0) { print 1; } }",
+            ),
+        ],
+    );
+}
+
+/// A function that calls itself in a lambda expression or in its own postcondition proves nothing.
+#[test]
+fn postconditions_do_not_prove_themselves() {
+    same_as_dafny(
+        "",
+        &[
+            (4, 1, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+ghost function F1(n: nat): int ensures false { G((m: nat) => F1(m), n) }"),
+            (4, 1, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+ghost function F1(n: nat): int ensures false { var f := (m: nat) => F1(m); G(f, n) }"),
+            (4, 1, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+ghost function F1(n: nat): int ensures F1(n) == 1 && F1(n) == 2 { G((m: nat) => F1(m), n) }"),
+            (4, 1, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+ghost function F1(n: nat): int ensures false { seq(3, i requires 0 <= i < 3 => F1(i))[1] }"),
+            (4, 2, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+ghost function F(n: nat): int ensures false { G((m: nat) => K(m), n) }
+ghost function K(n: nat): int ensures false { F(n) }"),
+            (4, 3, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+ghost function F(n: nat): int ensures false { G((m: nat) => K(m), n) }
+lemma L(n: nat) ensures false { var x := F(n); }
+ghost function K(n: nat): int ensures false { L(n); 1 }"),
+            (4, 2, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+class C { var x: int ghost function F(n: nat): int reads this ensures false { G((m: nat) reads this => F(m), n) } }"),
+            (4, 1, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+datatype D = D(x: nat) { ghost function F(n: nat): int ensures false { G((m: nat) => this.F(m), n) } }"),
+            (4, 1, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+ghost function F(n: nat): int ensures n > 0 ==> F(n) == 1 && F(n) == 2 { if n == 0 then 0 else G((m: nat) => F(m), n) }"),
+            (4, 1, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+ghost function F(n: nat): int decreases n ensures false { G((m: nat) => var y := F(m); y, n) }"),
+            (4, 1, "function K(): int { 5 }
+type S = x: int | x > K() witness *
+lemma T(s: S) { assert s > 5; }"),
+            (4, 1, "predicate K(x: int) { false }
+type S = x: int | K(x) witness *
+lemma T(s: S) ensures false { }"),
+            (4, 1, "abstract module A {
+  function K(): int
+  type S = x: int | x > K() witness *
+}
+module B refines A {
+  function K(): int { 5 }
+  lemma T(s: S) { assert s > 5; }
+}"),
+            (4, 1, "abstract module A {
+  predicate K(x: int)
+  type S = x: int | K(x) witness *
+}
+module B refines A {
+  predicate K(x: int) { false }
+  lemma T(s: S) ensures false { }
+}"),
+        ],
+    );
+}
