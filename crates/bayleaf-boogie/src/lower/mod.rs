@@ -300,7 +300,12 @@ fn has_checked_type(e: &TypedExpr) -> bool {
         | TypedExprKind::FunctionCall { .. }
         | TypedExprKind::Cardinality(_)
         | TypedExprKind::ArrayLength { .. }
-        | TypedExprKind::DatatypeCtor { .. } => true,
+        | TypedExprKind::DatatypeCtor { .. }
+        // Each element of a display was checked.
+        | TypedExprKind::SetDisplay { .. }
+        | TypedExprKind::MultiSetDisplay(_)
+        | TypedExprKind::SeqDisplay(_)
+        | TypedExprKind::MapDisplay { .. } => true,
         TypedExprKind::Apply { callee, .. } => has_checked_type(callee),
         TypedExprKind::If {
             then_branch,
@@ -346,11 +351,6 @@ fn has_checked_type(e: &TypedExpr) -> bool {
                 .into_iter()
                 .all(|x| x.ty == e.ty && has_checked_type(x))
         }
-        // Each element of a display was checked.
-        TypedExprKind::SetDisplay { .. }
-        | TypedExprKind::MultiSetDisplay(_)
-        | TypedExprKind::SeqDisplay(_)
-        | TypedExprKind::MapDisplay { .. } => true,
         TypedExprKind::SeqComprehension { init, .. } => match (&init.kind, element_type(&e.ty)) {
             (TypedExprKind::Lambda { body, .. }, Some(ty)) => {
                 body.ty == *ty && has_checked_type(body)
@@ -1121,7 +1121,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// The number of the field `name` in a memory location. It is positive.
-    fn location_tag(&self, name: String) -> BoogieExpr {
+    fn location_tag(&self, name: &str) -> BoogieExpr {
         let mut tags = self.type_tags.borrow_mut();
         let next = i64::try_from(tags.len() + 1).unwrap_or(1);
         BoogieExpr::int(*tags.entry(format!("field {name}")).or_insert(next))

@@ -10,8 +10,9 @@ use std::collections::HashSet;
 use bayleaf_resolve::{DefId, Ty};
 use bayleaf_syntax::ArrowKind;
 
+use super::expr::ty_contains_type_param;
 use super::{LowerCtx, conjoin};
-use crate::ir::ast::{BoogieDecl, BoogieExpr, BoogieSort};
+use crate::ir::ast::{BBinOp, BoogieDecl, BoogieExpr, BoogieSort};
 
 const TYPE_ARG: &str = "$TypeArg";
 const IS_TYPE: &str = "$IsType";
@@ -181,11 +182,35 @@ impl LowerCtx<'_> {
             BoogieExpr::int(dtype),
         ));
         for (i, arg) in args.iter().enumerate() {
-            if let Some(c) = self.type_arg_is(expr, i, arg) {
+            // The type argument of an object is equal to itself: that says nothing.
+            if let Some(c) = self.type_arg_is(expr, i, arg)
+                && !matches!(&c, BoogieExpr::Binary(BBinOp::Eq, a, b) if a == b)
+            {
                 conjoin(&mut acc, c);
             }
         }
         acc
+    }
+
+    /// True if the axiom of the field `name` of the class or trait `owner` gives the type of each
+    /// value of the field. It does not know the value of a type parameter in an instance.
+    pub(super) fn field_axiom_gives_type(&self, owner: DefId, name: &str) -> bool {
+        let (own, extends) = if let Some(c) = self.classes_by_id.get(&owner) {
+            (&c.fields, &c.extends)
+        } else if let Some(t) = self.traits_by_id.get(&owner) {
+            (&t.fields, &t.extends)
+        } else {
+            return false;
+        };
+        own.iter()
+            .chain(
+                self.collect_trait_ancestors(extends)
+                    .into_iter()
+                    .filter_map(|id| self.traits_by_id.get(&id))
+                    .flat_map(|t| &t.fields),
+            )
+            .find(|f| f.name == name)
+            .is_some_and(|f| self.is_ref_ty(&f.ty) || !ty_contains_type_param(&f.ty))
     }
 
     fn trait_condition(

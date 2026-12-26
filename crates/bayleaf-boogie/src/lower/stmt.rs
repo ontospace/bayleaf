@@ -3806,11 +3806,13 @@ fn assume_dynamic_type(
     ty: &Ty,
     out: &mut Vec<BoogieCmd>,
 ) {
-    out.push(BoogieCmd::Assume(BoogieExpr::eq(
-        BoogieExpr::app("dtype", vec![obj.clone()]),
-        BoogieExpr::int(dtype),
-    )));
-    out.extend(ctx.type_constraint(obj, ty).map(BoogieCmd::Assume));
+    let fact = ctx.type_constraint(obj, ty).unwrap_or_else(|| {
+        BoogieExpr::eq(
+            BoogieExpr::app("dtype", vec![obj.clone()]),
+            BoogieExpr::int(dtype),
+        )
+    });
+    out.push(BoogieCmd::Assume(fact));
 }
 
 fn assign_heap(
@@ -7695,6 +7697,32 @@ fn rename_continue(cmds: &mut [BoogieCmd], from: &str, to: &str) {
     }
 }
 
+/// Checks that the operand `val` of a return statement has the type `rty` of the out-parameter.
+/// The return point checks a type without references.
+fn check_returned_value(
+    pb: &mut ProcBuilder<'_, '_>,
+    val: &TypedExpr,
+    coerced: &BoogieExpr,
+    rty: &Ty,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let own = pb.ctx.own_type(val);
+    let fits = if pb.ctx.mentions_reference(rty, 0) {
+        pb.ctx.value_constraint(coerced, val, rty)
+    } else {
+        pb.ctx.arrow_constraint(coerced, &own, rty)
+    };
+    if let Some(fits) = fits {
+        let meta = pb.ctx.alloc_assert(
+            val.span,
+            None,
+            pb.ctx.type_check_message(&own, rty),
+            AssertMeta::TYPE_CHECK,
+        );
+        out.push(BoogieCmd::Assert(meta, fits));
+    }
+}
+
 fn lower_stmt_jump_or_label(
     pb: &mut ProcBuilder<'_, '_>,
     stmt: &TypedStmt,
@@ -7710,22 +7738,7 @@ fn lower_stmt_jump_or_label(
                     if let Some((rname, rty)) = pb.return_vars.get(idx).cloned() {
                         let lowered = lower_rhs_with_alloc(pb, val, fuel.clone(), out);
                         let coerced = pb.ctx.coerce_to_expected_sort(lowered, &val.ty, &rty);
-                        // The return point checks a type without references.
-                        let own = pb.ctx.own_type(val);
-                        let fits = if pb.ctx.mentions_reference(&rty, 0) {
-                            pb.ctx.value_constraint(&coerced, val, &rty)
-                        } else {
-                            pb.ctx.arrow_constraint(&coerced, &own, &rty)
-                        };
-                        if let Some(fits) = fits {
-                            let meta = pb.ctx.alloc_assert(
-                                val.span,
-                                None,
-                                pb.ctx.type_check_message(&own, &rty),
-                                AssertMeta::TYPE_CHECK,
-                            );
-                            out.push(BoogieCmd::Assert(meta, fits));
-                        }
+                        check_returned_value(pb, val, &coerced, &rty, out);
                         pairs.push((rname, coerced));
                     }
                 }

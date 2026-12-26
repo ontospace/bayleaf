@@ -1557,7 +1557,7 @@ fn lower_expr_misc<S: BuildHasher + Clone>(
             };
             BoogieExpr::app(array_dim_length_fn(dims, *dim), vec![lr])
         }
-        TypedExprKind::MemLoc { .. } => lower_memory_location(ctx, expr, env, fuel),
+        TypedExprKind::MemLoc { .. } => lower_memory_location(ctx, expr, env, fuel.as_ref()),
         TypedExprKind::Old {
             at_label,
             expr: inner,
@@ -2958,9 +2958,9 @@ fn lower_memory_location<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
     env: &HashMap<LocalId, BoogieExpr, S>,
-    fuel: Option<BoogieExpr>,
+    fuel: Option<&BoogieExpr>,
 ) -> BoogieExpr {
-    let (object, _) = lower_frame_expr(ctx, expr, env, fuel.clone());
+    let (object, _) = lower_frame_expr(ctx, expr, env, fuel.cloned());
     let TypedExprKind::MemLoc {
         receiver,
         field,
@@ -2987,12 +2987,12 @@ fn lower_memory_location<S: BuildHasher + Clone>(
             let place = match field {
                 Some(_) => {
                     let name = crate::lower::stmt::frame_field(ctx, None, expr);
-                    ctx.location_tag(name.unwrap_or_default())
+                    ctx.location_tag(&name.unwrap_or_default())
                 }
                 None => BoogieExpr::int(0),
             };
             let place = indices.iter().fold(place, |place, i| {
-                let i = lower_expr(ctx, i, env, fuel.clone());
+                let i = lower_expr(ctx, i, env, fuel.cloned());
                 BoogieExpr::app("$MemLocIndex", vec![place, i])
             });
             (object, place)
@@ -8494,10 +8494,29 @@ fn wf_element_type<S: BuildHasher + Clone>(
 ) {
     let le = lower_expr(ctx, e, env, None);
     let value = ctx.coerce_to_expected_sort(le, &e.ty, ty);
-    if let Some(constraint) = ctx.value_constraint(&value, e, ty) {
-        let message = ctx.type_check_message(&ctx.own_type(e), ty);
-        out.push(WfItem::AssertType(e.span, message, constraint));
+    let Some(constraint) = ctx.value_constraint(&value, e, ty) else {
+        return;
+    };
+    if is_natural_literal_bound(&constraint) {
+        // The check counts, but the solver does not need it.
+        ctx.has_call = true;
+        return;
     }
+    let message = ctx.type_check_message(&ctx.own_type(e), ty);
+    out.push(WfItem::AssertType(e.span, message, constraint));
+}
+
+/// True for the condition `0 <= n`, where `n` is a literal without a sign.
+fn is_natural_literal_bound(condition: &BoogieExpr) -> bool {
+    let BoogieExpr::Binary(BBinOp::Le, low, value) = condition else {
+        return false;
+    };
+    let value = match value.as_ref() {
+        BoogieExpr::App(name, args) if name == "LitInt" && args.len() == 1 => &args[0],
+        value => value,
+    };
+    matches!(low.as_ref(), BoogieExpr::IntLit(zero) if zero == "0")
+        && matches!(value, BoogieExpr::IntLit(n) if n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9155,7 +9174,9 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
             ctx.cur_heap = prev;
         }
         TypedExprKind::FieldRead {
-            receiver, field, ..
+            receiver,
+            owner,
+            field,
         } => {
             wf_expr_inner(ctx, receiver, env, current_fn, fuel, out);
             if matches!(receiver.ty.unwrap_subset_base(), Ty::Arrow { .. }) && field == "reads" {
@@ -9187,6 +9208,16 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
                     "insufficient reads clause to read field".to_owned(),
                     obj_in_lowered_frames(ctx, &lr, frames),
                 ));
+            }
+            let declared_in = owner.or_else(|| match receiver.ty.unwrap_subset_base() {
+                Ty::Class { id, .. } | Ty::Trait { id, .. } => Some(*id),
+                _ => None,
+            });
+            // Dafny has only the axiom of the field. The solver finds a refinement sooner here.
+            if !ctx.ty_has_refinement_constraint(&expr.ty)
+                && declared_in.is_some_and(|id| ctx.field_axiom_gives_type(id, field))
+            {
+                return;
             }
             let val = lower_expr(ctx, expr, env, fuel.cloned());
             if let Some(tc) = ctx.is_constraint(&val, &expr.ty) {
@@ -9342,13 +9373,15 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
     let sp = expr.span;
     match &expr.kind {
         TypedExprKind::Local(id, name) => {
-            if let Some(BoogieExpr::BoolLit(true)) = env.get(&id.tracker()) {
-                ctx.has_call = true;
-            } else if let Some(tracker) = env.get(&id.tracker()) {
-                let message = format!(
-                    "variable '{name}', which is subject to definite-assignment rules, might be uninitialized here"
-                );
-                out.push(WfItem::Assert(sp, message, tracker.clone()));
+            match env.get(&id.tracker()) {
+                Some(BoogieExpr::BoolLit(true)) => ctx.has_call = true,
+                Some(tracker) => {
+                    let message = format!(
+                        "variable '{name}', which is subject to definite-assignment rules, might be uninitialized here"
+                    );
+                    out.push(WfItem::Assert(sp, message, tracker.clone()));
+                }
+                None => {}
             }
         }
         TypedExprKind::ArrowRequires { callee, args }
