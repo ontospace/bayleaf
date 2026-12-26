@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::Span;
 use bayleaf_resolve::{
-    DatatypeHir, DefId, LocalId, ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs,
-    TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind, TypedPattern,
-    TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+    DatatypeHir, DefId, LocalId, NEXT_STMT_PROOF, ResolvedProgram, SpecClauseHir, SpecKind, Ty,
+    TypedAssignLhs, TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind,
+    TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use bayleaf_syntax::{BinOp, ForDir, FunctionKind, MethodKind, QuantKind, UnOp};
 
@@ -654,6 +654,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             prefix_k,
             args,
             outs,
+            by_block,
             ..
         } => {
             if let Some(k) = prefix_k {
@@ -667,6 +668,9 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             }
             for o in outs {
                 desugar_assign_lhs(ctx, o);
+            }
+            if let Some(blk) = by_block {
+                desugar_stmt_list(ctx, blk);
             }
         }
         TypedStmtKind::ExprStmt(e)
@@ -991,6 +995,9 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             desugar_expr(ctx, inner);
             if let Some(blk) = by_block {
                 desugar_stmt_list(ctx, blk);
+                if label.as_deref() == Some(NEXT_STMT_PROOF) {
+                    return;
+                }
                 let mut check_branch = blk.clone();
                 check_branch.push(TypedStmt {
                     kind: TypedStmtKind::Assert {
@@ -1002,11 +1009,18 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     },
                     span: sp,
                 });
+                let mut proved = assume_stmt(inner.clone(), sp);
+                if label.is_some() {
+                    proved.kind = TypedStmtKind::Assert {
+                        label: label.clone(),
+                        expr: inner.clone(),
+                        by_block: Some(Vec::new()),
+                        is_split_here: false,
+                        is_focus: false,
+                    };
+                }
                 *stmt = TypedStmt {
-                    kind: TypedStmtKind::Block(vec![
-                        isolated_branch(check_branch, sp),
-                        assume_stmt(inner.clone(), sp),
-                    ]),
+                    kind: TypedStmtKind::Block(vec![isolated_branch(check_branch, sp), proved]),
                     span: sp,
                 };
             }

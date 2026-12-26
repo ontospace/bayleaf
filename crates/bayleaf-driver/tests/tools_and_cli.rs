@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
@@ -111,151 +110,9 @@ fn assert_free_clause_is_rejected(src: &str, position: &str) {
 }
 
 #[test]
-#[allow(clippy::literal_string_with_formatting_args)]
-fn audit_reports_assumptions_axioms_and_excludes_trait_stubs() {
-    let src = r"
-trait Printable {
-  method Render() returns (s: string)
-    ensures |s| >= 0
-}
-
-method {:axiom} TrustedAxiom(x: int)
-  ensures x == x
-
-method {:extern} ExternalCall(x: int)
-  ensures x > 0
-
-method {:verify false} UncheckedMethod() {
-  assume false;
-}
-
-datatype Status = Ok | Fail {
-  predicate IsFailure() { Fail? }
-  function PropagateFailure(): Status { this }
-}
-
-method DivergingLoop(n: int)
-  decreases *
-{
-  var x: int :| assume x > 0;
-  x :| assume x > 1;
-  :- assume Ok;
-  while true
-    decreases *
-  {
-    break;
-  }
-}
-
-lemma BodylessLemma(x: int)
-  ensures x == x
-
-method PlainEnsure(x: int) returns (y: int)
-  ensures y == x
-{
-  y := x;
-}
-";
-    let (exit, txt) = run(&["audit", "--stdin"], Some(src));
-    assert_eq!(exit, ExitValue::Success, "txt={txt}");
-    assert!(txt.contains("[Axiom] TrustedAxiom"), "txt={txt}");
-    assert!(txt.contains("[Extern] ExternalCall"), "txt={txt}");
-    assert!(txt.contains("[Unverified] UncheckedMethod"), "txt={txt}");
-    assert!(
-        txt.contains("[AssumeStatement] UncheckedMethod"),
-        "txt={txt}"
-    );
-    assert!(txt.contains("[NonTermination] DivergingLoop"), "txt={txt}");
-    assert_eq!(
-        txt.matches("[AssumeStatement] DivergingLoop").count(),
-        3,
-        "expected VarInit::SuchThat, AssignSuchThat, and ExpectKind::Assume findings: {txt}"
-    );
-    assert!(
-        txt.contains("[BodylessWithPostcondition] BodylessLemma"),
-        "txt={txt}"
-    );
-    assert!(!txt.contains("PlainEnsure"), "txt={txt}");
-    assert_free_clause_is_rejected(src, "(39,2)");
-    assert!(
-        !txt.contains("Printable.Render"),
-        "trait abstract stub must not be flagged: {txt}"
-    );
-}
-
-#[test]
-#[allow(clippy::literal_string_with_formatting_args)]
-fn audit_respects_allow_flags_and_formats_reports() {
-    let src = r"
-method {:axiom} TrustedAxiom(x: int)
-  ensures x == x
-
-method {:extern} ExternalCall(x: int)
-  ensures x > 0
-
-method BadAssume() {
-  assume false;
-}
-
-lemma BodylessLemma(x: int)
-  ensures x == x
-
-method PlainEnsure(x: int) returns (y: int)
-  ensures y == x
-{
-  y := x;
-}
-
-method Diverge()
-  decreases *
-{
-}
-";
-    let (exit, allow_txt) = run(
-        &[
-            "audit",
-            "--allow-axioms",
-            "--allow-external-contracts",
-            "--stdin",
-        ],
-        Some(src),
-    );
-    assert_eq!(exit, ExitValue::Success, "{allow_txt}");
-    assert!(!allow_txt.contains("[Axiom]"), "{allow_txt}");
-    assert!(!allow_txt.contains("[AssumeStatement]"), "{allow_txt}");
-    assert!(
-        !allow_txt.contains("[BodylessWithPostcondition]"),
-        "{allow_txt}"
-    );
-    assert!(!allow_txt.contains("[Extern]"), "{allow_txt}");
-    // Neither flag is about termination.
-    assert!(
-        allow_txt.contains("[NonTermination] Diverge"),
-        "{allow_txt}"
-    );
-    assert_free_clause_is_rejected(src, "(16,2)");
-
-    let (exit, md) = run(&["audit", "--report-format:markdown", "--stdin"], Some(src));
-    assert_eq!(exit, ExitValue::Success, "{md}");
-    assert!(md.contains("# Dafny Audit Report"));
-    assert!(md.contains("| Location | Symbol | Issue | Description | Mitigation |"));
-
-    let html_file = std::env::temp_dir().join(format!("bayleaf_audit_{}.html", std::process::id()));
-    let html_arg = html_file.to_string_lossy().into_owned();
-    let (exit, out) = run(
-        &[
-            "audit",
-            "/reportFormat:html",
-            &format!("/reportFile:{html_arg}"),
-            "--stdin",
-        ],
-        Some(src),
-    );
-    assert_eq!(exit, ExitValue::Success, "{out}");
-    let html = fs::read_to_string(&html_file).expect("read html audit");
-    assert!(html.contains("<table>"));
-    assert!(html.contains("TrustedAxiom"));
-    let _ = fs::remove_file(&html_file);
+fn audit_stops_at_a_syntax_error() {
+    let src = "method M(x: int) returns (y: int)\n  ensures y == x\n";
+    assert_free_clause_is_rejected(src, "(2,2)");
 }
 
 #[test]
@@ -270,8 +127,14 @@ lemma Simple(x: int)
         Some(valid),
     );
     assert_eq!(exit, ExitValue::Success, "{report}");
-    assert!(report.contains("Complexity report (3 iterations):"));
-    assert!(report.contains("passed 3/3"));
+    assert!(
+        report.contains("Starting verification of mutation 3/3 with seed "),
+        "{report}"
+    );
+    assert!(
+        report.contains("\nThe total consumed resources are "),
+        "{report}"
+    );
 
     let (exit, out) = run(
         &[
@@ -407,11 +270,9 @@ function Inc(x: int): int
     assert!(md.contains("**Pair**"), "md={md}");
     assert!(md.contains("`Inc`(x: int) -> `int`"), "md={md}");
 
-    let (exit, html) = run(&["doc", "--report-format:html", "--stdin"], Some(src));
-    assert_eq!(exit, ExitValue::Success, "html={html}");
-    assert!(html.contains("<!DOCTYPE html>"), "html={html}");
-    assert!(html.contains("<title>&lt;stdin&gt;</title>"), "html={html}");
-    assert!(html.contains("Inc"), "html={html}");
+    // Dafny does not have this option.
+    let (exit, out) = run(&["doc", "--report-format:html", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::PreprocessingError, "out={out}");
 }
 
 #[test]
@@ -438,129 +299,9 @@ method Echo(s: string) returns (out: string) { out := s; }
 }
 
 #[test]
-fn experimental_find_dead_code_detects_unreachable_and_vacuous() {
-    let src = r"
-predicate AlwaysTrue(x: int) { true }
-
-method Unreachable(x: int) returns (y: int) {
-  y := x;
-  return;
-  y := x + 1;
-}
-
-method DeadBranch(x: int) {
-  if false {
-    print x;
-  }
-}
-
-method Vacuous(x: int)
-  requires AlwaysTrue(x) && x > 0 && x < 0
-{
-}
-";
-    let (exit, s) = run(&["find-dead-code", "--no-cache", "--stdin"], Some(src));
-    assert_eq!(exit, ExitValue::Success, "out={s}");
-    assert!(s.contains("Unreachable statement"), "out={s}");
-    assert!(s.contains("Unreachable then-branch"), "out={s}");
-    assert!(
-        s.contains("Precondition of `Vacuous` is unsatisfiable"),
-        "out={s}"
-    );
-    assert!(
-        s.contains("Dead code analysis complete: 3 finding(s)."),
-        "out={s}"
-    );
-
-    // Missing input file propagates PreprocessingError (1), not DafnyError (2).
+fn doc_without_an_input_is_a_preprocessing_error() {
     let (exit, out) = run(&["doc"], None);
     assert_eq!(exit, ExitValue::PreprocessingError, "out={out}");
-}
-
-#[test]
-fn find_dead_code_reports_findings_in_declaration_order_for_any_core_count() {
-    let mut src = String::new();
-    let mut expected = Vec::new();
-    for i in 0..6 {
-        // Every other precondition is satisfiable, so a shifted verdict would be visible.
-        let contradiction = if i % 2 == 0 { "&& x < 0" } else { "" };
-        let _ = writeln!(
-            src,
-            "method M{i}(x: int) requires x > {i} {contradiction} {{ if false {{ print x; }} }}"
-        );
-        let _ = writeln!(
-            src,
-            "function F{i}(x: int): int requires x > {i} {contradiction} {{ x }}"
-        );
-        expected.push("Unreachable then-branch (`if false`)".to_owned());
-        if i % 2 == 0 {
-            expected.push(format!(
-                "Precondition of `M{i}` is unsatisfiable (vacuous dead code)"
-            ));
-        }
-    }
-    for i in (0..6).step_by(2) {
-        expected.push(format!(
-            "Precondition of `F{i}` is unsatisfiable (vacuous dead code)"
-        ));
-    }
-    for cores in ["1", "4"] {
-        let args = ["find-dead-code", "--no-cache", "--cores", cores, "--stdin"];
-        let (exit, out) = run(&args, Some(&src));
-        assert_eq!(exit, ExitValue::Success, "out={out}");
-        let found: Vec<&str> = out
-            .lines()
-            .filter_map(|l| l.split_once("[DeadCode] ").map(|(_, msg)| msg))
-            .collect();
-        assert_eq!(found, expected, "cores={cores}");
-    }
-}
-
-/// The probes share one program, but none may use the contradiction of another one.
-#[test]
-fn find_dead_code_keeps_the_probes_apart() {
-    let src = "
-predicate P(x: int) requires x < x { true }
-lemma Contradiction(x: int) requires x < x {}
-method Caller(x: int) requires (Contradiction(x); x > 0) {}
-method Uses(x: int) requires x < x && P(x) {}
-method Satisfiable(x: int) requires x > 0 { if x > 1 { Contradiction(x); } }
-";
-    let args = ["find-dead-code", "--no-cache", "--stdin"];
-    let (exit, out) = run(&args, Some(src));
-    assert_eq!(exit, ExitValue::Success, "out={out}");
-    let vacuous: Vec<&str> = out
-        .lines()
-        .filter_map(|l| l.split_once("Precondition of `"))
-        .filter_map(|(_, rest)| rest.split('`').next())
-        .collect();
-    assert_eq!(vacuous, ["Contradiction", "Uses", "P"], "out={out}");
-}
-
-/// At this depth the probes need more than the 2 MiB default stack of a test thread.
-#[test]
-fn find_dead_code_handles_deep_preconditions() {
-    // Unoptimized stack frames are several times larger.
-    let depth = if cfg!(debug_assertions) { 100 } else { 2000 };
-    let sum = format!("x{}", " + 1".repeat(depth));
-    let src = format!(
-        "method A(x: int) requires {sum} > 0 && x < -{} {{}}\nmethod B(x: int) requires {sum} > 0 {{}}\n",
-        depth + 5
-    );
-    let args = ["find-dead-code", "--no-cache", "--cores", "4", "--stdin"];
-    // The front end recurses too, and a test thread has less stack than the main thread.
-    let (exit, out) = std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(move || run(&args, Some(&src)))
-        .expect("spawn")
-        .join()
-        .expect("analysis");
-    assert_eq!(exit, ExitValue::Success, "out={out}");
-    assert!(
-        out.contains("Precondition of `A` is unsatisfiable")
-            && out.contains("Dead code analysis complete: 1 finding(s)."),
-        "out={out}"
-    );
 }
 
 #[test]
@@ -572,7 +313,7 @@ fn experimental_merge_coverage_reports_merges_csvs_rfc4180() {
     let out_file = dir.join("merged.csv");
     fs::write(
         &f1,
-        "Location,Hits\nfoo.dfy:10,2\n\"foo.dfy(20,5)\",1\nfoo.dfy:20,0\n",
+        "Location,Hits\nfoo.dfy:10,2\n\"foo.dfy(20,5)\",1\nfoo.dfy:20,0\n\" a b \", 7\n",
     )
     .expect("write c1");
     fs::write(
@@ -594,6 +335,8 @@ fn experimental_merge_coverage_reports_merges_csvs_rfc4180() {
     let merged = fs::read_to_string(&out_file).expect("read merged");
     assert!(merged.contains("Location,Hits"), "merged={merged}");
     assert!(merged.contains("foo.dfy:10,5"), "merged={merged}");
+    // EXT-6: the spaces in quotes are a part of the field.
+    assert!(merged.contains("\n\" a b \",7\n"), "merged={merged}");
     assert!(merged.contains("\"foo.dfy(20,5)\",5"), "merged={merged}");
     assert!(merged.contains("foo.dfy:20,0"), "merged={merged}");
     assert!(merged.contains("foo.dfy:30,1"), "merged={merged}");
@@ -622,4 +365,62 @@ fn verify_propagates_bprint_and_log_write_errors() {
     assert_eq!(exit, ExitValue::PreprocessingError, "out={out}");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The positions are those of Dafny 4.11.0. Statements in lemmas and ghost methods are allowed, but
+/// ghost statements in a compiled method are not.
+#[test]
+fn enforce_determinism_rejects_all_nondeterministic_statements() {
+    let src = "method M(n: int) returns (r: int) {
+  ghost var g: int := *;
+  var x: int :| x > n;
+  if case n > 0 => r := 1; case n <= 0 => r := 2;
+  if * { r := *; }
+  while * decreases 0 { ghost var u :| u > n; }
+  while case r > 0 => r := r - 1;
+  assert true by { var q :| q > n; }
+}
+lemma L(n: int) { var x :| x > n; if * { } var y := *; }
+ghost method G(n: int) { var x :| x > n; if case n > 0 => case n <= 0 => }
+";
+    let args = ["resolve", "--enforce-determinism", "--show-snippets:false"];
+    let (exit, out) = run(&[&args[..], &["--stdin"]].concat(), Some(src));
+    assert_eq!(exit, ExitValue::DafnyError, "{out}");
+    let found: Vec<&str> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("<stdin>")?.split(" forbidden").next())
+        .collect();
+    let expected = [
+        "(2,22): Error: nondeterministic assignment",
+        "(3,13): Error: assign-such-that statement",
+        "(4,2): Error: case-based if statement",
+        "(5,2): Error: nondeterministic if statement",
+        "(5,14): Error: nondeterministic assignment",
+        "(6,2): Error: nondeterministic loop",
+        "(6,36): Error: assign-such-that statement",
+        "(7,2): Error: case-based loop",
+        "(8,25): Error: assign-such-that statement",
+    ];
+    assert_eq!(found, expected, "{out}");
+}
+
+/// BUG-D-049: a parameter without a literal gives no test, because `0` is not a datatype value.
+#[test]
+fn bug_d_049_types_without_literals() {
+    let src = r"
+datatype D = A | B
+type Big = x: int | x > 3 witness 4
+class C { constructor () {} }
+method OnD(d: D) { print 1; }
+method OnBig(b: Big) { print 1; }
+method OnC(c: C, a: array<int>) { print 1; }
+method OnF(f: int -> int) { print 1; }
+method OnSets(s: iset<int>, m: imap<int, int>, n: nat) { print 1; }
+";
+    let (exit, tests) = run(&["generate-tests", "--stdin"], Some(src));
+    assert_eq!(exit, ExitValue::Success, "{tests}");
+    assert_eq!(tests.matches("method {").count(), 1, "{tests}");
+    assert!(tests.contains("OnSets(iset{}, imap[], 0);"), "{tests}");
+    let (exit, out) = run(&["resolve", "--stdin"], Some(&format!("{src}{tests}")));
+    assert_eq!(exit, ExitValue::Success, "{out}");
 }

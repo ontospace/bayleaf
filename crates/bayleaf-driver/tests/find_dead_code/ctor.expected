@@ -1,0 +1,6 @@
+exit 2
+(0,-1): Warning: Test generation returned 2 warnings:
+ctor.dfy(4,4): Warning: Test Generation does not fully support class types as receivers of {:testEntry}-annotated methods.
+ Consider writing a wrapper method that creates a receiver and passes on the arguments to it
+ctor.dfy(14,29): Warning: Test Generation does not fully support class types as receivers of {:testEntry}-annotated methods.
+ Consider writing a wrapper method that creates a receiver and passes on the arguments to it

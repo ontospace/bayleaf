@@ -1,0 +1,13 @@
+audit auditor/order.dfy
+order.dfy(2,38): Warning: x1: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+order.dfy(2,60): Warning: x: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+order.dfy(1,47): Warning: a1: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+order.dfy(4,28): Warning: ak: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+order.dfy(1,69): Warning: a: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+order.dfy(3,50): Warning: y2: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+order.dfy(3,72): Warning: y1: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+order.dfy(3,106): Warning: y3: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+order.dfy(5,26): Warning: z: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+Dafny auditor completed with 9 findings
+Dafny program verifier did not attempt verification
+[exit 0]

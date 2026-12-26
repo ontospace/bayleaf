@@ -1,0 +1,16 @@
+resolve warn/old.dfy
+old.dfy(7,22): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+old.dfy(7,53): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+old.dfy(7,84): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+old.dfy(7,115): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+old.dfy(9,18): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+old.dfy(10,18): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+old.dfy(11,33): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+old.dfy(11,55): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+old.dfy(11,33): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+old.dfy(12,2): Warning: You have written an assert statement with a negated condition, but the lack of whitespace between 'assert' and '!' suggests you may be used to Rust and have accidentally negated the asserted condition. If you did not intend the negation, remove the '!' and the parentheses; if you do want the negation, please add a space between the 'assert' and '!'.
+old.dfy(12,10): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+old.dfy(15,40): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+old.dfy(15,18): Warning: invalid :induction attribute argument; expected 'false' or 'true' or lemma parameter; ignoring attribute
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

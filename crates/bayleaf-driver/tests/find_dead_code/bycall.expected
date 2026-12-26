@@ -1,0 +1,13 @@
+exit 0
+Code at bycall.dfy(9,38) is reachable.
+Code at bycall.dfy(10,11) is reachable.
+Code at bycall.dfy(6,10) is reachable.
+Code at bycall.dfy(11,2) is reachable.
+Code at bycall.dfy(5,2):initialstate is reachable.
+Code at bycall.dfy(8,10) is reachable.
+Code at bycall.dfy(7,28) is reachable.
+Code at bycall.dfy(9,36) is potentially unreachable.
+Code at bycall.dfy(9,38) is potentially unreachable.
+Code at bycall.dfy(7,26) is potentially unreachable.
+Code at bycall.dfy(7,28) is potentially unreachable.
+Out of 9 basic blocks, 5 are reachable.

@@ -1,0 +1,27 @@
+exit 0
+Code at shortcircuit.dfy(8,38) is reachable.
+Code at shortcircuit.dfy(9,11) is reachable.
+Code at shortcircuit.dfy(5,9) is reachable.
+Code at shortcircuit.dfy(10,2) is reachable.
+Code at shortcircuit.dfy(4,2):initialstate is reachable.
+Code at shortcircuit.dfy(5,13)#elseBranch is reachable.
+Code at shortcircuit.dfy(6,9) is reachable.
+Code at shortcircuit.dfy(5,23) is reachable.
+Code at shortcircuit.dfy(6,13)#elseBranch is reachable.
+Code at shortcircuit.dfy(7,9) is reachable.
+Code at shortcircuit.dfy(6,23) is reachable.
+Code at shortcircuit.dfy(7,13)#elseBranch is reachable.
+Code at shortcircuit.dfy(8,10) is reachable.
+Code at shortcircuit.dfy(7,24) is reachable.
+Code at shortcircuit.dfy(8,14)#elseBranch is reachable.
+Code at shortcircuit.dfy(8,9) is reachable.
+Code at shortcircuit.dfy(8,26) is reachable.
+Code at shortcircuit.dfy(8,35)#thenBranch is reachable.
+Code at shortcircuit.dfy(8,37) is reachable.
+Code at shortcircuit.dfy(8,20)#elseBranch is reachable.
+Code at shortcircuit.dfy(8,19)#thenBranch is reachable.
+Code at shortcircuit.dfy(8,30)#elseBranch is reachable.
+Code at shortcircuit.dfy(7,19)#thenBranch is potentially unreachable.
+Code at shortcircuit.dfy(6,18)#thenBranch is potentially unreachable.
+Code at shortcircuit.dfy(5,18)#thenBranch is potentially unreachable.
+Out of 25 basic blocks, 22 are reachable.

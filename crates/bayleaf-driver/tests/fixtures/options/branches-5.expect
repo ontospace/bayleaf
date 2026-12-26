@@ -1,0 +1,10 @@
+resolve branches/m5.dfy --allow-warnings
+m5.dfy(3,30): Warning: this branch is redundant
+m5.dfy(2,34): Warning: this branch is redundant
+m5.dfy(3,30): Warning: this branch is redundant
+m5.dfy(1,41): Warning: this branch is redundant
+m5.dfy(7,32): Warning: this branch is redundant
+m5.dfy(5,39): Warning: this branch is redundant
+m5.dfy(6,34): Warning: this branch is redundant
+Dafny program verifier did not attempt verification
+[exit 0]

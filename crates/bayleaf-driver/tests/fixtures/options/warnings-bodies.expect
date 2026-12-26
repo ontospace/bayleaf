@@ -1,0 +1,33 @@
+resolve warn/bodies.dfy
+bodies.dfy(4,2): Warning: the conclusion of the body of this forall statement will not be known outside the forall statement; consider using an 'ensures' clause
+bodies.dfy(9,8): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(9,29): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+bodies.dfy(10,8): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(10,30): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless lemma together with the {:axiom} attribute instead
+bodies.dfy(11,18): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(11,40): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(11,62): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless method together with the {:axiom} attribute instead
+bodies.dfy(11,85): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(11,91): Warning: when a method is imported, meaning it has no body and an {:extern} annotation, Dafny can not guarantee that its implementation satisfies its post-conditions (its ensures clauses and outputs that are subset types). To silence this warning, please add an {:axiom} attribute or use the option '--allow-external-contracts'.
+bodies.dfy(11,120): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(11,125): Warning: @VerifyOnly on members does not support arguments
+bodies.dfy(2,2): Warning: this forall statement has no body
+bodies.dfy(3,2): Warning: this loop has no body
+bodies.dfy(4,22): Warning: this loop has no body
+bodies.dfy(5,37): Warning: this forall statement has no body
+bodies.dfy(6,9): Warning: this forall statement has no body
+bodies.dfy(7,44): Warning: this forall statement has no body
+bodies.dfy(7,77): Warning: this loop has no body
+bodies.dfy(13,35): Warning: this loop has no body
+bodies.dfy(13,69): Warning: this loop has no body
+bodies.dfy(12,27): Warning: this loop has no body
+bodies.dfy(12,39): Warning: this forall statement has no body
+bodies.dfy(9,8): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(10,8): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(11,18): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(11,40): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(11,85): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(11,120): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+bodies.dfy(11,125): Warning: @VerifyOnly on members does not support arguments
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

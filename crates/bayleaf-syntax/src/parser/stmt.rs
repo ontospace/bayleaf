@@ -176,7 +176,7 @@ impl Parser<'_> {
                 },
                 AssignRhs::Havoc(sp) => Expr::Wildcard(sp),
                 AssignRhs::Expr(expr)
-                | AssignRhs::BindOrReturn(expr)
+                | AssignRhs::BindOrReturn(expr, _)
                 | AssignRhs::Expect { expr, .. } => expr,
             });
             if !self.eat(&TokenKind::Comma) {
@@ -323,7 +323,9 @@ impl Parser<'_> {
     }
 
     /// The right-hand sides after `:-`.
+    /// The values after `:-`, which is the previous token.
     fn parse_elephant_rhs_list(&mut self) -> Vec<AssignRhs> {
+        let op_span = self.prev_span();
         let start = self.la_span();
         let kind = match self.peek_kind(0) {
             TokenKind::KwAssert => Some(ExpectKind::Assert),
@@ -340,17 +342,17 @@ impl Parser<'_> {
                 kind,
                 expr,
                 msg: None,
-                by_block: None,
+                op_span,
                 span: start.merge(self.prev_span()),
             }
         } else {
-            AssignRhs::BindOrReturn(self.parse_expr_with(false, false))
+            AssignRhs::BindOrReturn(self.parse_expr_with(false, false), op_span)
         };
         self.parse_attributes();
         let mut rhs = vec![first];
         while self.eat(&TokenKind::Comma) {
             rhs.push(match self.parse_rhs() {
-                AssignRhs::Expr(expr) => AssignRhs::BindOrReturn(expr),
+                AssignRhs::Expr(expr) => AssignRhs::BindOrReturn(expr, op_span),
                 other => other,
             });
         }
@@ -369,14 +371,14 @@ impl Parser<'_> {
     }
 
     /// `[ "assume" { attribute } ] Expression`, after `:|`.
-    fn parse_such_that(&mut self) -> (bool, Vec<crate::model::ast::Attribute>, Expr) {
-        let has_assume = self.eat(&TokenKind::KwAssume);
-        let attrs = if has_assume {
+    fn parse_such_that(&mut self) -> (Option<Span>, Vec<crate::model::ast::Attribute>, Expr) {
+        let assume = self.eat(&TokenKind::KwAssume).then(|| self.prev_span());
+        let attrs = if assume.is_some() {
             self.parse_attributes()
         } else {
             Vec::new()
         };
-        (has_assume, attrs, self.parse_expr_with(false, true))
+        (assume, attrs, self.parse_expr_with(false, true))
     }
 
     fn parse_var_decl_stmt(&mut self) -> Stmt {
@@ -413,11 +415,14 @@ impl Parser<'_> {
             TokenKind::ColonBar | TokenKind::LBraceColon => {
                 attrs.extend(self.parse_attributes());
                 self.expect(&TokenKind::ColonBar);
-                let (has_assume, attrs, pred) = self.parse_such_that();
+                let op = self.prev_span();
+                let (assume, attrs, pred) = self.parse_such_that();
                 Some(VarInit::SuchThat {
+                    op,
                     attrs,
-                    has_assume,
-                    pred,
+                    assume,
+                    pred: Box::new(pred),
+                    op_span: op,
                 })
             }
             TokenKind::ColonMinus => {
@@ -431,15 +436,19 @@ impl Parser<'_> {
         });
         let proof = self.parse_by_or_semi("VarDeclStatement");
         if let Some(VarInit::Assign(rhs)) = &mut init {
-            attach_proof(rhs, proof);
+            extend_op_span(rhs, self.prev_span());
         }
-        Stmt::VarDecl {
+        if let Some(VarInit::SuchThat { op_span, .. }) = &mut init {
+            *op_span = op_span.merge(self.prev_span());
+        }
+        let stmt = Stmt::VarDecl {
             attrs,
             is_ghost,
             vars,
             init,
             span: start.merge(self.prev_span()),
-        }
+        };
+        with_proof(stmt, proof)
     }
 
     /// `var (a, b) := e;` or `var Ctor(a, b) := e;`
@@ -477,14 +486,15 @@ impl Parser<'_> {
         const PRODUCTION: &str = "AssignStatement";
         let start = self.la_span();
         if self.eat(&TokenKind::ColonMinus) {
-            let mut rhs = self.parse_elephant_rhs_list();
+            let rhs = self.parse_elephant_rhs_list();
             let proof = self.parse_by_or_semi(PRODUCTION);
-            attach_proof(&mut rhs, proof);
-            return Stmt::Assign {
+            let stmt = Stmt::Assign {
                 lhs: Vec::new(),
+                op: start,
                 rhs,
                 span: start.merge(self.prev_span()),
             };
+            return with_proof(stmt, proof);
         }
 
         let first = self.parse_lhs();
@@ -508,16 +518,21 @@ impl Parser<'_> {
             lhs.push(self.parse_lhs());
         }
         if self.eat(&TokenKind::ColonBar) {
-            let (has_assume, attrs, predicate) = self.parse_such_that();
-            self.parse_by_or_semi(PRODUCTION);
-            return Stmt::AssignSuchThat {
+            let op = self.prev_span();
+            let (assume, attrs, predicate) = self.parse_such_that();
+            let proof = self.parse_by_or_semi(PRODUCTION);
+            let stmt = Stmt::AssignSuchThat {
                 lhs,
+                op,
                 attrs,
-                has_assume,
+                assume,
                 predicate,
+                op_span: op,
                 span: start.merge(self.prev_span()),
             };
+            return with_proof(stmt, proof);
         }
+        let op = self.la_span();
         let mut rhs = if self.eat(&TokenKind::ColonEq) {
             self.parse_rhs_list()
         } else if self.eat(&TokenKind::ColonMinus) {
@@ -527,12 +542,14 @@ impl Parser<'_> {
             Vec::new()
         };
         let proof = self.parse_by_or_semi(PRODUCTION);
-        attach_proof(&mut rhs, proof);
-        Stmt::Assign {
+        extend_op_span(&mut rhs, self.prev_span());
+        let stmt = Stmt::Assign {
             lhs,
+            op,
             rhs,
             span: start.merge(self.prev_span()),
-        }
+        };
+        with_proof(stmt, proof)
     }
 
     fn finish_call_stmt(&mut self, expr: Expr, start: Span) -> Stmt {
@@ -585,8 +602,9 @@ impl Parser<'_> {
             self.parse_guard("IfStmt")
         };
         let then_branch = self.parse_block_stmt();
+        let saved_chain = self.chain;
         let else_branch = self.eat(&TokenKind::KwElse).then(|| {
-            Box::new(if self.at(&TokenKind::KwIf) {
+            Box::new(if self.at(&TokenKind::KwIf) && self.enter_chain() {
                 self.parse_if_stmt()
             } else {
                 if self.at(&TokenKind::LBraceColon) || self.at(&TokenKind::LBrace) {
@@ -597,6 +615,7 @@ impl Parser<'_> {
                 Stmt::Block(self.parse_block_stmt())
             })
         });
+        self.chain = saved_chain;
         Stmt::If {
             is_binding,
             guard_vars,
@@ -1253,10 +1272,13 @@ const fn empty_stmt(span: Span) -> Stmt {
     })
 }
 
-/// Give the proof of an assignment to the `assert` that it proves.
-fn attach_proof(rhs: &mut [AssignRhs], proof: Option<BlockStmt>) {
-    if let Some(AssignRhs::Expect { by_block, .. }) = rhs.first_mut() {
-        *by_block = proof;
+fn with_proof(stmt: Stmt, proof: Option<BlockStmt>) -> Stmt {
+    match proof {
+        Some(proof) => Stmt::ByProof {
+            stmt: Box::new(stmt),
+            proof,
+        },
+        None => stmt,
     }
 }
 
@@ -1316,6 +1338,15 @@ fn subsumes(a: BinOp, b: BinOp) -> bool {
                 | (BinOp::Lt, BinOp::Le)
                 | (BinOp::Gt, BinOp::Ge)
         )
+}
+
+/// Dafny underlines a statement from its operator to its end.
+fn extend_op_span(rhs: &mut [AssignRhs], end: Span) {
+    if let Some(AssignRhs::BindOrReturn(_, op_span) | AssignRhs::Expect { op_span, .. }) =
+        rhs.first_mut()
+    {
+        *op_span = op_span.merge(end);
+    }
 }
 
 fn desugar_while_cases(specs: Vec<SpecClause>, cases: Vec<CaseBranch>, span: Span) -> Stmt {

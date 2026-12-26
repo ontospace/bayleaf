@@ -1,0 +1,33 @@
+resolve branches/m4.dfy --allow-warnings
+m4.dfy(12,50): Warning: this branch is redundant
+m4.dfy(18,48): Warning: this branch is redundant
+m4.dfy(19,33): Warning: this branch is redundant
+m4.dfy(15,52): Warning: this branch is redundant
+m4.dfy(17,44): Warning: this branch is redundant
+m4.dfy(20,49): Warning: this branch is redundant
+m4.dfy(20,117): Warning: this branch is redundant
+m4.dfy(2,44): Warning: this branch is redundant
+m4.dfy(3,44): Warning: this branch is redundant
+m4.dfy(8,35): Warning: this branch is redundant
+m4.dfy(12,50): Warning: this branch is redundant
+m4.dfy(1,7): Related location: refining module
+m4.dfy(18,48): Warning: this branch is redundant
+m4.dfy(1,7): Related location: refining module
+m4.dfy(19,33): Warning: this branch is redundant
+m4.dfy(1,7): Related location: refining module
+m4.dfy(5,48): Warning: this branch is redundant
+m4.dfy(6,46): Warning: this branch is redundant
+m4.dfy(15,52): Warning: this branch is redundant
+m4.dfy(1,7): Related location: refining module
+m4.dfy(17,44): Warning: this branch is redundant
+m4.dfy(1,7): Related location: refining module
+m4.dfy(20,49): Warning: this branch is redundant
+m4.dfy(1,7): Related location: refining module
+m4.dfy(20,117): Warning: this branch is redundant
+m4.dfy(1,7): Related location: refining module
+m4.dfy(23,42): Warning: this branch is redundant
+m4.dfy(22,42): Warning: this branch is redundant
+m4.dfy(22,94): Warning: this branch is redundant
+m4.dfy(24,63): Warning: this branch is redundant
+Dafny program verifier did not attempt verification
+[exit 0]

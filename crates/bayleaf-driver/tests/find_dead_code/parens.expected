@@ -1,0 +1,22 @@
+exit 0
+Code at parens.dfy(6,52) is reachable.
+Code at parens.dfy(7,24) is reachable.
+Code at parens.dfy(7,29) is reachable.
+Code at parens.dfy(7,30) is reachable.
+Code at parens.dfy(8,14) is reachable.
+Code at parens.dfy(9,17) is reachable.
+Code at parens.dfy(10,2) is reachable.
+Code at parens.dfy(2,57):initialstate is reachable.
+Code at parens.dfy(3,27)#thenBranch is reachable.
+Code at parens.dfy(3,39) is reachable.
+Code at parens.dfy(4,27)#thenBranch is reachable.
+Code at parens.dfy(5,13) is reachable.
+Code at parens.dfy(4,45) is reachable.
+Code at parens.dfy(5,17)#elseBranch is reachable.
+Code at parens.dfy(5,29) is reachable.
+Code at parens.dfy(6,45) is reachable.
+Code at parens.dfy(6,31) is reachable.
+Code at parens.dfy(4,40)#elseBranch is reachable.
+Code at parens.dfy(5,22)#thenBranch is reachable.
+Code at parens.dfy(3,36)#elseBranch is reachable.
+Out of 20 basic blocks, 20 are reachable.

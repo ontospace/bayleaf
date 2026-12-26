@@ -1,0 +1,6 @@
+resolve exp5.dfy
+exp5.dfy(1,26): Error: expect statement is not allowed in this context (because this is a ghost method or because the statement is guarded by a specification-only expression)
+exp5.dfy(2,26): Error: expect statement is not allowed in this context (because this is a ghost method or because the statement is guarded by a specification-only expression)
+exp5.dfy(3,32): Error: expect statement is not allowed in this context (because this is a ghost method or because the statement is guarded by a specification-only expression)
+3 resolution/type errors detected in exp5.dfy
+[exit 2]

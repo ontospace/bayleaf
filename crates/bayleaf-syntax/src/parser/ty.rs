@@ -476,7 +476,7 @@ impl Parser<'_> {
     }
 
     fn scan_non_arrow_type(&self, at: Cursor, depth: usize) -> Option<Cursor> {
-        if depth >= super::MAX_PARSER_DEPTH {
+        if depth >= super::max_parser_depth() {
             return None;
         }
         let mut next = self.scan_next(at);

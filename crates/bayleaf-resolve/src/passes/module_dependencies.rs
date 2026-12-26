@@ -31,11 +31,17 @@ struct Graph<'a> {
     imports: HashMap<(usize, &'a str), usize>,
 }
 
+/// Returns the names of the modules in the order in which Dafny resolves them. Each module comes after
+/// the modules that it contains, refines or imports.
+///
+/// # Errors
 /// Returns the errors after which Dafny does not resolve the program.
-#[must_use]
-pub fn check_module_dependencies(ctx: &ResolverCtx, units: &[LoadedUnit]) -> Vec<Diagnostic> {
+pub fn order_modules(
+    ctx: &ResolverCtx,
+    units: &[LoadedUnit],
+) -> Result<Vec<Span>, Vec<Diagnostic>> {
     let Some(first) = units.first() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let root = Node {
         label: String::new(),
@@ -51,12 +57,19 @@ pub fn check_module_dependencies(ctx: &ResolverCtx, units: &[LoadedUnit]) -> Vec
         modules: HashMap::from([(0, 0)]),
         imports: HashMap::new(),
     };
-    for unit in units {
-        graph.collect(ctx, &unit.program.decls, 0);
+    for has_prefix in [false, true] {
+        for unit in units {
+            graph.collect(ctx, &unit.program.decls, 0, has_prefix);
+        }
     }
     let mut errors = graph.find_targets(ctx);
-    errors.extend(graph.cycles());
-    errors
+    let (order, cycles) = graph.order();
+    errors.extend(cycles);
+    if errors.is_empty() {
+        Ok(order)
+    } else {
+        Err(errors)
+    }
 }
 
 /// The name that an import gives to its module.
@@ -70,10 +83,11 @@ fn joined(path: &[Ident]) -> String {
 }
 
 impl<'a> Graph<'a> {
-    fn collect(&mut self, ctx: &ResolverCtx, decls: &'a [TopDecl], scope: usize) {
+    /// Dafny adds modules with a prefix, such as `module A.B`, after the other declarations.
+    fn collect(&mut self, ctx: &ResolverCtx, decls: &'a [TopDecl], scope: usize, has_prefix: bool) {
         for decl in decls {
             match decl {
-                TopDecl::Module(module) => {
+                TopDecl::Module(module) if (module.name.len() > 1) == has_prefix => {
                     if let Some((idx, node)) = self.module_node(ctx, module, scope) {
                         if let Some(name) = module.name.last() {
                             self.nodes[node].at = name.span;
@@ -81,10 +95,11 @@ impl<'a> Graph<'a> {
                         if module.refines.is_some() {
                             self.nodes[node].refining = Some(module);
                         }
-                        self.collect(ctx, &module.decls, idx);
+                        self.collect(ctx, &module.decls, idx, false);
+                        self.collect(ctx, &module.decls, idx, true);
                     }
                 }
-                TopDecl::Import(import) => {
+                TopDecl::Import(import) if !has_prefix => {
                     let Some(name) = import_name(import) else {
                         continue;
                     };
@@ -201,8 +216,9 @@ impl<'a> Graph<'a> {
         errors
     }
 
-    /// Reports a maximal set of cycles that have no node in common.
-    fn cycles(&self) -> Vec<Diagnostic> {
+    /// The names of the modules, each after those it depends on, and the errors for a maximal set of
+    /// cycles that have no node in common.
+    fn order(&self) -> (Vec<Span>, Vec<Diagnostic>) {
         #[derive(Clone, Copy, PartialEq)]
         enum State {
             New,
@@ -216,12 +232,16 @@ impl<'a> Graph<'a> {
             target.iter().chain(children).nth(i).copied()
         };
         let mut errors = Vec::new();
+        let mut order = Vec::new();
         let mut state = vec![State::New; self.nodes.len()];
         state[0] = State::Open;
         let mut stack = vec![(0, 0)];
         while let Some((node, i)) = stack.last_mut() {
             let Some(next) = successor(*node, *i) else {
                 state[*node] = State::Done;
+                if *node != 0 && self.nodes[*node].import.is_none() {
+                    order.push(self.nodes[*node].at);
+                }
                 stack.pop();
                 continue;
             };
@@ -260,7 +280,7 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        errors
+        (order, errors)
     }
 }
 

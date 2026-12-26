@@ -8,7 +8,9 @@ pub use ir::ast::{
 pub use ir::prelude::{build_core_theory, preprocess_prelude};
 pub use ir::print::format_boogie_program;
 pub use ir::{ast, prelude, print};
-pub use lower::translate_to_boogie;
+pub use lower::{
+    ReachabilityLowering, length_limit_axiom, translate_for_reachability, translate_to_boogie,
+};
 
 #[cfg(test)]
 mod tests {

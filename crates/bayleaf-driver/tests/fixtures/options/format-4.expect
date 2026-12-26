@@ -1,0 +1,9 @@
+format --print f2/bad.dfy f2/a.dfy
+bad.dfy(2,0): Error: rbrace expected
+method M() {
+  var x := 1;
+}
+1 file needs formatting.
+1 file failed to parse:
+  bad.dfy
+[exit 2]

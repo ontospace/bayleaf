@@ -1,0 +1,9 @@
+exit 0
+Code at loop_weak_invariant.dfy(11,16) is reachable.
+Code at loop_weak_invariant.dfy(4,10) is reachable.
+Code at loop_weak_invariant.dfy(3,14) is reachable.
+Code at loop_weak_invariant.dfy(13,2) is reachable.
+Code at loop_weak_invariant.dfy(2,52):initialstate is reachable.
+Code at loop_weak_invariant.dfy(5,4):aftersomeloopiterations is reachable.
+Code at loop_weak_invariant.dfy(9,14) is potentially unreachable.
+Out of 7 basic blocks, 6 are reachable.

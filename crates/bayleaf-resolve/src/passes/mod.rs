@@ -1,8 +1,14 @@
+pub mod bare_patterns;
 pub mod decl_resolve;
+pub mod determinism;
 pub mod expr_resolve;
 pub mod module_dependencies;
+pub mod precedence;
 pub mod pretype;
+pub mod redundant_branches;
 pub mod refine;
 pub mod refine_modules;
-mod refine_stmts;
+pub mod refine_stmts;
+pub mod shadow;
 pub mod stmt_resolve;
+pub mod warnings;

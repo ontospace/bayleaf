@@ -1,0 +1,26 @@
+resolve indent/p1.dfy
+p1.dfy(4,21): Warning: unusual indentation in right-hand operand of ==> (which ends at line 6, column 3); do you perhaps need parentheses?
+p1.dfy(3,13): Warning: unusual indentation in left-hand operand of ==> (which starts at line 2, column 12); do you perhaps need parentheses?
+p1.dfy(7,12): Warning: unusual indentation in else branch of if-then-else (which ends at line 9, column 5); do you perhaps need parentheses?
+p1.dfy(17,7): Warning: unusual indentation in left-hand operand of ==> (which starts at line 16, column 3); do you perhaps need parentheses?
+p1.dfy(20,4): Warning: unusual indentation in right-hand operand of ==> (which ends at line 22, column 3); do you perhaps need parentheses?
+p1.dfy(27,10): Warning: unusual indentation in right-hand operand of ==> (which ends at line 29, column 4); do you perhaps need parentheses?
+p1.dfy(25,4): Warning: unusual indentation in left-hand operand of <== (which starts at line 26, column 5); do you perhaps need parentheses?
+p1.dfy(33,4): Warning: unusual indentation in left-hand operand of <==> (which starts at line 32, column 3); do you perhaps need parentheses?
+p1.dfy(36,27): Warning: unusual indentation in right-hand operand of ==> (which ends at line 37, column 11); do you perhaps need parentheses?
+p1.dfy(40,2): Warning: unusual indentation in body of exists (which ends at line 42, column 11); do you perhaps need parentheses?
+p1.dfy(45,11): Warning: unusual indentation in else branch of if-then-else (which ends at line 46, column 7); do you perhaps need parentheses?
+p1.dfy(45,2): Warning: unusual indentation in body of let-expression (which ends at line 48, column 3); do you perhaps need parentheses?
+p1.dfy(55,12): Warning: unusual indentation in case expression (which ends at line 56, column 5); do you perhaps need parentheses?
+p1.dfy(67,13): Warning: unusual indentation in left-hand operand of ==> (which starts at line 66, column 12); do you perhaps need parentheses?
+p1.dfy(70,6): Warning: unusual indentation in left-hand operand of ==> (which starts at line 69, column 5); do you perhaps need parentheses?
+p1.dfy(74,7): Warning: unusual indentation in left-hand operand of ==> (which starts at line 73, column 6); do you perhaps need parentheses?
+p1.dfy(76,9): Warning: unusual indentation in left-hand operand of ==> (which starts at line 75, column 11); do you perhaps need parentheses?
+p1.dfy(81,7): Warning: unusual indentation in left-hand operand of ==> (which starts at line 80, column 16); do you perhaps need parentheses?
+p1.dfy(82,15): Warning: unusual indentation in else branch of if-then-else (which ends at line 83, column 7); do you perhaps need parentheses?
+p1.dfy(79,7): Warning: unusual indentation in left-hand operand of ==> (which starts at line 78, column 9); do you perhaps need parentheses?
+p1.dfy(86,6): Warning: unusual indentation in left-hand operand of ==> (which starts at line 85, column 9); do you perhaps need parentheses?
+p1.dfy(88,6): Warning: unusual indentation in left-hand operand of ==> (which starts at line 87, column 10); do you perhaps need parentheses?
+p1.dfy(89,6): Warning: unusual indentation in left-hand operand of ==> (which starts at line 88, column 25); do you perhaps need parentheses?
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

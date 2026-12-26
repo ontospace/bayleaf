@@ -1,0 +1,13 @@
+exit 0
+Code at heap.dfy(15,11) is potentially unreachable.
+Code at heap.dfy(14,23) is potentially unreachable.
+Code at heap.dfy(12,20) is potentially unreachable.
+Code at heap.dfy(13,16) is potentially unreachable.
+Code at heap.dfy(9,12) is potentially unreachable.
+Code at heap.dfy(10,13) is potentially unreachable.
+Code at heap.dfy(4,2):initialstate is potentially unreachable.
+Code at heap.dfy(16,2) is potentially unreachable.
+Code at heap.dfy(5,23) is potentially unreachable.
+Code at heap.dfy(6,13) is potentially unreachable.
+Code at heap.dfy(7,13) is potentially unreachable.
+Out of 11 basic blocks, 0 are reachable.

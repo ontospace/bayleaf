@@ -159,6 +159,19 @@ pub struct ResolverCtx {
     pub general_newtypes: bool,
     pub referrers: bool,
     pub allow_axioms: bool,
+    pub allow_external_contracts: bool,
+    pub warn_shadowing: bool,
+    /// The warnings about the clauses of members without a body, with the places of the members.
+    pub clause_warnings: Vec<(Span, Diagnostic)>,
+    /// The warnings about `{:induction}`.
+    pub induction_warnings: Vec<Diagnostic>,
+    /// The statements of the form `assert!(..)`.
+    pub negated_asserts: HashSet<Span>,
+    /// The quantifiers of the form `exists x :: A ==> B`.
+    pub exists_implications: HashSet<Span>,
+    pub enforce_determinism: bool,
+    /// With `--warn-missing-constructor-parentheses`, the patterns that need parentheses, as text.
+    pub bare_patterns: Option<HashMap<Span, String>>,
     pub included_files: HashSet<FileId>,
     pub report_unresolved_types: bool,
     /// The operand and the type of each `as` and `is`.
@@ -168,9 +181,22 @@ pub struct ResolverCtx {
     pub inferred_real_tests: HashSet<Span>,
     /// Errors that do not stop the later stages of Dafny.
     pub late_error_spans: HashSet<Span>,
+    /// The locals with a type in the text.
+    pub typed_locals: HashSet<LocalId>,
     /// How many of `diagnostics` come from declarations. The others come from bodies.
     pub declaration_error_count: usize,
     pub assume_such_that_spans: HashSet<Span>,
+    /// The token at which Dafny reports a call, for the span of each call statement and `new`.
+    pub call_tokens: HashMap<Span, Span>,
+    /// The `:- E;` of each expression `:- E; e`.
+    pub let_or_fail_spans: HashSet<Span>,
+    /// The `new;` that ends the first phase of each constructor.
+    pub new_phase_spans: HashSet<Span>,
+    /// The token at which Dafny reports the assignment to each target, for the span of the
+    /// statement: the `:=`, or the value when there are more targets.
+    pub assign_tokens: HashMap<Span, Vec<Span>>,
+    /// The token of the first `modifies` expression of each loop, for the span of the loop.
+    pub loop_frame_tokens: HashMap<Span, Span>,
     pub bind_or_return_info: HashMap<Span, (Ty, bool)>,
     datatype_idx: HashMap<DefId, usize>,
     class_idx: HashMap<DefId, usize>,
@@ -216,13 +242,27 @@ impl ResolverCtx {
             general_newtypes: false,
             referrers: false,
             allow_axioms: false,
+            allow_external_contracts: false,
+            warn_shadowing: false,
+            clause_warnings: Vec::new(),
+            induction_warnings: Vec::new(),
+            negated_asserts: HashSet::new(),
+            exists_implications: HashSet::new(),
+            enforce_determinism: false,
+            bare_patterns: None,
             included_files: HashSet::new(),
             report_unresolved_types: false,
             casts: Vec::new(),
             inferred_real_tests: HashSet::new(),
             late_error_spans: HashSet::new(),
+            typed_locals: HashSet::new(),
             declaration_error_count: 0,
             assume_such_that_spans: HashSet::new(),
+            call_tokens: HashMap::new(),
+            let_or_fail_spans: HashSet::new(),
+            new_phase_spans: HashSet::new(),
+            loop_frame_tokens: HashMap::new(),
+            assign_tokens: HashMap::new(),
             bind_or_return_info: HashMap::new(),
             datatype_idx: HashMap::new(),
             class_idx: HashMap::new(),
@@ -729,6 +769,10 @@ pub struct LocalScope {
     pub file_id: FileId,
     pub is_included: bool,
     pub in_ghost_or_spec: bool,
+    /// Is the enclosing function or method a ghost?
+    pub in_ghost_code: bool,
+    /// The last `while { case .. }`.
+    pub case_loop: Option<Span>,
     pub in_method: bool,
     pub in_requires: bool,
     pub in_call_args: bool,
@@ -751,6 +795,8 @@ impl LocalScope {
             file_id,
             is_included,
             in_ghost_or_spec: false,
+            in_ghost_code: false,
+            case_loop: None,
             in_method: false,
             in_requires: false,
             in_call_args: false,
@@ -764,6 +810,11 @@ impl LocalScope {
             enclosing_datatype: None,
             this_binding: None,
         }
+    }
+
+    /// Takes all names out of the scope.
+    pub fn pop_names(&mut self) {
+        self.frames = vec![HashMap::new()];
     }
 
     pub fn push_frame(&mut self) {

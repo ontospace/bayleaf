@@ -1,0 +1,13 @@
+exit 0
+Code at inline_rec.dfy(22,11) is reachable.
+Code at inline_rec.dfy(17,15) is reachable.
+Code at inline_rec.dfy(23,2) is reachable.
+Code at inline_rec.dfy(16,2):initialstate is reachable.
+Code at inline_rec.dfy(5,2):initialstate is reachable.
+Code at inline_rec.dfy(10,16) is reachable.
+Code at inline_rec.dfy(9,21) is reachable.
+Code at inline_rec.dfy(7,12) is reachable.
+Code at inline_rec.dfy(12,11) is reachable.
+Code at inline_rec.dfy(19,12) is potentially unreachable.
+Code at inline_rec.dfy(20,13) is potentially unreachable.
+Out of 11 basic blocks, 9 are reachable.

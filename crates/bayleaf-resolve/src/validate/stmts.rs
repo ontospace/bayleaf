@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 use bayleaf_core::{DafnyOptions, Span};
-use bayleaf_syntax::{ArrowKind, AssignRhs, Expr, MethodKind, SpecClause, Stmt, VarInit};
+use bayleaf_syntax::{ArrowKind, Expr, MethodKind, SpecClause, Stmt};
 
 use crate::model::hir::{
     TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind, TypedStmt,
@@ -12,8 +12,9 @@ use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::{PendingUnits, while_template};
 
+use super::determinism::check_determinism;
 use super::meta::{ValidationMeta, attr_is_true_flag, has_attr, is_inc};
-use super::visitor::{HirVisitor, walk_stmt};
+use crate::model::visitor::{HirVisitor, walk_stmt};
 
 /// Whether Dafny finds this error before it checks which fields and constants need a value.
 pub(super) fn precedes_initial_values(message: &str) -> bool {
@@ -38,9 +39,8 @@ pub(super) fn validate_statements(
     diags: &mut Vec<(Span, String)>,
 ) {
     check_resolved_stmts(ctx, pending, meta, diags);
-    check_ast_extract_counts(pending, diags);
-    check_enforce_determinism_classes(ctx, pending, opts, diags);
-    check_ast_flow_and_tests(pending, opts, diags);
+    check_determinism(ctx, pending, opts, diags);
+    check_ast_flow_and_tests(pending, diags);
     check_tail_recursion(ctx, pending, diags);
     validate_skeleton_and_loop_decreases(ctx, pending, diags);
 }
@@ -597,126 +597,6 @@ fn ty_contains_ref_value(ty: &Ty) -> bool {
     }
 }
 
-fn check_ast_extract_counts(pending: &PendingUnits, diags: &mut Vec<(Span, String)>) {
-    for pm in &pending.methods {
-        if is_inc(pending, pm.decl.span) {
-            continue;
-        }
-        if let Some(body) = &pm.decl.body {
-            walk_ast_extract_stmts(&body.stmts, diags);
-        }
-    }
-    for pf in &pending.functions {
-        if is_inc(pending, pf.decl.span) {
-            continue;
-        }
-        if let Some(body) = &pf.decl.by_method {
-            walk_ast_extract_stmts(&body.stmts, diags);
-        }
-    }
-}
-
-fn check_expect_arity(
-    lhs_len: usize,
-    rhs: &[AssignRhs],
-    span: Span,
-    diags: &mut Vec<(Span, String)>,
-) {
-    let has_expect = rhs.iter().any(|r| matches!(r, AssignRhs::Expect { .. }));
-    if has_expect && ((lhs_len == 0 && rhs.len() > 1) || (lhs_len > 1 && rhs.len() == 1)) {
-        diags.push((
-            span,
-            format!(
-                "number of lhs ({lhs_len}) must match number of rhs ({})",
-                rhs.len()
-            ),
-        ));
-    }
-}
-
-fn walk_ast_extract_stmts(stmts: &[Stmt], diags: &mut Vec<(Span, String)>) {
-    for s in stmts {
-        match s {
-            Stmt::VarDecl {
-                vars,
-                init: Some(VarInit::Assign(rhs)),
-                span,
-                ..
-            } => {
-                check_expect_arity(vars.len(), rhs, *span, diags);
-                for r in rhs {
-                    if let AssignRhs::Expr(Expr::StmtExpr { stmt, .. }) = r {
-                        walk_ast_extract_stmts(std::slice::from_ref(stmt.as_ref()), diags);
-                    }
-                }
-            }
-            Stmt::Assign { lhs, rhs, span } => {
-                check_expect_arity(lhs.len(), rhs, *span, diags);
-            }
-            Stmt::Block(b)
-            | Stmt::While { body: Some(b), .. }
-            | Stmt::For { body: Some(b), .. }
-            | Stmt::Forall { body: Some(b), .. }
-            | Stmt::Opaque { body: b, .. }
-            | Stmt::Assert {
-                by_block: Some(b), ..
-            } => walk_ast_extract_stmts(&b.stmts, diags),
-            Stmt::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                walk_ast_extract_stmts(&then_branch.stmts, diags);
-                if let Some(eb) = else_branch {
-                    walk_ast_extract_stmts(std::slice::from_ref(eb.as_ref()), diags);
-                }
-            }
-            Stmt::IfCase { cases, .. } => {
-                for c in cases {
-                    walk_ast_extract_stmts(&c.2, diags);
-                }
-            }
-            Stmt::Match { cases, .. } => {
-                for c in cases {
-                    walk_ast_extract_stmts(&c.body, diags);
-                }
-            }
-            Stmt::Label { stmt: inner, .. } => {
-                walk_ast_extract_stmts(std::slice::from_ref(inner.as_ref()), diags);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn check_enforce_determinism_classes(
-    ctx: &ResolverCtx,
-    pending: &PendingUnits,
-    opts: &DafnyOptions,
-    diags: &mut Vec<(Span, String)>,
-) {
-    if !opts.enforce_determinism {
-        return;
-    }
-    for pc in &pending.classes {
-        if is_inc(pending, pc.decl.span) || pc.fields.is_empty() {
-            continue;
-        }
-        let has_ctor = ctx.class_decl(pc.id).is_some_and(|c| {
-            c.methods.iter().any(|&mid| {
-                ctx.method(mid)
-                    .is_some_and(|m| m.kind == MethodKind::Constructor)
-            })
-        });
-        if !has_ctor {
-            diags.push((
-                pc.decl.span,
-                "since fields are initialized arbitrarily, constructor-less classes are forbidden by the --enforce-determinism option".to_owned(),
-            ));
-        }
-    }
-}
-
 #[derive(Default)]
 struct FlowLabels {
     all: HashSet<String>,
@@ -731,11 +611,7 @@ fn stmt_is_loop(mut stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::While { .. } | Stmt::For { .. })
 }
 
-fn check_ast_flow_and_tests(
-    pending: &PendingUnits,
-    opts: &DafnyOptions,
-    diags: &mut Vec<(Span, String)>,
-) {
+fn check_ast_flow_and_tests(pending: &PendingUnits, diags: &mut Vec<(Span, String)>) {
     for pm in &pending.methods {
         if is_inc(pending, pm.decl.span) {
             continue;
@@ -748,15 +624,7 @@ fn check_ast_flow_and_tests(
         }
         if let Some(body) = &pm.decl.body {
             let mut labels = FlowLabels::default();
-            check_ast_stmts_flow(
-                &body.stmts,
-                0,
-                &mut labels,
-                !pm.decl.returns.is_empty(),
-                pm.decl.is_ghost,
-                opts,
-                diags,
-            );
+            check_ast_stmts_flow(&body.stmts, 0, &mut labels, diags);
         }
     }
     for pf in &pending.functions {
@@ -777,39 +645,11 @@ fn check_ast_flow_and_tests(
                 all: req_labels,
                 ..FlowLabels::default()
             };
-            check_ast_expr_assert_labels(body, &mut labels, opts, diags);
+            check_ast_expr_assert_labels(body, &mut labels, diags);
         }
         if let Some(bm) = &pf.decl.by_method {
             let mut labels = FlowLabels::default();
-            check_ast_stmts_flow(&bm.stmts, 0, &mut labels, true, false, opts, diags);
-        }
-    }
-}
-
-fn check_assign_rhs_flow(
-    rhs: &[AssignRhs],
-    span: Span,
-    in_ghost: bool,
-    has_out_params: bool,
-    opts: &DafnyOptions,
-    diags: &mut Vec<(Span, String)>,
-) {
-    for r in rhs {
-        match r {
-            AssignRhs::Havoc(sp) if opts.enforce_determinism && !in_ghost => {
-                diags.push((
-                    *sp,
-                    "nondeterministic assignment forbidden by the --enforce-determinism option"
-                        .to_owned(),
-                ));
-            }
-            AssignRhs::BindOrReturn(_) if !has_out_params => {
-                diags.push((
-                    span,
-                    "A method containing a :- statement must have an out-parameter".to_owned(),
-                ));
-            }
-            _ => {}
+            check_ast_stmts_flow(&bm.stmts, 0, &mut labels, diags);
         }
     }
 }
@@ -819,23 +659,22 @@ fn check_ast_stmts_flow(
     stmts: &[Stmt],
     loop_depth: usize,
     labels: &mut FlowLabels,
-    has_out_params: bool,
-    in_ghost: bool,
-    opts: &DafnyOptions,
     diags: &mut Vec<(Span, String)>,
 ) {
     let mut local_assert_labels = Vec::new();
     for s in stmts {
         match s {
-            Stmt::Block(b) => check_ast_stmts_flow(
-                &b.stmts,
-                loop_depth,
-                labels,
-                has_out_params,
-                in_ghost,
-                opts,
-                diags,
-            ),
+            Stmt::Block(b) => {
+                check_ast_stmts_flow(&b.stmts, loop_depth, labels, diags);
+            }
+            Stmt::ByProof { stmt, proof } => {
+                let mut inner = FlowLabels {
+                    all: labels.all.clone(),
+                    ..FlowLabels::default()
+                };
+                check_ast_stmts_flow(&proof.stmts, 0, &mut inner, diags);
+                check_ast_stmts_flow(std::slice::from_ref(stmt), loop_depth, labels, diags);
+            }
             Stmt::Break {
                 label: None,
                 count,
@@ -918,9 +757,6 @@ fn check_ast_stmts_flow(
                     std::slice::from_ref(stmt.as_ref()),
                     loop_depth,
                     labels,
-                    has_out_params,
-                    in_ghost,
-                    opts,
                     diags,
                 );
                 if inserted_loop {
@@ -954,74 +790,30 @@ fn check_ast_stmts_flow(
                         all: labels.all.clone(),
                         ..FlowLabels::default()
                     };
-                    check_ast_stmts_flow(
-                        &b.stmts,
-                        0,
-                        &mut inner_labels,
-                        has_out_params,
-                        true,
-                        opts,
-                        diags,
-                    );
+                    check_ast_stmts_flow(&b.stmts, 0, &mut inner_labels, diags);
                 }
             }
             Stmt::While { body: Some(b), .. } | Stmt::For { body: Some(b), .. } => {
-                check_ast_stmts_flow(
-                    &b.stmts,
-                    loop_depth + 1,
-                    labels,
-                    has_out_params,
-                    in_ghost,
-                    opts,
-                    diags,
-                );
+                check_ast_stmts_flow(&b.stmts, loop_depth + 1, labels, diags);
             }
             Stmt::If {
-                cond,
                 then_branch,
                 else_branch,
-                span,
                 ..
             } => {
-                if opts.enforce_determinism && !in_ghost && cond.is_none() {
-                    diags.push((
-                        *span,
-                        "nondeterministic if statement forbidden by the --enforce-determinism option"
-                            .to_owned(),
-                    ));
-                }
-                check_ast_stmts_flow(
-                    &then_branch.stmts,
-                    loop_depth,
-                    labels,
-                    has_out_params,
-                    in_ghost,
-                    opts,
-                    diags,
-                );
+                check_ast_stmts_flow(&then_branch.stmts, loop_depth, labels, diags);
                 if let Some(eb) = else_branch {
                     check_ast_stmts_flow(
                         std::slice::from_ref(eb.as_ref()),
                         loop_depth,
                         labels,
-                        has_out_params,
-                        in_ghost,
-                        opts,
                         diags,
                     );
                 }
             }
             Stmt::IfCase { cases, .. } => {
                 for (_, _, body, _) in cases {
-                    check_ast_stmts_flow(
-                        body,
-                        loop_depth,
-                        labels,
-                        has_out_params,
-                        in_ghost,
-                        opts,
-                        diags,
-                    );
+                    check_ast_stmts_flow(body, loop_depth, labels, diags);
                 }
             }
             Stmt::CallOrExpr {
@@ -1031,68 +823,12 @@ fn check_ast_stmts_flow(
                     all: labels.all.clone(),
                     ..FlowLabels::default()
                 };
-                check_ast_stmts_flow(
-                    &b.stmts,
-                    0,
-                    &mut inner_labels,
-                    has_out_params,
-                    true,
-                    opts,
-                    diags,
-                );
+                check_ast_stmts_flow(&b.stmts, 0, &mut inner_labels, diags);
             }
             Stmt::Match { cases, .. } => {
                 for c in cases {
-                    check_ast_stmts_flow(
-                        &c.body,
-                        loop_depth,
-                        labels,
-                        has_out_params,
-                        in_ghost,
-                        opts,
-                        diags,
-                    );
+                    check_ast_stmts_flow(&c.body, loop_depth, labels, diags);
                 }
-            }
-            Stmt::VarDecl {
-                is_ghost,
-                init,
-                span,
-                ..
-            } => {
-                let eff_ghost = in_ghost || *is_ghost;
-                if let Some(init) = init {
-                    match init {
-                        VarInit::SuchThat { .. } => {
-                            if opts.enforce_determinism && !eff_ghost {
-                                diags.push((
-                                    *span,
-                                    "nondeterministic assignment forbidden by the --enforce-determinism option".to_owned(),
-                                ));
-                            }
-                        }
-                        VarInit::Assign(rhs) => {
-                            check_assign_rhs_flow(
-                                rhs,
-                                *span,
-                                eff_ghost,
-                                has_out_params,
-                                opts,
-                                diags,
-                            );
-                        }
-                    }
-                }
-            }
-            Stmt::Assign { rhs, span, .. } => {
-                check_assign_rhs_flow(rhs, *span, in_ghost, has_out_params, opts, diags);
-            }
-            Stmt::AssignSuchThat { span, .. } if opts.enforce_determinism && !in_ghost => {
-                diags.push((
-                    *span,
-                    "nondeterministic assignment forbidden by the --enforce-determinism option"
-                        .to_owned(),
-                ));
             }
             _ => {}
         }
@@ -1106,7 +842,6 @@ fn check_ast_stmts_flow(
 fn check_ast_expr_assert_labels(
     expr: &Expr,
     labels: &mut FlowLabels,
-    opts: &DafnyOptions,
     diags: &mut Vec<(Span, String)>,
 ) {
     match expr {
@@ -1136,20 +871,12 @@ fn check_ast_expr_assert_labels(
                         all: labels.all.clone(),
                         ..FlowLabels::default()
                     };
-                    check_ast_stmts_flow(&b.stmts, 0, &mut inner_labels, true, true, opts, diags);
+                    check_ast_stmts_flow(&b.stmts, 0, &mut inner_labels, diags);
                 }
             } else {
-                check_ast_stmts_flow(
-                    std::slice::from_ref(stmt.as_ref()),
-                    0,
-                    labels,
-                    true,
-                    true,
-                    opts,
-                    diags,
-                );
+                check_ast_stmts_flow(std::slice::from_ref(stmt.as_ref()), 0, labels, diags);
             }
-            check_ast_expr_assert_labels(inner, labels, opts, diags);
+            check_ast_expr_assert_labels(inner, labels, diags);
             if let Some(l) = added_lbl {
                 labels.all.remove(&l);
             }
@@ -1166,16 +893,16 @@ fn check_ast_expr_assert_labels(
         | Expr::Fresh { expr: e, .. }
         | Expr::Allocated(e, _)
         | Expr::NamedArg { value: e, .. } => {
-            check_ast_expr_assert_labels(e, labels, opts, diags);
+            check_ast_expr_assert_labels(e, labels, diags);
         }
         Expr::Binary { left, right, .. } => {
-            check_ast_expr_assert_labels(left, labels, opts, diags);
-            check_ast_expr_assert_labels(right, labels, opts, diags);
+            check_ast_expr_assert_labels(left, labels, diags);
+            check_ast_expr_assert_labels(right, labels, diags);
         }
         Expr::ChainedRel { first, ops, .. } => {
-            check_ast_expr_assert_labels(first, labels, opts, diags);
+            check_ast_expr_assert_labels(first, labels, diags);
             for (_, e) in ops {
-                check_ast_expr_assert_labels(e, labels, opts, diags);
+                check_ast_expr_assert_labels(e, labels, diags);
             }
         }
         Expr::Tuple(es, _)
@@ -1183,17 +910,17 @@ fn check_ast_expr_assert_labels(
         | Expr::SetDisplay { elems: es, .. }
         | Expr::MultisetDisplay { elems: es, .. } => {
             for e in es {
-                check_ast_expr_assert_labels(e, labels, opts, diags);
+                check_ast_expr_assert_labels(e, labels, diags);
             }
         }
         Expr::SeqComprehension { len, init, .. } => {
-            check_ast_expr_assert_labels(len, labels, opts, diags);
-            check_ast_expr_assert_labels(init, labels, opts, diags);
+            check_ast_expr_assert_labels(len, labels, diags);
+            check_ast_expr_assert_labels(init, labels, diags);
         }
         Expr::MapDisplay { entries, .. } => {
             for (k, v) in entries {
-                check_ast_expr_assert_labels(k, labels, opts, diags);
-                check_ast_expr_assert_labels(v, labels, opts, diags);
+                check_ast_expr_assert_labels(k, labels, diags);
+                check_ast_expr_assert_labels(v, labels, diags);
             }
         }
         Expr::SetComprehension {
@@ -1203,27 +930,27 @@ fn check_ast_expr_assert_labels(
             ..
         } => {
             if let Some(r) = range {
-                check_ast_expr_assert_labels(r, labels, opts, diags);
+                check_ast_expr_assert_labels(r, labels, diags);
             }
             if let Some(t) = term {
-                check_ast_expr_assert_labels(t, labels, opts, diags);
+                check_ast_expr_assert_labels(t, labels, diags);
             }
             if let Some(v) = map_val {
-                check_ast_expr_assert_labels(v, labels, opts, diags);
+                check_ast_expr_assert_labels(v, labels, diags);
             }
         }
         Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } => {
-            check_ast_expr_assert_labels(callee, labels, opts, diags);
+            check_ast_expr_assert_labels(callee, labels, diags);
             for a in args {
-                check_ast_expr_assert_labels(a, labels, opts, diags);
+                check_ast_expr_assert_labels(a, labels, diags);
             }
         }
         Expr::Index {
             receiver, indices, ..
         } => {
-            check_ast_expr_assert_labels(receiver, labels, opts, diags);
+            check_ast_expr_assert_labels(receiver, labels, diags);
             for idx in indices {
-                check_ast_expr_assert_labels(idx, labels, opts, diags);
+                check_ast_expr_assert_labels(idx, labels, diags);
             }
         }
         Expr::If {
@@ -1232,32 +959,32 @@ fn check_ast_expr_assert_labels(
             else_branch,
             ..
         } => {
-            check_ast_expr_assert_labels(cond, labels, opts, diags);
-            check_ast_expr_assert_labels(then_branch, labels, opts, diags);
-            check_ast_expr_assert_labels(else_branch, labels, opts, diags);
+            check_ast_expr_assert_labels(cond, labels, diags);
+            check_ast_expr_assert_labels(then_branch, labels, diags);
+            check_ast_expr_assert_labels(else_branch, labels, diags);
         }
         Expr::Let { rhs, body, .. } => {
             for r in rhs {
-                check_ast_expr_assert_labels(r, labels, opts, diags);
+                check_ast_expr_assert_labels(r, labels, diags);
             }
-            check_ast_expr_assert_labels(body, labels, opts, diags);
+            check_ast_expr_assert_labels(body, labels, diags);
         }
         Expr::Match {
             scrutinee, cases, ..
         } => {
-            check_ast_expr_assert_labels(scrutinee, labels, opts, diags);
+            check_ast_expr_assert_labels(scrutinee, labels, diags);
             for c in cases {
-                check_ast_expr_assert_labels(&c.body, labels, opts, diags);
+                check_ast_expr_assert_labels(&c.body, labels, diags);
             }
         }
         Expr::Quantifier { range, body, .. } => {
             if let Some(r) = range {
-                check_ast_expr_assert_labels(r, labels, opts, diags);
+                check_ast_expr_assert_labels(r, labels, diags);
             }
-            check_ast_expr_assert_labels(body, labels, opts, diags);
+            check_ast_expr_assert_labels(body, labels, diags);
         }
         Expr::Lambda { body, .. } => {
-            check_ast_expr_assert_labels(body, labels, opts, diags);
+            check_ast_expr_assert_labels(body, labels, diags);
         }
         _ => {}
     }

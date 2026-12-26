@@ -1,0 +1,101 @@
+audit auditor/expressions.dfy
+expressions.dfy(3,22): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(4,49): Warning: assume keyword in assign-such-that statement has no {:axiom} annotation
+expressions.dfy(5,43): Warning: assume keyword in update-with-failure statement has no {:axiom} annotation
+expressions.dfy(6,75): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(6,118): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(7,79): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(7,104): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(8,68): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(8,93): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(9,59): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(9,82): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(9,116): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(10,63): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(10,90): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(10,139): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(10,168): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(11,78): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(11,101): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(11,124): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(11,156): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(11,176): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(11,204): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(12,48): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(12,79): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(12,139): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(12,107): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(12,167): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(13,48): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(13,69): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(13,98): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(13,125): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(13,148): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(13,177): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(13,216): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(13,240): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(13,266): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(14,67): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(14,97): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(14,120): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(14,145): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(14,180): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(14,221): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(15,78): Warning: assume statement has no {:axiom} annotation
+expressions.dfy(3,22): Warning: H: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(5,43): Warning: A2: Definition has `assume {:axiom}` statement in body. Possible mitigation: Replace with `assert` and prove.
+expressions.dfy(6,75): Warning: A3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(6,118): Warning: A3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(6,118): Warning: A3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(6,75): Warning: A3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(6,118): Warning: A3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(6,118): Warning: A3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(7,79): Warning: A4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(7,104): Warning: A4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(8,93): Warning: A5: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(8,68): Warning: A5: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(9,59): Warning: A6: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(9,82): Warning: A6: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(9,116): Warning: A6: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(10,63): Warning: A7: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(10,90): Warning: A7: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(10,139): Warning: A7: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(10,168): Warning: A7: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(11,78): Warning: A8: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(11,101): Warning: A8: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(11,124): Warning: A8: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(11,156): Warning: A8: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(11,176): Warning: A8: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(11,204): Warning: A8: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(12,167): Warning: B2: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(12,167): Warning: B2: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(12,139): Warning: B2: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(12,48): Warning: B2: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(12,107): Warning: B2: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(12,79): Warning: B2: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(13,199): Warning: B3: Definition has `assume {:axiom}` statement in body. Possible mitigation: Replace with `assert` and prove.
+expressions.dfy(13,266): Warning: B3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(13,48): Warning: B3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(13,48): Warning: B3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(13,69): Warning: B3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(13,98): Warning: B3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(13,125): Warning: B3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(13,148): Warning: B3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(13,177): Warning: B3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(13,216): Warning: B3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(13,240): Warning: B3: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(14,120): Warning: B4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(14,97): Warning: B4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(14,67): Warning: B4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(14,97): Warning: B4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(14,67): Warning: B4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(14,97): Warning: B4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(14,67): Warning: B4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(14,145): Warning: B4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(14,180): Warning: B4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(14,221): Warning: B4: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(15,78): Warning: PQ: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+expressions.dfy(15,78): Warning: PQ: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+Dafny auditor completed with 54 findings
+Dafny program verifier did not attempt verification
+[exit 0]

@@ -1,0 +1,10 @@
+exit 0
+Code at two_mod.dfy(3,51):initialstate is reachable.
+Code at two_mod.dfy(3,61) is reachable.
+Code at two_mod.dfy(3,59) is reachable.
+Code at two_mod.dfy(8,95) is reachable.
+Code at two_mod.dfy(8,64) is reachable.
+Code at two_mod.dfy(8,97) is reachable.
+Code at two_mod.dfy(8,49):initialstate is reachable.
+Code at two_mod.dfy(8,84) is reachable.
+Out of 8 basic blocks, 8 are reachable.

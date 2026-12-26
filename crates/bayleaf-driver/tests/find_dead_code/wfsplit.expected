@@ -1,0 +1,29 @@
+exit 0
+Code at wfsplit.dfy(5,75) is potentially unreachable.
+Code at wfsplit.dfy(6,25) is potentially unreachable.
+Code at wfsplit.dfy(7,10) is potentially unreachable.
+Code at wfsplit.dfy(3,62):initialstate is reachable.
+Code at wfsplit.dfy(8,2) is reachable.
+Code at wfsplit.dfy(4,10) is reachable.
+Code at wfsplit.dfy(9,49):initialstate is potentially unreachable.
+Code at wfsplit.dfy(14,2) is potentially unreachable.
+Code at wfsplit.dfy(10,10) is potentially unreachable.
+Code at wfsplit.dfy(11,27) is potentially unreachable.
+Code at wfsplit.dfy(12,25) is potentially unreachable.
+Code at wfsplit.dfy(13,10) is potentially unreachable.
+Code at wfsplit.dfy(17,52) is potentially unreachable.
+Code at wfsplit.dfy(18,10) is potentially unreachable.
+Code at wfsplit.dfy(15,49):initialstate is reachable.
+Code at wfsplit.dfy(19,2) is reachable.
+Code at wfsplit.dfy(16,10) is reachable.
+Code at wfsplit.dfy(20,49):initialstate is potentially unreachable.
+Code at wfsplit.dfy(24,2) is potentially unreachable.
+Code at wfsplit.dfy(21,10) is potentially unreachable.
+Code at wfsplit.dfy(22,39) is potentially unreachable.
+Code at wfsplit.dfy(23,10) is potentially unreachable.
+Code at wfsplit.dfy(27,65) is reachable.
+Code at wfsplit.dfy(28,10) is reachable.
+Code at wfsplit.dfy(26,10) is reachable.
+Code at wfsplit.dfy(29,2) is reachable.
+Code at wfsplit.dfy(25,49):initialstate is reachable.
+Out of 27 basic blocks, 11 are reachable.

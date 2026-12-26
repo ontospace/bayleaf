@@ -1,0 +1,4 @@
+resolve b1d/sub/dfyconfig.toml
+Warning: option 'zz' that was specified in the project file, is not a valid Dafny option.
+dfyconfig.toml(1,0): Error: could not parse value 'maybe' for option 'enforce-determinism' that has type 'Boolean'
+[exit 1]

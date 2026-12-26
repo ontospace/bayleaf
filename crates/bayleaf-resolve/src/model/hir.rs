@@ -27,6 +27,22 @@ pub struct VarDeclHir {
     pub span: Span,
 }
 
+impl DatatypeFieldHir {
+    /// Whether the argument `arg` of the constructor is the default value of this field.
+    #[must_use]
+    pub fn is_default_argument(&self, arg: &TypedExpr) -> bool {
+        self.default.as_ref().is_some_and(|d| d.span == arg.span)
+    }
+}
+
+impl VarDeclHir {
+    /// Whether the argument `arg` of a call is the default value of this parameter.
+    #[must_use]
+    pub fn is_default_argument(&self, arg: &TypedExpr) -> bool {
+        self.default.as_ref().is_some_and(|d| d.span == arg.span)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldHir {
     pub name: String,
@@ -267,6 +283,8 @@ pub struct FunctionHir {
     pub has_explicit_decreases: bool,
     pub body: Option<TypedExpr>,
     pub by_method: Option<Vec<TypedStmt>>,
+    /// The component of the `by method` body in the call graph.
+    pub by_method_scc_id: Option<usize>,
     /// The `by` keyword of a `by method` body.
     pub by_span: Option<Span>,
     pub file_id: FileId,
@@ -333,6 +351,13 @@ pub struct TypedExpr {
 }
 
 impl TypedExpr {
+    /// Whether this argument of the call at `call` is the default value of the parameter: its text
+    /// is outside the call.
+    #[must_use]
+    pub fn is_default_argument(&self, call: Span) -> bool {
+        self.span.file != call.file || self.span.start < call.start || call.end < self.span.end
+    }
+
     /// The position that Dafny gives to this expression: a binary expression has the position of
     /// its operator.
     ///
@@ -665,6 +690,9 @@ pub struct TypedCalcLine {
     pub hints: Vec<Vec<TypedStmt>>,
 }
 
+/// The label of an assertion whose proof is for the next statement: `x := e by { ... }`.
+pub const NEXT_STMT_PROOF: &str = "$next";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum TypedStmtKind {
@@ -728,6 +756,7 @@ pub enum TypedStmtKind {
         scrutinee: TypedExpr,
         cases: Vec<TypedMatchCaseStmt>,
     },
+    /// With the label [`NEXT_STMT_PROOF`], `by_block` proves the checks of the next statement.
     Assert {
         label: Option<String>,
         expr: TypedExpr,
@@ -829,6 +858,12 @@ pub struct ResolvedProgram {
     pub methods: Vec<MethodHir>,
     pub type_param_bounds: std::collections::HashMap<u32, Vec<Ty>>,
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
+    /// The names of the modules in the order in which Dafny resolves them.
+    pub module_order: Vec<Span>,
+    /// The names of the functions and methods with a parameter of a subset type.
+    pub subset_inputs: std::collections::HashSet<Span>,
+    /// The names of the functions and methods with a result of a subset type.
+    pub subset_outputs: std::collections::HashSet<Span>,
     /// The name of the refining module that each copy of declarations is for. The copy 1 is the first.
     pub refining_modules: Vec<Span>,
     /// The path of the module of each copy.
@@ -861,6 +896,14 @@ pub struct ResolvedProgram {
     pub constrained_literal_patterns: std::collections::HashSet<Span>,
     /// The loops without a body, by the position of the loop.
     pub bodyless_loops: std::collections::HashMap<Span, LoopFrame>,
+    /// The calls in compiled code of functions with a `by method` body.
+    pub by_method_calls: std::collections::HashSet<Span>,
+    /// The components with more than one node have the numbers below this one.
+    pub mutual_scc_count: usize,
+    /// The components with a node that is not a function. A call in them is not co-recursive.
+    pub mixed_sccs: std::collections::HashSet<usize>,
+    /// The components of the datatypes that are in a cycle.
+    pub datatype_sccs: std::collections::HashMap<DefId, usize>,
     pub warnings: Vec<bayleaf_core::Diagnostic>,
     pub next_local_id: u32,
     pub next_def_id: u32,

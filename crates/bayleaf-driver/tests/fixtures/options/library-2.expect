@@ -1,0 +1,6 @@
+verify library/u.dfy --library library/l.dfy
+CLI: Warning: The file 'l.dfy' was passed to --library. Verification for that file might have used options incompatible with the current ones, or might have been skipped entirely. Use a .doo file to enable Dafny to check that compatible options were used
+l.dfy(10,6): Warning: unusual indentation in left-hand operand of ==> (which starts at line 9, column 7); do you perhaps need parentheses?
+Dafny program verifier finished with 1 verified, 0 errors
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

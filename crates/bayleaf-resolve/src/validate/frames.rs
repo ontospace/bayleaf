@@ -11,7 +11,7 @@ use crate::passes::decl_resolve::PendingUnits;
 
 use super::bounds::frame_span;
 use super::meta::{ValidationMeta, is_inc};
-use super::visitor::{HirVisitor, walk_expr, walk_stmt};
+use crate::model::visitor::{HirVisitor, walk_expr, walk_stmt};
 
 pub(super) fn validate_frames(
     ctx: &ResolverCtx,
@@ -104,6 +104,20 @@ fn position(ctx: &ResolverCtx, expr: &TypedExpr) -> Span {
     Span {
         start: start.max(expr.span.start),
         ..expr.span
+    }
+}
+
+/// The position of the parenthesis of the call at `call`, which Dafny gives in errors. `end` is
+/// the text from the parenthesis if the call has no argument.
+pub(super) fn call_parenthesis(call: Span, args: &[TypedExpr], end: &str) -> Span {
+    let end = u32::try_from(end.len()).unwrap_or_default();
+    let start = match args.first() {
+        Some(arg) if !arg.is_default_argument(call) => arg.span.start.saturating_sub(1),
+        _ => call.end.saturating_sub(end),
+    };
+    Span {
+        start: start.max(call.start),
+        ..call
     }
 }
 

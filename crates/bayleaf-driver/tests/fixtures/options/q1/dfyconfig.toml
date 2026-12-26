@@ -1,0 +1,3 @@
+excludes = ["other/**"]
+[options]
+warn-shadowing = true

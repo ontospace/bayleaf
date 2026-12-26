@@ -1,5 +1,5 @@
+use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -7,19 +7,16 @@ use std::path::Path;
 
 use bayleaf_boogie::translate_to_boogie;
 use bayleaf_core::{AuditReportFormat, DafnyOptions, ExitValue, SourceMap, Span};
-use bayleaf_resolve::hir::{
-    FunctionHir, MethodHir, ResolvedProgram, SpecClauseHir, SpecKind, TypedExpr, TypedExprKind,
-    TypedStmt, TypedStmtKind, VarDeclHir,
-};
-use bayleaf_resolve::types::{DefId, Ty};
+use bayleaf_resolve::hir::{ResolvedProgram, VarDeclHir};
+use bayleaf_resolve::types::Ty;
 use bayleaf_rewrite::rewrite_program;
-use bayleaf_smt::{Z3Status, solve_vcs_detailed};
-use bayleaf_syntax::{BinOp, MethodKind, UnOp};
+use bayleaf_smt::solve_vcs_detailed;
+use bayleaf_syntax::MethodKind;
 use bayleaf_vc::generate_vcs;
 
 use crate::pipeline::{
-    LoadedProgram, escape_html, format_dafny_ty, format_location, load_and_parse, resolve_loaded,
-    validate_options, write_file_creating_parents,
+    LoadedProgram, escape_html, format_dafny_ty, load_and_parse, resolve_loaded, validate_options,
+    write_file_creating_parents,
 };
 
 fn load_resolved(
@@ -43,7 +40,7 @@ pub fn run_doc(
         Err(exit) => return exit,
     };
 
-    let is_html = opts.audit_report_format == AuditReportFormat::Html;
+    let is_html = opts.audit_report_format == Some(AuditReportFormat::Html);
     let rendered = if is_html {
         render_doc_html(&program.primary_basename, &resolved, &program.sources)
     } else {
@@ -217,7 +214,9 @@ fn render_generated_tests(
         {
             continue;
         }
-        let args: Vec<String> = f.params.iter().map(|p| sample_dafny_value(&p.ty)).collect();
+        let Some(args) = sample_arguments(&f.params) else {
+            continue;
+        };
         let _ = writeln!(
             out,
             "\nmethod {test_attr} Test_{}_{}() {{",
@@ -241,7 +240,9 @@ fn render_generated_tests(
         {
             continue;
         }
-        let args: Vec<String> = m.params.iter().map(|p| sample_dafny_value(&p.ty)).collect();
+        let Some(args) = sample_arguments(&m.params) else {
+            continue;
+        };
         let _ = writeln!(
             out,
             "\nmethod {test_attr} Test_{}_{}() {{",
@@ -274,24 +275,31 @@ fn render_generated_tests(
     out
 }
 
-fn sample_dafny_value(ty: &Ty) -> String {
-    match ty.unwrap_ghost() {
+fn sample_arguments(params: &[VarDeclHir]) -> Option<Vec<String>> {
+    params.iter().map(|p| sample_dafny_value(&p.ty)).collect()
+}
+
+/// A literal of the type. Some types have none, and `0` or `[]` may not be in a constrained type.
+fn sample_dafny_value(ty: &Ty) -> Option<String> {
+    Some(match ty.unwrap_ghost() {
         Ty::Bool => "true".to_owned(),
+        Ty::Int | Ty::Nat => "0".to_owned(),
         Ty::Real => "0.0".to_owned(),
         Ty::Char => "'a'".to_owned(),
         Ty::Seq(inner) if matches!(inner.as_ref(), Ty::Char) => "\"\"".to_owned(),
         Ty::Seq(_) => "[]".to_owned(),
-        Ty::Set(_) | Ty::ISet(_) => "{}".to_owned(),
+        Ty::Set(_) => "{}".to_owned(),
+        Ty::ISet(_) => "iset{}".to_owned(),
         Ty::MultiSet(_) => "multiset{}".to_owned(),
-        Ty::Map(_, _) | Ty::IMap(_, _) => "map[]".to_owned(),
+        Ty::Map(_, _) => "map[]".to_owned(),
+        Ty::IMap(_, _) => "imap[]".to_owned(),
         Ty::Tuple(elems) => {
-            let inner: Vec<String> = elems.iter().map(sample_dafny_value).collect();
-            format!("({})", inner.join(", "))
+            let inner: Option<Vec<String>> = elems.iter().map(sample_dafny_value).collect();
+            format!("({})", inner?.join(", "))
         }
         Ty::BitVec(w) => format!("(0 as bv{w})"),
-        Ty::Subset { base, .. } | Ty::Newtype { base, .. } => sample_dafny_value(base),
-        _ => "0".to_owned(),
-    }
+        _ => return None,
+    })
 }
 
 fn sanitize_test_id(s: &str) -> String {
@@ -304,443 +312,6 @@ fn sanitize_test_id(s: &str) -> String {
             }
         })
         .collect()
-}
-
-/// Execute `bayleaf find-dead-code`.
-pub fn run_find_dead_code(
-    opts: &DafnyOptions,
-    stdin_override: Option<String>,
-    stdout: &mut impl io::Write,
-) -> ExitValue {
-    let (program, resolved) = match load_resolved(opts, stdin_override, stdout) {
-        Ok(loaded) => loaded,
-        Err(exit) => return exit,
-    };
-
-    // Probe in declaration order, so that the loops below can take the verdicts in turn.
-    let method_probes = resolved
-        .methods
-        .iter()
-        .filter(|m| needs_method_probe(m))
-        .map(method_probe);
-    let function_probes = resolved
-        .functions
-        .iter()
-        .filter(|f| needs_function_probe(f))
-        .map(function_probe);
-    let probes: Vec<MethodHir> = method_probes.chain(function_probes).collect();
-    let mut vacuous = probe_vacuity(&resolved, probes, opts, &program.sources).into_iter();
-
-    let mut findings: Vec<(Span, String)> = Vec::new();
-    for m in &resolved.methods {
-        if m.is_included {
-            continue;
-        }
-        if let Some(body) = &m.body {
-            scan_dead_stmts(body, &mut findings);
-        }
-        if needs_method_probe(m) && vacuous.next() == Some(true) {
-            findings.push(vacuous_precondition_finding(m.span, &m.full_name));
-        }
-    }
-    for f in &resolved.functions {
-        if f.is_included {
-            continue;
-        }
-        if let Some(body) = &f.body {
-            scan_dead_expr(body, &mut findings);
-        }
-        if let Some(body) = &f.by_method {
-            scan_dead_stmts(body, &mut findings);
-        }
-        if needs_function_probe(f) && vacuous.next() == Some(true) {
-            findings.push(vacuous_precondition_finding(f.span, &f.full_name));
-        }
-    }
-
-    for (span, msg) in &findings {
-        let loc = format_location(*span, &program.sources, opts.use_basename_for_filename);
-        let _ = writeln!(stdout, "{loc}: Warning: [DeadCode] {msg}");
-    }
-    let _ = writeln!(
-        stdout,
-        "Dead code analysis complete: {} finding(s).",
-        findings.len()
-    );
-    ExitValue::Success
-}
-
-fn vacuous_precondition_finding(span: Span, full_name: &str) -> (Span, String) {
-    (
-        span,
-        format!("Precondition of `{full_name}` is unsatisfiable (vacuous dead code)"),
-    )
-}
-
-/// Equality of two constant boolean or integer-literal expressions.
-fn eval_const_eq(left: &TypedExpr, right: &TypedExpr) -> Option<bool> {
-    if let (Some(a), Some(b)) = (eval_const_bool(left), eval_const_bool(right)) {
-        Some(a == b)
-    } else if let (TypedExprKind::IntLit(a), TypedExprKind::IntLit(b)) = (&left.kind, &right.kind) {
-        let pa = a.replace('_', "").parse::<i128>().ok()?;
-        let pb = b.replace('_', "").parse::<i128>().ok()?;
-        Some(pa == pb)
-    } else {
-        None
-    }
-}
-
-fn eval_const_bool(expr: &TypedExpr) -> Option<bool> {
-    match &expr.kind {
-        TypedExprKind::BoolLit(b) => Some(*b),
-        TypedExprKind::Unary {
-            op: UnOp::Not,
-            expr: inner,
-        } => eval_const_bool(inner).map(|b| !b),
-        TypedExprKind::Binary { op, left, right } => match op {
-            BinOp::And => match (eval_const_bool(left), eval_const_bool(right)) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            },
-            BinOp::Or => match (eval_const_bool(left), eval_const_bool(right)) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            },
-            BinOp::Implies => match (eval_const_bool(left), eval_const_bool(right)) {
-                (Some(false), _) | (_, Some(true)) => Some(true),
-                (Some(true), Some(false)) => Some(false),
-                _ => None,
-            },
-            BinOp::Explies => match (eval_const_bool(left), eval_const_bool(right)) {
-                (Some(true), _) | (_, Some(false)) => Some(true),
-                (Some(false), Some(true)) => Some(false),
-                _ => None,
-            },
-            BinOp::Equiv | BinOp::Eq => eval_const_eq(left, right),
-            BinOp::Neq => eval_const_eq(left, right).map(|eq| !eq),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn scan_dead_expr(expr: &TypedExpr, out: &mut Vec<(Span, String)>) {
-    match &expr.kind {
-        TypedExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            scan_dead_expr(cond, out);
-            match eval_const_bool(cond) {
-                Some(false) => {
-                    out.push((
-                        then_branch.span,
-                        "Unreachable then-branch (`if false`)".to_owned(),
-                    ));
-                    scan_dead_expr(else_branch, out);
-                }
-                Some(true) => {
-                    out.push((
-                        else_branch.span,
-                        "Unreachable else-branch (`if true`)".to_owned(),
-                    ));
-                    scan_dead_expr(then_branch, out);
-                }
-                None => {
-                    scan_dead_expr(then_branch, out);
-                    scan_dead_expr(else_branch, out);
-                }
-            }
-        }
-        TypedExprKind::StmtExpr { stmt, expr: inner } => {
-            let _ = scan_dead_stmts(std::slice::from_ref(stmt.as_ref()), out);
-            scan_dead_expr(inner, out);
-        }
-        TypedExprKind::Unary { expr: inner, .. }
-        | TypedExprKind::Cast { expr: inner, .. }
-        | TypedExprKind::IsType { expr: inner, .. }
-        | TypedExprKind::Cardinality(inner)
-        | TypedExprKind::RealFloor(inner)
-        | TypedExprKind::Old { expr: inner, .. }
-        | TypedExprKind::Fresh { expr: inner, .. }
-        | TypedExprKind::Allocated(inner)
-        | TypedExprKind::Assigned(inner)
-        | TypedExprKind::TupleIndex {
-            receiver: inner, ..
-        }
-        | TypedExprKind::FieldRead {
-            receiver: inner, ..
-        }
-        | TypedExprKind::ArrayLength {
-            receiver: inner, ..
-        }
-        | TypedExprKind::DatatypeDiscriminator {
-            receiver: inner, ..
-        }
-        | TypedExprKind::DatatypeDestructor {
-            receiver: inner, ..
-        }
-        | TypedExprKind::MapMember {
-            receiver: inner, ..
-        }
-        | TypedExprKind::MultiSetFrom(inner) => scan_dead_expr(inner, out),
-        TypedExprKind::Binary { left, right, .. } => {
-            scan_dead_expr(left, out);
-            scan_dead_expr(right, out);
-        }
-        TypedExprKind::Let { rhs, body, .. } => {
-            for r in rhs {
-                scan_dead_expr(r, out);
-            }
-            scan_dead_expr(body, out);
-        }
-        TypedExprKind::Match { scrutinee, cases } => {
-            scan_dead_expr(scrutinee, out);
-            for c in cases {
-                scan_dead_expr(&c.body, out);
-            }
-        }
-        TypedExprKind::Lambda { body, .. } => scan_dead_expr(body, out),
-        _ => {}
-    }
-}
-
-fn scan_dead_stmts(stmts: &[TypedStmt], out: &mut Vec<(Span, String)>) -> bool {
-    let mut terminated = false;
-    for s in stmts {
-        if terminated {
-            out.push((s.span, "Unreachable statement".to_owned()));
-            break;
-        }
-        match &s.kind {
-            TypedStmtKind::Return { .. }
-            | TypedStmtKind::Break { .. }
-            | TypedStmtKind::Continue { .. } => terminated = true,
-            TypedStmtKind::Assert { expr, by_block, .. } => {
-                scan_dead_expr(expr, out);
-                if let Some(b) = by_block {
-                    let _ = scan_dead_stmts(b, out);
-                }
-                terminated = eval_const_bool(expr) == Some(false);
-            }
-            TypedStmtKind::Assume { expr, .. } => {
-                scan_dead_expr(expr, out);
-                terminated = eval_const_bool(expr) == Some(false);
-            }
-            TypedStmtKind::Block(inner) => terminated = scan_dead_stmts(inner, out),
-            TypedStmtKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                terminated = scan_dead_if(cond.as_ref(), then_branch, else_branch.as_deref(), out);
-            }
-            TypedStmtKind::IfCase { cases } => {
-                let mut all_term = !cases.is_empty();
-                for (guard, body, span) in cases {
-                    scan_dead_expr(guard, out);
-                    if eval_const_bool(guard) == Some(false) {
-                        out.push((*span, "Unreachable case branch (`case false`)".to_owned()));
-                    } else if !scan_dead_stmts(body, out) {
-                        all_term = false;
-                    }
-                }
-                terminated = all_term;
-            }
-            TypedStmtKind::While { cond, body, .. } => {
-                if let Some(c) = cond {
-                    scan_dead_expr(c, out);
-                    if eval_const_bool(c) == Some(false) {
-                        if let Some(b) = body
-                            && let Some(first) = b.first()
-                        {
-                            out.push((
-                                first.span,
-                                "Unreachable loop body (`while false`)".to_owned(),
-                            ));
-                        }
-                        continue;
-                    }
-                }
-                if let Some(b) = body {
-                    let _ = scan_dead_stmts(b, out);
-                }
-            }
-            TypedStmtKind::Opaque { body: b, .. }
-            | TypedStmtKind::For { body: Some(b), .. }
-            | TypedStmtKind::Forall { body: Some(b), .. } => {
-                let _ = scan_dead_stmts(b, out);
-            }
-            TypedStmtKind::Match { scrutinee, cases } => {
-                scan_dead_expr(scrutinee, out);
-                for c in cases {
-                    let _ = scan_dead_stmts(&c.body, out);
-                }
-            }
-            TypedStmtKind::Label { stmt: inner, .. } => {
-                terminated = scan_dead_stmts(std::slice::from_ref(inner.as_ref()), out);
-            }
-            _ => {}
-        }
-    }
-    terminated
-}
-
-fn scan_dead_if(
-    cond: Option<&TypedExpr>,
-    then_branch: &[TypedStmt],
-    else_branch: Option<&TypedStmt>,
-    out: &mut Vec<(Span, String)>,
-) -> bool {
-    if let Some(c) = cond {
-        scan_dead_expr(c, out);
-        match eval_const_bool(c) {
-            Some(false) => {
-                if let Some(first) = then_branch.first() {
-                    out.push((
-                        first.span,
-                        "Unreachable then-branch (`if false`)".to_owned(),
-                    ));
-                }
-                return else_branch
-                    .is_some_and(|el| scan_dead_stmts(std::slice::from_ref(el), out));
-            }
-            Some(true) => {
-                if let Some(el) = else_branch {
-                    out.push((el.span, "Unreachable else-branch (`if true`)".to_owned()));
-                }
-                return scan_dead_stmts(then_branch, out);
-            }
-            None => {}
-        }
-    }
-    let t_term = scan_dead_stmts(then_branch, out);
-    let e_term = else_branch.is_some_and(|el| scan_dead_stmts(std::slice::from_ref(el), out));
-    t_term && e_term
-}
-
-fn needs_method_probe(m: &MethodHir) -> bool {
-    !m.is_included && !m.is_axiom && !m.requires.is_empty()
-}
-
-fn needs_function_probe(f: &FunctionHir) -> bool {
-    !f.is_included && !f.is_axiom && !f.requires.is_empty()
-}
-
-/// Whether each probe verifies, in probe order. One program holds all probes.
-fn probe_vacuity(
-    resolved: &ResolvedProgram,
-    mut probes: Vec<MethodHir>,
-    opts: &DafnyOptions,
-    sources: &SourceMap,
-) -> Vec<bool> {
-    if probes.is_empty() {
-        return Vec::new();
-    }
-    let mut program = resolved.clone();
-    // A precondition can call a lemma. With an id of its own, no probe is the target of that call,
-    // so no probe can use the `ensures false` of another one.
-    for probe in &mut probes {
-        probe.id = DefId(program.next_def_id);
-        program.next_def_id = program.next_def_id.saturating_add(1);
-    }
-    let names: Vec<String> = probes.iter().map(|p| p.full_name.clone()).collect();
-    program.methods = probes;
-    for func in &mut program.functions {
-        func.is_included = true;
-    }
-
-    let mut probe_opts = opts.clone();
-    probe_opts.no_cache = true;
-    probe_opts.verify_included_files = false;
-    probe_opts.filter_symbol.clear();
-    probe_opts.filter_position.clear();
-
-    let rewritten = rewrite_program(&program, &probe_opts);
-    let boogie = translate_to_boogie(&rewritten, &probe_opts);
-    let mut vacuous: HashMap<&str, bool> = HashMap::new();
-    let mut vcs = generate_vcs(&boogie, &probe_opts, sources);
-    let probe_names: HashSet<&str> = names.iter().map(String::as_str).collect();
-    vcs.retain(|vc| probe_names.contains(vc.member_name.as_str()));
-    for result in solve_vcs_detailed(&vcs, &probe_opts).results {
-        let verified = vacuous
-            .entry(&vcs[result.vc_index].member_name)
-            .or_insert(true);
-        *verified &= result.status == Z3Status::Unsat;
-    }
-    names
-        .iter()
-        .map(|name| vacuous.get(name.as_str()) == Some(&true))
-        .collect()
-}
-
-/// The probe postcondition: it verifies only if the preconditions are contradictory.
-const fn ensures_false(span: Span) -> SpecClauseHir {
-    SpecClauseHir {
-        kind: SpecKind::Ensures,
-        is_free: false,
-        label: None,
-        expr: TypedExpr {
-            kind: TypedExprKind::BoolLit(false),
-            ty: Ty::Bool,
-            span,
-        },
-        span,
-    }
-}
-
-fn method_probe(m: &MethodHir) -> MethodHir {
-    let mut probe = m.clone();
-    probe.body = Some(Vec::new());
-    probe.ensures = vec![ensures_false(m.span)];
-    probe
-}
-
-fn function_probe(f: &FunctionHir) -> MethodHir {
-    MethodHir {
-        body_start: None,
-        id: f.id,
-        module_path: f.module_path.clone(),
-        name: f.name.clone(),
-        full_name: f.full_name.clone(),
-        boogie_name: f.boogie_name.clone(),
-        enclosing_datatype: f.enclosing_datatype,
-        is_static: f.is_static,
-        kind: MethodKind::Lemma,
-        is_ghost: true,
-        is_test: false,
-        is_opaque: false,
-        is_axiom: false,
-        is_concurrent: false,
-        verify_disabled: false,
-        is_recursive: false,
-        scc_id: None,
-        induction_disabled: true,
-        induction_vars: Vec::new(),
-        resource_limit: None,
-        time_limit: None,
-        auto_reveal_depth: None,
-        type_params: f.type_params.clone(),
-        this_param: f.this_param.clone(),
-        params: f.params.clone(),
-        returns: Vec::new(),
-        requires: f.requires.clone(),
-        has_explicit_reads: false,
-        reads_star: false,
-        ensures: vec![ensures_false(f.span)],
-        reads: Vec::new(),
-        modifies: Vec::new(),
-        decreases: Vec::new(),
-        has_explicit_decreases: false,
-        k_param: None,
-        body: Some(Vec::new()),
-        file_id: f.file_id,
-        is_included: false,
-        span: f.span,
-    }
 }
 
 /// Execute `bayleaf merge-coverage-reports`.
@@ -814,6 +385,7 @@ fn parse_csv_records(input: &str) -> Result<Vec<Vec<String>>, String> {
     let mut row = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
+    let mut is_quoted = false;
     let mut at_field_start = true;
     let mut idx = 0_usize;
 
@@ -833,19 +405,18 @@ fn parse_csv_records(input: &str) -> Result<Vec<Vec<String>>, String> {
             }
         } else if ch == '"' && at_field_start {
             in_quotes = true;
+            is_quoted = true;
             at_field_start = false;
             idx += 1;
         } else if ch == ',' {
-            row.push(field.trim().to_owned());
-            field.clear();
+            row.push(csv_field(&mut field, &mut is_quoted));
             at_field_start = true;
             idx += 1;
         } else if ch == '\r' || ch == '\n' {
             if ch == '\r' && chars.get(idx + 1) == Some(&'\n') {
                 idx += 1;
             }
-            row.push(field.trim().to_owned());
-            field.clear();
+            row.push(csv_field(&mut field, &mut is_quoted));
             if !(row.len() == 1 && row[0].is_empty()) {
                 records.push(row);
             }
@@ -863,7 +434,7 @@ fn parse_csv_records(input: &str) -> Result<Vec<Vec<String>>, String> {
         return Err("unterminated quoted CSV field".to_owned());
     }
     if !at_field_start || !row.is_empty() {
-        row.push(field.trim().to_owned());
+        row.push(csv_field(&mut field, &mut is_quoted));
         if !(row.len() == 1 && row[0].is_empty()) {
             records.push(row);
         }
@@ -871,11 +442,21 @@ fn parse_csv_records(input: &str) -> Result<Vec<Vec<String>>, String> {
     Ok(records)
 }
 
+/// Takes the text of a field. The spaces around the text count only in quotes.
+fn csv_field(field: &mut String, is_quoted: &mut bool) -> String {
+    let text = std::mem::take(field);
+    if std::mem::take(is_quoted) {
+        text
+    } else {
+        text.trim().to_owned()
+    }
+}
+
 fn format_csv_record(cols: &[String]) -> String {
     let formatted: Vec<String> = cols
         .iter()
         .map(|col| {
-            if col.contains([',', '"', '\n', '\r']) {
+            if col.contains([',', '"', '\n', '\r']) || col.trim() != col {
                 let escaped = col.replace('"', "\"\"");
                 format!("\"{escaped}\"")
             } else {

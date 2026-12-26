@@ -1,0 +1,42 @@
+resolve warn/heap.dfy
+heap.dfy(35,66): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions
+heap.dfy(36,9): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+heap.dfy(37,0): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+heap.dfy(38,8): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+heap.dfy(39,11): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+heap.dfy(39,38): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions
+heap.dfy(29,25): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+heap.dfy(29,55): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+heap.dfy(29,78): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+heap.dfy(29,106): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+heap.dfy(34,36): Warning: this loop has no body
+heap.dfy(35,29): Warning: this loop has no body
+heap.dfy(35,46): Warning: this loop has no body
+heap.dfy(7,4): Warning: this loop has no body (loop frame: k)
+heap.dfy(8,4): Warning: this loop has no body (loop frame: k, v1, v2, w, r2)
+heap.dfy(9,4): Warning: this loop has no body (loop frame: a, $Heap)
+heap.dfy(10,4): Warning: this loop has no body (loop frame: mat, $Heap)
+heap.dfy(11,4): Warning: this loop has no body (loop frame: a, mat)
+heap.dfy(12,4): Warning: this loop has no body (loop frame: a, $Heap)
+heap.dfy(13,4): Warning: this loop has no body (loop frame: k)
+heap.dfy(14,4): Warning: this loop has no body (loop frame: k, r)
+heap.dfy(15,4): Warning: this loop has no body (loop frame: k)
+heap.dfy(16,4): Warning: this loop has no body (loop frame: $Heap)
+heap.dfy(17,4): Warning: this loop has no body
+heap.dfy(18,4): Warning: this loop has no body (loop frame: k)
+heap.dfy(23,4): Warning: this forall statement has no body
+heap.dfy(33,64): Warning: this loop has no body (loop frame: $Heap)
+heap.dfy(36,9): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+heap.dfy(37,0): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+heap.dfy(38,8): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+heap.dfy(39,11): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+heap.dfy(4,29): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+heap.dfy(4,80): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+heap.dfy(5,38): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+heap.dfy(5,61): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+heap.dfy(5,85): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+heap.dfy(29,46): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+heap.dfy(29,68): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+heap.dfy(30,30): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

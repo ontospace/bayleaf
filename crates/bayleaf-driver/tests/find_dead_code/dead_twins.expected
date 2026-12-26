@@ -1,0 +1,18 @@
+exit 0
+Code at dead_twins.dfy(7,11) is reachable.
+Code at dead_twins.dfy(4,10) is reachable.
+Code at dead_twins.dfy(8,2) is reachable.
+Code at dead_twins.dfy(3,49):initialstate is reachable.
+Code at dead_twins.dfy(5,32) is reachable.
+Code at dead_twins.dfy(5,24) is reachable.
+Code at dead_twins.dfy(2,58) is reachable.
+Code at dead_twins.dfy(2,50):initialstate is reachable.
+Code at dead_twins.dfy(2,88) is reachable.
+Code at dead_twins.dfy(6,44) is potentially unreachable.
+Code at dead_twins.dfy(6,53) is potentially unreachable.
+Code at dead_twins.dfy(2,77) is reachable.
+Code at dead_twins.dfy(6,24) is potentially unreachable.
+Code at dead_twins.dfy(6,33) is potentially unreachable.
+Code at dead_twins.dfy(5,52) is reachable.
+Code at dead_twins.dfy(5,60) is reachable.
+Out of 16 basic blocks, 12 are reachable.

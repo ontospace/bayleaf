@@ -58,11 +58,7 @@ enum Operand {
 
 /// Gives each function that Dafny calls "auto-accumulator tail recursive" its helper.
 pub fn add_accumulators(program: &ResolvedProgram) -> Cow<'_, ResolvedProgram> {
-    let mut scc_sizes = HashMap::new();
-    for scc in program.functions.iter().filter_map(|f| f.scc_id) {
-        *scc_sizes.entry(scc).or_insert(0_usize) += 1;
-    }
-    let is_alone = |f: &FunctionHir| f.scc_id.is_none_or(|scc| scc_sizes.get(&scc) == Some(&1));
+    let is_alone = |f: &FunctionHir| f.scc_id.is_none_or(|scc| scc >= program.mutual_scc_count);
     let mut found: HashMap<usize, Status> = (program.functions.iter().enumerate())
         .filter(|(_, f)| !f.is_ghost && f.by_method.is_none() && is_alone(f))
         .filter_map(|(i, f)| {

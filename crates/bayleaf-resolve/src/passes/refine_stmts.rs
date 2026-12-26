@@ -27,7 +27,7 @@ fn template_mismatch(own: &Stmt) -> &'static str {
 }
 
 /// Calls `f` on the statements directly inside `stmt`.
-fn for_each_part(stmt: &Stmt, f: &mut dyn FnMut(&Stmt)) {
+pub fn for_each_part(stmt: &Stmt, f: &mut dyn FnMut(&Stmt)) {
     let mut all = |stmts: &[Stmt]| stmts.iter().for_each(&mut *f);
     match stmt {
         Stmt::Block(b)
@@ -57,6 +57,10 @@ fn for_each_part(stmt: &Stmt, f: &mut dyn FnMut(&Stmt)) {
         }
         Stmt::IfCase { cases, .. } => cases.iter().for_each(|(_, _, body, _)| all(body)),
         Stmt::Match { cases, .. } => cases.iter().for_each(|c| all(&c.body)),
+        Stmt::ByProof { stmt, proof } => {
+            all(std::slice::from_ref(stmt));
+            all(&proof.stmts);
+        }
         Stmt::Calc { lines, .. } => {
             let hints = lines.iter().flat_map(|l| &l.hints);
             hints.for_each(|hint| all(&hint.stmts));
@@ -193,6 +197,7 @@ impl<'a> BodyMerger<'a> {
         }
     }
 
+    #[must_use]
     pub fn merge(mut self, own: &BlockStmt, base: &BlockStmt) -> BlockStmt {
         collect_variables(&base.stmts, &mut self.variables);
         let new_at = |b: &BlockStmt| b.stmts.iter().position(|s| matches!(s, Stmt::New(_)));
@@ -508,7 +513,7 @@ impl<'a> BodyMerger<'a> {
                 None => None,
                 Some(VarInit::Assign(rhs)) if only_havoc(rhs) => None,
                 Some(VarInit::Assign(_)) => return false,
-                Some(VarInit::SuchThat { pred, .. }) => Some(pred),
+                Some(VarInit::SuchThat { pred, .. }) => Some(&**pred),
             },
             (
                 Stmt::Assign { lhs, .. },

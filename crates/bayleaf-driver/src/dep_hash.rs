@@ -63,6 +63,7 @@ impl MemberDepHashes {
             ambient,
             overrides: Overrides::new(prog),
             all_bodies_digest: compute_all_bodies_digest(prog, &functions, &consts),
+            components: component_digests(prog),
             functions,
             methods,
             consts,
@@ -72,13 +73,13 @@ impl MemberDepHashes {
         let mut by_boogie_name = HashMap::with_capacity(prog.functions.len() + prog.methods.len());
         for f in &prog.functions {
             if let Some((_, summary)) = graph.functions.get(&f.id) {
-                let digest = graph.transitive_digest(f.id, summary, f.scc_id);
+                let digest = graph.transitive_digest(f.id, summary, f.scc_id, f.by_method_scc_id);
                 by_boogie_name.insert(f.boogie_name.clone(), digest);
             }
         }
         for m in &prog.methods {
             if let Some(summary) = graph.methods.get(&m.id) {
-                let digest = graph.transitive_digest(m.id, summary, m.scc_id);
+                let digest = graph.transitive_digest(m.id, summary, m.scc_id, None);
                 by_boogie_name.insert(m.boogie_name.clone(), digest);
             }
         }
@@ -108,6 +109,8 @@ struct DepGraph<'a> {
     ambient: Ambient,
     overrides: Overrides,
     all_bodies_digest: [u8; 32],
+    /// See [`component_digests`].
+    components: HashMap<usize, [u8; 32]>,
     functions: HashMap<DefId, (&'a FunctionHir, MemberSummary)>,
     methods: HashMap<DefId, MemberSummary>,
     consts: HashMap<DefId, (&'a ConstHir, MemberSummary)>,
@@ -1619,15 +1622,49 @@ fn compute_all_bodies_digest(
     h.finish()
 }
 
+/// The members of each component of the call graph. The calls between them have termination checks.
+fn component_digests(prog: &ResolvedProgram) -> HashMap<usize, [u8; 32]> {
+    let functions = (prog.functions.iter()).map(|f| (f.scc_id, "function", &f.boogie_name));
+    let by_methods =
+        (prog.functions.iter()).map(|f| (f.by_method_scc_id, "by method", &f.boogie_name));
+    let methods = (prog.methods.iter()).map(|m| (m.scc_id, "method", &m.boogie_name));
+    let mut members: HashMap<usize, BTreeSet<(&str, &str)>> = HashMap::new();
+    for (scc, kind, name) in functions.chain(by_methods).chain(methods) {
+        if let Some(scc) = scc {
+            members.entry(scc).or_default().insert((kind, name));
+        }
+    }
+    (members.into_iter())
+        .map(|(scc, members)| {
+            let mut h = Sha256::new();
+            h.update_bool(prog.mixed_sccs.contains(&scc));
+            h.update_usize(members.len());
+            for (kind, name) in members {
+                h.update_str(kind);
+                h.update_str(name);
+            }
+            (scc, h.finish())
+        })
+        .collect()
+}
+
 impl DepGraph<'_> {
     fn transitive_digest(
         &self,
         id: DefId,
         self_summary: &MemberSummary,
         self_scc: Option<usize>,
+        by_method_scc: Option<usize>,
     ) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-member-dep-v2");
+        h.update_str("bayleaf-member-dep-v3");
+        for scc in [self_scc, by_method_scc] {
+            let component = scc.and_then(|scc| self.components.get(&scc));
+            h.update_bool(component.is_some());
+            if let Some(component) = component {
+                h.update(component);
+            }
+        }
         h.update(&self.ambient.hash);
         h.update(&self_summary.interface_hash);
         h.update(&self_summary.body_hash);

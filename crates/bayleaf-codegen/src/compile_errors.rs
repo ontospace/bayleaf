@@ -16,7 +16,7 @@ use bayleaf_resolve::hir::{
 };
 use bayleaf_resolve::model::datatypes::{DefaultValue, DefaultValues, has_default};
 use bayleaf_resolve::types::{DefId, LocalId, Ty};
-use bayleaf_resolve::validate::visitor::{HirVisitor, walk_expr, walk_stmt};
+use bayleaf_resolve::validate::{HirVisitor, walk_expr, walk_stmt};
 
 use crate::common::is_ghost_stmt_in;
 use crate::dast::{

@@ -1,0 +1,23 @@
+exit 0
+Code at subset_types.dfy(8,96) is reachable.
+Code at subset_types.dfy(8,105) is reachable.
+Code at subset_types.dfy(8,63) is reachable.
+Code at subset_types.dfy(8,107) is reachable.
+Code at subset_types.dfy(8,55):initialstate is reachable.
+Code at subset_types.dfy(8,84) is potentially unreachable.
+Code at subset_types.dfy(5,95) is reachable.
+Code at subset_types.dfy(5,58) is reachable.
+Code at subset_types.dfy(5,97) is reachable.
+Code at subset_types.dfy(5,53):initialstate is reachable.
+Code at subset_types.dfy(5,62)#elseBranch is reachable.
+Code at subset_types.dfy(5,83) is potentially unreachable.
+Code at subset_types.dfy(5,67)#thenBranch is reachable.
+Code at subset_types.dfy(6,88) is reachable.
+Code at subset_types.dfy(6,4) is reachable.
+Code at subset_types.dfy(6,90) is reachable.
+Code at subset_types.dfy(6,4):initialstate is reachable.
+Code at subset_types.dfy(6,59)#thenBranch is reachable.
+Code at subset_types.dfy(6,66)#elseBranch is reachable.
+Code at subset_types.dfy(6,88)#elseBranch is reachable.
+Code at subset_types.dfy(6,81)#thenBranch is reachable.
+Out of 21 basic blocks, 19 are reachable.

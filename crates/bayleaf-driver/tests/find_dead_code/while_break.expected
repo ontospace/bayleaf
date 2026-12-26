@@ -1,0 +1,11 @@
+exit 0
+Code at while_break.dfy(18,11) is reachable.
+Code at while_break.dfy(5,10) is reachable.
+Code at while_break.dfy(4,14) is reachable.
+Code at while_break.dfy(19,2) is reachable.
+Code at while_break.dfy(3,2):initialstate is reachable.
+Code at while_break.dfy(6,4):aftersomeloopiterations is reachable.
+Code at while_break.dfy(15,16) is reachable.
+Code at while_break.dfy(16,12) is reachable.
+Code at while_break.dfy(12,18) is reachable.
+Out of 9 basic blocks, 9 are reachable.

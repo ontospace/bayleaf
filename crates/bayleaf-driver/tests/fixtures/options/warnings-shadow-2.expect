@@ -1,0 +1,23 @@
+resolve warn/prefix-3.dfy --warn-shadowing
+prefix-3.dfy(3,53): Warning: Shadowed local-variable name: x
+prefix-3.dfy(4,74): Warning: Shadowed local-variable name: y
+prefix-3.dfy(4,82): Warning: assume statement has no {:axiom} annotation
+prefix-3.dfy(4,103): Warning: Shadowed local-variable name: x
+prefix-3.dfy(6,35): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+prefix-3.dfy(8,141): Warning: assume statement has no {:axiom} annotation
+prefix-3.dfy(4,111): Warning: this loop has no body
+prefix-3.dfy(3,53): Warning: Shadowed local-variable name: x
+prefix-3.dfy(3,14): Warning: Shadowed local-variable name: x
+prefix-3.dfy(3,22): Warning: Shadowed local-variable name: y
+prefix-3.dfy(4,74): Warning: Shadowed local-variable name: y
+prefix-3.dfy(4,82): Warning: assume statement has no {:axiom} annotation
+prefix-3.dfy(4,103): Warning: Shadowed local-variable name: x
+prefix-3.dfy(4,20): Warning: Shadowed local-variable name: x
+prefix-3.dfy(4,28): Warning: Shadowed local-variable name: y
+prefix-3.dfy(4,111): Warning: this loop has no body
+prefix-3.dfy(5,18): Warning: Shadowed local-variable name: x
+prefix-3.dfy(11,27): Warning: Shadowed local-variable name: x
+prefix-3.dfy(8,141): Warning: assume statement has no {:axiom} annotation
+prefix-3.dfy(8,115): Warning: Shadowed local-variable name: x
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

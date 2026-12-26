@@ -1,0 +1,12 @@
+resolve warn/contracts.dfy --allow-axioms --allow-external-contracts
+contracts.dfy(23,106): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless lemma together with the {:axiom} attribute instead
+contracts.dfy(23,106): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless lemma together with the {:axiom} attribute instead
+contracts.dfy(24,7): Related location: refining module
+contracts.dfy(23,106): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless lemma together with the {:axiom} attribute instead
+contracts.dfy(25,7): Related location: refining module
+contracts.dfy(18,31): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless function together with the {:axiom} attribute instead
+contracts.dfy(20,22): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless lemma together with the {:axiom} attribute instead
+contracts.dfy(21,65): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless constructor together with the {:axiom} attribute instead
+contracts.dfy(22,138): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless lemma together with the {:axiom} attribute instead
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

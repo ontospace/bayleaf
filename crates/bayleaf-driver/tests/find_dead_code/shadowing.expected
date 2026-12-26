@@ -1,0 +1,20 @@
+exit 0
+Code at shadowing.dfy(12,11) is reachable.
+Code at shadowing.dfy(6,16) is reachable.
+Code at shadowing.dfy(4,10) is reachable.
+Code at shadowing.dfy(14,2) is reachable.
+Code at shadowing.dfy(3,2):initialstate is reachable.
+Code at shadowing.dfy(8,12) is reachable.
+Code at shadowing.dfy(11,23) is potentially unreachable.
+Code at shadowing.dfy(10,47) is reachable.
+Code at shadowing.dfy(7,24) is potentially unreachable.
+Code at shadowing.dfy(15,26):initialstate is reachable.
+Code at shadowing.dfy(15,50) is reachable.
+Code at shadowing.dfy(15,37) is reachable.
+Code at shadowing.dfy(15,48) is reachable.
+Code at shadowing.dfy(16,114) is potentially unreachable.
+Code at shadowing.dfy(16,89) is reachable.
+Code at shadowing.dfy(16,118) is reachable.
+Code at shadowing.dfy(16,53):initialstate is reachable.
+Code at shadowing.dfy(16,70) is reachable.
+Out of 18 basic blocks, 15 are reachable.

@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+- Options that had no effect now work as in Dafny: `--warn-shadowing`, `--warn-missing-constructor-parentheses`, `--find-project`, and `--methods-to-test`. An unknown key or a wrong value type in `[options]` of `dfyconfig.toml` gives the message of Dafny.
+- `--enforce-determinism` applies the rules of Dafny, and gives exit code `1` together with `--relax-definite-assignment`.
+- Added the warnings of Dafny about redundant `match` branches, unusual indentation, and methods in failure types. All warnings are in the order of Dafny. These warnings give exit code `2` without `--allow-warnings`.
+- `audit`, `format`, `measure-complexity`, and `--log-format text|csv|trx` write the reports of Dafny. `--no-verify` shows that nothing was verified.
+- Included files are read in the order of Dafny, and programs with deep nesting no longer stop the program.
+- `find-dead-code` finds the same blocks as Dafny, writes its output and its coverage report, and accepts its options.
+- `--library` accepts a `.dfy` file.
+
 ## [0.5.0] - 2026-12-23
 
 - Added `bayleaf-prover`, a pure-Rust fast-path prover. An independent checker verifies each proof before the result is used, and Z3 solves every VC that the prover cannot prove.

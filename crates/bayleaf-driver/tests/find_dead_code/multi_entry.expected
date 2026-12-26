@@ -1,0 +1,19 @@
+exit 0
+Code at multi_entry.dfy(6,10) is reachable.
+Code at multi_entry.dfy(7,11) is reachable.
+Code at multi_entry.dfy(8,2) is reachable.
+Code at multi_entry.dfy(4,2):initialstate is reachable.
+Code at multi_entry.dfy(5,21) is potentially unreachable.
+Code at multi_entry.dfy(9,63) is reachable.
+Code at multi_entry.dfy(9,2) is reachable.
+Code at multi_entry.dfy(9,65) is reachable.
+Code at multi_entry.dfy(9,2):initialstate is reachable.
+Code at multi_entry.dfy(9,56)#thenBranch is reachable.
+Code at multi_entry.dfy(9,63)#elseBranch is reachable.
+Code at multi_entry.dfy(14,10) is reachable.
+Code at multi_entry.dfy(15,11) is reachable.
+Code at multi_entry.dfy(16,2) is reachable.
+Code at multi_entry.dfy(12,2):initialstate is reachable.
+Code at multi_entry.dfy(13,21) is potentially unreachable.
+Code at multi_entry.dfy(13,30) is potentially unreachable.
+Out of 17 basic blocks, 14 are reachable.

@@ -1,0 +1,35 @@
+resolve warn/loops.dfy
+loops.dfy(24,93): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions
+loops.dfy(24,111): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions
+loops.dfy(24,138): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions
+loops.dfy(24,164): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions
+loops.dfy(24,169): Warning: {:only} only accepts "before" or "after" as an optional argument
+loops.dfy(24,186): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions
+loops.dfy(25,9): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+loops.dfy(26,9): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+loops.dfy(26,14): Warning: @VerifyOnly on members does not support arguments
+loops.dfy(4,4): Warning: this loop has no body (loop frame: x)
+loops.dfy(5,4): Warning: this loop has no body (loop frame: x, r)
+loops.dfy(6,4): Warning: this loop has no body (loop frame: $Heap)
+loops.dfy(7,4): Warning: this loop has no body (loop frame: $Heap)
+loops.dfy(8,4): Warning: this loop has no body
+loops.dfy(9,4): Warning: this loop has no body (loop frame: i)
+loops.dfy(10,4): Warning: this loop has no body (loop frame: i, r, x, $Heap)
+loops.dfy(11,4): Warning: this loop has no body (loop frame: i)
+loops.dfy(12,4): Warning: this loop has no body (loop frame: g, z, x, $Heap)
+loops.dfy(13,4): Warning: this loop has no body (loop frame: x)
+loops.dfy(14,4): Warning: this loop has no body (loop frame: x)
+loops.dfy(15,4): Warning: this loop has no body (loop frame: $Heap)
+loops.dfy(25,9): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+loops.dfy(26,9): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+loops.dfy(26,14): Warning: @VerifyOnly on members does not support arguments
+loops.dfy(24,20): Warning: You have written an assert statement with a negated condition, but the lack of whitespace between 'assert' and '!' suggests you may be used to Rust and have accidentally negated the asserted condition. If you did not intend the negation, remove the '!' and the parentheses; if you do want the negation, please add a space between the 'assert' and '!'.
+loops.dfy(24,66): Warning: You have written an assert statement with a negated condition, but the lack of whitespace between 'assert' and '!' suggests you may be used to Rust and have accidentally negated the asserted condition. If you did not intend the negation, remove the '!' and the parentheses; if you do want the negation, please add a space between the 'assert' and '!'.
+loops.dfy(21,59): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+loops.dfy(21,122): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+loops.dfy(21,148): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+loops.dfy(22,32): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+loops.dfy(22,76): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+loops.dfy(22,129): Warning: Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

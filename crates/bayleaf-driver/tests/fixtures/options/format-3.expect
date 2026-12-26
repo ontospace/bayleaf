@@ -1,0 +1,4 @@
+format --check f2/sub
+The file z.dfy needs to be formatted
+Error: 1 file needs formatting.
+[exit 5]

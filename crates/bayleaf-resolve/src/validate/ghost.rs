@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::slice::from_ref;
 
 use bayleaf_core::{DafnyOptions, Span};
-use bayleaf_syntax::{ArrowKind, BinOp, CompKind, Expr, FunctionKind, MethodKind, QuantKind, Stmt};
+use bayleaf_syntax::{ArrowKind, BinOp, CompKind, FunctionKind, MethodKind, QuantKind};
 
 use crate::model::hir::{
     MapMemberKind, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind,
@@ -13,6 +13,7 @@ use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::PendingUnits;
 
 use super::bounds::{not_enumerable_in_expr, not_enumerable_in_range};
+use super::locality::heap_update_of_forall;
 use super::meta::{ValidationMeta, has_attr, is_inc};
 use super::types::{
     check_def_type_args, check_no_ordinal_args, check_no_ordinal_in_call,
@@ -25,6 +26,8 @@ use super::types::{
 pub(super) fn is_resolution_error(message: &str) -> bool {
     [
         "'this' is not allowed in a 'static' context",
+        "return statement is allowed only in method",
+        "yield statement is allowed only in iterators",
         "fresh expressions are not allowed in this context",
         "old expressions are not allowed in this context",
         "unchanged expressions are not allowed in this context",
@@ -33,12 +36,26 @@ pub(super) fn is_resolution_error(message: &str) -> bool {
     .any(|start| message.starts_with(start))
 }
 
-/// Whether Dafny finds this error before it checks which fields and constants need a value.
+/// Whether Dafny finds this error before it checks which fields and constants need a value. This
+/// is so for all errors about ghost code, but not for the ones about print effects.
 pub(super) fn precedes_initial_values(message: &str) -> bool {
-    message.starts_with("type parameter passed to")
-        || message.contains("argument type must support equality")
-        || message.contains("domain type must support equality")
-        || message.contains("in non-ghost contexts must be compilable")
+    !message.starts_with("a function-by-method")
+        && [
+            "type parameter passed to",
+            "argument type must support equality",
+            "domain type must support equality",
+            "in non-ghost contexts must be compilable",
+            "allowed only in",
+            "not allowed in",
+            "is not allowed to",
+            "only ghost methods can be called",
+            "calls are allowed only to lemmas",
+            "cannot assign to",
+            "actual out-parameter",
+            "new allocation not supported",
+        ]
+        .iter()
+        .any(|part| message.contains(part))
 }
 
 pub(super) fn validate_ghost_and_frames(
@@ -49,7 +66,6 @@ pub(super) fn validate_ghost_and_frames(
     diags: &mut Vec<(Span, String)>,
 ) -> HashSet<LocalId> {
     let ghost_locals = check_bodies_semantic(ctx, pending, meta, diags);
-    check_ast_by_blocks(ctx, pending, meta, diags);
     validate_print_effects(ctx, pending, opts, diags);
     ghost_locals
 }
@@ -65,11 +81,123 @@ struct SemCtx {
     in_non_ghost_method: bool,
     /// The method has `decreases *`.
     may_diverge: bool,
+    owner: Owner,
 }
 
 struct ReturnMeta<'a> {
     ids: &'a HashSet<LocalId>,
     ghost_slots: &'a [bool],
+}
+
+/// In a proof, [`super::locality`] has a more exact message for the same call.
+pub(super) const GHOST_CALL: &str = "only ghost methods can be called from this context";
+
+/// What a statement is in.
+#[derive(Clone, Copy)]
+enum Owner {
+    Iterator,
+    Method(MethodKind),
+    /// The statements of a constructor before `new;`, which give the fields their first values.
+    Initialization,
+    /// An expression that is not in a method, as in `const c := assert P; e`.
+    Expr,
+    /// The body of a ghost function, with Dafny's name for its kind.
+    GhostFunction(&'static str),
+}
+
+const fn function_kind_name(kind: FunctionKind) -> &'static str {
+    match kind {
+        FunctionKind::Function | FunctionKind::FunctionMethod => "function",
+        FunctionKind::Predicate | FunctionKind::PredicateMethod => "predicate",
+        FunctionKind::LeastPredicate => "least predicate",
+        FunctionKind::GreatestPredicate => "greatest predicate",
+        FunctionKind::TwostateFunction => "twostate function",
+        FunctionKind::TwostatePredicate => "twostate predicate",
+    }
+}
+
+/// Dafny's reason to reject the update of a target that is not ghost.
+fn ghost_context_reason(sc: SemCtx) -> String {
+    match sc.owner {
+        Owner::Method(kind) if !sc.in_non_ghost_method => {
+            let kind = match kind {
+                MethodKind::Lemma => "lemma",
+                MethodKind::LeastLemma => "least lemma",
+                MethodKind::GreatestLemma => "greatest lemma",
+                MethodKind::TwostateLemma => "twostate lemma",
+                MethodKind::Constructor => "constructor",
+                MethodKind::Method => "method",
+            };
+            format!("because this is a ghost {kind}")
+        }
+        Owner::GhostFunction(kind) => format!("because this is a ghost {kind}"),
+        Owner::Initialization if !sc.in_non_ghost_method => {
+            "because this is a ghost constructor".to_owned()
+        }
+        _ => "because the statement is in a ghost context; e.g., it may be guarded by a \
+              specification-only expression"
+            .to_owned(),
+    }
+}
+
+/// The token of an assignment target: the name of the variable or the field, or the `[`.
+pub(super) fn target_token(lhs: &TypedAssignLhs) -> Span {
+    match lhs {
+        TypedAssignLhs::Local(_, _, _, span) => *span,
+        TypedAssignLhs::Field { field, span, .. } => {
+            let len = u32::try_from(field.len()).unwrap_or(0);
+            let start = span.end.saturating_sub(len).max(span.start);
+            Span::new(span.file, start, span.end)
+        }
+        TypedAssignLhs::Index { receiver, span, .. } => {
+            Span::new(span.file, receiver.span.end.max(span.start), span.end)
+        }
+    }
+}
+
+/// Dafny's name for an assignment target that is not ghost.
+const fn non_ghost_target(lhs: &TypedAssignLhs) -> &'static str {
+    match lhs {
+        TypedAssignLhs::Local(..) => "non-ghost variable",
+        TypedAssignLhs::Field { .. } => "non-ghost field",
+        TypedAssignLhs::Index { .. } => "array element",
+    }
+}
+
+/// The errors for statements that have an effect when the program runs.
+fn check_effect_stmt(sc: SemCtx, stmt: &TypedStmt, diags: &mut Vec<(Span, String)>) {
+    let in_ghost = sc.in_ghost || sc.in_ghost_block;
+    let message = match (&stmt.kind, sc.owner) {
+        (TypedStmtKind::Print(_), _) if in_ghost => {
+            "print statement is not allowed in this context (because this is a ghost method or \
+             because the statement is guarded by a specification-only expression)"
+        }
+        (TypedStmtKind::Expect { .. }, _) if in_ghost => {
+            "expect statement is not allowed in this context (because this is a ghost method or \
+             because the statement is guarded by a specification-only expression)"
+        }
+        (TypedStmtKind::Return { .. }, Owner::Iterator | Owner::Expr | Owner::GhostFunction(_)) => {
+            "return statement is allowed only in method"
+        }
+        (TypedStmtKind::Return { .. }, _) if in_ghost && sc.in_non_ghost_method => {
+            "return statement is not allowed in this context (because it is guarded by a \
+             specification-only expression)"
+        }
+        (TypedStmtKind::Yield(_), owner) if !matches!(owner, Owner::Iterator) => {
+            "yield statement is allowed only in iterators"
+        }
+        (TypedStmtKind::Yield(_), _) if in_ghost => {
+            "yield statement is not allowed in this context (because it is guarded by a \
+             specification-only expression)"
+        }
+        _ => return,
+    };
+    let mut span = stmt.span;
+    if matches!(stmt.kind, TypedStmtKind::Expect { .. }) {
+        // Dafny underlines only the keyword.
+        span.end = span.start + 6;
+    }
+    diags.push((span, message.to_owned()));
 }
 
 #[allow(clippy::too_many_lines)]
@@ -93,6 +221,7 @@ fn check_bodies_semantic(
             in_ghost_block: false,
             in_non_ghost_method: false,
             may_diverge: false,
+            owner: Owner::Expr,
         };
         check_expr_sem(ctx, meta, sc, &mut ghosts, &st.constraint, diags);
     }
@@ -110,6 +239,7 @@ fn check_bodies_semantic(
                 in_ghost_block: false,
                 in_non_ghost_method: false,
                 may_diverge: false,
+                owner: Owner::Expr,
             };
             check_expr_sem(ctx, meta, sc, &mut ghosts, c, diags);
         }
@@ -130,6 +260,7 @@ fn check_bodies_semantic(
                 in_ghost_block: false,
                 in_non_ghost_method: false,
                 may_diverge: false,
+                owner: Owner::Expr,
             };
             check_expr_sem(ctx, meta, sc, &mut ghosts, init, diags);
         }
@@ -158,11 +289,38 @@ fn check_bodies_semantic(
                 ));
             }
         }
+        let body_sc = SemCtx {
+            is_static: false,
+            in_ghost: false,
+            allow_old: true,
+            allow_fresh: true,
+            in_ghost_block: false,
+            in_non_ghost_method: true,
+            may_diverge: it.decl.specs.iter().any(|spec| matches!(spec, bayleaf_syntax::SpecClause::Decreases { items, .. } if items.iter().any(|item| matches!(item, bayleaf_syntax::DecreasesItem::Star(_))))),
+            owner: Owner::Iterator,
+        };
+        let ret_meta = ReturnMeta {
+            ids: &HashSet::new(),
+            ghost_slots: &[],
+        };
+        let mut ghosts = HashSet::new();
+        for s in cls.iterator_body.iter().flatten() {
+            check_stmt_sem(ctx, meta, body_sc, &ret_meta, &mut ghosts, s, diags);
+        }
     }
+    // The call graph needs the compiled calls of `by method` bodies in included files too.
+    let has_by_method = (ctx.program.functions.iter()).any(|f| f.by_method.is_some());
+    let mut included_diags = Vec::new();
     for f in &ctx.program.functions {
-        if f.is_included || is_inc(pending, f.span) {
+        let is_included = f.is_included || is_inc(pending, f.span);
+        if is_included && !has_by_method {
             continue;
         }
+        let diags = if is_included {
+            &mut included_diags
+        } else {
+            &mut *diags
+        };
         let f_ghost = meta.is_fn_ghost(f.id);
         let is_twostate = matches!(
             f.kind,
@@ -187,6 +345,7 @@ fn check_bodies_semantic(
             in_ghost_block: false,
             in_non_ghost_method: false,
             may_diverge: false,
+            owner: Owner::Expr,
         };
         for r in &f.requires {
             check_expr_sem(ctx, meta, req_sc, &mut ghosts, &r.expr, diags);
@@ -199,6 +358,7 @@ fn check_bodies_semantic(
             in_ghost_block: false,
             in_non_ghost_method: false,
             may_diverge: false,
+            owner: Owner::Expr,
         };
         for e in &f.ensures {
             check_expr_sem(ctx, meta, ens_sc, &mut ghosts, &e.expr, diags);
@@ -217,6 +377,11 @@ fn check_bodies_semantic(
                 in_ghost_block: false,
                 in_non_ghost_method: false,
                 may_diverge: false,
+                owner: if f_ghost {
+                    Owner::GhostFunction(function_kind_name(f.kind))
+                } else {
+                    Owner::Expr
+                },
             };
             check_expr_sem(ctx, meta, body_sc, &mut ghosts, body, diags);
         }
@@ -234,11 +399,12 @@ fn check_bodies_semantic(
             let bm_sc = SemCtx {
                 is_static: f.is_static,
                 in_ghost: false,
-                allow_old: is_twostate,
-                allow_fresh: false,
+                allow_old: true,
+                allow_fresh: true,
                 in_ghost_block: false,
                 in_non_ghost_method: true,
                 may_diverge: false,
+                owner: Owner::Method(MethodKind::Method),
             };
             for s in stmts {
                 check_stmt_sem(ctx, meta, bm_sc, &ret_meta, &mut ghosts, s, diags);
@@ -247,9 +413,15 @@ fn check_bodies_semantic(
         all_ghosts.extend(ghosts);
     }
     for m in &ctx.program.methods {
-        if m.is_included || is_inc(pending, m.span) {
+        let is_included = m.is_included || is_inc(pending, m.span);
+        if is_included && !has_by_method {
             continue;
         }
+        let diags = if is_included {
+            &mut included_diags
+        } else {
+            &mut *diags
+        };
         let m_ghost = meta.is_method_ghost(m);
         let is_twostate = m.kind == MethodKind::TwostateLemma;
         let return_ids: HashSet<LocalId> = m.returns.iter().map(|r| r.id).collect();
@@ -280,6 +452,7 @@ fn check_bodies_semantic(
             in_ghost_block: false,
             in_non_ghost_method: false,
             may_diverge: false,
+            owner: Owner::Expr,
         };
         for r in &m.requires {
             check_expr_sem(ctx, meta, req_sc, &mut ghosts, &r.expr, diags);
@@ -292,6 +465,7 @@ fn check_bodies_semantic(
             in_ghost_block: false,
             in_non_ghost_method: false,
             may_diverge: false,
+            owner: Owner::Expr,
         };
         for e in &m.ensures {
             check_expr_sem(ctx, meta, ens_sc, &mut ghosts, &e.expr, diags);
@@ -313,9 +487,22 @@ fn check_bodies_semantic(
                     .decreases
                     .iter()
                     .any(|d| matches!(d, TypedDecreases::Star(_))),
+                owner: Owner::Method(m.kind),
             };
-            for s in stmts {
-                check_stmt_sem(ctx, meta, body_sc, &ret_meta, &mut ghosts, s, diags);
+            let first_phase = (stmts.iter())
+                .position(|s| ctx.new_phase_spans.contains(&s.span))
+                .unwrap_or(stmts.len());
+            for (idx, s) in stmts.iter().enumerate() {
+                let is_first = m.kind == MethodKind::Constructor && idx < first_phase;
+                let stmt_sc = SemCtx {
+                    owner: if is_first {
+                        Owner::Initialization
+                    } else {
+                        Owner::Method(m.kind)
+                    },
+                    ..body_sc
+                };
+                check_stmt_sem(ctx, meta, stmt_sc, &ret_meta, &mut ghosts, s, diags);
             }
         }
         all_ghosts.extend(ghosts);
@@ -438,6 +625,9 @@ fn check_expr_sem(
                     args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. });
                 let f_is_ghost = meta.is_fn_ghost(*func);
                 if !sc.in_ghost {
+                    if f.by_method.is_some() {
+                        meta.by_method_calls.borrow_mut().insert(expr.span);
+                    }
                     if f_is_ghost {
                         diags.push((
                             expr.span,
@@ -932,7 +1122,18 @@ fn check_expr_sem(
                 in_ghost_block: true,
                 ..sc
             };
-            check_stmt_sem(ctx, meta, stmt_sc, &empty, ghosts, stmt, diags);
+            if ctx.let_or_fail_spans.contains(&stmt.span) {
+                // The value of a failure is the value of the expression, so nothing is updated.
+                if let TypedStmtKind::Block(stmts) = &stmt.kind {
+                    for s in
+                        (stmts.iter()).filter(|s| matches!(s.kind, TypedStmtKind::VarDecl { .. }))
+                    {
+                        check_stmt_sem(ctx, meta, sc, &empty, ghosts, s, diags);
+                    }
+                }
+            } else {
+                check_stmt_sem(ctx, meta, stmt_sc, &empty, ghosts, stmt, diags);
+            }
             check_expr_sem(ctx, meta, sc, ghosts, inner, diags);
         }
         TypedExprKind::MemLoc {
@@ -948,6 +1149,10 @@ fn check_expr_sem(
         TypedExprKind::NewObject { ctor_id, args, .. } => {
             let ctor_opt = ctor_id.and_then(|cid| ctx.method(cid));
             let m_ghost = ctor_opt.is_some_and(|m| meta.is_method_ghost(m));
+            if sc.in_ghost && ctor_opt.is_some() && !m_ghost {
+                let token = ctx.call_tokens.get(&expr.span);
+                diags.push((token.copied().unwrap_or(expr.span), GHOST_CALL.to_owned()));
+            }
             for (idx, a) in args.iter().enumerate() {
                 let p_ghost = m_ghost
                     || ctor_opt.is_some_and(|m| m.params.get(idx).is_some_and(|p| p.is_ghost));
@@ -1039,6 +1244,7 @@ fn check_stmt_sem(
     if is_ghost_frame {
         meta.ghost_frames.borrow_mut().insert(stmt.span);
     }
+    check_effect_stmt(sc, stmt, diags);
     match &stmt.kind {
         TypedStmtKind::Block(stmts) => {
             for s in stmts {
@@ -1152,10 +1358,23 @@ fn check_stmt_sem(
         TypedStmtKind::Assign { lhs, rhs } => {
             for (idx, l) in lhs.iter().enumerate() {
                 let lhs_ghost = assign_lhs_is_ghost(ctx, meta, ghosts, l);
-                if (sc.in_ghost || sc.in_ghost_block) && !lhs_ghost && sc.in_non_ghost_method {
+                let is_local = matches!(l, TypedAssignLhs::Local(..));
+                let is_first_value = matches!(sc.owner, Owner::Initialization)
+                    && !sc.in_non_ghost_method
+                    && matches!(l, TypedAssignLhs::Field { receiver, .. } if matches!(receiver.kind, TypedExprKind::This));
+                if !is_first_value
+                    && (sc.in_ghost || sc.in_ghost_block)
+                    && !lhs_ghost
+                    && (sc.in_non_ghost_method || !is_local)
+                {
+                    let token = (ctx.assign_tokens.get(&stmt.span)).and_then(|t| t.get(idx));
                     diags.push((
-                        stmt.span,
-                        "assignment to non-ghost variable is not allowed in this context, because the statement is in a ghost context".to_owned(),
+                        token.copied().unwrap_or(stmt.span),
+                        format!(
+                            "assignment to {} is not allowed in this context, {}",
+                            non_ghost_target(l),
+                            ghost_context_reason(sc)
+                        ),
                     ));
                 }
                 if let Some(TypedAssignRhs::Expr(e)) = rhs.get(idx) {
@@ -1167,7 +1386,18 @@ fn check_stmt_sem(
                     } else {
                         sc
                     };
+                    let first = diags.len();
                     check_expr_sem(ctx, meta, r_sc, ghosts, e, diags);
+                    // Dafny does not check the constructor for an out-parameter of a ghost method.
+                    let is_result =
+                        matches!(l, TypedAssignLhs::Local(id, ..) if ret_meta.ids.contains(id));
+                    if is_result
+                        && !sc.in_non_ghost_method
+                        && matches!(e.kind, TypedExprKind::NewObject { .. })
+                        && diags.get(first).is_some_and(|(_, m)| m == GHOST_CALL)
+                    {
+                        diags.remove(first);
+                    }
                 }
             }
             check_bind_or_return_ghost(ctx, meta, sc, ret_meta, ghosts, stmt.span, &[], lhs, diags);
@@ -1176,6 +1406,16 @@ fn check_stmt_sem(
             let lhs_ghost = lhs
                 .iter()
                 .all(|l| assign_lhs_is_ghost(ctx, meta, ghosts, l));
+            if (sc.in_ghost || sc.in_ghost_block) && sc.in_non_ghost_method {
+                for l in lhs {
+                    if assign_lhs_is_ghost(ctx, meta, ghosts, l) {
+                        continue;
+                    }
+                    let target = non_ghost_target(l);
+                    let message = format!("cannot assign to {target} in a ghost context");
+                    diags.push((target_token(l), message));
+                }
+            }
             let p_sc =
                 if lhs_ghost || sc.in_ghost || ctx.assume_such_that_spans.contains(&stmt.span) {
                     SemCtx {
@@ -1195,8 +1435,16 @@ fn check_stmt_sem(
             prefix_k,
             args,
             outs,
-            by_block: _,
+            by_block,
         } => {
+            let proof_sc = SemCtx {
+                in_ghost: true,
+                in_ghost_block: true,
+                ..sc
+            };
+            for s in by_block.iter().flatten() {
+                check_stmt_sem(ctx, meta, proof_sc, ret_meta, ghosts, s, diags);
+            }
             if let Some(m) = ctx.method(*method) {
                 check_def_type_args(
                     ctx,
@@ -1218,6 +1466,10 @@ fn check_stmt_sem(
                 };
                 check_no_ordinal_in_call(&m.type_params, type_args, &callee, stmt.span, diags);
                 let m_ghost = meta.is_method_ghost(m);
+                if sc.in_ghost && !m_ghost {
+                    let token = ctx.call_tokens.get(&stmt.span);
+                    diags.push((token.copied().unwrap_or(stmt.span), GHOST_CALL.to_owned()));
+                }
                 if let Some(k) = prefix_k {
                     let k_sc = SemCtx {
                         in_ghost: true,
@@ -1251,17 +1503,27 @@ fn check_stmt_sem(
                 for (idx, o) in outs.iter().enumerate() {
                     let r_ghost = m_ghost || m.returns.get(idx).is_some_and(|r| r.is_ghost);
                     let lhs_ghost = assign_lhs_is_ghost(ctx, meta, ghosts, o);
-                    if !lhs_ghost && (r_ghost || sc.in_ghost || sc.in_ghost_block) {
+                    let in_ghost = sc.in_ghost || sc.in_ghost_block;
+                    if !lhs_ghost && (r_ghost || in_ghost) {
                         if let TypedAssignLhs::Local(lid, _, _, _) = o
                             && !ret_meta.ids.contains(lid)
                             && !sc.in_ghost_block
                         {
                             ghosts.insert(*lid);
-                        } else {
+                        } else if !in_ghost {
+                            let number = if outs.len() > 1 {
+                                format!(" {idx}")
+                            } else {
+                                String::new()
+                            };
+                            let target = match o {
+                                TypedAssignLhs::Field { .. } => "field",
+                                _ => "variable",
+                            };
+                            let token = ctx.call_tokens.get(&stmt.span);
                             diags.push((
-                                stmt.span,
-                                "cannot assign ghost out-parameter to non-ghost variable"
-                                    .to_owned(),
+                                token.copied().unwrap_or(stmt.span),
+                                format!("actual out-parameter{number} is required to be a ghost {target}"),
                             ));
                         }
                     }
@@ -1553,11 +1815,8 @@ fn check_stmt_sem(
             ensures,
             body,
         } => {
-            let is_proof_forall = body.is_none()
-                || !ensures.is_empty()
-                || body
-                    .as_ref()
-                    .is_some_and(|b| stmts_are_ghost_only(ctx, meta, ghosts, b));
+            let is_proof_forall = heap_update_of_forall(ensures, body.as_deref())
+                .is_none_or(|lhs| assign_lhs_is_ghost(ctx, meta, ghosts, lhs));
             for b in binders {
                 check_ty_args_constraints(ctx, meta, &b.ty, sc.in_ghost, b.span, diags);
                 if (sc.in_ghost || is_proof_forall) && b.is_ghost {
@@ -1594,6 +1853,9 @@ fn check_stmt_sem(
             }
         }
         TypedStmtKind::ExprStmt(e) => check_expr_sem(ctx, meta, sc, ghosts, e, diags),
+        // `check_effect_stmt` reports the statement itself.
+        TypedStmtKind::Expect { .. } | TypedStmtKind::Print { .. }
+            if sc.in_ghost || sc.in_ghost_block => {}
         TypedStmtKind::Expect { expr, msg } => {
             check_expr_sem(ctx, meta, sc, ghosts, expr, diags);
             if let Some(m) = msg {
@@ -1779,7 +2041,10 @@ fn stmts_are_erased(
 
 fn has_compiled_part(stmts: &[TypedStmt]) -> bool {
     stmts.iter().enumerate().any(|(i, stmt)| match &stmt.kind {
-        TypedStmtKind::Break { .. } | TypedStmtKind::Continue { .. } => true,
+        TypedStmtKind::Break { .. }
+        | TypedStmtKind::Continue { .. }
+        | TypedStmtKind::Expect { .. }
+        | TypedStmtKind::Print { .. } => true,
         TypedStmtKind::Modify { is_block_start, .. } => !is_block_start,
         TypedStmtKind::VarDecl { vars, .. } => {
             // A variable that gets the result of a lemma is ghost.
@@ -1863,6 +2128,9 @@ fn stmt_is_ghost_only_with_locals(
         TypedStmtKind::Assert { .. }
         | TypedStmtKind::Assume { .. }
         | TypedStmtKind::AssumeWf { .. }
+        // `check_stmt_sem` reports these two in a ghost statement.
+        | TypedStmtKind::Expect { .. }
+        | TypedStmtKind::Print { .. }
         | TypedStmtKind::Break { .. }
         | TypedStmtKind::Calc { .. }
         | TypedStmtKind::Reveal { .. }
@@ -2281,6 +2549,7 @@ fn expr_references_ghost(
                 expr_references_ghost(ctx, meta, ghosts, body)
             }
         }
+        TypedExprKind::Lambda { body, .. } => expr_references_ghost(ctx, meta, ghosts, body),
         _ => false,
     }
 }
@@ -2595,254 +2864,6 @@ fn is_simple_ctor_value(meta: &ValidationMeta, expr: &TypedExpr) -> bool {
             .iter()
             .all(|a| is_simple_ctor_value(meta, a) || supports_equality(meta, &a.ty)),
         _ => false,
-    }
-}
-
-fn collect_hir_local_tys_stmts(stmts: &[TypedStmt], out: &mut HashMap<String, Ty>) {
-    for s in stmts {
-        match &s.kind {
-            TypedStmtKind::VarDecl { vars, .. } => {
-                for v in vars {
-                    out.insert(v.name.clone(), v.ty.clone());
-                }
-            }
-            TypedStmtKind::Block(b)
-            | TypedStmtKind::Opaque { body: b, .. }
-            | TypedStmtKind::While { body: Some(b), .. }
-            | TypedStmtKind::For { body: Some(b), .. }
-            | TypedStmtKind::Forall { body: Some(b), .. } => {
-                collect_hir_local_tys_stmts(b, out);
-            }
-            TypedStmtKind::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                collect_hir_local_tys_stmts(then_branch, out);
-                if let Some(eb) = else_branch {
-                    collect_hir_local_tys_stmts(from_ref(eb.as_ref()), out);
-                }
-            }
-            TypedStmtKind::IfCase { cases } => {
-                for (_, b, _) in cases {
-                    collect_hir_local_tys_stmts(b, out);
-                }
-            }
-            TypedStmtKind::Match { cases, .. } => {
-                for c in cases {
-                    collect_hir_local_tys_stmts(&c.body, out);
-                }
-            }
-            TypedStmtKind::Label { stmt: inner, .. } => {
-                collect_hir_local_tys_stmts(from_ref(inner.as_ref()), out);
-            }
-            _ => {}
-        }
-    }
-}
-
-struct ByBlockScope<'a> {
-    ctx: &'a ResolverCtx,
-    meta: &'a ValidationMeta,
-    enclosing_owner: Option<DefId>,
-    local_tys: &'a HashMap<String, Ty>,
-}
-
-fn ast_lhs_is_ghost(scope: &ByBlockScope<'_>, ghost_vars: &HashSet<String>, lhs: &Expr) -> bool {
-    let mut cur = lhs;
-    while let Expr::Paren(inner, _) = cur {
-        cur = inner;
-    }
-    match cur {
-        Expr::Ident(id) => {
-            ghost_vars.contains(&id.name)
-                || scope.enclosing_owner.is_some_and(|oid| {
-                    is_field_ghost_on_owner(scope.ctx, scope.meta, oid, &id.name)
-                })
-        }
-        Expr::Member {
-            receiver, member, ..
-        } => {
-            let mut rec = receiver.as_ref();
-            while let Expr::Paren(inner, _) = rec {
-                rec = inner;
-            }
-            match rec {
-                Expr::This(_) => scope.enclosing_owner.is_some_and(|oid| {
-                    is_field_ghost_on_owner(scope.ctx, scope.meta, oid, &member.name)
-                }),
-                Expr::Ident(rid) => scope.local_tys.get(&rid.name).is_some_and(|ty| {
-                    is_field_ghost_on_ty(scope.ctx, scope.meta, ty, &member.name)
-                }),
-                _ => false,
-            }
-        }
-        _ => false,
-    }
-}
-
-fn check_ast_by_blocks(
-    ctx: &ResolverCtx,
-    pending: &PendingUnits,
-    meta: &ValidationMeta,
-    diags: &mut Vec<(Span, String)>,
-) {
-    for pm in &pending.methods {
-        if is_inc(pending, pm.decl.span)
-            || pm.decl.is_ghost
-            || matches!(
-                pm.decl.kind,
-                MethodKind::Lemma
-                    | MethodKind::LeastLemma
-                    | MethodKind::GreatestLemma
-                    | MethodKind::TwostateLemma
-            )
-        {
-            continue;
-        }
-        let Some(body) = &pm.decl.body else {
-            continue;
-        };
-        let mut ghost_vars = HashSet::new();
-        for p in pm.decl.params.iter().chain(&pm.decl.returns) {
-            if p.is_ghost
-                && let Some(n) = &p.name
-            {
-                ghost_vars.insert(n.name.clone());
-            }
-        }
-        let mut local_tys = HashMap::new();
-        if let Some(mh) = ctx.method(pm.id) {
-            for p in mh.params.iter().chain(&mh.returns) {
-                local_tys.insert(p.name.clone(), p.ty.clone());
-            }
-            if let Some(mb) = &mh.body {
-                collect_hir_local_tys_stmts(mb, &mut local_tys);
-            }
-        }
-        let scope = ByBlockScope {
-            ctx,
-            meta,
-            enclosing_owner: pm.enclosing_datatype,
-            local_tys: &local_tys,
-        };
-        walk_ast_by_blocks(&scope, &body.stmts, false, &mut ghost_vars, diags);
-    }
-
-    for pf in &pending.functions {
-        if is_inc(pending, pf.decl.span) {
-            continue;
-        }
-        let Some(bm) = &pf.decl.by_method else {
-            continue;
-        };
-        let mut ghost_vars = HashSet::new();
-        for p in &pf.decl.params {
-            if p.is_ghost
-                && let Some(n) = &p.name
-            {
-                ghost_vars.insert(n.name.clone());
-            }
-        }
-        let mut local_tys = HashMap::new();
-        if let Some(fh) = ctx.function(pf.id) {
-            for p in &fh.params {
-                local_tys.insert(p.name.clone(), p.ty.clone());
-            }
-            if let Some(rv) = &fh.return_var {
-                if rv.is_ghost {
-                    ghost_vars.insert(rv.name.clone());
-                }
-                local_tys.insert(rv.name.clone(), rv.ty.clone());
-            }
-            if let Some(fbm) = &fh.by_method {
-                collect_hir_local_tys_stmts(fbm, &mut local_tys);
-            }
-        }
-        let scope = ByBlockScope {
-            ctx,
-            meta,
-            enclosing_owner: pf.enclosing_datatype,
-            local_tys: &local_tys,
-        };
-        walk_ast_by_blocks(&scope, &bm.stmts, false, &mut ghost_vars, diags);
-    }
-}
-
-fn walk_ast_by_blocks(
-    scope: &ByBlockScope<'_>,
-    stmts: &[Stmt],
-    in_by: bool,
-    ghost_vars: &mut HashSet<String>,
-    diags: &mut Vec<(Span, String)>,
-) {
-    for s in stmts {
-        match s {
-            Stmt::VarDecl { is_ghost, vars, .. } => {
-                if *is_ghost || in_by {
-                    for v in vars {
-                        ghost_vars.insert(v.name.name.clone());
-                    }
-                }
-            }
-            Stmt::CallOrExpr {
-                by_block: Some(bb), ..
-            } => {
-                let mut by_ghosts = ghost_vars.clone();
-                walk_ast_by_blocks(scope, &bb.stmts, true, &mut by_ghosts, diags);
-            }
-            Stmt::Assign { lhs, span, .. } | Stmt::AssignSuchThat { lhs, span, .. } if in_by => {
-                if lhs.iter().any(|l| !ast_lhs_is_ghost(scope, ghost_vars, l)) {
-                    diags.push((
-                        *span,
-                        "assignment to non-ghost variable is not allowed in a `by` block"
-                            .to_owned(),
-                    ));
-                }
-            }
-            Stmt::Block(b)
-            | Stmt::While { body: Some(b), .. }
-            | Stmt::For { body: Some(b), .. }
-            | Stmt::Forall { body: Some(b), .. }
-            | Stmt::Opaque { body: b, .. } => {
-                let mut inner_ghosts = ghost_vars.clone();
-                walk_ast_by_blocks(scope, &b.stmts, in_by, &mut inner_ghosts, diags);
-            }
-            Stmt::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                let mut then_ghosts = ghost_vars.clone();
-                walk_ast_by_blocks(scope, &then_branch.stmts, in_by, &mut then_ghosts, diags);
-                if let Some(eb) = else_branch {
-                    let mut else_ghosts = ghost_vars.clone();
-                    walk_ast_by_blocks(
-                        scope,
-                        from_ref(eb.as_ref()),
-                        in_by,
-                        &mut else_ghosts,
-                        diags,
-                    );
-                }
-            }
-            Stmt::IfCase { cases, .. } => {
-                for (_, _, body, _) in cases {
-                    let mut case_ghosts = ghost_vars.clone();
-                    walk_ast_by_blocks(scope, body, in_by, &mut case_ghosts, diags);
-                }
-            }
-            Stmt::Match { cases, .. } => {
-                for c in cases {
-                    let mut case_ghosts = ghost_vars.clone();
-                    walk_ast_by_blocks(scope, &c.body, in_by, &mut case_ghosts, diags);
-                }
-            }
-            Stmt::Label { stmt: inner, .. } => {
-                walk_ast_by_blocks(scope, from_ref(inner.as_ref()), in_by, ghost_vars, diags);
-            }
-            _ => {}
-        }
     }
 }
 

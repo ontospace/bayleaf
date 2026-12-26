@@ -1,0 +1,5 @@
+exit 0
+Code at ghost_fun.dfy(3,32):initialstate is reachable.
+Code at ghost_fun.dfy(3,43) is reachable.
+Code at ghost_fun.dfy(3,41) is reachable.
+Out of 3 basic blocks, 3 are reachable.

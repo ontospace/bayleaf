@@ -1,0 +1,16 @@
+exit 0
+Code at fun_if.dfy(6,79) is reachable.
+Code at fun_if.dfy(2,2) is reachable.
+Code at fun_if.dfy(6,7) is reachable.
+Code at fun_if.dfy(5,17) is reachable.
+Code at fun_if.dfy(7,2) is reachable.
+Code at fun_if.dfy(2,2):initialstate is reachable.
+Code at fun_if.dfy(6,57)#elseBranch is reachable.
+Code at fun_if.dfy(6,79)#elseBranch is reachable.
+Code at fun_if.dfy(6,72)#thenBranch is potentially unreachable.
+Code at fun_if.dfy(6,50) is reachable.
+Code at fun_if.dfy(6,49)#elseBranch is reachable.
+Code at fun_if.dfy(6,42)#thenBranch is potentially unreachable.
+Code at fun_if.dfy(6,11)#elseBranch is reachable.
+Code at fun_if.dfy(6,16)#thenBranch is reachable.
+Out of 14 basic blocks, 12 are reachable.

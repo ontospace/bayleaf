@@ -1,17 +1,18 @@
 mod bodyless;
 mod bounds;
+mod call_graph;
 mod casts;
 mod decls;
+mod determinism;
 mod exprs;
 mod frames;
 mod ghost;
+mod locality;
 mod meta;
-mod modify;
 mod refinement;
 mod stmts;
 mod traits;
 mod types;
-pub mod visitor;
 
 use bayleaf_core::{DafnyOptions, Span};
 
@@ -20,6 +21,7 @@ use std::collections::HashSet;
 use crate::model::scope::ResolverCtx;
 use crate::passes::decl_resolve::PendingUnits;
 
+pub use crate::model::visitor::{HirVisitor, walk_expr, walk_stmt};
 pub use types::validate_pre_finalize;
 
 /// Post-resolution semantic validation pass over non-included user declarations.
@@ -56,7 +58,15 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     let mut ghost_errors = Vec::new();
     let ghost_locals =
         ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
-    modify::check_modified_frames(ctx, pending, &meta, &mut ghost_errors);
+    let proof_errors = locality::validate_locality(ctx, pending, &meta);
+    ghost_errors.retain(|(span, msg)| !proof_errors.replaces(*span, msg));
+    ghost_errors.extend(proof_errors.diags);
+    ctx.program.by_method_calls = meta.by_method_calls.take();
+    let graph = call_graph::CallGraph::new(&ctx.program, &ctx.typed_locals);
+    let mut reported_cycles = HashSet::new();
+    let cycle_errors = graph.type_cycle_errors(ctx, pending, &mut reported_cycles);
+    meta.fail_modules(&cycle_errors);
+    diags.extend(cycle_errors);
     let mut statement_errors = Vec::new();
     stmts::validate_statements(ctx, pending, &meta, opts, &mut statement_errors);
     let mut initial_value_errors = decls::check_initial_values(ctx, pending, &meta);
@@ -79,8 +89,15 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     ghost_errors.retain(|(span, msg)| ghost::is_resolution_error(msg) || !meta.has_failed(*span));
     diags.extend(ghost_errors);
     diags.extend(expr_errors);
+    exprs::check_recursion(ctx, pending, &graph, &mut diags);
     diags.extend(statement_errors);
     refinement::validate_refinements(ctx, pending, &meta, &mut diags);
+    meta.fail_modules(&diags);
+    let mut const_errors = graph.const_cycle_errors(ctx, pending, &mut reported_cycles);
+    const_errors.extend(graph.extreme_lemma_errors(ctx, pending));
+    const_errors.retain(|(span, _)| !meta.has_failed(*span));
+    diags.extend(const_errors);
+    graph.store(&mut ctx.program);
     ctx.program.ghost_locals = ghost_locals;
     ctx.program.ghost_witnesses = meta.ghost_witnesses();
     ctx.program.ghost_frames = meta.ghost_frames.into_inner();

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,9 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bayleaf_codegen::dast::SourceNames;
 use bayleaf_codegen::outline::{Outline, Unit};
 use bayleaf_codegen::{CodegenOptions, GeneratedCode, Target, compile_with_sources};
-use bayleaf_core::{Command, DafnyOptions, ExitValue};
+use bayleaf_core::{Command, DafnyOptions, ExitValue, format_resolve_success_summary};
 use bayleaf_rewrite::rewrite_program;
-use bayleaf_syntax::{apply_project_options, load_project_config};
 
 use crate::pipeline::{load_and_parse, resolve_loaded, write_file_creating_parents};
 use crate::verify_rewritten_program;
@@ -28,7 +28,6 @@ pub fn run_codegen(
     for note in &opts.cli_notes {
         let _ = writeln!(stdout, "{note}");
     }
-    let opts = &with_project_options(opts);
     let target = match resolve_target(opts) {
         Ok(t) => t,
         Err((msg, exit)) => {
@@ -47,15 +46,11 @@ pub fn run_codegen(
         Err(exit) => return exit,
     };
 
-    if !opts.no_verify {
+    if opts.no_verify {
+        let _ = stdout.write_all(format_resolve_success_summary().as_bytes());
+    } else {
         let rewritten = rewrite_program(&resolved, opts);
-        let verify_exit = verify_rewritten_program(
-            &rewritten,
-            &program.sources,
-            &program.primary_basename,
-            opts,
-            stdout,
-        );
+        let verify_exit = verify_rewritten_program(&rewritten, &program.sources, opts, stdout);
         if verify_exit != ExitValue::Success {
             return verify_exit;
         }
@@ -65,7 +60,10 @@ pub fn run_codegen(
         return ExitValue::CompileError;
     }
 
-    let stem = compute_stem(opts, &program.primary_basename);
+    let stem = match opts.command {
+        Command::Translate => output_base(opts).1,
+        _ => compute_stem(opts, &program.primary_basename),
+    };
     let programs: Vec<_> = (program.loaded.units.iter())
         .map(|u| resolved.with_inherited(&u.program))
         .collect();
@@ -80,7 +78,7 @@ pub fn run_codegen(
         target,
         stem,
         test_mode: opts.command == Command::Test,
-        test_filters: opts.filter_symbol.clone(),
+        test_filters: opts.methods_to_test.iter().cloned().collect(),
         optimize_erasable_datatype_wrappers: opts.optimize_erasable_datatype_wrappers,
         unicode_char: opts.unicode_char,
         enforce_determinism: opts.enforce_determinism,
@@ -106,28 +104,13 @@ pub fn run_codegen(
     };
 
     match opts.command {
-        Command::Translate => write_translated_files(opts, &generated, stdout),
+        Command::Translate => write_translated_files(opts, target, &generated, stdout),
         Command::Build => build_artifact(opts, target, &generated, stdout),
         Command::Run | Command::Test => {
             execute_generated(target, &generated, &opts.program_args, stdout)
         }
         _ => ExitValue::DafnyError,
     }
-}
-
-/// Adds the options of a project file that decide how to generate code.
-fn with_project_options(opts: &DafnyOptions) -> DafnyOptions {
-    let mut opts = opts.clone();
-    let project = (opts.inputs.iter())
-        .find(|p| p.extension().is_some_and(|e| e == "toml"))
-        .and_then(|p| load_project_config(p).ok());
-    if let Some(project) = project {
-        if opts.translate_target.is_none() {
-            opts.translate_target = project.options.get("target").cloned();
-        }
-        apply_project_options(&mut opts, &project.options);
-    }
-    opts
 }
 
 fn resolve_target(opts: &DafnyOptions) -> Result<Target, (String, ExitValue)> {
@@ -171,8 +154,10 @@ fn compute_stem(opts: &DafnyOptions, primary_basename: &str) -> String {
     }
 }
 
+/// Writes the files to the places where Dafny puts them. The name from `--output` loses its extension.
 fn write_translated_files(
     opts: &DafnyOptions,
+    target: Target,
     generated: &GeneratedCode,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
@@ -184,22 +169,34 @@ fn write_translated_files(
         return ExitValue::CompileError;
     }
 
-    let base_dir = input_dir(opts);
-    let out_dir = opts
-        .output_path
-        .as_deref()
-        .and_then(non_empty_parent)
-        .unwrap_or(base_dir);
-
-    for (idx, (rel_path, content)) in generated.files.iter().enumerate() {
-        let dest = if idx == 0
-            && let Some(out) = &opts.output_path
-        {
-            out.clone()
-        } else {
-            out_dir.join(rel_path)
+    let (folder, stem) = output_base(opts);
+    let folder = match target {
+        Target::Cs | Target::Js => folder,
+        Target::Py => folder.join(format!("{stem}-py")),
+        Target::Java => folder.join(format!("{stem}-java")),
+        Target::Go => folder.join(format!("{stem}-go")).join("src"),
+        Target::Rs => folder.join(format!("{stem}-rust")).join("src"),
+    };
+    let java_name: String = (stem.chars())
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .chain(".java".chars())
+        .collect();
+    for (rel_path, content) in &generated.files {
+        let is_entry = *rel_path == generated.entry_file;
+        let mut content = Cow::Borrowed(content.as_str());
+        let dest = match target {
+            Target::Py if is_entry => folder.join("__main__.py"),
+            Target::Java if is_entry => {
+                // The class has another name if the program uses the name of the file. Java then
+                // accepts the class only if it is not public.
+                if *rel_path != Path::new(&java_name) {
+                    content = Cow::Owned(content.replacen("public class ", "class ", 1));
+                }
+                folder.join(&java_name)
+            }
+            _ => folder.join(rel_path),
         };
-        if let Err(err) = write_file_creating_parents(&dest, content) {
+        if let Err(err) = write_file_creating_parents(&dest, &content) {
             let _ = writeln!(stdout, "Error writing '{}': {err}", dest.display());
             return ExitValue::CompileError;
         }
@@ -209,6 +206,22 @@ fn write_translated_files(
 
 fn non_empty_parent(path: &Path) -> Option<&Path> {
     path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+/// The folder and the base name of the output of `translate`.
+fn output_base(opts: &DafnyOptions) -> (PathBuf, String) {
+    let path = opts.output_path.as_deref().or_else(|| {
+        let first = opts.inputs.first();
+        first.map(PathBuf::as_path)
+    });
+    let folder = path
+        .and_then(non_empty_parent)
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path.and_then(Path::file_stem).map_or_else(
+        || "stdin".to_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    (folder.to_path_buf(), stem)
 }
 
 /// Directory of the first input file, or `.`.
