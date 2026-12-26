@@ -319,6 +319,14 @@ pub fn inferred_type(ctx: &ResolverCtx, value: &TypedExpr) -> Ty {
         (TypedExprKind::MultiSetDisplay(elems), Ty::MultiSet(elem)) => {
             Ty::MultiSet(Box::new(element_type(ctx, elem, elems)))
         }
+        (TypedExprKind::MapDisplay { entries, .. }, Ty::Map(key, value)) => {
+            let (key, value) = entry_types(ctx, key, value, entries);
+            Ty::Map(Box::new(key), Box::new(value))
+        }
+        (TypedExprKind::MapDisplay { entries, .. }, Ty::IMap(key, value)) => {
+            let (key, value) = entry_types(ctx, key, value, entries);
+            Ty::IMap(Box::new(key), Box::new(value))
+        }
         (
             TypedExprKind::SetComprehension {
                 binders,
@@ -373,9 +381,25 @@ fn common_type(ctx: &ResolverCtx, ty: Ty, values: impl IntoIterator<Item = Ty>) 
     joined.unwrap_or(ty)
 }
 
+fn entry_types(
+    ctx: &ResolverCtx,
+    key: &Ty,
+    value: &Ty,
+    entries: &[(TypedExpr, TypedExpr)],
+) -> (Ty, Ty) {
+    (
+        element_type(ctx, key, entries.iter().map(|(key, _)| key)),
+        element_type(ctx, value, entries.iter().map(|(_, value)| value)),
+    )
+}
+
 /// The type of the elements of a display. One element with a declared type decides it.
-fn element_type(ctx: &ResolverCtx, elem: &Ty, elems: &[TypedExpr]) -> Ty {
-    let types: Vec<Ty> = elems.iter().map(|e| inferred_type(ctx, e)).collect();
+fn element_type<'e>(
+    ctx: &ResolverCtx,
+    elem: &Ty,
+    elems: impl IntoIterator<Item = &'e TypedExpr>,
+) -> Ty {
+    let types: Vec<Ty> = (elems.into_iter()).map(|e| inferred_type(ctx, e)).collect();
     if types.contains(elem) {
         return elem.clone();
     }
@@ -933,6 +957,10 @@ pub fn resolve_call_args(
             (args.iter().enumerate())
                 .map(|(index, arg)| {
                     let formal = formals.get(index).and_then(Option::as_ref);
+                    // A number does not change a type that the other arguments give.
+                    let known = (formal.filter(|_| is_literal_number(arg)))
+                        .map(|formal| ctx.unifier.resolve(formal));
+                    let formal = known.as_ref().or(formal);
                     let target = callee.argument(index, args.len());
                     if is_strict {
                         return resolve_value(ctx, scope, arg, formal, &target);

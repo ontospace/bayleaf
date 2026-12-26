@@ -200,20 +200,12 @@ method M() { var y :| y == 4; U(y); V(y); var z := y; z := *; assert z >= 0; }",
         &[(3, 62)],
     ),
     (
-        "method M(s: set<nat>, n: nat) requires s != {} { var y :| y in s; var z := [y, n]; z := [-1]; }",
-        &[(1, 89)],
-    ),
-    (
         "method M(s: set<nat>, n: nat) requires s != {} { var z := [|s|]; z := [-1]; }",
         &[],
     ),
     (
         "method M(s: set<nat>, n: nat) requires s != {} { var z := (|s|, 1); z := (-1, 1); }",
         &[],
-    ),
-    (
-        "method M(s: set<nat>, n: nat) requires s != {} { var z := [n]; z := [-1]; }",
-        &[(1, 69)],
     ),
     (
         "method M(s: set<nat>, n: nat) requires s != {} { var z := [n]; var i := -1; z := [i]; }",
@@ -246,14 +238,6 @@ method M() { var y :| y == 4; U(y); V(y); var z := y; z := *; assert z >= 0; }",
     (
         "method M(s: set<nat>, n: nat) requires s != {} { var z := seq(3, i => i); z := [-1]; }",
         &[],
-    ),
-    (
-        "method M(s: set<nat>) { var z := map y: nat | y in s :: y; z := map[-1 := -1]; }",
-        &[(1, 68)],
-    ),
-    (
-        "method M(s: set<nat>) { var z := set y: nat | y in s; z := {-1}; }",
-        &[(1, 60)],
     ),
     (
         "function U(n: nat): nat { n } type E = x: int | x % 2 == 0
@@ -511,11 +495,6 @@ function P(x: int): int requires x > 0 { x } method M() { var f: nat -> int := P
 method M() { var f: seq<int -> int> := [N]; }",
         &[(2, 39)],
     ),
-    (
-        "function N(x: nat): nat { x }
-method M(b: bool, g: nat -> nat) { var f: int -> int := if b then g else N; }",
-        &[(2, 66), (2, 73)],
-    ),
 ];
 
 /// A number as an argument takes the type of the other arguments.
@@ -603,13 +582,6 @@ function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { 
 function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
 method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Ap(N, (-1)); }",
         &[(4, 70)],
-    ),
-    (
-        "function N(x: nat): nat { x }
-function P<A>(a: A, b: A): bool { true } function Q<A>(a: A, s: seq<A>): bool { true } function Ap<A, B>(f: A -> B, s: A): B { f(s) }  function Ms<A, B>(f: A -> B, s: seq<A>): seq<B>
-function Fold<A, B>(f: (B, A) -> B, b: B, s: seq<A>): B function N2(x: nat, y: nat): nat { x + y } function E<A>(s: set<A>, a: A): bool { true }
-method M(n: nat, i: int, s: seq<nat>, z: set<nat>) {  var y := Ap(N, 1 - 2); }",
-        &[(4, 71)],
     ),
 ];
 

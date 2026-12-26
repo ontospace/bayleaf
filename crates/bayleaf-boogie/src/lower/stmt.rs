@@ -238,6 +238,9 @@ fn assume_var_constraints(
     if let Some(tc) = ctx.type_constraint(var_expr, ty) {
         cmds.push(BoogieCmd::Assume(tc));
     }
+    if let Some(fact) = ctx.total_arrow_fact(var_expr, ty) {
+        cmds.push(BoogieCmd::Assume(fact));
+    }
     if let Some(ag) = ctx.assumption_only_type_guard(var_expr, ty) {
         cmds.push(BoogieCmd::Assume(ag));
     }

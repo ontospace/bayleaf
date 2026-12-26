@@ -231,6 +231,16 @@ const fn arrow_freedom(kind: bayleaf_syntax::ArrowKind) -> u8 {
     }
 }
 
+/// A function of the arrow type `src` accepts each argument that the arrow type `dst` allows.
+fn accepts_arguments(src: &Ty, dst: &Ty) -> bool {
+    match (unwrap_ghost_ty(src), unwrap_ghost_ty(dst)) {
+        (Ty::Arrow { params: own, .. }, Ty::Arrow { params: wanted, .. }) => {
+            (wanted.iter().zip(own)).all(|(wanted, own)| is_value_subtype(wanted, own))
+        }
+        _ => true,
+    }
+}
+
 /// `src` is an arrow type that allows more preconditions or more `reads` than the arrow type `dst`,
 /// or that accepts fewer arguments.
 fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
@@ -238,13 +248,13 @@ fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
         return narrows_arrow(src, dst);
     }
     let arrow = |ty: &Ty| match unwrap_ghost_ty(ty) {
-        Ty::Arrow { kind, params, .. } => Some((arrow_freedom(*kind), params.clone())),
+        Ty::Arrow { kind, .. } => Some(arrow_freedom(*kind)),
         _ => None,
     };
-    let (Some((from, own)), Some((to, wanted))) = (arrow(src), arrow(dst)) else {
+    let (Some(from), Some(to)) = (arrow(src), arrow(dst)) else {
         return false;
     };
-    from > to || !(wanted.iter().zip(&own)).all(|(wanted, own)| is_value_subtype(wanted, own))
+    from > to || !accepts_arguments(src, dst)
 }
 
 const fn is_partial_arrow(ty: &Ty) -> bool {
@@ -1707,6 +1717,41 @@ impl<'a> LowerCtx<'a> {
         })
     }
 
+    /// The fact that the function `value` of type `->` has no precondition. A proof needs it where
+    /// this function is also a value of a type `-->` or `~>`.
+    pub(super) fn total_arrow_fact(&self, value: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+        let Ty::Arrow {
+            params,
+            kind: bayleaf_syntax::ArrowKind::Pure,
+            ..
+        } = unwrap_ghost_ty(ty)
+        else {
+            return None;
+        };
+        let mut vars = Vec::new();
+        let mut args = vec![value.clone()];
+        let mut guards = Vec::new();
+        for (index, ty) in params.iter().enumerate() {
+            let name = format!("$arg_{index}");
+            let arg = BoogieExpr::var(&name);
+            guards.extend(self.is_constraint(&self.unbox_expr(arg.clone(), ty), ty));
+            vars.push((name, BoogieSort::Box));
+            args.push(arg);
+        }
+        let used = &self.partial_arrow_arities;
+        used.set(used.get() | 1 << params.len());
+        let requires = BoogieExpr::app(format!("Requires#{}", params.len()), args);
+        let body = match guards.into_iter().reduce(BoogieExpr::and) {
+            Some(guard) => BoogieExpr::implies(guard, requires.clone()),
+            None => requires.clone(),
+        };
+        Some(if vars.is_empty() {
+            body
+        } else {
+            BoogieExpr::forall(vars, vec![vec![requires]], None, body)
+        })
+    }
+
     /// The obligation that `value`, the lowered form of `e`, has type `dst_ty`. As in Dafny, a
     /// value that already has this type has no obligation.
     pub(super) fn value_constraint(
@@ -1734,6 +1779,15 @@ impl<'a> LowerCtx<'a> {
             *kind = own;
         }
         // The elements of a display decide the type of the elements.
+        if let TypedExprKind::SeqDisplay(elems) | TypedExprKind::SetDisplay { elems, .. } = &e.kind
+            && matches!(element_type(&e.ty), Some(Ty::Arrow { .. }))
+            && let Some(narrow) = elems
+                .iter()
+                .find(|x| element_type(&e.ty).is_some_and(|elem| !accepts_arguments(&x.ty, elem)))
+            && let Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) = ty.to_mut()
+        {
+            **elem = narrow.ty.clone();
+        }
         if let TypedExprKind::SeqDisplay(elems) | TypedExprKind::SetDisplay { elems, .. } = &e.kind
             && matches!(element_type(&e.ty), Some(Ty::Arrow { .. }))
             && let Some(widest) = elems
