@@ -218,6 +218,58 @@ fn param_vars(params: &[(String, BoogieSort)]) -> Vec<BoogieExpr> {
     params.iter().map(|(n, _)| BoogieExpr::var(n)).collect()
 }
 
+/// Declares `symbol#canCall` with the axiom that it gives `#canCall` for the calls in `body`. The
+/// place that uses the lifted `symbol` does not show these calls.
+fn emit_lifted_can_call(
+    ctx: &mut LowerCtx<'_>,
+    symbol: &str,
+    params: &[(String, BoogieSort)],
+    bound: &[(String, BoogieSort)],
+    triggers: Vec<Vec<BoogieExpr>>,
+    body: &BoogieExpr,
+    uses: Vec<String>,
+) {
+    let Some(can_calls) = ctx.can_call.assumption(body) else {
+        return;
+    };
+    let name = format!("{symbol}#canCall");
+    ctx.decls.push(if params.is_empty() {
+        BoogieDecl::Const {
+            name: name.clone(),
+            sort: BoogieSort::Bool,
+            unique: false,
+            uses: uses.clone(),
+        }
+    } else {
+        BoogieDecl::Function {
+            name: name.clone(),
+            params: params.to_vec(),
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: uses.clone(),
+        }
+    });
+    ctx.can_call.insert(symbol, name.clone(), 0);
+    let fact = BoogieExpr::implies(apply_or_var(name, param_vars(params)), can_calls);
+    let qvars = [params, bound].concat();
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: if qvars.is_empty() {
+            fact
+        } else {
+            BoogieExpr::forall(qvars, triggers, None, fact)
+        },
+        uses,
+    });
+}
+
+/// The name of a lifted symbol from its application.
+fn lifted_name(app: &BoogieExpr) -> &str {
+    match app {
+        BoogieExpr::App(name, _) | BoogieExpr::Var(name) => name,
+        _ => "",
+    }
+}
+
 /// Declares an otherwise unconstrained constant of the sort of `ty`.
 fn fresh_const(ctx: &mut LowerCtx<'_>, prefix: &str, ty: &Ty) -> BoogieExpr {
     let name = ctx.fresh_var(prefix);
@@ -3769,7 +3821,7 @@ fn emit_lambda_member_axioms<S: BuildHasher + Clone>(
     let apply_fn = ensure_apply_decl(ctx, params.len());
     let apply_call = BoogieExpr::app(&apply_fn, apply_args.clone());
     let lbody = lower_expr(ctx, body, &inner_env, canon_fuel.cloned());
-    let boxed_body = ctx.box_expr(lbody, &body.ty);
+    let boxed_body = ctx.box_expr(lbody.clone(), &body.ty);
     let mut apply_uses = base_uses.clone();
     apply_uses.push(apply_fn);
     ctx.decls.push(BoogieDecl::Axiom {
@@ -3800,6 +3852,16 @@ fn emit_lambda_member_axioms<S: BuildHasher + Clone>(
         .into_iter()
         .reduce(BoogieExpr::and)
         .unwrap_or(BoogieExpr::BoolLit(true));
+    let apply_call = BoogieExpr::app(ensure_apply_decl(ctx, params.len()), apply_args.clone());
+    emit_lifted_can_call(
+        ctx,
+        handle_fn,
+        cap_params,
+        qvars.get(cap_params.len()..).unwrap_or_default(),
+        vec![vec![apply_call], vec![req_call.clone()]],
+        &BoogieExpr::implies(req_expr.clone(), lbody),
+        base_uses.clone(),
+    );
     let mut req_uses = base_uses.clone();
     req_uses.push(req_fn);
     ctx.decls.push(BoogieDecl::Axiom {
@@ -4093,6 +4155,22 @@ fn emit_seq_gen_axioms(
     axiom_env.insert(param_id, BoogieExpr::var("idx_i"));
     let elem_val = lower_expr(ctx, body, axiom_env, canon_fuel);
     let boxed_val = ctx.box_expr(elem_val, &body.ty);
+    let index = BoogieExpr::var("idx_i");
+    emit_lifted_can_call(
+        ctx,
+        fn_name,
+        &qvars,
+        &[("idx_i".to_owned(), BoogieSort::Int)],
+        vec![vec![BoogieExpr::app(
+            "Seq#Index",
+            vec![app.clone(), index.clone()],
+        )]],
+        &BoogieExpr::implies(
+            index_in_range(index, BoogieExpr::var("n_len")),
+            boxed_val.clone(),
+        ),
+        uses.clone(),
+    );
     emit_seq_elem_axiom(ctx, app, qvars, boxed_val, uses);
 }
 
@@ -4675,6 +4753,26 @@ fn emit_map_comp_axioms(
 ) {
     let dom = BoogieExpr::app("Map#Domain", vec![coll_expr.clone()]);
     let elts = BoogieExpr::app("Map#Elements", vec![coll_expr.clone()]);
+    let binder = [("cx".to_owned(), BoogieSort::Box)];
+    let (key, key_vars) = boxed_key.map_or_else(
+        || (BoogieExpr::var("cx"), binder.as_slice()),
+        |key| (key.clone(), bx_vars),
+    );
+    let in_dom = BoogieExpr::Select(Box::new(dom.clone()), Box::new(key.clone()));
+    let element = BoogieExpr::Select(Box::new(elts.clone()), Box::new(key.clone()));
+    let entry = boxed_val.map_or_else(
+        || key.clone(),
+        |value| BoogieExpr::eq(key.clone(), value.clone()),
+    );
+    emit_lifted_can_call(
+        ctx,
+        lifted_name(coll_expr),
+        qvars,
+        key_vars,
+        vec![vec![in_dom], vec![element]],
+        &BoogieExpr::implies(cond.clone(), entry),
+        map_uses.clone(),
+    );
     if let Some(bk) = boxed_key {
         let ky = BoogieExpr::var("cy");
         let in_dom_y = BoogieExpr::Select(Box::new(dom.clone()), Box::new(ky.clone()));
@@ -4853,9 +4951,19 @@ fn emit_set_comp_axioms<S: BuildHasher + Clone>(
         });
         let mem_bt = BoogieExpr::Select(Box::new(coll_expr.clone()), Box::new(bt));
         let mut aq_x = qvars.to_vec();
-        aq_x.push(("cx".to_owned(), cx_sort));
+        let binder = ("cx".to_owned(), cx_sort);
+        aq_x.push(binder.clone());
         let mut fwd_trigs = vec![vec![mem_bt.clone()]];
         collect_comp_fn_triggers(&cond, "cx", &mut fwd_trigs);
+        emit_lifted_can_call(
+            ctx,
+            lifted_name(coll_expr),
+            qvars,
+            &[binder],
+            fwd_trigs.clone(),
+            &BoogieExpr::implies(cond.clone(), mem_bt.clone()),
+            set_uses.clone(),
+        );
         ctx.decls.push(BoogieDecl::Axiom {
             expr: BoogieExpr::forall(aq_x, fwd_trigs, None, BoogieExpr::implies(cond, mem_bt)),
             uses: set_uses,
@@ -4863,7 +4971,17 @@ fn emit_set_comp_axioms<S: BuildHasher + Clone>(
     } else {
         let mem = BoogieExpr::Select(Box::new(coll_expr.clone()), Box::new(BoogieExpr::var("cx")));
         let mut aq = qvars.to_vec();
-        aq.push(("cx".to_owned(), BoogieSort::Box));
+        let binder = ("cx".to_owned(), BoogieSort::Box);
+        aq.push(binder.clone());
+        emit_lifted_can_call(
+            ctx,
+            lifted_name(coll_expr),
+            qvars,
+            &[binder],
+            vec![vec![mem.clone()]],
+            &cond,
+            set_uses.clone(),
+        );
         ctx.decls.push(BoogieDecl::Axiom {
             expr: BoogieExpr::forall(
                 aq,
@@ -4921,6 +5039,15 @@ fn emit_multi_set_comp_axioms(
     } else {
         Vec::new()
     };
+    emit_lifted_can_call(
+        ctx,
+        lifted_name(coll_expr),
+        qvars,
+        bx_vars,
+        triggers.clone(),
+        &BoogieExpr::implies(cond.clone(), mem_bt.clone()),
+        set_uses.clone(),
+    );
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             aq_x,
@@ -5368,10 +5495,21 @@ fn emit_let_such_that_axiom<S: BuildHasher + Clone>(
     let ex_pred =
         build_exists_with_witness_candidates(ctx, vars, pred, cap_env, st_vars, ex_body, fuel);
     let imp = BoogieExpr::implies(ex_pred, sk_fact);
+    let triggers: Vec<Vec<BoogieExpr>> = sk_calls.iter().cloned().map(|c| vec![c]).collect();
+    for sk_call in sk_calls {
+        emit_lifted_can_call(
+            ctx,
+            lifted_name(sk_call),
+            &qvars,
+            &[],
+            triggers.clone(),
+            &imp,
+            ax_uses.clone(),
+        );
+    }
     let ax_expr = if qvars.is_empty() {
         imp
     } else {
-        let triggers: Vec<Vec<BoogieExpr>> = sk_calls.iter().cloned().map(|c| vec![c]).collect();
         BoogieExpr::forall(qvars, triggers, None, imp)
     };
     ctx.decls.push(BoogieDecl::Axiom {
@@ -8171,10 +8309,7 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
         out,
     );
     if !callee.requires.is_empty() {
-        let req = BoogieExpr::app(
-            format!("{}#requires", callee.boogie_name),
-            call_args.clone(),
-        );
+        let req = BoogieExpr::app(format!("{}#pre", callee.boogie_name), call_args.clone());
         out.push(WfItem::Assert(
             sp,
             "function precondition could not be proved".to_owned(),

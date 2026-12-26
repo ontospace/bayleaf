@@ -9143,6 +9143,23 @@ fn lower_while_iter_branch(
     iter_cmds
 }
 
+/// Like `$w$loop` in Dafny: a variable that says if the invariants hold, for invariants with calls.
+/// In the other case the loop only checks that the invariants are well-formed, and this check must
+/// not know `#canCall` for their calls.
+fn invariants_with_calls_guard(
+    pb: &mut ProcBuilder<'_, '_>,
+    entry_checks: &[BoogieCmd],
+) -> Option<BoogieExpr> {
+    let has_call = entry_checks.iter().any(|cmd| {
+        matches!(cmd, BoogieCmd::Assert(_, expr) if pb.ctx.can_call.assumption(expr).is_some())
+    });
+    has_call.then(|| {
+        let name = pb.ctx.fresh_var("$w$loop");
+        pb.locals.push((name.clone(), BoogieSort::Bool));
+        BoogieExpr::var(name)
+    })
+}
+
 /// A branch that makes the checks in `cmds` and then stops. `None` if there is no check.
 fn separate_check(mut cmds: Vec<BoogieCmd>) -> Option<BoogieCmd> {
     if !cmds.iter().any(cmd_has_assert) {
@@ -9177,15 +9194,25 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     };
     let prev_ghost = pb.ctx.in_ghost_wf;
     pb.ctx.in_ghost_wf = true;
+    let mut entry_checks = Vec::new();
     for inv in invariants {
         emit_invariant_checks(
             pb,
             inv,
             "this loop invariant could not be proved on entry",
-            out,
+            &mut entry_checks,
         );
     }
     pb.ctx.in_ghost_wf = prev_ghost;
+    let use_invariants = invariants_with_calls_guard(pb, &entry_checks);
+    match &use_invariants {
+        Some(guard) => out.push(BoogieCmd::If {
+            cond: Some(guard.clone()),
+            then_cmds: entry_checks,
+            else_cmds: Vec::new(),
+        }),
+        None => out.append(&mut entry_checks),
+    }
 
     let measure = loop_measure(pb, spec, bound.is_some());
     let is_seq = |e: &TypedExpr| matches!(e.ty.unwrap_newtype_and_subset_base(), Ty::Seq(_));
@@ -9243,11 +9270,18 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
         invariant_wf.push(BoogieCmd::Assume(holds));
     }
     pb.ctx.in_ghost_wf = prev_ghost;
+    let mut invariant_wf = separate_check(invariant_wf);
+    if let Some(guard) = use_invariants {
+        match &mut invariant_wf {
+            Some(BoogieCmd::If { cond, .. }) => *cond = Some(BoogieExpr::not(guard)),
+            _ => invariant_wf = Some(BoogieCmd::Assume(guard)),
+        }
+    }
     // A loop without a body has no second iteration, so these checks see the state on entry.
     if spec.body.is_none() {
-        out.extend(separate_check(invariant_wf));
+        out.extend(invariant_wf);
     } else {
-        head.splice(head_facts..head_facts, separate_check(invariant_wf));
+        head.splice(head_facts..head_facts, invariant_wf);
     }
     let mut loop_body = vec![
         BoogieCmd::Havoc(havoc_vars.clone()),

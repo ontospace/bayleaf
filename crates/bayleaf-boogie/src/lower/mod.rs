@@ -1,4 +1,5 @@
 mod big_int;
+pub mod can_call;
 pub mod coinduction;
 pub mod decls;
 pub mod expr;
@@ -73,6 +74,7 @@ pub struct LowerCtx<'a> {
     partial_arrow_arities: std::cell::Cell<u32>,
     pub reads_arities: BTreeSet<usize>,
     pub cur_reads_frames: Option<Vec<(BoogieExpr, Ty)>>,
+    pub can_call: can_call::CanCallSymbols,
     pub lambda_handles: HashMap<LambdaCaptureKey, String>,
     pub fn_handles: HashMap<(DefId, String, bool), String>,
     pub seq_gen_handles: HashMap<SeqGenCaptureKey, String>,
@@ -485,6 +487,22 @@ fn has_static_member_of_generic_owner(program: &bayleaf_resolve::ResolvedProgram
         .any(|(is_static, owner)| is_static && owner.is_some_and(|o| generic.contains(&o)))
 }
 
+fn can_call_symbols(functions: &[FunctionHir]) -> can_call::CanCallSymbols {
+    let mut symbols = can_call::CanCallSymbols::default();
+    for f in functions {
+        let can_call = format!("{}#canCall", f.boogie_name);
+        if matches!(
+            f.kind,
+            bayleaf_syntax::FunctionKind::GreatestPredicate
+                | bayleaf_syntax::FunctionKind::LeastPredicate
+        ) {
+            symbols.insert(&format!("{}#", f.boogie_name), can_call.clone(), 2);
+        }
+        symbols.insert(&f.boogie_name, can_call, usize::from(f.is_recursive));
+    }
+    symbols
+}
+
 impl<'a> LowerCtx<'a> {
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -571,6 +589,7 @@ impl<'a> LowerCtx<'a> {
             partial_arrow_arities: std::cell::Cell::new(0),
             reads_arities: BTreeSet::new(),
             cur_reads_frames: None,
+            can_call: can_call_symbols(&prog.program.functions),
             lambda_handles: HashMap::new(),
             fn_handles: HashMap::new(),
             seq_gen_handles: HashMap::new(),
@@ -676,6 +695,7 @@ impl<'a> LowerCtx<'a> {
         proc.body
             .iter_mut()
             .for_each(crate::ir::ast::BoogieCmd::assume_inherited);
+        proc.body = self.can_call.assume_in(proc.body);
         self.procs.push(proc);
     }
 
