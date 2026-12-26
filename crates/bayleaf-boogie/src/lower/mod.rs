@@ -221,16 +221,23 @@ pub(super) struct ArgumentConstraint {
     pub(super) is_known: bool,
 }
 
+const fn arrow_freedom(kind: &bayleaf_syntax::ArrowKind) -> u8 {
+    match kind {
+        bayleaf_syntax::ArrowKind::Pure => 0,
+        bayleaf_syntax::ArrowKind::Partial => 1,
+        bayleaf_syntax::ArrowKind::Total => 2,
+    }
+}
+
 /// `src` is an arrow type that allows more preconditions or more `reads` than the arrow type `dst`.
 fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
     let freedom = |ty: &Ty| match unwrap_ghost_ty(ty) {
-        Ty::Arrow { kind, .. } => Some(match kind {
-            bayleaf_syntax::ArrowKind::Pure => 0,
-            bayleaf_syntax::ArrowKind::Partial => 1,
-            bayleaf_syntax::ArrowKind::Total => 2,
-        }),
+        Ty::Arrow { kind, .. } => Some(arrow_freedom(kind)),
         _ => None,
     };
+    if let (Some(src), Some(dst)) = (element_type(src), element_type(dst)) {
+        return narrows_arrow(src, dst);
+    }
     matches!((freedom(src), freedom(dst)), (Some(src), Some(dst)) if src > dst)
 }
 
@@ -240,7 +247,8 @@ const fn is_partial_arrow(ty: &Ty) -> bool {
 
 /// Each value of type `a` is a value of type `b`: the types are equal, or `b` is a base type of the
 /// subset type `a`, also for the elements of a sequence or a set. The kind of an arrow type (`->`,
-/// `-->`, `~>`) is not part of the comparison: see [`narrows_arrow`].
+/// `-->`, `~>`) is not part of the comparison: see [`narrows_arrow`]. A function that accepts more
+/// arguments, or that has fewer results, is also a value of the arrow type.
 fn is_value_subtype(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (
@@ -254,7 +262,11 @@ fn is_value_subtype(a: &Ty, b: &Ty) -> bool {
                 ret: r2,
                 ..
             },
-        ) => p1 == p2 && r1 == r2,
+        ) => {
+            p1.len() == p2.len()
+                && p1.iter().zip(p2).all(|(a, b)| is_value_subtype(b, a))
+                && is_value_subtype(r1, r2)
+        }
         (Ty::Seq(a), Ty::Seq(b)) | (Ty::Set(a), Ty::Set(b)) => is_value_subtype(a, b),
         _ if a == b => true,
         (Ty::Subset { base, .. }, _) => is_value_subtype(base, b),
@@ -1601,22 +1613,47 @@ impl<'a> LowerCtx<'a> {
     /// A function of type `->` has no precondition, and only a function of type `~>` can read the
     /// heap. The obligation that the function `expr` of type `src` is a value of the arrow type
     /// `dst`.
-    fn arrow_constraint(&self, expr: &BoogieExpr, src: &Ty, dst: &Ty) -> Option<BoogieExpr> {
-        let (Ty::Arrow { kind: from, .. }, Ty::Arrow { params, kind, .. }) = (src, dst) else {
-            return None;
-        };
+    pub(super) fn arrow_constraint(
+        &self,
+        expr: &BoogieExpr,
+        src: &Ty,
+        dst: &Ty,
+    ) -> Option<BoogieExpr> {
         if !narrows_arrow(src, dst) {
             return None;
         }
+        // The elements of a multiset have no check.
+        if matches!(src, Ty::MultiSet(_)) {
+            return None;
+        }
+        let is_seq = matches!(src, Ty::Seq(_));
+        if let (Some(src), Some(dst)) = (element_type(src), element_type(dst)) {
+            let elem = BoogieExpr::var("$elem");
+            let is_in = if is_seq {
+                BoogieExpr::app("Seq#Contains", vec![expr.clone(), elem.clone()])
+            } else {
+                BoogieExpr::Select(Box::new(expr.clone()), Box::new(elem.clone()))
+            };
+            let fits = self.arrow_constraint(&self.unbox_expr(elem, dst), src, dst)?;
+            return Some(BoogieExpr::forall(
+                vec![("$elem".to_owned(), BoogieSort::Box)],
+                vec![vec![is_in.clone()]],
+                None,
+                BoogieExpr::implies(is_in, fits),
+            ));
+        }
+        let (Ty::Arrow { kind: from, .. }, Ty::Arrow { params, kind, .. }) = (src, dst) else {
+            return None;
+        };
         let mut vars = Vec::new();
         let mut args = vec![expr.clone()];
         let mut guards = Vec::new();
         for (index, ty) in params.iter().enumerate() {
             let name = format!("$arg_{index}");
             let arg = BoogieExpr::var(&name);
-            guards.extend(self.is_constraint(&self.unbox_expr(arg.clone(), ty), ty));
-            vars.push((name, BoogieSort::Box));
-            args.push(arg);
+            guards.extend(self.is_constraint(&arg, ty));
+            vars.push((name, self.sort_of_ty(ty)));
+            args.push(self.box_expr(arg, ty));
         }
         let arity = params.len();
         let mut parts = Vec::new();
@@ -1656,10 +1693,90 @@ impl<'a> LowerCtx<'a> {
         e: &TypedExpr,
         dst_ty: &Ty,
     ) -> Option<BoogieExpr> {
-        if is_value_subtype(&e.ty, dst_ty) && has_checked_type(e) && !narrows_arrow(&e.ty, dst_ty) {
+        let own = self.own_type(e);
+        if is_value_subtype(&own, dst_ty) && has_checked_type(e) && !narrows_arrow(&own, dst_ty) {
             return None;
         }
-        self.assert_type_constraint(value, &e.ty, dst_ty)
+        self.assert_type_constraint(value, &own, dst_ty)
+    }
+
+    /// The type of `e`. As in Dafny, the clauses of a lambda expression and of a function decide
+    /// the kind of its arrow type; the resolver gives them a fixed kind.
+    pub(super) fn own_type<'e>(&self, e: &'e TypedExpr) -> std::borrow::Cow<'e, Ty> {
+        let mut ty = std::borrow::Cow::Borrowed(&e.ty);
+        if let Some(own) = self.own_arrow_kind(e)
+            && let Ty::Arrow { kind, .. } = &e.ty
+            && *kind != own
+            && let Ty::Arrow { kind, .. } = ty.to_mut()
+        {
+            *kind = own;
+        }
+        // The elements of a display decide the type of the elements.
+        if let TypedExprKind::SeqDisplay(elems) | TypedExprKind::SetDisplay { elems, .. } = &e.kind
+            && matches!(element_type(&e.ty), Some(Ty::Arrow { .. }))
+            && let Some(widest) = elems
+                .iter()
+                .filter_map(|x| self.own_arrow_kind(x))
+                .max_by_key(arrow_freedom)
+            && let Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) = ty.to_mut()
+            && let Ty::Arrow { kind, .. } = elem.as_mut()
+        {
+            *kind = widest;
+        }
+        ty
+    }
+
+    fn own_arrow_kind(&self, e: &TypedExpr) -> Option<bayleaf_syntax::ArrowKind> {
+        use bayleaf_syntax::ArrowKind;
+        let Ty::Arrow { kind, params, ret } = &e.ty else {
+            return None;
+        };
+        let of_clauses = |reads: bool, requires: bool| match (reads, requires) {
+            (true, _) => ArrowKind::Total,
+            (false, true) => ArrowKind::Partial,
+            (false, false) => ArrowKind::Pure,
+        };
+        let widest = |kinds: &mut dyn Iterator<Item = Option<ArrowKind>>| {
+            kinds.flatten().max_by_key(arrow_freedom)
+        };
+        match &e.kind {
+            TypedExprKind::Lambda {
+                reads,
+                reads_star,
+                requires,
+                ..
+            } => Some(of_clauses(
+                *reads_star || !reads.is_empty(),
+                !requires.is_empty(),
+            )),
+            // A function without arguments is the function itself, and not a call.
+            TypedExprKind::FunctionCall { func, args, .. } => {
+                let f = self.functions_by_id.get(func)?;
+                let is_value = args.len() < f.params.len()
+                    || (f.params.is_empty() && params.is_empty() && **ret == f.return_ty);
+                Some(if is_value {
+                    of_clauses(f.reads_star || !f.reads.is_empty(), !f.requires.is_empty())
+                } else {
+                    kind.clone()
+                })
+            }
+            TypedExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => widest(
+                &mut [then_branch, else_branch]
+                    .into_iter()
+                    .map(|b| self.own_arrow_kind(b)),
+            ),
+            TypedExprKind::Match { cases, .. } => {
+                widest(&mut cases.iter().map(|c| self.own_arrow_kind(&c.body)))
+            }
+            TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. } => {
+                self.own_arrow_kind(body)
+            }
+            _ => Some(kind.clone()),
+        }
     }
 
     /// The type of a parameter for one call, and the obligation that `arg` has this type. `value`
@@ -1673,14 +1790,15 @@ impl<'a> LowerCtx<'a> {
         type_args: &[(u32, Ty)],
     ) -> Option<ArgumentConstraint> {
         let ty = param_ty.substitute_params(type_args);
-        if is_value_subtype(&arg.ty, &ty) && has_checked_type(arg) && !narrows_arrow(&arg.ty, &ty) {
+        let own = self.own_type(arg);
+        if is_value_subtype(&own, &ty) && has_checked_type(arg) && !narrows_arrow(&own, &ty) {
             if is_partial_arrow(&ty) {
                 return None;
             }
             // Only the part that does not depend on type arguments: it is cheap to prove, and
             // the proofs after the call use it as a fact.
-            let value = self.coerce_to_expected_sort(value.clone(), &arg.ty, param_ty);
-            let constraint = self.assert_type_constraint(&value, &arg.ty, param_ty)?;
+            let value = self.coerce_to_expected_sort(value.clone(), &own, param_ty);
+            let constraint = self.assert_type_constraint(&value, &own, param_ty)?;
             return Some(ArgumentConstraint {
                 is_known: true,
                 ty,
@@ -1695,8 +1813,8 @@ impl<'a> LowerCtx<'a> {
                 is_known: false,
             });
         }
-        let value = self.coerce_to_expected_sort(value.clone(), &arg.ty, &ty);
-        let constraint = self.assert_type_constraint(&value, &arg.ty, &ty)?;
+        let value = self.coerce_to_expected_sort(value.clone(), &own, &ty);
+        let constraint = self.assert_type_constraint(&value, &own, &ty)?;
         Some(ArgumentConstraint {
             ty,
             constraint,

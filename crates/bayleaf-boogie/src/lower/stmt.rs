@@ -17,7 +17,8 @@ use crate::ir::ast::{
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, emit_wf_cmds, fold_isolated_wf_items,
-    lower_assert_expr, lower_expr, obj_in_lowered_frames, wf_expr, wf_expr_with_callee_decreases,
+    lower_assert_expr, lower_expr, lower_fact_expr, obj_in_lowered_frames, wf_expr,
+    wf_expr_with_callee_decreases,
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
@@ -3327,7 +3328,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         let mut req_obs = Vec::new();
         wf_expr(ctx, &eff_req, &env, fuel.as_ref(), &mut req_obs);
         emit_wf_cmds(ctx, req_obs, wf_cmds.as_mut().unwrap_or(&mut pre_cmds));
-        let mut req_expr = lower_expr(ctx, &eff_req, &env, fuel.clone());
+        let mut req_expr = lower_fact_expr(ctx, &eff_req, &env, fuel.clone());
         // A label hides the clause only from the body.
         let spec_cmds = wf_cmds.as_mut().unwrap_or(&mut pre_cmds);
         spec_cmds.push(BoogieCmd::Assume(req_expr.clone()));
@@ -5198,7 +5199,7 @@ fn lower_assign_single_rhs_expr(
         (
             pb.ctx.coerce_to_expected_sort(raw, &e.ty, ty),
             e.span,
-            Some(&e.ty),
+            Some(pb.ctx.own_type(e)),
         )
     } else {
         let tmp = pb.ctx.fresh_var(prefix);
@@ -5207,7 +5208,7 @@ fn lower_assign_single_rhs_expr(
         (BoogieExpr::var(tmp), sp, None)
     };
     let tc_opt = match src_ty {
-        Some(sty) => pb.ctx.assert_type_constraint(&lv, sty, ty),
+        Some(sty) => pb.ctx.assert_type_constraint(&lv, &sty, ty),
         None => pb.ctx.is_constraint(&lv, ty),
     };
     if let Some(tc) = tc_opt {
@@ -7891,6 +7892,17 @@ fn lower_stmt_jump_or_label(
                         emit_invariant_ref_assert(
                             pb.ctx, &coerced, &val.ty, &rty, val.span, None, out,
                         );
+                        // The return point checks only the constraints of the type itself.
+                        let own = pb.ctx.own_type(val);
+                        if let Some(fits) = pb.ctx.arrow_constraint(&coerced, &own, &rty) {
+                            let meta = pb.ctx.alloc_assert(
+                                val.span,
+                                None,
+                                format!("value might not satisfy type '{rty}'"),
+                                AssertMeta::TYPE_CHECK,
+                            );
+                            out.push(BoogieCmd::Assert(meta, fits));
+                        }
                         pairs.push((rname, coerced));
                     }
                 }

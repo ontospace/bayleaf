@@ -1675,22 +1675,6 @@ pub(crate) fn lower_assert_expr<S: BuildHasher + Clone>(
     lower_assert_expr_inner(ctx, expr, env, &assert_fuel, Some(&mut inlined))
 }
 
-fn expr_contains_quantifier(expr: &TypedExpr) -> bool {
-    expr_any(expr, &mut |e| {
-        matches!(e.kind, TypedExprKind::Quantifier { .. })
-    })
-}
-
-fn expr_calls_recursive_fn(ctx: &LowerCtx<'_>, expr: &TypedExpr) -> bool {
-    expr_any(expr, &mut |e| {
-        matches!(
-            &e.kind,
-            TypedExprKind::FunctionCall { func, .. }
-                if ctx.functions_by_id.get(func).is_some_and(|g| g.is_recursive)
-        )
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn lower_assert_forall<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
@@ -1902,28 +1886,19 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
         } => lower_assert_let(ctx, vars, rhs, body, env, assert_fuel, inlined),
         TypedExprKind::FunctionCall {
             func,
-            owner_args,
-            type_args,
-            receiver,
-            args,
             prefix_k: None,
+            ..
         } if ctx.def_rec_scc.is_none() => {
             if let Some(inlined_list) = inlined
                 && inlined_list.len() < 2
                 && !inlined_list.contains(func)
             {
-                try_inline_quant_pred_assert(
-                    ctx,
-                    expr,
-                    env,
-                    assert_fuel,
-                    *func,
-                    owner_args,
-                    type_args,
-                    receiver.as_deref(),
-                    args,
-                    inlined_list,
-                )
+                match inline_predicate(ctx, expr, env, assert_fuel, inlined_list, false) {
+                    (orig, Some(can_call), Some(body)) => {
+                        BoogieExpr::or(orig, BoogieExpr::and(can_call, body))
+                    }
+                    (orig, ..) => orig,
+                }
             } else {
                 lower_expr(ctx, expr, env, Some(assert_fuel.clone()))
             }
@@ -1932,22 +1907,74 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
+/// Lowers `expr` for an assumption. As in Dafny, a call of a predicate gives also the conjuncts of its
+/// body, so that the solver has them without the definition axiom.
+pub(crate) fn lower_fact_expr<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    expr: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    fuel: Option<BoogieExpr>,
+) -> BoogieExpr {
+    let fuel = fuel.unwrap_or_else(two_fuel);
+    lower_fact_expr_inner(ctx, expr, env, &fuel, &mut Vec::new())
+}
+
+fn lower_fact_expr_inner<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    expr: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    fuel: &BoogieExpr,
+    inlined: &mut Vec<DefId>,
+) -> BoogieExpr {
+    match &expr.kind {
+        TypedExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            let l = lower_fact_expr_inner(ctx, left, env, fuel, inlined);
+            let r = lower_fact_expr_inner(ctx, right, env, fuel, inlined);
+            BoogieExpr::and(l, r)
+        }
+        TypedExprKind::FunctionCall {
+            func,
+            prefix_k: None,
+            ..
+        } if ctx.def_rec_scc.is_none() && inlined.len() < 2 && !inlined.contains(func) => {
+            match inline_predicate(ctx, expr, env, fuel, inlined, true) {
+                (orig, Some(_), Some(body)) => BoogieExpr::and(orig, body),
+                (orig, ..) => orig,
+            }
+        }
+        _ => lower_expr(ctx, expr, env, Some(fuel.clone())),
+    }
+}
+
+/// The call `expr`, its `#canCall`, and the body of the predicate for these arguments. The last two
+/// are `None` when the body is not available here.
+fn inline_predicate<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
     env: &HashMap<LocalId, BoogieExpr, S>,
     assert_fuel: &BoogieExpr,
-    func: DefId,
-    owner_args: &[Ty],
-    type_args: &[Ty],
-    receiver: Option<&TypedExpr>,
-    args: &[TypedExpr],
     inlined: &mut Vec<DefId>,
-) -> BoogieExpr {
+    is_fact: bool,
+) -> (BoogieExpr, Option<BoogieExpr>, Option<BoogieExpr>) {
     let orig = lower_expr(ctx, expr, env, Some(assert_fuel.clone()));
+    let TypedExprKind::FunctionCall {
+        func,
+        owner_args,
+        type_args,
+        receiver,
+        args,
+        ..
+    } = &expr.kind
+    else {
+        return (orig, None, None);
+    };
+    let func = *func;
     let Some(f) = ctx.functions_by_id.get(&func).copied().cloned() else {
-        return orig;
+        return (orig, None, None);
     };
     if f.is_opaque
         || !matches!(f.return_ty, Ty::Bool)
@@ -1959,18 +1986,14 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
                 | FunctionKind::TwostatePredicate
         )
     {
-        return orig;
+        return (orig, None, None);
     }
     let Some(f_body) = &f.body else {
-        return orig;
+        return (orig, None, None);
     };
     let Some(can_call) = ctx.can_call.call_fact(&orig) else {
-        return orig;
+        return (orig, None, None);
     };
-    if !f.is_recursive && !expr_contains_quantifier(f_body) && !expr_calls_recursive_fn(ctx, f_body)
-    {
-        return orig;
-    }
 
     let owner_tags = ctx.owner_tag_args(f.enclosing_datatype, f.is_static, owner_args);
     let mut f_env = HashMap::new();
@@ -1990,7 +2013,7 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
         } else if let Some(cur) = &ctx.cur_this {
             cur.clone()
         } else {
-            return orig;
+            return (orig, None, None);
         };
         f_env.insert(tp.id, coerced_this.clone());
         Some((coerced_this, ctx.sort_of_ty(&tp.ty)))
@@ -2000,7 +2023,7 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
 
     for (i, p) in f.params.iter().enumerate() {
         let Some(a) = args.get(i) else {
-            return orig;
+            return (orig, None, None);
         };
         let la = lower_expr(ctx, a, env, Some(assert_fuel.clone()));
         let coerced = ctx.coerce_to_expected_sort(la, &a.ty, &p.ty);
@@ -2022,7 +2045,11 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
     }
 
     inlined.push(func);
-    let expanded = lower_assert_expr_inner(ctx, f_body, &f_env, assert_fuel, Some(inlined));
+    let expanded = if is_fact {
+        lower_fact_expr_inner(ctx, f_body, &f_env, assert_fuel, inlined)
+    } else {
+        lower_assert_expr_inner(ctx, f_body, &f_env, assert_fuel, Some(inlined))
+    };
     inlined.pop();
 
     ctx.active_type_param_tags = prev_tp_tags;
@@ -2030,7 +2057,7 @@ fn try_inline_quant_pred_assert<S: BuildHasher + Clone>(
     ctx.cur_this = prev_this;
     ctx.cur_this_sort = prev_this_sort;
 
-    BoogieExpr::or(orig, BoogieExpr::and(can_call, expanded))
+    (orig, Some(can_call), Some(expanded))
 }
 
 fn lower_unary_expr<S: BuildHasher + Clone>(
@@ -3881,7 +3908,7 @@ fn emit_lambda_member_axioms<S: BuildHasher + Clone>(
             qvars.clone(),
             vec![vec![req_call.clone()]],
             None,
-            BoogieExpr::eq(req_call, req_expr),
+            BoogieExpr::implies(req_expr, req_call),
         ),
         uses: req_uses,
     });

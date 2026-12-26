@@ -2629,7 +2629,11 @@ fn resolve_let_expr(
                     .and_then(|bv| bv.ty.as_ref())
                     .map(|t| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
             };
-            r_rhs.push(resolve_expr(ctx, scope, r, ann.as_ref()));
+            let mut rhs = resolve_expr(ctx, scope, r, ann.as_ref());
+            if ann.is_none() {
+                adapt_lambda_type(&mut rhs);
+            }
+            r_rhs.push(rhs);
         }
     }
     if spec.is_bind && !spec.is_such_that && r_rhs.len() == 1 && {
