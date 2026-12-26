@@ -2,18 +2,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use bayleaf_core::{
-    DafnyOptions, Diagnostic, ExitValue, FileId, FunctionSyntax, GeneralTraits, QuantifierSyntax,
-    Severity, SourceMap, Span, normalize_flag_name,
-};
+use bayleaf_core::{DafnyOptions, Diagnostic, ExitValue, FileId, Severity, SourceMap, Span};
 
 use crate::doo::{
     check_doo_compatibility, expand_project_includes, file_display_name, load_doo_bytes,
     load_doo_path, load_project_config,
 };
 use crate::lexer::lex;
-use crate::model::ast::Program;
-use crate::parser::parse;
+use crate::model::ast::{Program, TopDecl};
+use crate::parser::{lint_precedence, parse};
 
 #[derive(Debug)]
 pub struct LoadedUnit {
@@ -54,62 +51,12 @@ struct Loader<'a> {
     opts: DafnyOptions,
     visited: HashSet<PathBuf>,
     visited_libs: HashSet<PathBuf>,
-    queue: Vec<(PathBuf, bool, Option<Span>)>,
+    queue: Vec<PathBuf>,
+    /// The included files that are not read yet. Dafny reads the last one first.
+    includes: Vec<(PathBuf, Span)>,
     units: Vec<LoadedUnit>,
     diagnostics: Vec<Diagnostic>,
     exit_override: Option<ExitValue>,
-}
-
-/// Gives `opts` the options of a project file, except those from the command line.
-pub fn apply_project_options(opts: &mut DafnyOptions, project: &BTreeMap<String, String>) {
-    for (k, v) in project {
-        if opts.given.contains(normalize_flag_name(k)) {
-            continue;
-        }
-        let flag = match k.as_str() {
-            "unicode-char" | "unicodeChar" => &mut opts.unicode_char,
-            "type-system-refresh" | "typeSystemRefresh" => &mut opts.type_system_refresh,
-            "general-newtypes" | "generalNewtypes" => &mut opts.general_newtypes,
-            "reads-clauses-on-methods" | "readsClausesOnMethods" => {
-                &mut opts.reads_clauses_on_methods
-            }
-            "enforce-determinism" | "enforceDeterminism" => &mut opts.enforce_determinism,
-            "track-print-effects" | "trackPrintEffects" => &mut opts.track_print_effects,
-            "relax-definite-assignment" | "relaxDefiniteAssignment" => {
-                &mut opts.relax_definite_assignment
-            }
-            "allow-warnings" | "allowWarnings" => &mut opts.allow_warnings,
-            "function-syntax" | "functionSyntax" => {
-                match v.as_str() {
-                    "3" => opts.function_syntax = FunctionSyntax::V3,
-                    "4" => opts.function_syntax = FunctionSyntax::V4,
-                    _ => {}
-                }
-                continue;
-            }
-            "quantifier-syntax" | "quantifierSyntax" => {
-                match v.as_str() {
-                    "3" => opts.quantifier_syntax = QuantifierSyntax::Version3,
-                    "4" => opts.quantifier_syntax = QuantifierSyntax::Version4,
-                    _ => {}
-                }
-                continue;
-            }
-            "general-traits" | "generalTraits" => {
-                match v.as_str() {
-                    "legacy" => opts.general_traits = GeneralTraits::Legacy,
-                    "datatype" => opts.general_traits = GeneralTraits::Datatype,
-                    "full" => opts.general_traits = GeneralTraits::Full,
-                    _ => {}
-                }
-                continue;
-            }
-            _ => continue,
-        };
-        if let Some(b) = parse_toml_bool(v) {
-            *flag = b;
-        }
-    }
 }
 
 impl<'a> Loader<'a> {
@@ -120,6 +67,7 @@ impl<'a> Loader<'a> {
             visited: HashSet::new(),
             visited_libs: HashSet::new(),
             queue: Vec::new(),
+            includes: Vec::new(),
             units: Vec::new(),
             diagnostics: Vec::new(),
             exit_override: None,
@@ -145,13 +93,29 @@ impl<'a> Loader<'a> {
         let id = self.sources.add_file(path, is_stdin, text.to_owned());
         let (tokens, lex_diags) = lex(id, text, self.opts.unicode_char);
         self.diagnostics.extend(lex_diags);
-        let (program, parse_diags) = parse(&tokens, &self.opts);
+        let (mut program, parse_diags) = parse(&tokens, &self.opts);
+        lint_precedence(&mut program, &tokens, self.sources, id);
         self.diagnostics.extend(parse_diags);
         (id, program)
     }
 
     fn push_library(&mut self, path: &Path, source: &str) {
-        let (file_id, program) = self.parse_source(path, false, source);
+        let (file_id, mut program) = self.parse_source(path, false, source);
+        // Dafny does not check the indentation in the modules of a library.
+        let modules: Vec<Span> = (program.decls.iter())
+            .filter_map(|decl| match decl {
+                TopDecl::Module(module) => Some(module.span),
+                _ => None,
+            })
+            .collect();
+        (program.precedence_warnings).retain(|found| {
+            let at = found.warning.span.start;
+            !modules.iter().any(|m| m.start <= at && at < m.end)
+        });
+        if has_extension(path, "dfy") {
+            let folder = path.parent().unwrap_or_else(|| Path::new("."));
+            self.queue_includes(&program, folder);
+        }
         self.units.push(LoadedUnit {
             file_id,
             path: path.to_path_buf(),
@@ -166,13 +130,35 @@ impl<'a> Loader<'a> {
     fn queue_includes(&mut self, program: &Program, base_dir: &Path) {
         for inc in &program.includes {
             let next = normalize_path(&base_dir.join(&inc.path));
-            self.queue.push((next, false, Some(inc.span)));
+            self.includes.push((next, inc.span));
+        }
+    }
+
+    /// Reports the files of `self.includes` that do not exist, from `first` on.
+    fn check_includes(&mut self, first: usize) {
+        let new = self.includes.split_off(first);
+        for (path, span) in new {
+            if path.exists() {
+                self.includes.push((path, span));
+            } else {
+                let msg = format!("Included file '{}' not found", path.display());
+                self.diagnostics.push(Diagnostic::error(span, msg));
+            }
         }
     }
 
     fn load_doo_unit(&mut self, path: &Path, enforce_compat: bool) {
         let norm = normalize_path(path);
         if !self.visited_libs.insert(norm) {
+            return;
+        }
+        if has_extension(path, "dfy") {
+            let path = normalize_path(path);
+            if self.visited.insert(path.clone())
+                && let Ok(text) = read_source_text(&path)
+            {
+                self.push_library(&path, &text);
+            }
             return;
         }
         match load_doo_path(path) {
@@ -220,16 +206,6 @@ impl<'a> Loader<'a> {
     }
 }
 
-fn parse_toml_bool(v: &str) -> Option<bool> {
-    if v.eq_ignore_ascii_case("true") {
-        Some(true)
-    } else if v.eq_ignore_ascii_case("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 /// Load a set of root `.dfy`/`.doo` paths (or `<stdin>`), `--library` `.doo`s, `--standard-libraries`,
 /// and transitively parse all `include` files.
 #[must_use]
@@ -248,23 +224,26 @@ pub fn load_program_with_includes(
         } else if has_extension(input, "toml") {
             match load_project_config(input) {
                 Ok(cfg) => {
-                    apply_project_options(&mut loader.opts, &cfg.options);
                     let project_dir = (input.parent())
                         .filter(|dir| !dir.as_os_str().is_empty())
                         .unwrap_or_else(|| Path::new("."));
+                    for (name, value) in &cfg.options {
+                        // The driver reports a value that an option does not accept.
+                        let _ = loader.opts.apply_project_value(name, value, project_dir);
+                    }
                     for file in expand_project_includes(project_dir, &cfg) {
-                        loader.queue.push((normalize_path(&file), true, None));
+                        loader.queue.push(normalize_path(&file));
                     }
                 }
                 Err(err) => {
                     loader.exit_override = Some(ExitValue::PreprocessingError);
                     loader
                         .diagnostics
-                        .push(Diagnostic::error(Span::dummy(), err.message));
+                        .push(Diagnostic::error(Span::dummy(), err.error.message));
                 }
             }
         } else {
-            loader.queue.push((normalize_path(input), true, None));
+            loader.queue.push(normalize_path(input));
         }
     }
 
@@ -296,9 +275,21 @@ pub fn load_program_with_includes(
         loader.load_bundled_stdlib();
     }
 
-    let mut q_idx = 0_usize;
-    while let Some((path, is_root, include_span)) = loader.queue.get(q_idx).cloned() {
-        q_idx += 1;
+    let mut roots = std::mem::take(&mut loader.queue).into_iter();
+    let mut roots_are_read = false;
+    loop {
+        let (path, is_root, include_span) = if let Some(path) = roots.next() {
+            (path, true, None)
+        } else {
+            if !roots_are_read {
+                roots_are_read = true;
+                loader.check_includes(0);
+            }
+            match loader.includes.pop() {
+                Some((path, span)) => (path, false, Some(span)),
+                None => break,
+            }
+        };
         if !loader.visited.insert(path.clone()) {
             continue;
         }
@@ -317,7 +308,11 @@ pub fn load_program_with_includes(
         };
         let (file_id, program) = loader.parse_source(&path, false, &text);
         let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let first = loader.includes.len();
         loader.queue_includes(&program, parent_dir);
+        if !is_root {
+            loader.check_includes(first);
+        }
         loader.units.push(LoadedUnit {
             file_id,
             path,
@@ -409,7 +404,7 @@ pub fn load_program_in_memory(
     }
 
     let mut loader = Loader::new(sources, opts);
-    let mut virtual_queue: Vec<(String, bool, Option<Span>)> =
+    let mut virtual_stack: Vec<(String, bool, Option<Span>)> =
         vec![(normalize_virtual_path(entry_path), true, None)];
     let mut visited_virtual: HashSet<String> = HashSet::new();
 
@@ -417,9 +412,8 @@ pub fn load_program_in_memory(
         loader.load_bundled_stdlib();
     }
 
-    let mut q_idx = 0_usize;
-    while let Some((vpath, is_root, include_span)) = virtual_queue.get(q_idx).cloned() {
-        q_idx += 1;
+    // Dafny reads the last include first.
+    while let Some((vpath, is_root, include_span)) = virtual_stack.pop() {
         if !visited_virtual.insert(vpath.clone()) {
             continue;
         }
@@ -439,11 +433,12 @@ pub fn load_program_in_memory(
         let id = loader.sources.add_file(&vpath, false, text.clone());
         let (tokens, lex_diags) = lex(id, &text, loader.opts.unicode_char);
         loader.diagnostics.extend(lex_diags);
-        let (program, parse_diags) = parse(&tokens, &loader.opts);
+        let (mut program, parse_diags) = parse(&tokens, &loader.opts);
+        lint_precedence(&mut program, &tokens, loader.sources, id);
         loader.diagnostics.extend(parse_diags);
         for inc in &program.includes {
             let next = join_virtual_path(&vpath, &inc.path);
-            virtual_queue.push((next, false, Some(inc.span)));
+            virtual_stack.push((next, false, Some(inc.span)));
         }
         loader.units.push(LoadedUnit {
             file_id: id,

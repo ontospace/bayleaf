@@ -1,0 +1,11 @@
+exit 0
+Code at while_badinv.dfy(12,11) is reachable.
+Code at while_badinv.dfy(13,11) is reachable.
+Code at while_badinv.dfy(5,10) is reachable.
+Code at while_badinv.dfy(4,14) is reachable.
+Code at while_badinv.dfy(14,2) is reachable.
+Code at while_badinv.dfy(3,2):initialstate is reachable.
+Code at while_badinv.dfy(6,4):aftersomeloopiterations is reachable.
+Code at while_badinv.dfy(9,12) is potentially unreachable.
+Code at while_badinv.dfy(10,16) is potentially unreachable.
+Out of 9 basic blocks, 7 are reachable.

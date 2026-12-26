@@ -1,0 +1,4 @@
+[options]
+enforce-determinism = "maybe"
+function-syntax = 9
+verification-time-limit = "abc"

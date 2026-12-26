@@ -1,0 +1,4 @@
+includes = ["b.dfy"]
+base = "dfyconfig.toml"
+[options]
+allow-warnings = true

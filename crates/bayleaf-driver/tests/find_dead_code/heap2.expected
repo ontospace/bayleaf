@@ -1,0 +1,7 @@
+exit 0
+Code at heap2.dfy(4,2):initialstate is potentially unreachable.
+Code at heap2.dfy(8,2) is potentially unreachable.
+Code at heap2.dfy(5,23) is potentially unreachable.
+Code at heap2.dfy(6,10) is potentially unreachable.
+Code at heap2.dfy(7,11) is potentially unreachable.
+Out of 5 basic blocks, 0 are reachable.

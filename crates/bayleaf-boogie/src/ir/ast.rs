@@ -210,8 +210,43 @@ impl AssertMeta {
     }
 }
 
+/// The kind of a precondition check at a call that `find-dead-code` does not inline.
+pub const CALL_PRECONDITION: &str = "call precondition";
+
+/// A program point that `find-dead-code` reports, Boogie's `assume {:captureState "..."} true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedState {
+    /// The source text whose first or last token is the position of the state.
+    pub span: Span,
+    pub at_end: bool,
+    /// Text after the position, for example `: initial state` or `#thenBranch`.
+    pub suffix: &'static str,
+    /// Whether Dafny starts a new basic block immediately before this state.
+    pub starts_block: bool,
+    /// The place in Dafny's program among the states with the same name. Zero if it is the same
+    /// as in this program.
+    pub order: usize,
+    /// The printed state. The lowering has no source text and leaves it empty.
+    pub name: String,
+}
+
+/// A call whose callee `find-dead-code` executes after the effects of the call's specification.
+/// The names of `params` and `results` are variables of the callee.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSite {
+    pub callee: String,
+    pub params: Vec<(String, BoogieExpr)>,
+    pub results: Vec<(String, BoogieExpr)>,
+    pub heap_before: Option<BoogieExpr>,
+    pub heap_after: Option<BoogieExpr>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoogieCmd {
+    /// Only for `find-dead-code`.
+    Capture(CapturedState),
+    /// Only for `find-dead-code`.
+    Inline(Box<InlineSite>),
     Assert(AssertMeta, BoogieExpr),
     Assume(BoogieExpr),
     Assign(Vec<(String, BoogieExpr)>),
@@ -253,7 +288,9 @@ impl BoogieCmd {
                 }
             }
             Self::Label(_, cmd) => cmd.visit_mut(visit),
-            Self::Assert(..)
+            Self::Capture(_)
+            | Self::Inline(_)
+            | Self::Assert(..)
             | Self::Assume(_)
             | Self::Assign(_)
             | Self::Havoc(_)

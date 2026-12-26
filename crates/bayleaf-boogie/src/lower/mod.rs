@@ -83,6 +83,8 @@ pub struct LowerCtx<'a> {
     pub is_alloc_box_emitted: bool,
     pub instantiated_dt_is: HashMap<(DefId, String), String>,
     pub instantiated_dt_specs: Vec<(DefId, Vec<Ty>, String)>,
+    /// The member whose procedure is lowered, if its calls can need a termination check.
+    pub caller: Option<std::rc::Rc<stmt::CallerMeasure>>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
     pub ensures_rec_scc: Option<(Option<usize>, DefId)>,
     pub prefix_pred_ctx: Option<(Option<usize>, DefId, BoogieExpr)>,
@@ -125,6 +127,8 @@ pub struct LowerCtx<'a> {
     type_param_defaults: HashMap<u32, DefaultValue>,
     opaque_defaults: HashMap<DefId, DefaultValue>,
     pub induction_mode: Option<u8>,
+    /// Set only by [`translate_for_reachability`].
+    pub reachability: Option<ReachabilityLowering>,
     pub has_extreme_predicates: bool,
     next_assert_id: usize,
     next_tmp_id: usize,
@@ -555,7 +559,7 @@ impl<'a> LowerCtx<'a> {
             hidden_defs: HashSet::new(),
             has_hide_all: false,
             auto_reveal_opacity: opts.default_function_opacity.as_deref()
-                == Some("autoRevealDependencies"),
+                == Some("AutoRevealDependencies"),
             consts_by_id: prog.program.consts.iter().map(|c| (c.id, c)).collect(),
             bodyless_loops: &prog.program.bodyless_loops,
             cur_heap: BoogieExpr::var("$Heap"),
@@ -581,6 +585,7 @@ impl<'a> LowerCtx<'a> {
             is_alloc_box_emitted: false,
             instantiated_dt_is: HashMap::new(),
             instantiated_dt_specs: Vec::new(),
+            caller: None,
             def_rec_scc: None,
             ensures_rec_scc: None,
             prefix_pred_ctx: None,
@@ -617,6 +622,7 @@ impl<'a> LowerCtx<'a> {
             type_param_defaults,
             opaque_defaults,
             induction_mode: opts.induction_mode,
+            reachability: None,
             has_extreme_predicates,
             next_assert_id: 0,
             next_tmp_id: 0,
@@ -1199,6 +1205,12 @@ impl<'a> LowerCtx<'a> {
     #[must_use]
     pub fn is_auto_init_ty(&self, ty: &Ty) -> bool {
         has_default(self, ty, DefaultValue::Compiled)
+    }
+
+    pub(crate) fn set_caller_part(&mut self, part: stmt::CallerPart) {
+        if let Some(caller) = &mut self.caller {
+            std::rc::Rc::make_mut(caller).part = part;
+        }
     }
 
     #[must_use]
@@ -2405,10 +2417,56 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
-/// Lower a rewritten Dafny HIR program into a Boogie 3.5.5 [`BoogieProgram`].
+/// What `find-dead-code` needs in addition to a normal translation.
+#[derive(Debug, Clone, Default)]
+pub struct ReachabilityLowering {
+    /// Methods whose calls also execute the body of the method.
+    pub inline: std::rc::Rc<HashSet<DefId>>,
+    /// The spans of the statements after which Dafny captures the state.
+    pub captured: HashSet<Span>,
+    /// How often a loop head is visited. `None` abstracts a loop by its invariants.
+    pub loop_unroll: Option<usize>,
+}
+
+/// Translate with captured states and call sites to inline. Normal verification never uses this,
+/// so its Boogie output, its VCs and its cache keys do not depend on them.
+#[must_use]
+pub fn translate_for_reachability(
+    program: &RewrittenProgram,
+    opts: &DafnyOptions,
+    lowering: ReachabilityLowering,
+) -> BoogieProgram {
+    let mut ctx = LowerCtx::new(program, opts);
+    ctx.reachability = Some(lowering);
+    finish_translation(ctx, opts)
+}
+
 #[must_use]
 pub fn translate_to_boogie(program: &RewrittenProgram, opts: &DafnyOptions) -> BoogieProgram {
-    let mut ctx = LowerCtx::new(program, opts);
+    finish_translation(LowerCtx::new(program, opts), opts)
+}
+
+/// The axiom of `find-dead-code --length-limit`.
+#[must_use]
+pub fn length_limit_axiom(limit: u32) -> BoogieDecl {
+    let length = BoogieExpr::app("Seq#Length", vec![BoogieExpr::var("y")]);
+    let bound = BoogieExpr::bin(
+        crate::ir::ast::BBinOp::Le,
+        length.clone(),
+        BoogieExpr::int(i64::from(limit)),
+    );
+    BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("y".to_owned(), BoogieSort::Seq)],
+            vec![vec![length]],
+            None,
+            bound,
+        ),
+        uses: vec!["Seq#Length".to_owned()],
+    }
+}
+
+fn finish_translation(mut ctx: LowerCtx<'_>, opts: &DafnyOptions) -> BoogieProgram {
     decls::lower_all_declarations(&mut ctx);
     expr::ensure_partial_arrow_decls(&mut ctx);
     for proc in &mut ctx.procs {

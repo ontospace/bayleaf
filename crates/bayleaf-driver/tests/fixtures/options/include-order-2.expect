@@ -1,0 +1,17 @@
+resolve indent/i2.dfy indent/r1.dfy --allow-warnings
+i2.dfy(2,2): Warning: assume statement has no {:axiom} annotation
+r1.dfy(4,16): Warning: assume statement has no {:axiom} annotation
+i3.dfy(2,2): Warning: assume statement has no {:axiom} annotation
+i1b.dfy(3,2): Warning: assume statement has no {:axiom} annotation
+i4.dfy(2,2): Warning: assume statement has no {:axiom} annotation
+i2.dfy(1,38): Warning: this branch is redundant
+i2.dfy(3,47): Warning: this branch is redundant
+r1.dfy(4,48): Warning: this branch is redundant
+i3.dfy(1,38): Warning: this branch is redundant
+i3.dfy(3,47): Warning: this branch is redundant
+i1b.dfy(2,38): Warning: this branch is redundant
+i1b.dfy(4,47): Warning: this branch is redundant
+i4.dfy(1,38): Warning: this branch is redundant
+i4.dfy(3,47): Warning: this branch is redundant
+Dafny program verifier did not attempt verification
+[exit 0]

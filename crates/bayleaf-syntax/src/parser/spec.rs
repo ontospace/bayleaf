@@ -4,7 +4,7 @@
 use bayleaf_core::Span;
 
 use crate::model::ast::{DecreasesItem, Expr, FrameExpr, SpecClause};
-use crate::model::token::TokenKind;
+use crate::model::token::{Token, TokenKind};
 use crate::parser::Parser;
 use crate::parser::expr::expr_span;
 use crate::parser::recover::starts_top_decl;
@@ -96,6 +96,40 @@ fn first_star(frames: &[FrameExpr]) -> Option<Span> {
     })
 }
 
+/// The token that has the position of `expr` for Dafny: the operator, the name after a dot, or
+/// the bracket of an argument list. The other expressions have the position of their start.
+pub(crate) fn expr_origin(tokens: &[Token], expr: &Expr) -> Span {
+    let after = |inner: &Expr| (expr_span(inner).end, None);
+    let bracket = |inner: &Expr, kind| (expr_span(inner).end, Some(kind));
+    let (end, kind) = match expr {
+        Expr::Binary { left, right, .. } => {
+            let (left, right) = (expr_span(left), expr_span(right));
+            (left.end.min(right.end), None)
+        }
+        Expr::ChainedRel { first, .. } => after(first),
+        Expr::Member { member, .. } => return member.span,
+        Expr::Is { op_span, .. } | Expr::As { op_span, .. } => return *op_span,
+        Expr::TupleIndex { receiver, .. } => (expr_span(receiver).end + 1, None),
+        Expr::Call {
+            callee, type_args, ..
+        } => match (type_args.last(), &**callee) {
+            (Some(ty), _) => (ty.span().end, Some(TokenKind::LParen)),
+            (None, Expr::Member { member, .. }) => (member.span.end, Some(TokenKind::LParen)),
+            (None, callee) => bracket(callee, TokenKind::LParen),
+        },
+        Expr::Apply { callee, .. } => bracket(callee, TokenKind::LParen),
+        Expr::Index { receiver, .. }
+        | Expr::IndexUpdate { receiver, .. }
+        | Expr::MultiIndexUpdate { receiver, .. }
+        | Expr::Slice { receiver, .. } => bracket(receiver, TokenKind::LBracket),
+        _ => (expr_span(expr).start, None),
+    };
+    let first = tokens.partition_point(|token| token.span.start < end);
+    (tokens.iter().skip(first))
+        .find(|token| kind.as_ref().is_none_or(|kind| token.kind == *kind))
+        .map_or_else(|| expr_span(expr), |token| token.span)
+}
+
 impl Parser<'_> {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn parse_spec_clauses(&mut self, ctx: SpecContext) -> Vec<SpecClause> {
@@ -162,6 +196,7 @@ impl Parser<'_> {
                         attrs,
                         is_free: false,
                         is_yield,
+                        origin: expr_origin(self.tokens, &expr),
                         expr,
                         span: self.end_spec_clause(start),
                     });

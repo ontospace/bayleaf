@@ -1,0 +1,8 @@
+exit 0
+Code at call_spec.dfy(16,11) is reachable.
+Code at call_spec.dfy(11,16) is reachable.
+Code at call_spec.dfy(17,2) is reachable.
+Code at call_spec.dfy(10,2):initialstate is reachable.
+Code at call_spec.dfy(13,12) is potentially unreachable.
+Code at call_spec.dfy(14,13) is potentially unreachable.
+Out of 6 basic blocks, 4 are reachable.

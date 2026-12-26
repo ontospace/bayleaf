@@ -9,12 +9,12 @@ use super::meta::ValidationMeta;
 use super::types::{
     contains_no_references, supports_auto_init, supports_equality, supports_nonempty,
 };
-use super::visitor::{HirVisitor, walk_stmt};
 use crate::model::hir::{
     TypedAssignLhs, TypedAssignRhs, TypedExprKind, TypedStmt, TypedStmtKind, TypedVarInit,
 };
 use crate::model::scope::{ResolverCtx, TypeDef};
 use crate::model::types::{LocalId, Ty};
+use crate::model::visitor::{HirVisitor, walk_stmt};
 use crate::passes::decl_resolve::PendingUnits;
 
 pub fn validate_refinements(

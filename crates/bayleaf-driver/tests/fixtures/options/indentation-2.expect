@@ -1,0 +1,22 @@
+resolve indent/p2.dfy --allow-warnings
+p2.dfy(26,7): Warning: unusual indentation in left-hand operand of ==> (which starts at line 25, column 17); do you perhaps need parentheses?
+p2.dfy(25,7): Warning: unusual indentation in left-hand operand of ==> (which starts at line 24, column 31); do you perhaps need parentheses?
+p2.dfy(28,8): Warning: unusual indentation in left-hand operand of ==> (which starts at line 27, column 43); do you perhaps need parentheses?
+p2.dfy(29,8): Warning: unusual indentation in left-hand operand of ==> (which starts at line 28, column 18); do you perhaps need parentheses?
+p2.dfy(31,6): Warning: unusual indentation in left-hand operand of ==> (which starts at line 30, column 9); do you perhaps need parentheses?
+p2.dfy(23,6): Warning: unusual indentation in left-hand operand of ==> (which starts at line 22, column 10); do you perhaps need parentheses?
+p2.dfy(38,11): Warning: unusual indentation in else branch of if-then-else (which ends at line 39, column 7); do you perhaps need parentheses?
+p2.dfy(43,7): Warning: unusual indentation in left-hand operand of ==> (which starts at line 42, column 25); do you perhaps need parentheses?
+p2.dfy(42,6): Warning: unusual indentation in left-hand operand of ==> (which starts at line 41, column 31); do you perhaps need parentheses?
+p2.dfy(45,9): Warning: unusual indentation in left-hand operand of ==> (which starts at line 44, column 12); do you perhaps need parentheses?
+p2.dfy(48,7): Warning: unusual indentation in left-hand operand of ==> (which starts at line 47, column 42); do you perhaps need parentheses?
+p2.dfy(51,8): Warning: unusual indentation in left-hand operand of ==> (which starts at line 50, column 5); do you perhaps need parentheses?
+p2.dfy(55,8): Warning: unusual indentation in left-hand operand of ==> (which starts at line 54, column 5); do you perhaps need parentheses?
+p2.dfy(58,8): Warning: unusual indentation in left-hand operand of ==> (which starts at line 57, column 5); do you perhaps need parentheses?
+p2.dfy(53,8): Warning: unusual indentation in left-hand operand of ==> (which starts at line 52, column 14); do you perhaps need parentheses?
+p2.dfy(61,6): Warning: unusual indentation in left-hand operand of ==> (which starts at line 60, column 15); do you perhaps need parentheses?
+p2.dfy(63,7): Warning: unusual indentation in left-hand operand of ==> (which starts at line 62, column 23); do you perhaps need parentheses?
+p2.dfy(65,7): Warning: unusual indentation in left-hand operand of ==> (which starts at line 64, column 20); do you perhaps need parentheses?
+p2.dfy(6,6): Warning: unusual indentation in left-hand operand of ==> (which starts at line 5, column 28); do you perhaps need parentheses?
+Dafny program verifier did not attempt verification
+[exit 0]

@@ -1,0 +1,11 @@
+exit 0
+Code at heap3.dfy(12,11) is reachable.
+Code at heap3.dfy(7,12) is reachable.
+Code at heap3.dfy(6,24) is reachable.
+Code at heap3.dfy(13,2) is reachable.
+Code at heap3.dfy(5,2):initialstate is reachable.
+Code at heap3.dfy(10,12) is reachable.
+Code at heap3.dfy(9,12) is reachable.
+Code at heap3.dfy(11,23) is potentially unreachable.
+Code at heap3.dfy(8,27) is potentially unreachable.
+Out of 9 basic blocks, 7 are reachable.

@@ -668,6 +668,7 @@ impl<'a> ReachBuilder<'a> {
                 receiver,
                 args,
                 outs,
+                by_block,
                 ..
             } => {
                 self.enqueue_def(*method);
@@ -679,6 +680,9 @@ impl<'a> ReachBuilder<'a> {
                 }
                 for o in outs {
                     self.visit_assign_lhs(o);
+                }
+                for s in by_block.iter().flatten() {
+                    self.visit_stmt(s);
                 }
             }
             TypedStmtKind::ExprStmt(e)
@@ -1392,7 +1396,7 @@ fn assign_lhs_uses_heap(
 }
 
 #[allow(clippy::too_many_lines)]
-fn expr_uses_heap(
+pub(super) fn expr_uses_heap(
     expr: &TypedExpr,
     heap_funcs: &HashSet<DefId>,
     heap_methods: &HashSet<DefId>,
@@ -1659,6 +1663,7 @@ fn stmt_uses_heap(
             receiver,
             args,
             outs,
+            by_block,
             ..
         } => {
             heap_methods.contains(method)
@@ -1671,6 +1676,10 @@ fn stmt_uses_heap(
                 || outs
                     .iter()
                     .any(|o| assign_lhs_uses_heap(o, heap_funcs, heap_methods))
+                || by_block.as_ref().is_some_and(|b| {
+                    b.iter()
+                        .any(|s| stmt_uses_heap(s, heap_funcs, heap_methods))
+                })
         }
         TypedStmtKind::ExprStmt(e)
         | TypedStmtKind::Assume { expr: e, .. }
@@ -5411,11 +5420,15 @@ fn stmt_uses_any_local(stmt: &TypedStmt, set: &HashSet<LocalId>) -> bool {
             receiver,
             args,
             outs,
+            by_block,
             ..
         } => {
             opt_expr_uses_local(receiver.as_ref(), set)
                 || any_expr_uses_local(args, set)
                 || outs.iter().any(|o| assign_lhs_uses_any_local(o, set))
+                || by_block
+                    .as_deref()
+                    .is_some_and(|b| any_stmt_uses_local(b, set))
         }
         TypedStmtKind::ExprStmt(e)
         | TypedStmtKind::Assume { expr: e, .. }
@@ -5803,6 +5816,13 @@ fn expr_calls_any_recursive(expr: &TypedExpr, ctx: &LowerCtx<'_>) -> bool {
 
 fn emit_methods(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
     let prog = ctx.prog;
+    for dt in &prog.program.datatypes {
+        if reachable.datatypes.contains(&dt.id) && !dt.span.is_copy() {
+            for ctor in &dt.ctors {
+                super::stmt::emit_ctor_defaults_wf(ctx, dt, ctor);
+            }
+        }
+    }
     for m in &prog.program.methods {
         if reachable.methods.contains(&m.id)
             && (!m.is_included || ctx.opts.verify_included_files)

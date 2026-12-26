@@ -1,0 +1,7 @@
+exit 0
+Code at dead_if_after_if.dfy(11,12) is potentially unreachable.
+Code at dead_if_after_if.dfy(8,12) is reachable.
+Code at dead_if_after_if.dfy(13,2) is reachable.
+Code at dead_if_after_if.dfy(4,2):initialstate is reachable.
+Code at dead_if_after_if.dfy(6,12) is reachable.
+Out of 5 basic blocks, 4 are reachable.

@@ -3,14 +3,13 @@ use std::collections::{HashMap, HashSet};
 use bayleaf_core::Span;
 use bayleaf_syntax::{Attribute, Expr, MethodKind, Param, TopDecl};
 
-use crate::model::hir::{FieldHir, TypedExpr, TypedExprKind};
+use crate::model::hir::FieldHir;
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, Ty};
 use crate::passes::decl_resolve::PendingUnits;
 
 use super::meta::{ValidationMeta, is_inc};
 use super::types::{supports_auto_init, supports_auto_init_in_mod, supports_nonempty};
-use super::visitor::{HirVisitor, walk_expr};
 
 pub(super) fn validate_declarations(
     ctx: &ResolverCtx,
@@ -19,7 +18,6 @@ pub(super) fn validate_declarations(
 ) {
     check_modules_and_duplicates(ctx, pending, diags);
     check_module_cycles_and_names(ctx, pending, diags);
-    check_decl_cycles(ctx, pending, diags);
     check_duplicate_members(pending, diags);
     check_default_param_order(pending, diags);
     validate_at_attributes(pending, diags);
@@ -115,183 +113,6 @@ fn check_module_cycles_and_names(
             }
         }
     }
-}
-
-fn check_decl_cycles(ctx: &ResolverCtx, pending: &PendingUnits, diags: &mut Vec<(Span, String)>) {
-    let mut adj: HashMap<DefId, Vec<DefId>> = HashMap::new();
-    let mut spans: HashMap<DefId, Span> = HashMap::new();
-    let mut names: HashMap<DefId, &str> = HashMap::new();
-    let mut fn_ids: HashSet<DefId> = HashSet::new();
-
-    for st in &ctx.program.subsets {
-        if is_inc(pending, st.span) {
-            continue;
-        }
-        spans.insert(st.id, st.span);
-        names.insert(st.id, st.name.as_str());
-        let deps = adj.entry(st.id).or_default();
-        collect_ty_def_ids(&st.base, deps);
-        collect_expr_decl_refs(&st.constraint, deps);
-    }
-    for nt in &ctx.program.newtypes {
-        if is_inc(pending, nt.span) {
-            continue;
-        }
-        spans.insert(nt.id, nt.span);
-        names.insert(nt.id, nt.name.as_str());
-        let deps = adj.entry(nt.id).or_default();
-        collect_ty_def_ids(&nt.base, deps);
-        if let Some(c) = &nt.constraint {
-            collect_expr_decl_refs(c, deps);
-        }
-    }
-    for c in &ctx.program.consts {
-        if c.is_included || is_inc(pending, c.span) {
-            continue;
-        }
-        spans.insert(c.id, c.span);
-        names.insert(c.id, c.name.as_str());
-        let deps = adj.entry(c.id).or_default();
-        collect_ty_def_ids(&c.ty, deps);
-        if let Some(init) = &c.init {
-            collect_expr_decl_refs(init, deps);
-        }
-    }
-    for f in &ctx.program.functions {
-        if f.is_included || is_inc(pending, f.span) {
-            continue;
-        }
-        fn_ids.insert(f.id);
-        spans.insert(f.id, f.span);
-        names.insert(f.id, f.name.as_str());
-        let deps = adj.entry(f.id).or_default();
-        for p in &f.params {
-            collect_ty_def_ids(&p.ty, deps);
-        }
-        collect_ty_def_ids(&f.return_ty, deps);
-    }
-
-    let mut color: HashMap<DefId, u8> = HashMap::new();
-    let mut keys: Vec<DefId> = adj.keys().copied().collect();
-    keys.sort_unstable();
-    for id in keys {
-        if color.get(&id).copied().unwrap_or(0) == 0 {
-            dfs_decl_cycle(id, &adj, &spans, &names, &fn_ids, &mut color, diags);
-        }
-    }
-}
-
-fn dfs_decl_cycle(
-    u: DefId,
-    adj: &HashMap<DefId, Vec<DefId>>,
-    spans: &HashMap<DefId, Span>,
-    names: &HashMap<DefId, &str>,
-    fn_ids: &HashSet<DefId>,
-    color: &mut HashMap<DefId, u8>,
-    diags: &mut Vec<(Span, String)>,
-) {
-    color.insert(u, 1);
-    if let Some(neighbors) = adj.get(&u) {
-        for &v in neighbors {
-            if !adj.contains_key(&v) {
-                continue;
-            }
-            match color.get(&v).copied().unwrap_or(0) {
-                1 => {
-                    if let (Some(&sp), Some(&uname), Some(&vname)) =
-                        (spans.get(&u), names.get(&u), names.get(&v))
-                    {
-                        if fn_ids.contains(&u) && u == v {
-                            continue;
-                        }
-                        diags.push((
-                            sp,
-                            format!("Cyclic dependency among declarations: {uname} -> {vname}"),
-                        ));
-                    }
-                }
-                0 => dfs_decl_cycle(v, adj, spans, names, fn_ids, color, diags),
-                _ => {}
-            }
-        }
-    }
-    color.insert(u, 2);
-}
-
-fn collect_ty_def_ids(ty: &Ty, out: &mut Vec<DefId>) {
-    match ty {
-        Ty::Subset { id, base, args, .. } => {
-            out.push(*id);
-            collect_ty_def_ids(base, out);
-            for a in args {
-                collect_ty_def_ids(a, out);
-            }
-        }
-        Ty::Newtype { id, base, .. } => {
-            out.push(*id);
-            collect_ty_def_ids(base, out);
-        }
-        Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) | Ty::Array { elem: t, .. } => {
-            collect_ty_def_ids(t, out);
-        }
-        Ty::Map(k, v) | Ty::IMap(k, v) => {
-            collect_ty_def_ids(k, out);
-            collect_ty_def_ids(v, out);
-        }
-        Ty::Tuple(es) => {
-            for e in es {
-                collect_ty_def_ids(e, out);
-            }
-        }
-        Ty::Arrow { params, ret, .. } => {
-            for p in params {
-                collect_ty_def_ids(p, out);
-            }
-            collect_ty_def_ids(ret, out);
-        }
-        Ty::Datatype { args, .. }
-        | Ty::Opaque { args, .. }
-        | Ty::Class { args, .. }
-        | Ty::Trait { args, .. } => {
-            for a in args {
-                collect_ty_def_ids(a, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_expr_decl_refs(expr: &TypedExpr, out: &mut Vec<DefId>) {
-    struct DeclRefCollector<'a> {
-        out: &'a mut Vec<DefId>,
-    }
-    impl HirVisitor for DeclRefCollector<'_> {
-        fn visit_expr(&mut self, expr: &TypedExpr) {
-            match &expr.kind {
-                TypedExprKind::ConstRef(id, _, _, _) => self.out.push(*id),
-                TypedExprKind::FunctionCall {
-                    func, type_args, ..
-                } => {
-                    self.out.push(*func);
-                    for t in type_args {
-                        collect_ty_def_ids(t, self.out);
-                    }
-                }
-                TypedExprKind::DatatypeCtor { type_args, .. }
-                | TypedExprKind::NewObject { type_args, .. } => {
-                    for t in type_args {
-                        collect_ty_def_ids(t, self.out);
-                    }
-                }
-                TypedExprKind::Cast { to, .. } => collect_ty_def_ids(to, self.out),
-                TypedExprKind::IsType { target, .. } => collect_ty_def_ids(target, self.out),
-                _ => {}
-            }
-            walk_expr(self, expr);
-        }
-    }
-    let mut collector = DeclRefCollector { out };
-    collector.visit_expr(expr);
 }
 
 fn check_duplicate_members(pending: &PendingUnits, diags: &mut Vec<(Span, String)>) {

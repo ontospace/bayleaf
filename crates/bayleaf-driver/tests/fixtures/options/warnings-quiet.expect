@@ -1,0 +1,3 @@
+resolve warn/quiet.dfy
+Dafny program verifier did not attempt verification
+[exit 0]

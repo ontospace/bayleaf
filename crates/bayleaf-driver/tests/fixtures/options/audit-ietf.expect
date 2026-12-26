@@ -1,0 +1,39 @@
+audit auditor/reports.dfy --report-format markdown-ietf
+reports.dfy(1,125): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+reports.dfy(4,18): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+# Module `X`
+## Top level
+### Member `E`
+* Declaration with `{:extern}` has a requires clause. MUST test any external callers.
+# Module `B`
+## Type `C`
+* Declaration has explicit `{:axiom}` attribute. SHOULD provide a proof or test.
+### Member `M`
+* Declaration has explicit `{:axiom}` attribute. SHOULD provide a proof or test.
+### Member `k`
+* Declaration has explicit `{:axiom}` attribute. SHOULD provide a proof or test.
+### Member `g`
+* Declaration has explicit `{:axiom}` attribute. SHOULD provide a proof or test.
+### Member `_ctor`
+* Compiled declaration has no body and has an ensures clause. SHOULD provide a body or add `{:axiom}`.
+# Default module
+## Top level
+### Member `L`
+* Ghost declaration has no body and has an ensures clause. MUST provide a body or add `{:axiom}`.
+## Type `It`
+* Declaration has explicit `{:axiom}` attribute. SHOULD provide a proof or test.
+### Member `_ctor`
+* Declaration has explicit `{:axiom}` attribute. SHOULD provide a proof or test.
+### Member `Valid`
+* Declaration has explicit `{:axiom}` attribute. SHOULD provide a proof or test.
+### Member `MoveNext`
+* Declaration has explicit `{:axiom}` attribute. SHOULD provide a proof or test.
+## Type `T`
+* Trait method calls may not terminate (uses `{:termination false}`). MUST remove `{:termination false}` or justify.
+### Member `P`
+* Ghost declaration has no body and has an ensures clause. MUST provide a body or add `{:axiom}`.
+## Type `D`
+* Declaration has explicit `{:axiom}` attribute. SHOULD provide a proof or test.
+Dafny auditor completed with 14 findings
+Dafny program verifier did not attempt verification
+[exit 0]

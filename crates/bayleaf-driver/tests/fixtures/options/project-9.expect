@@ -1,0 +1,6 @@
+verify ok.dfy p2/dfyconfig.toml --nope
+dfyconfig.toml(1,0): Error: could not parse value 'abc' for option 'verification-time-limit' that has type 'UInt32'
+dfyconfig.toml(1,0): Error: could not parse value 'maybe' for option 'enforce-determinism' that has type 'Boolean'
+dfyconfig.toml(1,0): Error: could not parse value '9' for option 'function-syntax' that has type 'String'
+CLI: Error: command-line argument '--nope' is neither a recognized option nor a Dafny input file (.dfy, .doo, or .toml).
+[exit 1]

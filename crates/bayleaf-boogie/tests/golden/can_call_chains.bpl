@@ -691,9 +691,9 @@ procedure {:verboseName "Recursive (well-formedness)"} CheckWellformed$$_module.
   var res_42: bool;
   assume (0 <= v_87);
   assert {:msg "argument might not satisfy parameter type 'nat'"} (((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) ==> (0 <= (v_87 - 1)));
-  assert {:msg "decreases expression might not decrease"} (((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) ==> ((0 <= v_87) && ((v_87 - 1) < v_87)));
+  assert {:msg "decreases clause might not decrease"} (((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) ==> ((0 <= v_87) && ((v_87 - 1) < v_87)));
   assert {:msg "argument might not satisfy parameter type 'nat'"} ((((((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) && _module.__default.Recursive($LS($LZ), (v_87 - 1), v_88)) && _module.__default.P(_module.__default.F(v_88))) && (LitInt(0) < Set#Card(Comp_81(v_87, v_88)))) ==> (0 <= (v_87 - 1)));
-  assert {:msg "decreases expression might not decrease"} ((((((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) && _module.__default.Recursive($LS($LZ), (v_87 - 1), v_88)) && _module.__default.P(_module.__default.F(v_88))) && (LitInt(0) < Set#Card(Comp_81(v_87, v_88)))) ==> ((0 <= v_87) && ((v_87 - 1) < v_87)));
+  assert {:msg "decreases clause might not decrease"} ((((((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) && _module.__default.Recursive($LS($LZ), (v_87 - 1), v_88)) && _module.__default.P(_module.__default.F(v_88))) && (LitInt(0) < Set#Card(Comp_81(v_87, v_88)))) ==> ((0 <= v_87) && ((v_87 - 1) < v_87)));
   res_42 := (((((((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) && _module.__default.Recursive($LZ, (v_87 - 1), v_88)) && _module.__default.P(_module.__default.F(v_88))) && (LitInt(0) < Set#Card(Comp_83(v_87, v_88)))) && _module.__default.Recursive($LZ, (v_87 - 1), _module.__default.F(v_88))) && _module.__default.P(_module.__default.F(v_87)));
 }
 
@@ -702,7 +702,7 @@ procedure {:verboseName "Even (well-formedness)"} CheckWellformed$$_module.__def
   var res_43: bool;
   assume (0 <= v_89);
   assert {:msg "argument might not satisfy parameter type 'nat'"} (!((v_89 == LitInt(0))) ==> (((LitInt(1) < v_89) && _module.__default.P(v_89)) ==> (0 <= (v_89 - 1))));
-  assert {:msg "decreases expression might not decrease"} (!((v_89 == LitInt(0))) ==> (((LitInt(1) < v_89) && _module.__default.P(v_89)) ==> ((0 <= v_89) && ((v_89 - 1) < v_89))));
+  assert {:msg "cannot prove termination; try supplying a decreases clause"} (!((v_89 == LitInt(0))) ==> (((LitInt(1) < v_89) && _module.__default.P(v_89)) ==> ((0 <= v_89) && ((v_89 - 1) < v_89))));
   res_43 := ((v_89 == LitInt(0)) || ((((LitInt(1) < v_89) && _module.__default.P(v_89)) && !(_module.__default.Odd($LZ, (v_89 - 1)))) && _module.__default.P(_module.__default.F(v_89))));
 }
 
@@ -711,6 +711,6 @@ procedure {:verboseName "Odd (well-formedness)"} CheckWellformed$$_module.__defa
   var res_44: bool;
   assume (0 <= v_90);
   assert {:msg "argument might not satisfy parameter type 'nat'"} (((LitInt(0) < v_90) && _module.__default.P(v_90)) ==> (0 <= (v_90 - 1)));
-  assert {:msg "decreases expression might not decrease"} (((LitInt(0) < v_90) && _module.__default.P(v_90)) ==> ((0 <= v_90) && ((v_90 - 1) < v_90)));
+  assert {:msg "cannot prove termination; try supplying a decreases clause"} (((LitInt(0) < v_90) && _module.__default.P(v_90)) ==> ((0 <= v_90) && ((v_90 - 1) < v_90)));
   res_44 := ((((LitInt(0) < v_90) && _module.__default.P(v_90)) && _module.__default.Even($LZ, (v_90 - 1))) && _module.__default.P(_module.__default.F(v_90)));
 }

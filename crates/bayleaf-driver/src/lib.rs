@@ -1,15 +1,19 @@
 mod audit;
+mod audit_nodes;
 mod codegen;
 mod complexity;
+mod dead_code;
 mod dep_hash;
 mod experimental;
 mod format;
 mod inc_cache;
+mod inputs;
 mod pipeline;
+mod task_names;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +22,7 @@ use std::time::Instant;
 use bayleaf_boogie::{
     AssertMeta, BoogieCmd, BoogieProc, BoogieProgram, format_boogie_program, translate_to_boogie,
 };
+use bayleaf_core::config::CliError;
 use bayleaf_core::{
     Command, DafnyOptions, Diagnostic, ExitValue, LogAssertionDetail, LogCounterexample,
     LogMemberOutcome, LogMemberResult, LogSpan, SourceMap, Span, format_resolve_success_summary,
@@ -28,6 +33,7 @@ use bayleaf_smt::{
     PreparedSolveStats, VcSolveResult, Z3Status, active_z3_version, can_use_ast_path,
     clean_stale_cache_entries, solve_prepared_vcs, solve_vcs_detailed,
 };
+pub use bayleaf_syntax::{DEEP_NESTING_STACK_BYTES, allow_deep_nesting};
 use bayleaf_vc::{
     VerificationCondition, generate_isolated_vcs_for_proc, prepare_vcs_batched,
     prepare_vcs_for_ast_subset, proc_has_split_or_focus, proc_matches_filters,
@@ -38,6 +44,7 @@ use inc_cache::{
     MemberCache, ProgramCache, ProgramCacheEntry, can_use_member_cache, can_use_program_cache,
 };
 
+use inputs::write_option_message;
 use pipeline::{
     load_and_parse, resolve_loaded, write_diagnostic, write_file_creating_parents,
     write_log_formats,
@@ -82,7 +89,7 @@ Commands:
   test <file>                Execute {:test} methods.
   doc <file>                 Generate documentation.
   generate-tests <file>      Generate unit tests from counterexamples.
-  find-dead-code <file>      Detect unreachable branches and assertions.
+  find-dead-code <file>      Find code that no execution of a {:testEntry} can reach.
   merge-coverage-reports     Merge multiple coverage report files.
 ";
 
@@ -96,12 +103,22 @@ where
     let opts = match parse_cli_args(args) {
         Ok(o) => o,
         Err(e) => {
-            let _ = stdout.write_all(e.message.as_bytes());
-            return e.exit;
+            return report_cli_error(&e, &mut stdout);
         }
     };
 
     run_with_options(&opts, None, &mut stdout)
+}
+
+/// Prints the error as Dafny does, and returns the exit value.
+pub fn report_cli_error(err: &CliError, stdout: &mut impl io::Write) -> ExitValue {
+    if err.is_usage {
+        let _ = stdout.write_all(HELP_TEXT.as_bytes());
+        eprintln!("{}", err.message);
+    } else {
+        let _ = stdout.write_all(err.message.as_bytes());
+    }
+    err.exit
 }
 
 /// Run the pipeline using pre-parsed options and optional in-memory stdin buffer (useful for tests).
@@ -110,6 +127,10 @@ pub fn run_with_options(
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
+    let opts = &match inputs::prepare_inputs(opts, stdin_override.is_some(), stdout) {
+        Ok(opts) => opts,
+        Err(exit) => return exit,
+    };
     match opts.command {
         Command::Version => {
             let _ = writeln!(stdout, "{DAFNY_COMPAT_VERSION}");
@@ -135,7 +156,7 @@ pub fn run_with_options(
         }
         Command::Doc => experimental::run_doc(opts, stdin_override, stdout),
         Command::GenerateTests => experimental::run_generate_tests(opts, stdin_override, stdout),
-        Command::FindDeadCode => experimental::run_find_dead_code(opts, stdin_override, stdout),
+        Command::FindDeadCode => dead_code::run_find_dead_code(opts, stdin_override, stdout),
         Command::MergeCoverageReports => experimental::run_merge_coverage_reports(opts, stdout),
     }
 }
@@ -180,12 +201,17 @@ fn run_resolve_or_verify(
         && let Some(entry) = cache.lookup(key)
     {
         let _ = stdout.write_all(&entry.diag_stdout);
-        if let Err(exit) =
-            write_log_formats(opts, &entry.primary_basename, &entry.log_members, stdout)
-        {
+        // The logs come between the summary and the message about warnings.
+        let summary = &entry.summary_stdout;
+        let (summary, has_message) = (summary.strip_suffix(WARNINGS_FAILED_MSG))
+            .map_or((summary.as_slice(), false), |summary| (summary, true));
+        let _ = stdout.write_all(summary);
+        if let Err(exit) = write_log_formats(opts, &entry.log_members, stdout) {
             return exit;
         }
-        let _ = stdout.write_all(&entry.summary_stdout);
+        if has_message {
+            let _ = stdout.write_all(WARNINGS_FAILED_MSG);
+        }
         if prof {
             let total_us = t_total.elapsed().as_micros();
             eprintln!(
@@ -209,7 +235,19 @@ fn run_resolve_or_verify(
         load_and_parse(opts, stdin_override, &mut sink, "<input>").and_then(|program| {
             let load_parse_us = elapsed_us(t_total);
             let t_resolve = Instant::now();
-            let resolved = resolve_loaded(&program, opts, &mut sink)?;
+            let resolved = resolve_loaded(&program, opts, &mut sink);
+            if resolved.is_ok() {
+                for warning in &opts.cli_warnings {
+                    let _ = writeln!(sink, "{warning}");
+                }
+            }
+            let resolved = match &opts.log_format_error {
+                Some(message) => {
+                    write_option_message(message, true, opts, &mut sink);
+                    resolved.map_err(|_| ExitValue::VerificationError)?
+                }
+                None => resolved?,
+            };
             Ok((program, resolved, load_parse_us, elapsed_us(t_resolve)))
         })
     };
@@ -219,7 +257,8 @@ fn run_resolve_or_verify(
         Err(exit) => return exit,
     };
 
-    let has_warnings = !resolved.warnings.is_empty();
+    let has_warnings =
+        opts.has_project_warning || !opts.cli_warnings.is_empty() || !resolved.warnings.is_empty();
 
     if opts.command == Command::Resolve {
         if has_warnings && !opts.allow_warnings {
@@ -251,13 +290,17 @@ fn run_resolve_or_verify(
         &mut verify_diag_buf,
         prof.then_some((t_total, load_parse_us, resolve_us, rewrite_us)),
     );
+    let exit = if opts.log_format_error.is_some() {
+        ExitValue::VerificationError
+    } else {
+        exit
+    };
     let _ = stdout.write_all(&verify_diag_buf);
-    if let Err(log_exit) = write_log_formats(opts, &program.primary_basename, &log_members, stdout)
-    {
-        return log_exit;
-    }
     let mut summary_stdout = summary.into_bytes();
     let _ = stdout.write_all(&summary_stdout);
+    if let Err(log_exit) = write_log_formats(opts, &log_members, stdout) {
+        return log_exit;
+    }
     let final_exit = if exit == ExitValue::Success && has_warnings && !opts.allow_warnings {
         let _ = stdout.write_all(WARNINGS_FAILED_MSG);
         summary_stdout.extend_from_slice(WARNINGS_FAILED_MSG);
@@ -324,16 +367,15 @@ fn build_program_manifest(
 pub(crate) fn verify_rewritten_program(
     rewritten: &bayleaf_rewrite::RewrittenProgram,
     sources: &SourceMap,
-    primary_basename: &str,
     opts: &DafnyOptions,
     stdout: &mut impl io::Write,
 ) -> ExitValue {
     let (exit, summary, log_members) =
         verify_collecting_logs(rewritten, sources, opts, stdout, None);
-    if let Err(log_exit) = write_log_formats(opts, primary_basename, &log_members, stdout) {
+    let _ = stdout.write_all(summary.as_bytes());
+    if let Err(log_exit) = write_log_formats(opts, &log_members, stdout) {
         return log_exit;
     }
-    let _ = stdout.write_all(summary.as_bytes());
     exit
 }
 
@@ -406,7 +448,9 @@ fn verify_collecting_logs(
     let shared_bytes = prepared.shared_preamble.len();
     let shared_decls_count = prepared.shared_indices().len();
     let (mut report, stats) = solve_prepared_vcs(&mut prepared, opts, |decls, plan, pruned| {
-        bayleaf_prover::try_prove_unsat(decls, plan, pruned).is_some()
+        // Only the solver has a resource count.
+        opts.command != Command::MeasureComplexity
+            && bayleaf_prover::try_prove_unsat(decls, plan, pruned).is_some()
     });
     let vcs = prepared.vcs;
     retry_timed_out_large_vcs_isolated(&boogie, &vcs, &mut report.results, opts);
@@ -485,10 +529,12 @@ fn verify_collecting_logs(
     }
 
     for proc_decl in &boogie.procs {
+        let member_name = task_names::dafny_member_name(&rewritten.program, &proc_decl.name);
         if let Some(&cached_rlim) = tier2_hits.get(&proc_decl.name) {
             verified_count += 1;
             log_members.push(build_cached_log_member(
                 proc_decl,
+                member_name,
                 cached_rlim,
                 sources,
                 &to_log_span,
@@ -502,7 +548,13 @@ fn verify_collecting_logs(
                 && proc_matches_filters(proc_decl, opts, sources)
             {
                 verified_count += 1;
-                log_members.push(build_cached_log_member(proc_decl, 0, sources, &to_log_span));
+                log_members.push(build_cached_log_member(
+                    proc_decl,
+                    member_name,
+                    0,
+                    sources,
+                    &to_log_span,
+                ));
             }
             continue;
         };
@@ -598,7 +650,8 @@ fn verify_collecting_logs(
             };
 
             log_members.push(LogMemberResult {
-                name: vc.member_name.clone(),
+                random_seed: opts.random_seed.unwrap_or(0),
+                name: member_name.clone(),
                 kind: vc.kind.to_owned(),
                 outcome,
                 duration_micros: res.duration_micros,
@@ -659,7 +712,9 @@ fn collect_proc_asserts(cmds: &[BoogieCmd], out: &mut Vec<AssertMeta>) {
             BoogieCmd::Label(_, inner) => {
                 collect_proc_asserts(std::slice::from_ref(inner.as_ref()), out);
             }
-            BoogieCmd::Assume(_)
+            BoogieCmd::Capture(_)
+            | BoogieCmd::Inline(_)
+            | BoogieCmd::Assume(_)
             | BoogieCmd::Assign(_)
             | BoogieCmd::Havoc(_)
             | BoogieCmd::Return
@@ -693,6 +748,7 @@ fn log_assertion_detail(
 
 fn build_cached_log_member(
     proc_decl: &BoogieProc,
+    name: String,
     cached_rlim: u64,
     sources: &SourceMap,
     to_log_span: &impl Fn(Span) -> Option<LogSpan>,
@@ -708,7 +764,8 @@ fn build_cached_log_member(
         .map(|a| log_assertion_detail(a, false, to_log_span))
         .collect();
     LogMemberResult {
-        name: proc_decl.member_name.clone(),
+        random_seed: 0,
+        name,
         kind: proc_decl.kind.to_owned(),
         outcome: LogMemberOutcome::Correct,
         duration_micros: 0,

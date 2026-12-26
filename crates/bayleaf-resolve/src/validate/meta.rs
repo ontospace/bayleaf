@@ -17,8 +17,8 @@ use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::{ModuleSpans, PendingUnits};
 
 use super::required_equality::infer_required_equality;
-use super::visitor::{HirVisitor, walk_expr, walk_stmt};
 use super::written_types::WrittenTypes;
+use crate::model::visitor::{HirVisitor, walk_expr, walk_stmt};
 
 #[inline]
 pub(super) fn is_inc(pending: &PendingUnits, span: Span) -> bool {
@@ -108,6 +108,8 @@ pub(super) struct ValidationMeta {
     pub(super) subset_witness: HashMap<DefId, WitnessKind>,
     /// Filled by the ghost checks, see `ResolvedProgram::ghost_frames`.
     pub(super) ghost_frames: RefCell<HashSet<Span>>,
+    /// Filled by the ghost checks, see `ResolvedProgram::by_method_calls`.
+    pub(super) by_method_calls: RefCell<HashSet<Span>>,
     pub(super) datatype_rules: DatatypeRules,
     pub(super) newtype_witness: HashMap<DefId, WitnessKind>,
     pub(super) module_spans: ModuleSpans,
@@ -675,6 +677,7 @@ impl ValidationMeta {
             }),
             subset_witness,
             ghost_frames: RefCell::default(),
+            by_method_calls: RefCell::default(),
             newtype_witness,
             module_spans: pending.module_spans.clone(),
             failed_modules: (ctx.diagnostics.iter())
@@ -997,6 +1000,10 @@ fn collect_stmt_lambdas_with_reads(stmts: &[Stmt], out: &mut HashSet<Span>) {
             | Stmt::For { body: Some(b), .. }
             | Stmt::Forall { body: Some(b), .. }
             | Stmt::Opaque { body: b, .. } => collect_stmt_lambdas_with_reads(&b.stmts, out),
+            Stmt::ByProof { stmt, proof } => {
+                collect_stmt_lambdas_with_reads(std::slice::from_ref(stmt.as_ref()), out);
+                collect_stmt_lambdas_with_reads(&proof.stmts, out);
+            }
             Stmt::VarDecl {
                 init: Some(VarInit::Assign(rhs)),
                 ..
@@ -1004,7 +1011,7 @@ fn collect_stmt_lambdas_with_reads(stmts: &[Stmt], out: &mut HashSet<Span>) {
             | Stmt::Assign { rhs, .. } => {
                 for r in rhs {
                     match r {
-                        AssignRhs::Expr(e) | AssignRhs::BindOrReturn(e) => {
+                        AssignRhs::Expr(e) | AssignRhs::BindOrReturn(e, _) => {
                             collect_ast_lambdas_with_reads(e, out);
                         }
                         AssignRhs::Expect { expr, msg, .. } => {

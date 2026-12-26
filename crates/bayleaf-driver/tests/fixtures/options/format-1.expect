@@ -1,0 +1,12 @@
+format --check f2
+The file a.dfy needs to be formatted
+bad.dfy(2,0): Error: rbrace expected
+The file z.dfy needs to be formatted
+Error: 2 files need formatting.
+1 file failed to parse:
+  bad.dfy
+2 files were empty:
+  com.dfy
+  empty.dfy
+1 file was already formatted.
+[exit 2]

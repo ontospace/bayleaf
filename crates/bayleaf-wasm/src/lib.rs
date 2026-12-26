@@ -17,7 +17,7 @@ use bayleaf_prover::{ProofCert, Refutation, RefutationEnd};
 use bayleaf_resolve::{ResolvedProgram, resolve_units};
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_syntax::{
-    FunctionKind, LoadedUnit, MethodKind, format_dafny_source, has_errors, lex,
+    FunctionKind, LoadedUnit, MethodKind, format_dafny_source, has_errors, lex, lint_precedence,
     load_program_in_memory, parse,
 };
 use bayleaf_vc::{
@@ -96,7 +96,8 @@ fn parse_and_resolve(
     let mut sources = SourceMap::new();
     let file_id = sources.add_file(filename, true, source.to_owned());
     let (tokens, lex_diags) = lex(file_id, source, opts.unicode_char);
-    let (program, parse_diags) = parse(&tokens, opts);
+    let (mut program, parse_diags) = parse(&tokens, opts);
+    lint_precedence(&mut program, &tokens, &sources, file_id);
     let mut diags = lex_diags;
     diags.extend(parse_diags);
     if has_errors(&diags) {
@@ -974,6 +975,7 @@ pub fn finalize_report(compiled_file: &str, verdicts_tsv: &str) -> String {
         let counterexample = (outcome == LogMemberOutcome::Errors && !ce_raw.trim().is_empty())
             .then(|| LogCounterexample::from_raw(ce_raw));
         members.push(LogMemberResult {
+            random_seed: 0,
             name,
             kind,
             outcome,

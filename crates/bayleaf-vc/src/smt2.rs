@@ -1035,6 +1035,22 @@ fn write_smt_expr_prefixed<'a>(
             write_smt_expr_prefixed(out, inner, prefix, locals, shadowed);
             out.push(')');
         }
+        // The goal of a long method is a chain with thousands of operands.
+        BoogieExpr::Binary(BBinOp::Or, ..) => {
+            let mut operands = Vec::new();
+            let mut first = expr;
+            while let BoogieExpr::Binary(BBinOp::Or, l, r) = first {
+                out.push_str("(or ");
+                operands.push(r);
+                first = l;
+            }
+            write_smt_expr_prefixed(out, first, prefix, locals, shadowed);
+            for operand in operands.into_iter().rev() {
+                out.push(' ');
+                write_smt_expr_prefixed(out, operand, prefix, locals, shadowed);
+                out.push(')');
+            }
+        }
         BoogieExpr::Binary(op, l, r) => {
             let sym = match op {
                 BBinOp::Equiv | BBinOp::Eq => "=",

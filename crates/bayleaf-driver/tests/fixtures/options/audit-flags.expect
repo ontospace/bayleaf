@@ -1,0 +1,9 @@
+audit auditor/flags.dfy --allow-axioms --allow-external-contracts
+flags.dfy(1,16): Warning: TrustedAxiom: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+flags.dfy(4,17): Warning: ExternalCall: Declaration with `{:extern}` has a ensures clause. Possible mitigation: Test external callee (maybe with `/testContracts`).
+flags.dfy(8,2): Warning: BadAssume: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
+flags.dfy(11,6): Warning: BodylessLemma: Ghost declaration has no body and has an ensures clause. Possible mitigation: Provide a body or add `{:axiom}`.
+flags.dfy(20,7): Warning: Diverge: Method may not terminate (uses `decreases *`). Possible mitigation: Provide a valid `decreases` clause.
+Dafny auditor completed with 5 findings
+Dafny program verifier did not attempt verification
+[exit 0]

@@ -1,0 +1,3 @@
+exit 2
+(0,-1): Error: Test generation returned 1 errors. Fix them to proceed:
+(0,-1): Error: Cannot find a method or function annotated with {:testEntry}

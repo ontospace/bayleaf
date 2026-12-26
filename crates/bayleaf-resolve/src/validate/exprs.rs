@@ -1,16 +1,18 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashSet;
 
 use bayleaf_core::Span;
 use bayleaf_syntax::{BinOp, FunctionKind, QuantKind, UnOp};
 
-use crate::model::hir::{TypedDecreases, TypedExpr, TypedExprKind, TypedPattern};
+use crate::model::hir::{TypedExpr, TypedExprKind, TypedPattern};
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, Ty};
 use crate::passes::decl_resolve::PendingUnits;
 
+use super::call_graph::CallGraph;
 use super::casts::CastRules;
+use super::frames::call_parenthesis;
 use super::meta::{ValidationMeta, is_inc};
-use super::visitor::{HirVisitor, walk_expr, walk_pattern};
+use crate::model::visitor::{HirVisitor, walk_expr, walk_function, walk_pattern};
 
 /// Gives the errors for `as` and `is`, which Dafny finds in an earlier stage than the other errors.
 pub(super) fn validate_expressions(
@@ -86,9 +88,7 @@ pub(super) fn validate_expressions(
         }
     }
 
-    let cast_errors = validator.cast_errors;
-    check_recursion_and_coinductive(ctx, pending, diags);
-    cast_errors
+    validator.cast_errors
 }
 
 struct ExprValidator<'a> {
@@ -213,8 +213,7 @@ impl HirVisitor for ExprValidator<'_> {
     }
 
     fn visit_pattern(&mut self, pat: &TypedPattern) {
-        check_pat_dup_vars(pat, &mut HashSet::new(), self.diags);
-        check_hir_pattern_inner(self.ctx, pat, self.diags);
+        check_ctor_pattern(self.ctx, pat, self.diags);
         walk_pattern(self, pat);
     }
 }
@@ -335,165 +334,83 @@ fn check_collection_elems_compat(elems: &[TypedExpr], diags: &mut Vec<(Span, Str
     }
 }
 
-fn check_pat_dup_vars<'a>(
-    pat: &'a TypedPattern,
-    seen: &mut HashSet<&'a str>,
-    diags: &mut Vec<(Span, String)>,
-) {
-    match pat {
-        TypedPattern::Var(v) => {
-            if !v.name.is_empty() && !v.name.starts_with('_') && !seen.insert(v.name.as_str()) {
-                diags.push((
-                    v.span,
-                    format!("Duplicate parameter name in pattern: {}", v.name),
-                ));
-            }
-        }
-        TypedPattern::Ctor { args, .. } => {
-            for a in args {
-                check_pat_dup_vars(a, seen, diags);
-            }
-        }
-        TypedPattern::Tuple { elems, .. } => {
-            for e in elems {
-                check_pat_dup_vars(e, seen, diags);
-            }
-        }
-        TypedPattern::Or { .. } | TypedPattern::Wildcard(..) | TypedPattern::Lit(_) => {}
+/// A constructor with parameters needs its arguments. The caller visits the parts of `pat`.
+fn check_ctor_pattern(ctx: &ResolverCtx, pat: &TypedPattern, diags: &mut Vec<(Span, String)>) {
+    if let TypedPattern::Ctor {
+        datatype,
+        ctor_idx,
+        args,
+        span,
+        ..
+    } = pat
+        && args.is_empty()
+        && let Some(dt) = ctx.datatype(*datatype)
+        && let Some(ctor) = dt.ctors.get(*ctor_idx)
+        && !ctor.params.is_empty()
+    {
+        diags.push((
+            *span,
+            format!(
+                "constructor '{}' expects {} arguments, found 0",
+                ctor.name,
+                ctor.params.len()
+            ),
+        ));
     }
 }
 
-fn pattern_binds_vars(pat: &TypedPattern) -> bool {
-    match pat {
-        TypedPattern::Var(_) => true,
-        TypedPattern::Ctor { args, .. } => args.iter().any(pattern_binds_vars),
-        TypedPattern::Tuple { elems, .. } => elems.iter().any(pattern_binds_vars),
-        TypedPattern::Or { left, right, .. } => {
-            pattern_binds_vars(left) || pattern_binds_vars(right)
-        }
-        TypedPattern::Wildcard(..) | TypedPattern::Lit(_) => false,
+/// The functions that are used as values, without arguments.
+struct NakedFunctions<'a> {
+    ctx: &'a ResolverCtx,
+    found: Vec<(DefId, Span)>,
+}
+
+impl NakedFunctions<'_> {
+    /// A call of a function without parameters can also give an arrow value.
+    fn is_naked(&self, func: DefId, ty: &Ty) -> bool {
+        let is_arrow = |ty: &Ty| matches!(ty.unwrap_subset_base(), Ty::Arrow { .. });
+        is_arrow(ty)
+            && !(self.ctx.function(func))
+                .is_some_and(|f| f.params.is_empty() && is_arrow(&f.return_ty))
     }
 }
 
-fn check_hir_pattern_inner(ctx: &ResolverCtx, pat: &TypedPattern, diags: &mut Vec<(Span, String)>) {
-    match pat {
-        TypedPattern::Or {
-            left, right, span, ..
-        } => {
-            if pattern_binds_vars(left) || pattern_binds_vars(right) {
-                diags.push((
-                    *span,
-                    "Disjunctive patterns may not bind variables".to_owned(),
-                ));
-            }
-            check_hir_pattern_inner(ctx, left, diags);
-            check_hir_pattern_inner(ctx, right, diags);
-        }
-        TypedPattern::Ctor {
-            datatype,
-            ctor_idx,
-            args,
-            span,
-            ..
-        } => {
-            if args.is_empty()
-                && let Some(dt) = ctx.datatype(*datatype)
-                && let Some(ctor) = dt.ctors.get(*ctor_idx)
-                && !ctor.params.is_empty()
-            {
-                diags.push((
-                    *span,
-                    format!(
-                        "constructor '{}' expects {} arguments, found 0",
-                        ctor.name,
-                        ctor.params.len()
-                    ),
-                ));
-            }
-            for a in args {
-                check_hir_pattern_inner(ctx, a, diags);
-            }
-        }
-        TypedPattern::Tuple { elems, .. } => {
-            for e in elems {
-                check_hir_pattern_inner(ctx, e, diags);
-            }
-        }
-        _ => {}
-    }
-}
-
-struct FnCallCollector {
-    calls: BTreeSet<DefId>,
-    naked: Vec<(DefId, Span)>,
-}
-
-impl HirVisitor for FnCallCollector {
+impl HirVisitor for NakedFunctions<'_> {
     fn visit_expr(&mut self, expr: &TypedExpr) {
-        match &expr.kind {
-            TypedExprKind::FunctionCall {
-                func,
+        if let TypedExprKind::Apply { callee, args } = &expr.kind
+            && let TypedExprKind::FunctionCall {
                 receiver,
-                prefix_k,
-                args,
+                args: callee_args,
                 ..
-            } => {
-                if args.is_empty() && matches!(expr.ty.unwrap_subset_base(), Ty::Arrow { .. }) {
-                    self.naked.push((*func, expr.span));
-                }
-                self.calls.insert(*func);
-                if let Some(r) = receiver {
-                    self.visit_expr(r);
-                }
-                if let Some(k) = prefix_k {
-                    self.visit_expr(k);
-                }
-                for a in args {
-                    self.visit_expr(a);
-                }
+            } = &callee.kind
+            && callee_args.is_empty()
+        {
+            for e in receiver.as_deref().into_iter().chain(args) {
+                self.visit_expr(e);
             }
-            TypedExprKind::Apply { callee, args } => {
-                if let TypedExprKind::FunctionCall {
-                    func,
-                    receiver,
-                    args: cargs,
-                    ..
-                } = &callee.kind
-                    && cargs.is_empty()
-                {
-                    self.calls.insert(*func);
-                    if let Some(r) = receiver {
-                        self.visit_expr(r);
-                    }
-                } else {
-                    self.visit_expr(callee);
-                }
-                for a in args {
-                    self.visit_expr(a);
-                }
-            }
-            _ => walk_expr(self, expr),
+            return;
         }
+        if let TypedExprKind::FunctionCall { func, args, .. } = &expr.kind
+            && args.is_empty()
+            && self.is_naked(*func, &expr.ty)
+        {
+            self.found.push((*func, expr.span));
+        }
+        walk_expr(self, expr);
     }
 }
 
-fn fn_can_reach(adj: &HashMap<DefId, HashSet<DefId>>, src: DefId, dst: DefId) -> bool {
-    let mut seen = HashSet::new();
-    let mut stack = vec![src];
-    while let Some(cur) = stack.pop() {
-        if !seen.insert(cur) {
-            continue;
+/// The calls of functions in a `decreases` clause.
+struct FunctionCalls(Vec<(DefId, Span)>);
+
+impl HirVisitor for FunctionCalls {
+    fn visit_expr(&mut self, expr: &TypedExpr) {
+        if let TypedExprKind::FunctionCall { func, args, .. } = &expr.kind {
+            self.0
+                .push((*func, call_parenthesis(expr.span, args, "()")));
         }
-        if let Some(nexts) = adj.get(&cur) {
-            for &nx in nexts {
-                if nx == dst {
-                    return true;
-                }
-                stack.push(nx);
-            }
-        }
+        walk_expr(self, expr);
     }
-    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -515,7 +432,7 @@ impl Polarity {
 
 #[allow(clippy::too_many_lines)]
 fn check_pred_polarity(
-    adj: &HashMap<DefId, HashSet<DefId>>,
+    graph: &CallGraph,
     self_id: DefId,
     kind_label: &str,
     expr: &TypedExpr,
@@ -529,9 +446,7 @@ fn check_pred_polarity(
             receiver,
             ..
         } => {
-            if polarity != Polarity::Positive
-                && (*func == self_id || fn_can_reach(adj, *func, self_id))
-            {
+            if polarity != Polarity::Positive && graph.in_same_component(self_id, *func) {
                 diags.push((
                     expr.span,
                     format!(
@@ -540,58 +455,58 @@ fn check_pred_polarity(
                 ));
             }
             if let Some(r) = receiver {
-                check_pred_polarity(adj, self_id, kind_label, r, Polarity::Neither, diags);
+                check_pred_polarity(graph, self_id, kind_label, r, Polarity::Neither, diags);
             }
             for a in args {
-                check_pred_polarity(adj, self_id, kind_label, a, Polarity::Neither, diags);
+                check_pred_polarity(graph, self_id, kind_label, a, Polarity::Neither, diags);
             }
         }
         TypedExprKind::Unary {
             op: UnOp::Not,
             expr: inner,
         } => {
-            check_pred_polarity(adj, self_id, kind_label, inner, polarity.flip(), diags);
+            check_pred_polarity(graph, self_id, kind_label, inner, polarity.flip(), diags);
         }
         TypedExprKind::Binary {
             op: BinOp::Implies,
             left,
             right,
         } => {
-            check_pred_polarity(adj, self_id, kind_label, left, polarity.flip(), diags);
-            check_pred_polarity(adj, self_id, kind_label, right, polarity, diags);
+            check_pred_polarity(graph, self_id, kind_label, left, polarity.flip(), diags);
+            check_pred_polarity(graph, self_id, kind_label, right, polarity, diags);
         }
         TypedExprKind::Binary {
             op: BinOp::Explies,
             left,
             right,
         } => {
-            check_pred_polarity(adj, self_id, kind_label, left, polarity, diags);
-            check_pred_polarity(adj, self_id, kind_label, right, polarity.flip(), diags);
+            check_pred_polarity(graph, self_id, kind_label, left, polarity, diags);
+            check_pred_polarity(graph, self_id, kind_label, right, polarity.flip(), diags);
         }
         TypedExprKind::Binary {
             op: BinOp::And | BinOp::Or,
             left,
             right,
         } => {
-            check_pred_polarity(adj, self_id, kind_label, left, polarity, diags);
-            check_pred_polarity(adj, self_id, kind_label, right, polarity, diags);
+            check_pred_polarity(graph, self_id, kind_label, left, polarity, diags);
+            check_pred_polarity(graph, self_id, kind_label, right, polarity, diags);
         }
         TypedExprKind::Binary {
             op: BinOp::Equiv | BinOp::Eq | BinOp::Neq,
             left,
             right,
         } if matches!(left.ty, Ty::Bool) => {
-            check_pred_polarity(adj, self_id, kind_label, left, Polarity::Neither, diags);
-            check_pred_polarity(adj, self_id, kind_label, right, Polarity::Neither, diags);
+            check_pred_polarity(graph, self_id, kind_label, left, Polarity::Neither, diags);
+            check_pred_polarity(graph, self_id, kind_label, right, Polarity::Neither, diags);
         }
         TypedExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            check_pred_polarity(adj, self_id, kind_label, cond, Polarity::Neither, diags);
-            check_pred_polarity(adj, self_id, kind_label, then_branch, polarity, diags);
-            check_pred_polarity(adj, self_id, kind_label, else_branch, polarity, diags);
+            check_pred_polarity(graph, self_id, kind_label, cond, Polarity::Neither, diags);
+            check_pred_polarity(graph, self_id, kind_label, then_branch, polarity, diags);
+            check_pred_polarity(graph, self_id, kind_label, else_branch, polarity, diags);
         }
         TypedExprKind::Quantifier {
             kind, range, body, ..
@@ -601,15 +516,15 @@ fn check_pred_polarity(
                     QuantKind::Forall => polarity.flip(),
                     QuantKind::Exists => polarity,
                 };
-                check_pred_polarity(adj, self_id, kind_label, r, range_pol, diags);
+                check_pred_polarity(graph, self_id, kind_label, r, range_pol, diags);
             }
-            check_pred_polarity(adj, self_id, kind_label, body, polarity, diags);
+            check_pred_polarity(graph, self_id, kind_label, body, polarity, diags);
         }
         TypedExprKind::Match {
             scrutinee, cases, ..
         } => {
             check_pred_polarity(
-                adj,
+                graph,
                 self_id,
                 kind_label,
                 scrutinee,
@@ -617,92 +532,64 @@ fn check_pred_polarity(
                 diags,
             );
             for c in cases {
-                check_pred_polarity(adj, self_id, kind_label, &c.body, polarity, diags);
+                check_pred_polarity(graph, self_id, kind_label, &c.body, polarity, diags);
             }
         }
         TypedExprKind::Let { body, .. } => {
-            check_pred_polarity(adj, self_id, kind_label, body, polarity, diags);
+            check_pred_polarity(graph, self_id, kind_label, body, polarity, diags);
         }
         TypedExprKind::StmtExpr { expr: inner, .. } => {
-            check_pred_polarity(adj, self_id, kind_label, inner, polarity, diags);
+            check_pred_polarity(graph, self_id, kind_label, inner, polarity, diags);
         }
         _ => {}
     }
 }
 
-fn check_recursion_and_coinductive(
+/// The errors for uses of a function in its own cycle: as a value, in a `decreases` clause, and of
+/// an extreme predicate in a position that is not positive.
+pub(super) fn check_recursion(
     ctx: &ResolverCtx,
     pending: &PendingUnits,
+    graph: &CallGraph,
     diags: &mut Vec<(Span, String)>,
 ) {
-    let mut adj: HashMap<DefId, HashSet<DefId>> = HashMap::new();
-    let mut naked_in_fn: HashMap<DefId, Vec<(DefId, Span)>> = HashMap::new();
-    let mut dec_calls_in_fn: HashMap<DefId, Vec<(DefId, Span)>> = HashMap::new();
-
-    for f in &ctx.program.functions {
-        let mut collector = FnCallCollector {
-            calls: BTreeSet::new(),
-            naked: Vec::new(),
-        };
-        if let Some(b) = &f.body {
-            collector.visit_expr(b);
-        }
-        for r in &f.requires {
-            collector.visit_expr(&r.expr);
-        }
-        let mut reads_collector = FnCallCollector {
-            calls: collector.calls,
-            naked: Vec::new(),
-        };
-        for r in &f.reads {
-            reads_collector.visit_expr(r);
-        }
-        let mut calls: HashSet<DefId> = reads_collector.calls.into_iter().collect();
-        let mut dec_calls = Vec::new();
-        for d in &f.decreases {
-            if let TypedDecreases::Expr(e) = d {
-                let mut dc = FnCallCollector {
-                    calls: BTreeSet::new(),
-                    naked: Vec::new(),
-                };
-                dc.visit_expr(e);
-                for cid in dc.calls {
-                    calls.insert(cid);
-                    dec_calls.push((cid, e.span));
-                }
-            }
-        }
-        adj.insert(f.id, calls);
-        naked_in_fn.insert(f.id, collector.naked);
-        dec_calls_in_fn.insert(f.id, dec_calls);
-    }
-
     for f in &ctx.program.functions {
         if is_inc(pending, f.span) {
             continue;
         }
-        if let Some(naked) = naked_in_fn.get(&f.id) {
-            for &(target, span) in naked {
-                if target == f.id || fn_can_reach(&adj, target, f.id) {
-                    diags.push((
-                        span,
-                        "cannot use naked function in recursive setting. Possible solution: eta expansion.".to_owned(),
-                    ));
-                }
+        let mut naked = NakedFunctions {
+            ctx,
+            found: Vec::new(),
+        };
+        walk_function(&mut naked, f);
+        for (target, span) in naked.found {
+            if graph.in_same_component(f.id, target) {
+                diags.push((
+                    span,
+                    "cannot use naked function in recursive setting. Possible solution: eta expansion."
+                        .to_owned(),
+                ));
             }
         }
-        if let Some(dcs) = dec_calls_in_fn.get(&f.id) {
-            for &(target, span) in dcs {
-                if target == f.id || fn_can_reach(&adj, target, f.id) {
-                    let tname = ctx.function(target).map_or("callee", |tf| tf.name.as_str());
-                    diags.push((
-                        span,
-                        format!(
-                            "the decreases clause of function '{}' is not allowed to call '{tname}', because they are mutually recursive",
-                            f.name
-                        ),
-                    ));
-                }
+        let mut calls = FunctionCalls(Vec::new());
+        for d in &f.decreases {
+            calls.visit_decreases(d);
+        }
+        for (target, span) in calls.0 {
+            if target == f.id {
+                diags.push((
+                    span,
+                    "a decreases clause is not allowed to call the enclosing function".to_owned(),
+                ));
+            } else if graph.in_same_component(f.id, target) {
+                let target_name = ctx.function(target).map_or("callee", |t| t.name.as_str());
+                let caller = graph.name(&ctx.program, f.id);
+                diags.push((
+                    span,
+                    format!(
+                        "the decreases clause of function '{caller}' is not allowed to call '{target_name}', because they are mutually recursive"
+                    ),
+                ));
             }
         }
         if matches!(
@@ -714,7 +601,7 @@ fn check_recursion_and_coinductive(
                 FunctionKind::LeastPredicate => "least",
                 _ => "greatest",
             };
-            check_pred_polarity(&adj, f.id, kind_label, body, Polarity::Positive, diags);
+            check_pred_polarity(graph, f.id, kind_label, body, Polarity::Positive, diags);
         }
     }
 }

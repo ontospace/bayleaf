@@ -1,0 +1,15 @@
+exit 0
+Code at twin_inline.dfy(17,20) is reachable.
+Code at twin_inline.dfy(18,11) is reachable.
+Code at twin_inline.dfy(16,16) is reachable.
+Code at twin_inline.dfy(19,2) is reachable.
+Code at twin_inline.dfy(15,2):initialstate is reachable.
+Code at twin_inline.dfy(2,53):initialstate is reachable.
+Code at twin_inline.dfy(6,12) is reachable.
+Code at twin_inline.dfy(9,12) is potentially unreachable.
+Code at twin_inline.dfy(10,13) is potentially unreachable.
+Code at twin_inline.dfy(4,12) is potentially unreachable.
+Code at twin_inline.dfy(9,12) is potentially unreachable.
+Code at twin_inline.dfy(10,13) is potentially unreachable.
+Code at twin_inline.dfy(4,12) is potentially unreachable.
+Out of 10 basic blocks, 7 are reachable.

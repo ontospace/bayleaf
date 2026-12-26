@@ -1,0 +1,10 @@
+exit 0
+Code at nested_mod.dfy(3,93) is reachable.
+Code at nested_mod.dfy(3,62) is reachable.
+Code at nested_mod.dfy(3,95) is reachable.
+Code at nested_mod.dfy(3,54):initialstate is reachable.
+Code at nested_mod.dfy(3,82) is potentially unreachable.
+Code at nested_mod.dfy(5,51):initialstate is reachable.
+Code at nested_mod.dfy(5,61) is reachable.
+Code at nested_mod.dfy(5,59) is reachable.
+Out of 8 basic blocks, 7 are reachable.

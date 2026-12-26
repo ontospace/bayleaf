@@ -1,0 +1,19 @@
+resolve --warn-shadowing sh2.dfy
+sh2.dfy(2,11): Warning: Shadowed type-parameter name: T
+sh2.dfy(3,13): Warning: Shadowed type-parameter name: T
+sh2.dfy(8,13): Warning: Shadowed type-parameter name: U
+sh2.dfy(10,23): Warning: Shadowed type-parameter name: V
+sh2.dfy(11,22): Warning: Shadowed type-parameter name: W
+sh2.dfy(14,48): Warning: Shadowed local-variable name: x
+sh2.dfy(15,29): Warning: Shadowed local-variable name: x
+sh2.dfy(24,10): Warning: Shadowed local-variable name: x
+sh2.dfy(27,17): Warning: Shadowed local-variable name: x
+sh2.dfy(28,25): Warning: Shadowed local-variable name: x
+sh2.dfy(32,8): Warning: Shadowed local-variable name: a
+sh2.dfy(32,11): Warning: Shadowed local-variable name: b
+sh2.dfy(33,8): Warning: Shadowed local-variable name: a
+sh2.dfy(33,20): Warning: Shadowed local-variable name: b
+sh2.dfy(34,9): Warning: Shadowed local_variable name: a
+sh2.dfy(34,12): Warning: Shadowed local_variable name: b
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

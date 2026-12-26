@@ -1,0 +1,12 @@
+exit 0
+Code at assume_mid.dfy(14,11) is reachable.
+Code at assume_mid.dfy(4,10) is reachable.
+Code at assume_mid.dfy(15,2) is reachable.
+Code at assume_mid.dfy(3,2):initialstate is reachable.
+Code at assume_mid.dfy(11,11) is reachable.
+Code at assume_mid.dfy(13,22) is potentially unreachable.
+Code at assume_mid.dfy(7,28) is potentially unreachable.
+Code at assume_mid.dfy(8,27) is potentially unreachable.
+Code at assume_mid.dfy(9,12) is potentially unreachable.
+Code at assume_mid.dfy(6,12) is reachable.
+Out of 10 basic blocks, 6 are reachable.

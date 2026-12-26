@@ -1,0 +1,10 @@
+exit 0
+Code at call_badpre.dfy(20,11) is reachable.
+Code at call_badpre.dfy(21,2) is reachable.
+Code at call_badpre.dfy(10,2):initialstate is reachable.
+Code at call_badpre.dfy(15,16) is reachable.
+Code at call_badpre.dfy(17,12) is reachable.
+Code at call_badpre.dfy(18,13) is reachable.
+Code at call_badpre.dfy(12,12) is reachable.
+Code at call_badpre.dfy(13,13) is reachable.
+Out of 8 basic blocks, 8 are reachable.

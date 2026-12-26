@@ -1,37 +1,244 @@
+//! The `audit` command, which lists what the proof of a program assumes.
+
 use std::fmt::Write as _;
-use std::io;
+use std::path::Path;
+use std::{fs, io};
 
-use bayleaf_core::{AuditReportFormat, DafnyOptions, ExitValue, SourceMap, Span};
+use bayleaf_core::{
+    AuditReportFormat, DafnyOptions, Diagnostic, ExitValue, FileId, SourceMap, Span,
+    format_resolve_success_summary,
+};
+use bayleaf_resolve::ResolvedProgram;
 use bayleaf_syntax::{
-    AssignRhs, Attribute, BlockStmt, DatatypeDecl, DecreasesItem, ExpectKind, Expr, FrameExpr,
-    FunctionDecl, IteratorDecl, MethodDecl, ModuleDecl, NewtypeDecl, Program, SpecClause, Stmt,
-    TopDecl, VarInit,
+    Attribute, Expr, FunctionDecl, FunctionKind, Ident, IteratorDecl, MethodDecl, MethodKind,
+    ModuleDecl, SpecClause, TopDecl,
 };
 
+use crate::audit_nodes::{Finding, body_findings, is_nonterminating};
 use crate::pipeline::{
-    escape_html, format_location, load_and_parse, resolve_loaded, write_file_creating_parents,
+    LoadedProgram, format_location, load_and_parse, resolve_loaded, write_diagnostic,
+    write_file_creating_parents,
 };
 
-#[derive(Debug, Clone)]
-struct AuditFinding {
-    span: Span,
-    symbol: String,
-    category: &'static str,
-    message: &'static str,
+const TEMPLATE: &str = include_str!("../assets/audit_template.html");
+
+/// An assumption. The texts have code in square brackets.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Description {
+    issue: &'static str,
     mitigation: &'static str,
+    mitigation_ietf: &'static str,
+    /// Explicit assumptions hide the other ones of the same declaration.
+    is_explicit: bool,
 }
 
-const BODYLESS_MITIGATION: &str = concat!(
-    "Provide a body to prove the postcondition or mark it intentionally with `{",
-    ":axiom}` or `{",
-    ":extern}`"
+const fn describe(
+    issue: &'static str,
+    mitigation: &'static str,
+    mitigation_ietf: &'static str,
+) -> Description {
+    Description {
+        issue,
+        mitigation,
+        mitigation_ietf,
+        is_explicit: false,
+    }
+}
+
+const fn explicit(
+    issue: &'static str,
+    mitigation: &'static str,
+    mitigation_ietf: &'static str,
+) -> Description {
+    Description {
+        issue,
+        mitigation,
+        mitigation_ietf,
+        is_explicit: true,
+    }
+}
+
+const AXIOM: Description = explicit(
+    "Declaration has explicit [{:axiom}] attribute.",
+    "Provide a proof or test.",
+    "SHOULD provide a proof or test.",
+);
+const VERIFY_FALSE: Description = describe(
+    "Declaration has [{:verify false}] attribute.",
+    "Remove [{:verify false}] attribute and prove if possible.",
+    "MUST remove [{:verify false}] attribute and prove.",
+);
+const EXTERN_FUNCTION: Description = describe(
+    "Function with [{:extern}] attribute.",
+    "Turn into a [method] with [modifies {}] and test thoroughly for lack of side effects.",
+    "SHOULD use [method] with [modifies {}] instead.",
+);
+const EXTERN_REQUIRES: Description = describe(
+    "Declaration with [{:extern}] has a requires clause.",
+    "Test any external callers (maybe with [/testContracts]).",
+    "MUST test any external callers.",
+);
+const EXTERN_ENSURES: Description = describe(
+    "Declaration with [{:extern}] has a ensures clause.",
+    "Test external callee (maybe with [/testContracts]).",
+    "MUST test external callee.",
+);
+pub const ASSUME: Description = describe(
+    "Definition has [assume] statement in body.",
+    "Replace with [assert] and prove or add [{:axiom}].",
+    "MUST replace with [assert] and prove or add [{:axiom}].",
+);
+pub const ASSUME_AXIOM: Description = describe(
+    "Definition has [assume {:axiom}] statement in body.",
+    "Replace with [assert] and prove.",
+    "SHOULD replace with [assert] and prove.",
+);
+const NONTERMINATING: Description = describe(
+    "Method may not terminate (uses [decreases *]).",
+    "Provide a valid [decreases] clause.",
+    "SHOULD provide a valid [decreases] clause.",
+);
+const TERMINATION_FALSE: Description = describe(
+    "Trait method calls may not terminate (uses [{:termination false}]).",
+    "Remove if possible.",
+    "MUST remove [{:termination false}] or justify.",
+);
+const CROSS_MODULE_TERMINATION: Description = describe(
+    "Trait method calls may not terminate (uses [@AssumeCrossModuleTermination]).",
+    "Remove if possible.",
+    "MUST remove [@AssumeCrossModuleTermination] or justify.",
+);
+pub const FORALL_WITHOUT_BODY: Description = describe(
+    "Definition contains [forall] statement with no body.",
+    "Provide a body.",
+    "MUST provide a body.",
+);
+pub const LOOP_WITHOUT_BODY: Description = describe(
+    "Definition contains loop with no body.",
+    "Provide a body.",
+    "MUST provide a body.",
+);
+const CONCURRENT_READS: Description = explicit(
+    "Reads clause has [{:assume_concurrent}] attribute.",
+    "Manually review and test in a concurrent setting.",
+    "MUST manually review and test in a concurrent setting.",
+);
+const CONCURRENT_MODIFIES: Description = explicit(
+    "Modifies clause has [{:assume_concurrent}] attribute.",
+    "Manually review and test in a concurrent setting.",
+    "MUST manually review and test in a concurrent setting.",
+);
+const GHOST_WITHOUT_BODY: Description = describe(
+    "Ghost declaration has no body and has an ensures clause.",
+    "Provide a body or add [{:axiom}].",
+    "MUST provide a body or add [{:axiom}].",
+);
+const COMPILED_WITHOUT_BODY: Description = describe(
+    "Compiled declaration has no body and has an ensures clause.",
+    "Provide a body or add [{:axiom}].",
+    "SHOULD provide a body or add [{:axiom}].",
+);
+pub const ASSERT_ONLY: Description = explicit(
+    "Assertion has explicit temporary [{:only}] attribute.",
+    "Remove the [{:only}] attribute.",
+    "MUST remove the [{:only}] attribute.",
+);
+const MEMBER_ONLY: Description = explicit(
+    "Member has explicit temporary [@VerifyOnly] attribute.",
+    "Remove the [@VerifyOnly] attribute.",
+    "MUST remove the [@VerifyOnly] attribute.",
 );
 
-#[derive(Debug, Clone)]
-struct AuditContext {
-    module_prefix: String,
-    in_abstract_module: bool,
-    in_trait: bool,
+/// Marks the code in a text of a [`Description`].
+fn mark_code(text: &str, begin: &str, end: &str) -> String {
+    text.replace('[', begin).replace(']', end)
+}
+
+/// A declaration with its assumptions.
+#[allow(clippy::struct_excessive_bools)]
+struct Entry {
+    module: usize,
+    /// The enclosing type; none for a type, and for a member outside of a type.
+    owner: Option<String>,
+    is_type: bool,
+    has_members: bool,
+    name: String,
+    at: Span,
+    is_ghost: bool,
+    is_axiom: bool,
+    is_extern: bool,
+    findings: Vec<Finding>,
+    /// The findings with those that an explicit assumption hides.
+    all_findings: Vec<Finding>,
+}
+
+impl Entry {
+    fn new(module: usize, name: &Ident, attrs: &[Attribute]) -> Self {
+        let is_axiom = has(attrs, "axiom", "Axiom");
+        let mut findings = Vec::new();
+        if is_axiom {
+            findings.push((name.span, &AXIOM));
+        }
+        if is_false(attrs, "verify", "Verify") {
+            findings.push((name.span, &VERIFY_FALSE));
+        }
+        Self {
+            module,
+            owner: None,
+            is_type: false,
+            has_members: false,
+            name: name.name.clone(),
+            at: name.span,
+            is_ghost: false,
+            is_axiom,
+            is_extern: is_extern(attrs),
+            findings,
+            all_findings: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, is_present: bool, description: &'static Description) {
+        if is_present {
+            self.findings.push((self.at, description));
+        }
+    }
+
+    fn warnings(&self) -> impl Iterator<Item = (Span, String)> {
+        self.findings.iter().map(|(at, description)| {
+            let issue = mark_code(description.issue, "`", "`");
+            let mitigation = mark_code(description.mitigation, "`", "`");
+            let name = &self.name;
+            let message = format!("{name}: {issue} Possible mitigation: {mitigation}");
+            (*at, message)
+        })
+    }
+}
+
+fn has(attrs: &[Attribute], name: &str, at_name: &str) -> bool {
+    (attrs.iter()).any(|attr| attr.name == if attr.is_at_attr { at_name } else { name })
+}
+
+fn is_extern(attrs: &[Attribute]) -> bool {
+    has(attrs, "extern", "Extern")
+}
+
+fn is_false(attrs: &[Attribute], name: &str, at_name: &str) -> bool {
+    (attrs.iter())
+        .find(|attr| attr.name == if attr.is_at_attr { at_name } else { name })
+        .is_some_and(|attr| matches!(&attr.args[..], [Expr::BoolLit(false, _)]))
+}
+
+struct Module {
+    /// Empty for the default module.
+    path: Vec<String>,
+    is_concrete: bool,
+}
+
+struct Auditor<'a> {
+    resolved: &'a ResolvedProgram,
+    sources: &'a SourceMap,
+    modules: Vec<Module>,
+    entries: Vec<Entry>,
 }
 
 /// Run the `bayleaf audit` command.
@@ -44,904 +251,442 @@ pub fn run_audit(
         Ok(p) => p,
         Err(exit) => return exit,
     };
-
-    if let Err(exit) = resolve_loaded(&program, opts, stdout) {
-        return exit;
-    }
-
-    let mut findings = Vec::new();
-    let root_ctx = AuditContext {
-        module_prefix: String::new(),
-        in_abstract_module: false,
-        in_trait: false,
+    let resolved = match resolve_loaded(&program, opts, stdout) {
+        Ok(resolved) => resolved,
+        Err(exit) => return exit,
     };
-
-    for unit in &program.loaded.units {
-        if unit.is_library || (!unit.is_root && !opts.verify_included_files) {
-            continue;
+    let format = opts.audit_report_format.or_else(|| {
+        let file = opts.audit_report_file.as_deref()?;
+        match file.extension()?.to_str()? {
+            "html" => Some(AuditReportFormat::Html),
+            "md" => Some(AuditReportFormat::MarkdownTable),
+            "txt" => Some(AuditReportFormat::Text),
+            _ => None,
         }
-        audit_program(&unit.program, &root_ctx, &mut findings);
-    }
-
-    findings.retain(|f| {
-        let allowed_axiom = opts.allow_axioms
-            && matches!(
-                f.category,
-                "Axiom" | "AssumeStatement" | "AssumptionVariable" | "BodylessWithPostcondition"
-            );
-        let allowed_extern = opts.allow_external_contracts && f.category == "Extern";
-        !(allowed_axiom || allowed_extern)
     });
-
-    let report = render_audit_report(&findings, &program.sources, opts);
-    if let Some(report_path) = &opts.audit_report_file {
-        if let Err(err) = write_file_creating_parents(report_path, &report) {
-            let _ = writeln!(
-                stdout,
-                "Error writing audit report '{}': {err}",
-                report_path.display()
-            );
-            return ExitValue::PreprocessingError;
+    if let (Some(file), None) = (&opts.audit_report_file, format) {
+        let error = format!(
+            "(0,-1): Error: Unsupported extension on report filename: {}, using plain text. Supported extensions are: .html, .md, .txt",
+            file.display()
+        );
+        // Dafny makes its auditor two times.
+        let _ = writeln!(stdout, "{error}\n{error}");
+        return fail(stdout);
+    }
+    let (modules, entries) = find_assumptions(&program, &resolved);
+    let mut errors = Vec::new();
+    if let Some(format) = format {
+        let report = match format {
+            AuditReportFormat::Html => render_html(&modules, &entries),
+            AuditReportFormat::MarkdownTable => render_markdown(&modules, &entries),
+            AuditReportFormat::MarkdownIetf => render_ietf(&modules, &entries),
+            AuditReportFormat::Text => render_text(&entries, &program.sources, opts),
+        };
+        match &opts.audit_report_file {
+            None => {
+                let _ = writeln!(stdout, "{report}");
+            }
+            Some(file) if opts.audit_compare_report => {
+                errors.extend(compare_report(file, &report));
+            }
+            Some(file) => {
+                if let Err(error) = write_file_creating_parents(file, &report) {
+                    errors.push(format!("cannot write {}: {error}", file.display()));
+                }
+            }
         }
     } else {
-        let _ = stdout.write_all(report.as_bytes());
+        for (at, message) in entries.iter().flat_map(Entry::warnings) {
+            let warning =
+                Diagnostic::warning(at, message).with_refining_module(&resolved.refining_modules);
+            write_diagnostic(&warning, &program.sources, opts, stdout);
+        }
     }
-
+    for error in &errors {
+        let _ = writeln!(stdout, "(0,-1): Error: {error}");
+    }
+    let count: usize = entries.iter().map(|entry| entry.findings.len()).sum();
+    let _ = writeln!(stdout, "Dafny auditor completed with {count} findings");
+    if !errors.is_empty() {
+        return fail(stdout);
+    }
+    let _ = stdout.write_all(format_resolve_success_summary().as_bytes());
     ExitValue::Success
 }
 
-fn audit_program(program: &Program, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    for decl in &program.decls {
-        audit_top_decl(decl, ctx, out);
-    }
-}
-
-fn audit_top_decl(decl: &TopDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    match decl {
-        TopDecl::Module(m) => audit_module_decl(m, ctx, out),
-        TopDecl::Datatype(d) => audit_datatype_decl(d, ctx, out),
-        TopDecl::Class(c) => {
-            let sym = declare(ctx, &c.name.name, &c.attrs, out);
-            audit_members(&c.members, ctx, sym, false, out);
-        }
-        TopDecl::Trait(t) => {
-            let sym = declare(ctx, &t.name.name, &t.attrs, out);
-            audit_members(&t.members, ctx, sym, true, out);
-        }
-        TopDecl::TypeDecl(t) => {
-            let sym = declare(ctx, &t.name.name, &t.attrs, out);
-            audit_members(&t.members, ctx, sym, false, out);
-        }
-        TopDecl::Newtype(n) => audit_newtype_decl(n, ctx, out),
-        TopDecl::Const(c) => {
-            let sym = declare(ctx, &c.name.name, &c.attrs, out);
-            audit_exprs(&c.init, &sym, out);
-        }
-        TopDecl::Field(f) => {
-            let names: Vec<&str> = f.names.iter().map(|(id, _)| id.name.as_str()).collect();
-            declare(ctx, &names.join(", "), &f.attrs, out);
-        }
-        TopDecl::Function(f) => audit_function_decl(f, ctx, out),
-        TopDecl::Method(m) => audit_method_decl(m, ctx, out),
-        TopDecl::Iterator(i) => audit_iterator_decl(i, ctx, out),
-        TopDecl::Import(i) => {
-            declare(ctx, "<import>", &i.attrs, out);
-        }
-        TopDecl::Export(_) => {}
-    }
-}
-
-/// Qualify `name` in `ctx`, audit its attributes, and return the qualified symbol.
-fn declare(
-    ctx: &AuditContext,
-    name: &str,
-    attrs: &[Attribute],
-    out: &mut Vec<AuditFinding>,
-) -> String {
-    let sym = qualify_sym(ctx, name);
-    check_attrs(attrs, &sym, out);
-    sym
-}
-
-fn audit_members(
-    members: &[TopDecl],
-    ctx: &AuditContext,
-    sym: String,
-    in_trait: bool,
-    out: &mut Vec<AuditFinding>,
-) {
-    let child_ctx = AuditContext {
-        module_prefix: sym,
-        in_abstract_module: ctx.in_abstract_module,
-        in_trait,
-    };
-    for member in members {
-        audit_top_decl(member, &child_ctx, out);
-    }
-}
-
-fn audit_module_decl(m: &ModuleDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let mod_name: Vec<&str> = m.name.iter().map(|id| id.name.as_str()).collect();
-    let child_ctx = AuditContext {
-        module_prefix: declare(ctx, &mod_name.join("."), &m.attrs, out),
-        in_abstract_module: ctx.in_abstract_module || m.is_abstract,
-        in_trait: ctx.in_trait,
-    };
-    for sub in &m.decls {
-        audit_top_decl(sub, &child_ctx, out);
-    }
-}
-
-fn audit_datatype_decl(d: &DatatypeDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = declare(ctx, &d.name.name, &d.attrs, out);
-    for ctor in &d.ctors {
-        check_attrs(&ctor.attrs, &format!("{sym}.{}", ctor.name.name), out);
-    }
-    audit_members(&d.members, ctx, sym, false, out);
-}
-
-fn audit_newtype_decl(n: &NewtypeDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = declare(ctx, &n.name.name, &n.attrs, out);
-    audit_exprs(&n.constraint, &sym, out);
-    audit_members(&n.members, ctx, sym, false, out);
-}
-
-/// A bodyless declaration whose `ensures` is trusted without an explicit opt-in.
-fn assumes_postcondition(ctx: &AuditContext, attrs: &[Attribute], specs: &[SpecClause]) -> bool {
-    !ctx.in_abstract_module
-        && !ctx.in_trait
-        && !has_trusted_bodyless_attr(attrs)
-        && specs
-            .iter()
-            .any(|s| matches!(s, SpecClause::Ensures { .. }))
-}
-
-fn audit_function_decl(f: &FunctionDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = declare(ctx, &f.name.name, &f.attrs, out);
-    audit_specs(&f.specs, &sym, out);
-
-    if f.body.is_none() && f.by_method.is_none() && assumes_postcondition(ctx, &f.attrs, &f.specs) {
-        report(
-            out,
-            f.span,
-            &sym,
-            "BodylessWithPostcondition",
-            "Bodyless function/predicate has an `ensures` postcondition assumed without proof",
-            BODYLESS_MITIGATION,
-        );
-    }
-
-    if let Some(body) = &f.body {
-        audit_expr(body, &sym, out);
-    }
-    if let Some(by_m) = &f.by_method {
-        audit_block(by_m, &sym, out);
-    }
-}
-
-fn audit_method_decl(m: &MethodDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let name = m
-        .name
-        .as_ref()
-        .map_or("<constructor>", |id| id.name.as_str());
-    let sym = declare(ctx, name, &m.attrs, out);
-    audit_specs(&m.specs, &sym, out);
-
-    if m.body.is_none() && assumes_postcondition(ctx, &m.attrs, &m.specs) {
-        report(
-            out,
-            m.span,
-            &sym,
-            "BodylessWithPostcondition",
-            "Bodyless method/lemma has an `ensures` postcondition assumed without proof",
-            BODYLESS_MITIGATION,
-        );
-    }
-
-    if let Some(body) = &m.body {
-        audit_block(body, &sym, out);
-    }
-}
-
-fn audit_iterator_decl(i: &IteratorDecl, ctx: &AuditContext, out: &mut Vec<AuditFinding>) {
-    let sym = declare(ctx, &i.name.name, &i.attrs, out);
-    audit_specs(&i.specs, &sym, out);
-    if let Some(body) = &i.body {
-        audit_block(body, &sym, out);
-    }
-}
-
-fn report(
-    out: &mut Vec<AuditFinding>,
-    span: Span,
-    sym: &str,
-    category: &'static str,
-    message: &'static str,
-    mitigation: &'static str,
-) {
-    out.push(AuditFinding {
-        span,
-        symbol: sym.to_owned(),
-        category,
-        message,
-        mitigation,
-    });
-}
-
-fn check_attrs(attrs: &[Attribute], sym: &str, out: &mut Vec<AuditFinding>) {
-    for attr in attrs {
-        let finding = match attr.name.as_str() {
-            "axiom" => Some((
-                "Axiom",
-                concat!("Declaration has `{", ":axiom}` attribute"),
-                "Prove the declaration with a body or isolate trusted axioms",
-            )),
-            "extern" => Some((
-                "Extern",
-                concat!("Declaration has `{", ":extern}` attribute"),
-                "Audit the external implementation against its Dafny specification",
-            )),
-            "verify" if is_false_attr(attr) => Some((
-                "Unverified",
-                concat!("Verification is disabled with `{", ":verify false}`"),
-                concat!("Remove `{", ":verify false}` and verify the declaration"),
-            )),
-            "assumption" => Some((
-                "AssumptionVariable",
-                concat!("Variable has `{", ":assumption}` attribute"),
-                concat!("Replace `{", ":assumption}` with verified proof steps"),
-            )),
-            _ => None,
-        };
-        if let Some((category, message, mitigation)) = finding {
-            report(out, attr.span, sym, category, message, mitigation);
-        }
-        audit_exprs(&attr.args, sym, out);
-    }
-}
-
-fn is_false_attr(attr: &Attribute) -> bool {
-    matches!(attr.args.first(), Some(Expr::BoolLit(false, _)))
-}
-
-fn has_trusted_bodyless_attr(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        a.name == "axiom" || a.name == "extern" || (a.name == "verify" && is_false_attr(a))
-    })
-}
-
-fn audit_frames(frames: &[FrameExpr], sym: &str, out: &mut Vec<AuditFinding>) {
-    for frame in frames {
-        if let FrameExpr::Expr(expr) = frame {
-            audit_expr(expr, sym, out);
-        }
-    }
-}
-
-fn audit_specs(specs: &[SpecClause], sym: &str, out: &mut Vec<AuditFinding>) {
-    for spec in specs {
-        match spec {
-            SpecClause::Requires {
-                attrs,
-                is_free,
-                expr,
-                span,
-                ..
-            } => {
-                check_attrs(attrs, sym, out);
-                if *is_free {
-                    report(
-                        out,
-                        *span,
-                        sym,
-                        "FreeClause",
-                        "`free requires` clause is assumed at entry without caller obligation",
-                        "Remove `free` and prove the precondition at call sites",
-                    );
-                }
-                audit_expr(expr, sym, out);
-            }
-            SpecClause::Ensures {
-                attrs,
-                is_free,
-                expr,
-                span,
-                ..
-            } => {
-                check_attrs(attrs, sym, out);
-                if *is_free {
-                    report(
-                        out,
-                        *span,
-                        sym,
-                        "FreeClause",
-                        "`free ensures` clause is assumed without proof",
-                        "Remove `free` and prove the postcondition",
-                    );
-                }
-                audit_expr(expr, sym, out);
-            }
-            SpecClause::Decreases { attrs, items, .. } => {
-                check_attrs(attrs, sym, out);
-                for item in items {
-                    match item {
-                        DecreasesItem::Star(star_span) => report(
-                            out,
-                            *star_span,
-                            sym,
-                            "NonTermination",
-                            "`decreases *` disables termination verification",
-                            "Provide an explicit decreasing metric or verify termination",
-                        ),
-                        DecreasesItem::Expr(expr) => audit_expr(expr, sym, out),
-                    }
-                }
-            }
-            SpecClause::Invariant { attrs, expr, .. } => {
-                check_attrs(attrs, sym, out);
-                audit_expr(expr, sym, out);
-            }
-            SpecClause::Reads { attrs, frames, .. }
-            | SpecClause::Modifies { attrs, frames, .. } => {
-                check_attrs(attrs, sym, out);
-                audit_frames(frames, sym, out);
-            }
-        }
-    }
-}
-
-fn audit_block(block: &BlockStmt, sym: &str, out: &mut Vec<AuditFinding>) {
-    audit_stmts(&block.stmts, sym, out);
-}
-
-fn audit_stmts(stmts: &[Stmt], sym: &str, out: &mut Vec<AuditFinding>) {
-    for stmt in stmts {
-        audit_stmt(stmt, sym, out);
-    }
-}
-
-fn audit_exprs<'a>(
-    exprs: impl IntoIterator<Item = &'a Expr>,
-    sym: &str,
-    out: &mut Vec<AuditFinding>,
-) {
-    for expr in exprs {
-        audit_expr(expr, sym, out);
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn audit_stmt(stmt: &Stmt, sym: &str, out: &mut Vec<AuditFinding>) {
-    match stmt {
-        Stmt::Block(b) => audit_block(b, sym, out),
-        Stmt::VarDecl { attrs, init, .. } => {
-            check_attrs(attrs, sym, out);
-            if let Some(var_init) = init {
-                match var_init {
-                    VarInit::Assign(rhss) => {
-                        for rhs in rhss {
-                            audit_assign_rhs(rhs, sym, out);
-                        }
-                    }
-                    VarInit::SuchThat {
-                        attrs,
-                        has_assume,
-                        pred,
-                    } => {
-                        check_attrs(attrs, sym, out);
-                        if *has_assume {
-                            report(
-                                out,
-                                stmt.span(),
-                                sym,
-                                "AssumeStatement",
-                                "`:| assume` skips existence proof for variable binding",
-                                "Remove `assume` and prove witness existence",
-                            );
-                        }
-                        audit_expr(pred, sym, out);
-                    }
-                }
-            }
-        }
-        Stmt::Assign { lhs, rhs, .. } => {
-            audit_exprs(lhs, sym, out);
-            for r in rhs {
-                audit_assign_rhs(r, sym, out);
-            }
-        }
-        Stmt::AssignSuchThat {
-            lhs,
-            attrs,
-            has_assume,
-            predicate,
-            span,
-        } => {
-            check_attrs(attrs, sym, out);
-            if *has_assume {
-                report(
-                    out,
-                    *span,
-                    sym,
-                    "AssumeStatement",
-                    "`:| assume` skips existence proof for assignment",
-                    "Remove `assume` and prove witness existence",
-                );
-            }
-            audit_exprs(lhs, sym, out);
-            audit_expr(predicate, sym, out);
-        }
-        Stmt::CallOrExpr { expr, by_block, .. } => {
-            audit_expr(expr, sym, out);
-            if let Some(b) = by_block {
-                audit_block(b, sym, out);
-            }
-        }
-        Stmt::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            audit_exprs(cond, sym, out);
-            audit_block(then_branch, sym, out);
-            if let Some(el) = else_branch {
-                audit_stmt(el, sym, out);
-            }
-        }
-        Stmt::IfCase { cases, .. } => {
-            for (_, g, body, _) in cases {
-                audit_expr(g, sym, out);
-                audit_stmts(body, sym, out);
-            }
-        }
-        Stmt::While {
-            cond, specs, body, ..
-        } => {
-            audit_exprs(cond, sym, out);
-            audit_specs(specs, sym, out);
-            if let Some(b) = body {
-                audit_block(b, sym, out);
-            }
-        }
-        Stmt::For {
-            start,
-            end,
-            specs,
-            body,
-            ..
-        } => {
-            audit_expr(start, sym, out);
-            audit_exprs(end.as_deref(), sym, out);
-            audit_specs(specs, sym, out);
-            if let Some(b) = body {
-                audit_block(b, sym, out);
-            }
-        }
-        Stmt::Match {
-            scrutinee, cases, ..
-        } => {
-            audit_expr(scrutinee, sym, out);
-            for c in cases {
-                check_attrs(&c.attrs, sym, out);
-                audit_stmts(&c.body, sym, out);
-            }
-        }
-        Stmt::Assert {
-            attrs,
-            expr,
-            by_block,
-            ..
-        } => {
-            check_attrs(attrs, sym, out);
-            audit_expr(expr, sym, out);
-            if let Some(b) = by_block {
-                audit_block(b, sym, out);
-            }
-        }
-        Stmt::Assume {
-            attrs, expr, span, ..
-        } => {
-            check_attrs(attrs, sym, out);
-            report(
-                out,
-                *span,
-                sym,
-                "AssumeStatement",
-                "`assume` statement introduces an unverified assumption",
-                "Replace `assume` with `assert` and prove the property",
-            );
-            audit_expr(expr, sym, out);
-        }
-        Stmt::Expect {
-            attrs,
-            expr,
-            msg,
-            by_block,
-            ..
-        } => {
-            check_attrs(attrs, sym, out);
-            audit_expr(expr, sym, out);
-            audit_exprs(msg, sym, out);
-            if let Some(b) = by_block {
-                audit_block(b, sym, out);
-            }
-        }
-        Stmt::Calc { op_k, lines, .. } => {
-            audit_exprs(op_k, sym, out);
-            for line in lines {
-                audit_expr(&line.expr, sym, out);
-                audit_exprs(&line.op_k, sym, out);
-                for hint in &line.hints {
-                    audit_block(hint, sym, out);
-                }
-            }
-        }
-        Stmt::Forall {
-            attrs,
-            range,
-            ensures,
-            body,
-            ..
-        } => {
-            check_attrs(attrs, sym, out);
-            audit_exprs(range, sym, out);
-            for (ea, ee) in ensures {
-                check_attrs(ea, sym, out);
-                audit_expr(ee, sym, out);
-            }
-            if let Some(b) = body {
-                audit_block(b, sym, out);
-            }
-        }
-        Stmt::Label { stmt: inner, .. } => audit_stmt(inner, sym, out),
-        Stmt::Modify {
-            attrs,
-            frames,
-            body,
-            ..
-        } => {
-            check_attrs(attrs, sym, out);
-            audit_frames(frames, sym, out);
-            if let Some(b) = body {
-                audit_block(b, sym, out);
-            }
-        }
-        Stmt::Opaque { specs, body, .. } => {
-            audit_specs(specs, sym, out);
-            audit_block(body, sym, out);
-        }
-        Stmt::Return { values: exprs, .. }
-        | Stmt::Yield { values: exprs, .. }
-        | Stmt::Print { args: exprs, .. }
-        | Stmt::Reveal { targets: exprs, .. }
-        | Stmt::Hide { targets: exprs, .. } => audit_exprs(exprs, sym, out),
-        Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::New(_) | Stmt::Skeleton(_) => {}
-    }
-}
-
-fn audit_assign_rhs(rhs: &AssignRhs, sym: &str, out: &mut Vec<AuditFinding>) {
-    match rhs {
-        AssignRhs::Expr(e) | AssignRhs::BindOrReturn(e) => audit_expr(e, sym, out),
-        AssignRhs::New {
-            attrs, dims, init, ..
-        } => {
-            check_attrs(attrs, sym, out);
-            audit_exprs(dims, sym, out);
-            audit_exprs(init, sym, out);
-        }
-        AssignRhs::Expect {
-            attrs,
-            kind,
-            expr,
-            msg,
-            by_block,
-            span,
-        } => {
-            check_attrs(attrs, sym, out);
-            if *kind == ExpectKind::Assume {
-                report(
-                    out,
-                    *span,
-                    sym,
-                    "AssumeStatement",
-                    "`:- assume` introduces an unverified assumption",
-                    "Replace `:- assume` with `:- assert` or `:- expect`",
-                );
-            }
-            audit_expr(expr, sym, out);
-            audit_exprs(msg, sym, out);
-            if let Some(b) = by_block {
-                audit_block(b, sym, out);
-            }
-        }
-        AssignRhs::Havoc(_) => {}
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn audit_expr(expr: &Expr, sym: &str, out: &mut Vec<AuditFinding>) {
-    match expr {
-        Expr::StmtExpr { stmt, expr, .. } => {
-            audit_stmt(stmt, sym, out);
-            audit_expr(expr, sym, out);
-        }
-        Expr::Ghost(inner, _)
-        | Expr::Paren(inner, _)
-        | Expr::Cardinality(inner, _)
-        | Expr::Unary { expr: inner, .. }
-        | Expr::As { expr: inner, .. }
-        | Expr::Is { expr: inner, .. }
-        | Expr::Member {
-            receiver: inner, ..
-        }
-        | Expr::TupleIndex {
-            receiver: inner, ..
-        }
-        | Expr::Old { expr: inner, .. }
-        | Expr::Fresh { expr: inner, .. }
-        | Expr::Allocated(inner, _)
-        | Expr::NamedArg { value: inner, .. } => audit_expr(inner, sym, out),
-        Expr::Binary { left, right, .. } => {
-            audit_expr(left, sym, out);
-            audit_expr(right, sym, out);
-        }
-        Expr::Tuple(elems, _)
-        | Expr::SeqDisplay(elems, _)
-        | Expr::SetDisplay { elems, .. }
-        | Expr::MultisetDisplay { elems, .. } => audit_exprs(elems, sym, out),
-        Expr::SeqComprehension { len, init, .. } => {
-            audit_expr(len, sym, out);
-            audit_expr(init, sym, out);
-        }
-        Expr::MapDisplay { entries, .. } => {
-            for (k, v) in entries {
-                audit_expr(k, sym, out);
-                audit_expr(v, sym, out);
-            }
-        }
-        Expr::SetComprehension {
-            attrs,
-            range,
-            term,
-            map_val,
-            ..
-        } => {
-            check_attrs(attrs, sym, out);
-            audit_exprs(range.as_deref(), sym, out);
-            audit_exprs(term.as_deref(), sym, out);
-            audit_exprs(map_val.as_deref(), sym, out);
-        }
-        Expr::ChainedRel { first, ops, .. } => {
-            audit_expr(first, sym, out);
-            for (_, r) in ops {
-                audit_expr(r, sym, out);
-            }
-        }
-        Expr::Call { callee, args, .. } | Expr::Apply { callee, args, .. } => {
-            audit_expr(callee, sym, out);
-            audit_exprs(args, sym, out);
-        }
-        Expr::Index {
-            receiver, indices, ..
-        } => {
-            audit_expr(receiver, sym, out);
-            audit_exprs(indices, sym, out);
-        }
-        Expr::MultiIndexUpdate {
-            receiver,
-            indices,
-            value,
-            ..
-        } => {
-            audit_expr(receiver, sym, out);
-            audit_exprs(indices, sym, out);
-            audit_expr(value, sym, out);
-        }
-        Expr::IndexUpdate {
-            receiver,
-            index,
-            value,
-            ..
-        } => {
-            audit_expr(receiver, sym, out);
-            audit_expr(index, sym, out);
-            audit_expr(value, sym, out);
-        }
-        Expr::Slice {
-            receiver,
-            start,
-            end,
-            ..
-        } => {
-            audit_expr(receiver, sym, out);
-            audit_exprs(start.as_deref(), sym, out);
-            audit_exprs(end.as_deref(), sym, out);
-        }
-        Expr::SubseqLengths {
-            receiver, lengths, ..
-        } => {
-            audit_expr(receiver, sym, out);
-            audit_exprs(lengths, sym, out);
-        }
-        Expr::DatatypeUpdate {
-            receiver, updates, ..
-        } => {
-            audit_expr(receiver, sym, out);
-            for (_, u) in updates {
-                audit_expr(u, sym, out);
-            }
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            audit_expr(cond, sym, out);
-            audit_expr(then_branch, sym, out);
-            audit_expr(else_branch, sym, out);
-        }
-        Expr::Let {
-            attrs, rhs, body, ..
-        } => {
-            check_attrs(attrs, sym, out);
-            audit_exprs(rhs, sym, out);
-            audit_expr(body, sym, out);
-        }
-        Expr::Match {
-            scrutinee, cases, ..
-        } => {
-            audit_expr(scrutinee, sym, out);
-            for c in cases {
-                check_attrs(&c.attrs, sym, out);
-                audit_expr(&c.body, sym, out);
-            }
-        }
-        Expr::Quantifier {
-            attrs, range, body, ..
-        } => {
-            check_attrs(attrs, sym, out);
-            audit_exprs(range.as_deref(), sym, out);
-            audit_expr(body, sym, out);
-        }
-        Expr::Lambda { specs, body, .. } => {
-            audit_specs(specs, sym, out);
-            audit_expr(body, sym, out);
-        }
-        Expr::PrefixEq { k, left, right, .. } => {
-            audit_expr(k, sym, out);
-            audit_expr(left, sym, out);
-            audit_expr(right, sym, out);
-        }
-        Expr::PrefixCall {
-            callee, k, args, ..
-        } => {
-            audit_expr(callee, sym, out);
-            audit_expr(k, sym, out);
-            audit_exprs(args, sym, out);
-        }
-        Expr::New {
-            attrs, dims, init, ..
-        } => {
-            check_attrs(attrs, sym, out);
-            audit_exprs(dims, sym, out);
-            audit_exprs(init.as_deref(), sym, out);
-        }
-        Expr::BoolLit(_, _)
-        | Expr::IntLit(_, _)
-        | Expr::RealLit(_, _)
-        | Expr::StringLit(..)
-        | Expr::CharLit(..)
-        | Expr::Null(_)
-        | Expr::This(_)
-        | Expr::Ident(_)
-        | Expr::Wildcard(_)
-        | Expr::Unchanged { .. }
-        | Expr::TypeAppliedIdent { .. } => {}
-        Expr::MemLoc {
-            receiver, indices, ..
-        } => {
-            audit_exprs(receiver.as_deref(), sym, out);
-            audit_exprs(indices, sym, out);
-        }
-    }
-}
-
-fn qualify_sym(ctx: &AuditContext, name: &str) -> String {
-    if ctx.module_prefix.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{}.{name}", ctx.module_prefix)
-    }
-}
-
-fn render_audit_report(
-    findings: &[AuditFinding],
-    sources: &SourceMap,
-    opts: &DafnyOptions,
-) -> String {
-    match opts.audit_report_format {
-        AuditReportFormat::Markdown => {
-            render_markdown_report(findings, sources, opts.use_basename_for_filename)
-        }
-        AuditReportFormat::Html => {
-            render_html_report(findings, sources, opts.use_basename_for_filename)
-        }
-        AuditReportFormat::Text => {
-            render_text_report(findings, sources, opts.use_basename_for_filename)
-        }
-    }
-}
-
-fn render_text_report(
-    findings: &[AuditFinding],
-    sources: &SourceMap,
-    use_basename: bool,
-) -> String {
-    let mut out = String::new();
-    for f in findings {
-        let loc = format_location(f.span, sources, use_basename);
-        let _ = writeln!(
-            out,
-            "{loc}: Warning: [{}] {}: {}",
-            f.category, f.symbol, f.message
-        );
-    }
-    let _ = writeln!(out, "Audit complete: {} issue(s) found.", findings.len());
-    out
-}
-
-fn render_markdown_report(
-    findings: &[AuditFinding],
-    sources: &SourceMap,
-    use_basename: bool,
-) -> String {
-    let mut out = String::from("# Dafny Audit Report\n\n");
-    if findings.is_empty() {
-        out.push_str("No soundness issues found.\n");
-        return out;
-    }
-    out.push_str("| Location | Symbol | Issue | Description | Mitigation |\n");
-    out.push_str("| --- | --- | --- | --- | --- |\n");
-    for f in findings {
-        let loc = escape_md(&format_location(f.span, sources, use_basename));
-        let sym = escape_md(&f.symbol);
-        let msg = escape_md(f.message);
-        let mit = escape_md(f.mitigation);
-        let _ = writeln!(out, "| {loc} | {sym} | {} | {msg} | {mit} |", f.category);
-    }
-    out
-}
-
-fn render_html_report(
-    findings: &[AuditFinding],
-    sources: &SourceMap,
-    use_basename: bool,
-) -> String {
-    let mut out = String::from(
-        "<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"><title>Dafny Audit Report</title></head>\n<body>\n<h1>Dafny Audit Report</h1>\n",
+fn fail(stdout: &mut impl io::Write) -> ExitValue {
+    let _ = stdout.write_all(format_resolve_success_summary().as_bytes());
+    let _ = writeln!(
+        stdout,
+        "Returning exit code DAFNY_ERROR because errors were found"
     );
-    if findings.is_empty() {
-        out.push_str("<p>No soundness issues found.</p>\n</body>\n</html>\n");
-        return out;
-    }
-    out.push_str("<table>\n<thead><tr><th>Location</th><th>Symbol</th><th>Issue</th><th>Description</th><th>Mitigation</th></tr></thead>\n<tbody>\n");
-    for f in findings {
-        let loc = escape_html(&format_location(f.span, sources, use_basename));
-        let sym = escape_html(&f.symbol);
-        let msg = escape_html(f.message);
-        let mit = escape_html(f.mitigation);
-        let _ = writeln!(
-            out,
-            "<tr><td>{loc}</td><td>{sym}</td><td>{}</td><td>{msg}</td><td>{mit}</td></tr>",
-            f.category
-        );
-    }
-    out.push_str("</tbody>\n</table>\n</body>\n</html>\n");
-    out
+    ExitValue::DafnyError
 }
 
-fn escape_md(s: &str) -> String {
-    s.replace('|', "\\|").replace('\n', " ")
+/// Returns an error if the text of `file` is not `report`.
+fn compare_report(file: &Path, report: &str) -> Option<String> {
+    let name = file.display();
+    match fs::read(file) {
+        Ok(text) if text == report.as_bytes() => None,
+        Ok(_) => {
+            let expected = format!("{name}.expect");
+            let error = fs::write(&expected, report).err();
+            Some(error.map_or_else(
+                || format!("Given report file ({name}) does not match text generated (and saved in {expected})."),
+                |error| format!("cannot write {expected}: {error}"),
+            ))
+        }
+        Err(error) => {
+            let path = std::path::absolute(file).unwrap_or_else(|_| file.to_owned());
+            let reason = match error.kind() {
+                io::ErrorKind::NotFound
+                    if file
+                        .parent()
+                        .is_none_or(|dir| dir.as_os_str().is_empty() || dir.is_dir()) =>
+                {
+                    format!("Could not find file '{}'.", path.display())
+                }
+                io::ErrorKind::NotFound => {
+                    format!("Could not find a part of the path '{}'.", path.display())
+                }
+                _ => error.to_string(),
+            };
+            Some(format!("I/O exception trying to read {name} ({reason})."))
+        }
+    }
+}
+
+fn find_assumptions(
+    program: &LoadedProgram,
+    resolved: &ResolvedProgram,
+) -> (Vec<Module>, Vec<Entry>) {
+    let programs: Vec<_> = (program.loaded.units.iter())
+        .map(|unit| resolved.with_inherited(&unit.program))
+        .collect();
+    let top: Vec<&TopDecl> = programs.iter().flat_map(|program| &program.decls).collect();
+    let mut found = Vec::new();
+    find_modules(&top, &[], &mut found);
+    let mut auditor = Auditor {
+        resolved,
+        sources: &program.sources,
+        modules: Vec::new(),
+        entries: Vec::new(),
+    };
+    for name in &resolved.module_order {
+        let is_named = |module: &&(Vec<String>, &ModuleDecl)| {
+            module.1.name.last().is_some_and(|last| last.span == *name)
+        };
+        if let Some((path, module)) = found.iter().find(is_named) {
+            auditor.modules.push(Module {
+                path: path.clone(),
+                is_concrete: !module.is_abstract && !module.is_replaceable,
+            });
+            auditor.module(&module.decls.iter().collect::<Vec<_>>());
+        }
+    }
+    auditor.modules.push(Module {
+        path: Vec::new(),
+        is_concrete: true,
+    });
+    auditor.module(&top);
+    (auditor.modules, auditor.entries)
+}
+
+/// Finds all modules in `decls` with their full names.
+fn find_modules<'a>(
+    decls: &[&'a TopDecl],
+    path: &[String],
+    found: &mut Vec<(Vec<String>, &'a ModuleDecl)>,
+) {
+    for decl in decls {
+        if let TopDecl::Module(module) = decl {
+            let names = module.name.iter().map(|name| name.name.clone());
+            let path: Vec<String> = path.iter().cloned().chain(names).collect();
+            find_modules(&module.decls.iter().collect::<Vec<_>>(), &path, found);
+            found.push((path, module));
+        }
+    }
+}
+
+impl Auditor<'_> {
+    /// The parts of one module. Its members outside of a type come before its types.
+    fn module(&mut self, decls: &[&TopDecl]) {
+        for decl in decls {
+            self.member(None, decl);
+        }
+        for decl in decls {
+            self.type_decl(decl);
+        }
+    }
+
+    fn is_included(&self, at: Span) -> bool {
+        let file: FileId = at.file.source();
+        self.resolved.included_files.contains(&file)
+    }
+
+    fn push(&mut self, mut entry: Entry) {
+        entry.all_findings.clone_from(&entry.findings);
+        if entry.findings.iter().any(|(_, found)| found.is_explicit) {
+            entry.findings.retain(|(_, found)| found.is_explicit);
+        }
+        if !entry.findings.is_empty() {
+            self.entries.push(entry);
+        }
+    }
+
+    fn type_decl(&mut self, decl: &TopDecl) {
+        let (name, attrs, members): (_, _, &[TopDecl]) = match decl {
+            TopDecl::Datatype(d) => (&d.name, &d.attrs, &d.members),
+            TopDecl::Class(d) => (&d.name, &d.attrs, &d.members),
+            TopDecl::Trait(d) => (&d.name, &d.attrs, &d.members),
+            TopDecl::TypeDecl(d) => (&d.name, &d.attrs, &d.members),
+            TopDecl::Newtype(d) => (&d.name, &d.attrs, &d.members),
+            TopDecl::Iterator(d) => (&d.name, &d.attrs, &[]),
+            _ => return,
+        };
+        let mut entry = Entry::new(self.modules.len() - 1, name, attrs);
+        entry.is_type = true;
+        entry.has_members = !matches!(decl, TopDecl::TypeDecl(d) if d.rhs.is_some());
+        entry.is_ghost = matches!(decl, TopDecl::Datatype(_));
+        let is_cross_module = has(
+            attrs,
+            "AssumeCrossModuleTermination",
+            "AssumeCrossModuleTermination",
+        );
+        entry.add(
+            entry.has_members && is_cross_module,
+            &CROSS_MODULE_TERMINATION,
+        );
+        let is_trait = matches!(decl, TopDecl::Trait(_));
+        entry.add(
+            is_trait && is_false(attrs, "termination", "Termination"),
+            &TERMINATION_FALSE,
+        );
+        self.push(entry);
+        if let TopDecl::Iterator(d) = decl {
+            self.iterator_members(d);
+        }
+        for member in members {
+            self.member(Some(&name.name), member);
+        }
+    }
+
+    /// Dafny generates these members with `{:axiom}`.
+    fn iterator_members(&mut self, iterator: &IteratorDecl) {
+        if self.is_included(iterator.name.span) {
+            return;
+        }
+        for name in ["_ctor", "Valid", "MoveNext"] {
+            self.push(Entry {
+                module: self.modules.len() - 1,
+                owner: Some(iterator.name.name.clone()),
+                is_type: false,
+                has_members: false,
+                name: name.to_owned(),
+                at: iterator.name.span,
+                is_ghost: name == "Valid",
+                is_axiom: true,
+                is_extern: false,
+                findings: vec![(iterator.name.span, &AXIOM)],
+                all_findings: Vec::new(),
+            });
+        }
+    }
+
+    fn member(&mut self, owner: Option<&str>, member: &TopDecl) {
+        let entries = match member {
+            TopDecl::Function(d) => vec![self.function(d)],
+            TopDecl::Method(d) => vec![self.method(d)],
+            TopDecl::Const(d) => vec![(self.plain_member(&d.name, &d.attrs), d.is_ghost)],
+            TopDecl::Field(d) => (d.names.iter())
+                .map(|(name, _)| (self.plain_member(name, &d.attrs), d.is_ghost))
+                .collect(),
+            _ => return,
+        };
+        for (entry, is_ghost) in entries {
+            if !self.is_included(entry.at) {
+                self.push(Entry {
+                    owner: owner.map(str::to_owned),
+                    is_ghost,
+                    ..entry
+                });
+            }
+        }
+    }
+
+    fn plain_member(&self, name: &Ident, attrs: &[Attribute]) -> Entry {
+        let mut entry = Entry::new(self.modules.len() - 1, name, attrs);
+        entry.add(has(attrs, "only", "VerifyOnly"), &MEMBER_ONLY);
+        entry
+    }
+
+    /// The assumptions about the contract, first about a body that is not there.
+    fn contract(&self, entry: &mut Entry, has_body: bool, specs: &[SpecClause], is_ghost: bool) {
+        let is_concrete = self.modules.last().is_some_and(|module| module.is_concrete);
+        let has_ensures = self.resolved.subset_outputs.contains(&entry.at)
+            || (specs.iter()).any(|spec| matches!(spec, SpecClause::Ensures { .. }));
+        let without_body = if is_ghost {
+            &GHOST_WITHOUT_BODY
+        } else {
+            &COMPILED_WITHOUT_BODY
+        };
+        entry.add(
+            !has_body && has_ensures && is_concrete && !entry.is_extern && !entry.is_axiom,
+            without_body,
+        );
+    }
+
+    fn extern_contract(&self, entry: &mut Entry, specs: &[SpecClause]) {
+        let has_ensures = self.resolved.subset_outputs.contains(&entry.at)
+            || (specs.iter()).any(|spec| matches!(spec, SpecClause::Ensures { .. }));
+        let has_requires = self.resolved.subset_inputs.contains(&entry.at)
+            || (specs.iter()).any(|spec| matches!(spec, SpecClause::Requires { .. }));
+        let is_checked = entry.is_extern && !entry.is_axiom;
+        entry.add(is_checked && has_ensures, &EXTERN_ENSURES);
+        entry.add(is_checked && has_requires, &EXTERN_REQUIRES);
+    }
+
+    fn function(&self, d: &FunctionDecl) -> (Entry, bool) {
+        let is_ghost = d.is_ghost
+            || !matches!(
+                d.kind,
+                FunctionKind::Function
+                    | FunctionKind::FunctionMethod
+                    | FunctionKind::Predicate
+                    | FunctionKind::PredicateMethod
+            );
+        let mut entry = self.plain_member(&d.name, &d.attrs);
+        self.contract(&mut entry, d.body.is_some(), &d.specs, is_ghost);
+        entry.add(entry.is_extern, &EXTERN_FUNCTION);
+        self.extern_contract(&mut entry, &d.specs);
+        entry
+            .findings
+            .extend(body_findings(&TopDecl::Function(d.clone()), self.sources));
+        (entry, is_ghost)
+    }
+
+    fn method(&self, d: &MethodDecl) -> (Entry, bool) {
+        let is_ghost =
+            d.is_ghost || !matches!(d.kind, MethodKind::Method | MethodKind::Constructor);
+        let constructor = Ident {
+            name: "_ctor".to_owned(),
+            span: d.span,
+        };
+        let mut entry = self.plain_member(d.name.as_ref().unwrap_or(&constructor), &d.attrs);
+        self.contract(&mut entry, d.body.is_some(), &d.specs, is_ghost);
+        self.extern_contract(&mut entry, &d.specs);
+        let is_concurrent =
+            |attrs: &[Attribute]| has(attrs, "assume_concurrent", "AssumeConcurrent");
+        let reads = |spec: &SpecClause| matches!(spec, SpecClause::Reads { attrs, .. } if is_concurrent(attrs));
+        let modifies = |spec: &SpecClause| matches!(spec, SpecClause::Modifies { attrs, .. } if is_concurrent(attrs));
+        entry.add(d.specs.iter().any(reads), &CONCURRENT_READS);
+        entry.add(d.specs.iter().any(modifies), &CONCURRENT_MODIFIES);
+        entry.add(is_nonterminating(&d.specs), &NONTERMINATING);
+        entry
+            .findings
+            .extend(body_findings(&TopDecl::Method(d.clone()), self.sources));
+        (entry, is_ghost)
+    }
+}
+
+fn render_rows(
+    modules: &[Module],
+    entries: &[Entry],
+    [begin, separator, end]: [&str; 3],
+    code: [&str; 2],
+) -> String {
+    let word = |value: bool| if value { "True" } else { "False" }.to_owned();
+    let mut rows = String::new();
+    for entry in entries {
+        let path = modules.get(entry.module).map(|module| &module.path);
+        let names: Vec<&str> = (path.into_iter().flatten())
+            .chain(&entry.owner)
+            .chain([&entry.name])
+            .map(String::as_str)
+            .collect();
+        for (_, description) in &entry.findings {
+            let cells = [
+                names.join("."),
+                word(!entry.is_ghost),
+                word(entry.is_axiom),
+                word(entry.is_extern),
+                mark_code(description.issue, code[0], code[1]),
+                mark_code(description.mitigation, code[0], code[1]),
+            ];
+            let _ = writeln!(rows, "{begin}{}{end}", cells.join(separator));
+        }
+    }
+    rows
+}
+
+fn render_markdown(modules: &[Module], entries: &[Entry]) -> String {
+    let rows = render_rows(modules, entries, ["| ", " | ", " |"], ["`", "`"]);
+    format!(
+        "|Name|Compiled|Explicit Assumption|Extern|Issue|Mitigation|\n|----|--------|-------------------|------|-----|----------|\n{rows}"
+    )
+}
+
+fn render_html(modules: &[Module], entries: &[Entry]) -> String {
+    let rows = render_rows(
+        modules,
+        entries,
+        ["<tr><td>", "</td><td>", "</td></tr>"],
+        ["<code>", "</code>"],
+    );
+    let table = format!(
+        "<tr><th>Name</th><th>Compiled</th><th>Explicit Assumption</th><th>Extern</th><th>Issue</th><th>Mitigation</th></tr>\n{rows}"
+    );
+    TEMPLATE.replace("{{TABLE}}\n", &table)
+}
+
+fn render_ietf(modules: &[Module], entries: &[Entry]) -> String {
+    let mut text = String::new();
+    let mut done = Vec::new();
+    // A module without a member, or a type that can have members, is not in the report.
+    for entry in entries.iter().filter(|e| !e.is_type || e.has_members) {
+        if done.contains(&entry.module) {
+            continue;
+        }
+        done.push(entry.module);
+        let name = modules.get(entry.module).and_then(|m| m.path.last());
+        let _ = match name {
+            Some(name) => writeln!(text, "# Module `{name}`"),
+            None => writeln!(text, "# Default module"),
+        };
+        let mut heading: Option<Option<&str>> = None;
+        for entry in entries.iter().filter(|e| e.module == entry.module) {
+            let ty = if entry.is_type {
+                Some(entry.name.as_str())
+            } else {
+                entry.owner.as_deref()
+            };
+            if heading != Some(ty) {
+                let _ = match ty {
+                    Some(name) => writeln!(text, "\n## Type `{name}`"),
+                    None => writeln!(text, "\n## Top level"),
+                };
+                heading = Some(ty);
+            }
+            if !entry.is_type {
+                let _ = writeln!(text, "\n### Member `{}`", entry.name);
+            }
+            for (_, description) in &entry.all_findings {
+                let issue = mark_code(description.issue, "`", "`");
+                let mitigation = mark_code(description.mitigation_ietf, "`", "`");
+                let _ = writeln!(text, "\n* {issue} {mitigation}");
+            }
+        }
+    }
+    text
+}
+
+fn render_text(entries: &[Entry], sources: &SourceMap, opts: &DafnyOptions) -> String {
+    let mut text = String::new();
+    for entry in entries {
+        let at = format_location(entry.at, sources, opts.use_basename_for_filename);
+        for (_, message) in entry.warnings() {
+            let _ = writeln!(text, "{at}:{message}");
+        }
+    }
+    text
 }

@@ -1,0 +1,4 @@
+resolve du2.dfy
+du2.dfy(1,46): Error: unresolved identifier: r
+1 resolution/type errors detected in du2.dfy
+[exit 2]

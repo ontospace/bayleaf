@@ -1,0 +1,12 @@
+exit 0
+Code at ghost_entries.dfy(4,35) is potentially unreachable.
+Code at ghost_entries.dfy(3,51) is reachable.
+Code at ghost_entries.dfy(5,2) is reachable.
+Code at ghost_entries.dfy(2,73):initialstate is reachable.
+Code at ghost_entries.dfy(3,28) is potentially unreachable.
+Code at ghost_entries.dfy(6,85) is reachable.
+Code at ghost_entries.dfy(6,56) is reachable.
+Code at ghost_entries.dfy(6,87) is reachable.
+Code at ghost_entries.dfy(6,38):initialstate is reachable.
+Code at ghost_entries.dfy(6,75) is potentially unreachable.
+Out of 10 basic blocks, 7 are reachable.

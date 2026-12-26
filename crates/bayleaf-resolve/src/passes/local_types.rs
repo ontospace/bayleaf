@@ -34,6 +34,9 @@ pub struct Snapshot {
     pub diagnostics: usize,
     mismatches: usize,
     warnings: usize,
+    clause_warnings: usize,
+    induction_warnings: usize,
+    pattern_errors: usize,
     deferred_members: usize,
     deferred_in_bounds: usize,
     deferred_operands: usize,
@@ -48,6 +51,9 @@ impl Snapshot {
             diagnostics: ctx.diagnostics.len(),
             mismatches: ctx.mismatches.len(),
             warnings: ctx.warnings.len(),
+            clause_warnings: ctx.clause_warnings.len(),
+            induction_warnings: ctx.induction_warnings.len(),
+            pattern_errors: ctx.pattern_errors.len(),
             deferred_members: ctx.deferred_members.len(),
             deferred_in_bounds: ctx.deferred_in_bounds.len(),
             deferred_operands: ctx.deferred_operands.len(),
@@ -61,6 +67,13 @@ impl Snapshot {
         ctx.diagnostics.truncate(self.diagnostics);
         ctx.mismatches.truncate(self.mismatches);
         ctx.warnings.truncate(self.warnings);
+        ctx.clause_warnings.truncate(self.clause_warnings);
+        ctx.induction_warnings.truncate(self.induction_warnings);
+        ctx.pattern_errors.truncate(self.pattern_errors);
+        // The next attempt uses the numbers of these variables again.
+        let is_kept = |id: &LocalId| id.0 < self.next_local_id;
+        ctx.inferred_locals.retain(is_kept);
+        ctx.typed_locals.retain(is_kept);
         ctx.deferred_members.truncate(self.deferred_members);
         ctx.deferred_in_bounds.truncate(self.deferred_in_bounds);
         ctx.deferred_operands.truncate(self.deferred_operands);

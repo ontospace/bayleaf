@@ -1,0 +1,8 @@
+exit 0
+Code at badinv.dfy(9,12) is potentially unreachable.
+Code at badinv.dfy(6,4):aftersomeloopiterations is reachable.
+Code at badinv.dfy(5,10) is reachable.
+Code at badinv.dfy(4,14) is reachable.
+Code at badinv.dfy(12,2) is reachable.
+Code at badinv.dfy(3,2):initialstate is reachable.
+Out of 6 basic blocks, 5 are reachable.

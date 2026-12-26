@@ -1,0 +1,16 @@
+exit 0
+Code at collections.dfy(12,11) is reachable.
+Code at collections.dfy(5,13) is reachable.
+Code at collections.dfy(13,2) is reachable.
+Code at collections.dfy(4,2):initialstate is reachable.
+Code at collections.dfy(7,7) is reachable.
+Code at collections.dfy(7,12)#elseBranch is reachable.
+Code at collections.dfy(8,22) is reachable.
+Code at collections.dfy(9,19) is reachable.
+Code at collections.dfy(11,24) is potentially unreachable.
+Code at collections.dfy(10,26) is potentially unreachable.
+Code at collections.dfy(7,35) is reachable.
+Code at collections.dfy(7,17)#thenBranch is reachable.
+Code at collections.dfy(6,24) is potentially unreachable.
+Code at collections.dfy(6,33) is potentially unreachable.
+Out of 14 basic blocks, 10 are reachable.

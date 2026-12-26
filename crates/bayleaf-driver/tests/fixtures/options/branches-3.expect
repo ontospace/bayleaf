@@ -1,0 +1,23 @@
+resolve branches/m3.dfy --allow-warnings
+m3.dfy(4,30): Warning: this branch is redundant
+m3.dfy(2,34): Warning: this branch is redundant
+m3.dfy(3,34): Warning: this branch is redundant
+m3.dfy(5,33): Warning: this branch is redundant
+m3.dfy(6,32): Warning: this branch is redundant
+m3.dfy(7,22): Warning: this branch is redundant
+m3.dfy(19,33): Warning: this branch is redundant
+m3.dfy(20,33): Warning: this branch is redundant
+m3.dfy(16,37): Warning: this branch is redundant
+m3.dfy(17,34): Warning: this branch is redundant
+m3.dfy(18,35): Warning: this branch is redundant
+m3.dfy(15,33): Warning: this branch is redundant
+m3.dfy(22,33): Warning: this branch is redundant
+m3.dfy(23,38): Warning: this branch is redundant
+m3.dfy(21,29): Warning: this branch is redundant
+m3.dfy(13,32): Warning: this branch is redundant
+m3.dfy(9,34): Warning: this branch is redundant
+m3.dfy(10,34): Warning: this branch is redundant
+m3.dfy(12,33): Warning: this branch is redundant
+m3.dfy(11,33): Warning: this branch is redundant
+Dafny program verifier did not attempt verification
+[exit 0]

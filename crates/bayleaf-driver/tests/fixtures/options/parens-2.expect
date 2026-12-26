@@ -1,0 +1,27 @@
+resolve --warn-missing-constructor-parentheses cp3.dfy
+cp3.dfy(4,25): Warning: Constructor name 'Green' should be followed by parentheses
+cp3.dfy(3,26): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(5,15): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(10,43): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(11,51): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(12,40): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(12,96): Warning: Constructor name 'Green' should be followed by parentheses
+cp3.dfy(14,41): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(14,37): Warning: Constructor name '_#Make2(_v12, Red)' should be followed by parentheses
+cp3.dfy(16,18): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(16,23): Warning: Constructor name '_#Make2(3, true)' should be followed by parentheses
+cp3.dfy(16,17): Warning: Constructor name '_#Make3(Red, _#Make2(3, true), "ab\n")' should be followed by parentheses
+cp3.dfy(16,50): Warning: Constructor name '_#Make3(x, y, _v14)' should be followed by parentheses
+cp3.dfy(17,17): Warning: Constructor name '_#Make3(1.5, 'c', -3)' should be followed by parentheses
+cp3.dfy(17,41): Warning: Constructor name '_#Make3(_v15, '\n', 31)' should be followed by parentheses
+cp3.dfy(18,17): Warning: Constructor name '_#Make2(n, Red)' should be followed by parentheses
+cp3.dfy(18,41): Warning: Constructor name '_#Make2(_v17, Lit(1, false, "", 2.0, 'x'))' should be followed by parentheses
+cp3.dfy(19,38): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(20,20): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(20,67): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(21,77): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(21,23): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(21,123): Warning: Constructor name 'Red' should be followed by parentheses
+cp3.dfy(9,44): Warning: Constructor name 'Red' should be followed by parentheses
+Compilation failed because warnings were found and --allow-warnings is false
+[exit 2]

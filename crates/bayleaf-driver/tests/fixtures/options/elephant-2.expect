@@ -1,0 +1,20 @@
+resolve el2.dfy
+el2.dfy(20,11): Error: wrong number of method result arguments (got 2, expected 1) for a rhs type (St) with member Extract
+el2.dfy(21,8): Error: wrong number of method result arguments (got 1, expected 2) for a rhs type (St) with member Extract
+el2.dfy(22,14): Error: wrong number of method result arguments (got 3, expected 2) for a rhs type (Sv) without member Extract
+el2.dfy(23,8): Error: wrong number of method result arguments (got 1, expected 0) for a rhs type (Sv) without member Extract
+el2.dfy(24,2): Error: wrong number of method result arguments (got 0, expected 1) for a rhs type (St) with member Extract
+el2.dfy(25,2): Error: wrong number of method result arguments (got 0, expected 2) for a rhs type (St) with member Extract
+el2.dfy(26,2): Error: wrong number of method result arguments (got 0, expected 2) for a rhs type (Sv) without member Extract
+el2.dfy(27,8): Error: member IsFailure does not exist in No, in :- statement
+el2.dfy(28,8): Error: wrong number of method result arguments (got 1, expected 0) for a rhs type (Half) without member Extract
+el2.dfy(29,20): Error: Expected M0 to have a Success/Failure output value, but the method returns nothing.
+el2.dfy(29,8): Error: Internal Error: Unknown failure type in :- statement
+el2.dfy(30,8): Error: The type of the first expression to the right of ':-' could not be determined to be a failure type (got 'int')
+el2.dfy(31,11): Error: number of lhs (2) must match number of rhs (1) for a rhs type (St) with member Extract
+el2.dfy(32,8): Error: number of lhs (1) must match number of rhs (2) for a rhs type (St) with member Extract
+el2.dfy(33,8): Error: number of lhs (1) must be one less than number of rhs (1) for a rhs type (Sv) without member Extract
+el2.dfy(34,11): Error: number of lhs (2) must be one less than number of rhs (2) for a rhs type (Sv) without member Extract
+el2.dfy(35,2): Error: number of lhs (0) must be one less than number of rhs (2) for a rhs type (Sv) without member Extract
+17 resolution/type errors detected in el2.dfy
+[exit 2]

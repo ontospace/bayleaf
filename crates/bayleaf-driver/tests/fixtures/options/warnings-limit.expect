@@ -1,0 +1,4 @@
+resolve warn/null.dfy --resource-limit 100
+CLI: Error: command-line argument '--resource-limit' is neither a recognized option nor a Dafny input file (.dfy, .doo, or .toml).
+CLI: Error: command-line argument '100' is neither a recognized option nor a Dafny input file (.dfy, .doo, or .toml).
+[exit 1]

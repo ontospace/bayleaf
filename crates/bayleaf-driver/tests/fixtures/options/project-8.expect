@@ -1,0 +1,3 @@
+resolve --unicode-char:false ok.dfy
+Dafny program verifier did not attempt verification
+[exit 0]

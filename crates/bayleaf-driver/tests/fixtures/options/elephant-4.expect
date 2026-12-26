@@ -1,0 +1,3 @@
+verify --no-verify exp.dfy
+CLI: Error: command-line argument '--no-verify' is neither a recognized option nor a Dafny input file (.dfy, .doo, or .toml).
+[exit 1]

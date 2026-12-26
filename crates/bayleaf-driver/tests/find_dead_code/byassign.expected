@@ -1,0 +1,27 @@
+exit 0
+Code at byassign.dfy(18,40) is potentially unreachable.
+Code at byassign.dfy(18,38) is potentially unreachable.
+Code at byassign.dfy(18,40) is potentially unreachable.
+Code at byassign.dfy(16,41) is potentially unreachable.
+Code at byassign.dfy(17,23) is potentially unreachable.
+Code at byassign.dfy(16,39) is potentially unreachable.
+Code at byassign.dfy(16,41) is potentially unreachable.
+Code at byassign.dfy(13,77) is reachable.
+Code at byassign.dfy(14,16) is reachable.
+Code at byassign.dfy(19,2) is reachable.
+Code at byassign.dfy(6,2):initialstate is reachable.
+Code at byassign.dfy(7,39) is reachable.
+Code at byassign.dfy(8,33) is reachable.
+Code at byassign.dfy(9,37) is reachable.
+Code at byassign.dfy(13,73) is potentially unreachable.
+Code at byassign.dfy(13,48) is reachable.
+Code at byassign.dfy(11,36) is potentially unreachable.
+Code at byassign.dfy(11,34) is potentially unreachable.
+Code at byassign.dfy(11,36) is potentially unreachable.
+Code at byassign.dfy(9,35) is potentially unreachable.
+Code at byassign.dfy(9,37) is potentially unreachable.
+Code at byassign.dfy(8,31) is potentially unreachable.
+Code at byassign.dfy(8,33) is potentially unreachable.
+Code at byassign.dfy(7,37) is potentially unreachable.
+Code at byassign.dfy(7,39) is potentially unreachable.
+Out of 19 basic blocks, 5 are reachable.

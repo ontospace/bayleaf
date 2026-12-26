@@ -1,0 +1,8 @@
+exit 0
+Code at early_return.dfy(11,10) is reachable.
+Code at early_return.dfy(12,11) is reachable.
+Code at early_return.dfy(13,2) is reachable.
+Code at early_return.dfy(4,2):initialstate is reachable.
+Code at early_return.dfy(9,14) is reachable.
+Code at early_return.dfy(6,14) is potentially unreachable.
+Out of 6 basic blocks, 5 are reachable.
