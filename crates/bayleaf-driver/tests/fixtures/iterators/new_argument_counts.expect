@@ -1,0 +1,14 @@
+new_argument_counts.dfy(4,28): Error: wrong number of arguments (got 0, but constructor 'D' expects 1: (a: int))
+new_argument_counts.dfy(4,44): Error: wrong number of arguments (got 2, but constructor 'D' expects 1: (a: int))
+new_argument_counts.dfy(4,64): Error: wrong number of arguments (got 1, but constructor 'E' expects 0)
+new_argument_counts.dfy(4,92): Error: duplicate binding for parameter name 'k'
+new_argument_counts.dfy(4,120): Error: a positional argument is not allowed to follow named arguments
+new_argument_counts.dfy(4,106): Error: constructor parameter 'n' at index 0 requires an argument of type int
+new_argument_counts.dfy(4,141): Error: the parameter named 'k' is already given positionally
+new_argument_counts.dfy(5,28): Error: wrong number of arguments (got 0, but method 'Init' expects 1: (x: int))
+new_argument_counts.dfy(5,47): Error: wrong number of arguments (got 2, but method 'Init' expects 1: (x: int))
+new_argument_counts.dfy(5,75): Error: the binding named 'q' does not correspond to any formal parameter
+new_argument_counts.dfy(5,70): Error: method in-parameter 'x' requires an argument of type int
+new_argument_counts.dfy(5,118): Error: wrong number of arguments (got 0, but constructor '_ctor' expects 1: (x: int))
+new_argument_counts.dfy(5,132): Error: wrong number of arguments (got 2, but constructor '_ctor' expects 1: (x: int))
+13 resolution/type errors detected in new_argument_counts.dfy

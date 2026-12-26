@@ -558,6 +558,7 @@ impl Respan for AssignRhs {
                 dims,
                 init,
                 span,
+                assign_span,
             } => {
                 attrs.respan(copy);
                 ty.respan(copy);
@@ -565,6 +566,7 @@ impl Respan for AssignRhs {
                 dims.respan(copy);
                 init.respan(copy);
                 span.respan(copy);
+                assign_span.respan(copy);
             }
             Self::Expect {
                 attrs,
@@ -1002,6 +1004,7 @@ impl Respan for Expr {
                 dims,
                 init,
                 span,
+                assign_span,
             } => {
                 attrs.respan(copy);
                 ty.respan(copy);
@@ -1009,6 +1012,7 @@ impl Respan for Expr {
                 dims.respan(copy);
                 init.respan(copy);
                 span.respan(copy);
+                assign_span.respan(copy);
             }
         }
     }

@@ -6,13 +6,14 @@
 
 use super::{
     BBinOp, BTreeMap, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort, CallerMeasure, ClassHir,
-    HashMap, HashSet, LowerCtx, MethodHir, ProcBuilder, Span, SpecClauseHir, Ty, TypedAssignLhs,
-    TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind, WhileSpec, assign_heap,
-    assume_heap_pred, assume_var_and_alloc_constraints, check_default_values, cmd_has_assert,
-    collect_direct_fn_callees_expr, collect_direct_fn_callees_stmt, collect_proc_hides_stmt,
-    declare_implicit_k_locals, default_fuel, default_values, emit_auto_reveal_assumptions,
-    emit_heap_frame_preservation, emit_hide_entry_assumptions, ensure_reveal_lbl_locals,
-    is_allocated, lower_assert_expr, lower_expr, lower_stmt, obj_in_frame_expr,
+    HashMap, HashSet, LocalId, LowerCtx, MethodHir, ProcBuilder, Span, SpecClauseHir, Ty,
+    TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind, WhileSpec,
+    assign_heap, assume_heap_pred, assume_var_and_alloc_constraints, check_default_values,
+    cmd_has_assert, collect_direct_fn_callees_expr, collect_direct_fn_callees_stmt,
+    collect_proc_hides_stmt, declare_implicit_k_locals, default_fuel, default_values,
+    emit_auto_reveal_assumptions, emit_heap_frame_preservation, emit_hide_entry_assumptions,
+    ensure_reveal_lbl_locals, is_allocated, lower_assert_expr, lower_expr, lower_stmt,
+    obj_in_frame_expr,
 };
 use bayleaf_syntax::{BinOp, MethodKind};
 
@@ -503,6 +504,25 @@ pub fn lower_iterator(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
     }
 }
 
+/// The calls of an iterator have the measure of `MoveNext`.
+fn set_caller(
+    ctx: &mut LowerCtx<'_>,
+    move_next: &MethodHir,
+    method: &MethodHir,
+    env: &HashMap<LocalId, BoogieExpr>,
+) {
+    ctx.caller = CallerMeasure::new(
+        ctx,
+        (move_next.id, move_next.scc_id),
+        (&move_next.decreases, move_next.has_explicit_decreases),
+        None,
+        method.this_param.as_ref(),
+        &[],
+        env,
+    )
+    .map(std::rc::Rc::new);
+}
+
 /// `this` is an iterator of the class `cls`.
 fn this_facts(cls: &ClassHir, this: &BoogieExpr) -> [BoogieCmd; 2] {
     let class = BoogieExpr::app("dtype", vec![this.clone()]);
@@ -578,17 +598,7 @@ fn in_iterator_proc(
         ctx.cur_this = Some(this);
     }
     ctx.has_call = false;
-    let measure = members.move_next;
-    ctx.caller = CallerMeasure::new(
-        ctx,
-        (measure.id, measure.scc_id),
-        (&measure.decreases, measure.has_explicit_decreases),
-        None,
-        method.this_param.as_ref(),
-        &[],
-        &env,
-    )
-    .map(std::rc::Rc::new);
+    set_caller(ctx, members.move_next, method, &env);
     let mut pb = ProcBuilder {
         ctx,
         locals: vec![

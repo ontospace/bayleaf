@@ -1278,6 +1278,7 @@ fn resolve_control_expr(
             dims,
             init,
             span,
+            assign_span,
             ..
         } => resolve_new_expr(
             ctx,
@@ -1288,6 +1289,7 @@ fn resolve_control_expr(
             init.as_deref(),
             expected,
             *span,
+            *assign_span,
         ),
         _ => err_expr(Span::dummy()),
     }
@@ -3165,6 +3167,7 @@ pub fn resolve_new_expr(
     init: Option<&Expr>,
     expected: Option<&Ty>,
     span: Span,
+    assign_span: Span,
 ) -> TypedExpr {
     let mut r_dims = Vec::with_capacity(dims.len());
     for d in dims {
@@ -3196,7 +3199,7 @@ pub fn resolve_new_expr(
             span,
         };
     }
-    resolve_new_object_expr(ctx, scope, ty, ctor, init, expected, span)
+    resolve_new_object_expr(ctx, scope, ty, ctor, init, expected, span, assign_span)
 }
 
 fn resolve_new_array_with_dims(
@@ -3366,44 +3369,14 @@ fn find_new_object_ctor(
     };
     let cl = ctx.class_decl(*id)?;
     let mapping = type_param_mapping(&cl.type_params, args);
-    let mut fallback_ctor = None;
-    let mut fallback_init_method = None;
-    let mut found = None;
-    for &mid in &cl.methods {
-        let Some(m) = ctx.method(mid) else {
-            continue;
-        };
-        if m.kind != bayleaf_syntax::MethodKind::Constructor {
-            if let Some(cname) = wanted_ctor
-                && m.kind == bayleaf_syntax::MethodKind::Method
-                && !m.is_static
-                && m.returns.is_empty()
-                && m.name == cname
-                && fallback_init_method.is_none()
-            {
-                fallback_init_method = Some(m);
-            }
-            continue;
-        }
-        if let Some(cname) = wanted_ctor {
-            if m.name == cname {
-                found = Some(m);
-                break;
-            }
-        } else if has_init {
-            if m.name == "constructor" {
-                found = Some(m);
-                break;
-            }
-            if fallback_ctor.is_none() {
-                fallback_ctor = Some(m);
-            }
-        } else if m.name == "constructor" && m.params.is_empty() {
-            found = Some(m);
-            break;
-        }
-    }
-    found.or(fallback_ctor).or(fallback_init_method).map(|m| {
+    let wanted = has_init.then(|| wanted_ctor.unwrap_or("constructor"))?;
+    let mut methods = cl.methods.iter().filter_map(|id| ctx.method(*id));
+    let found = methods.find(|m| {
+        let is_constructor = m.kind == bayleaf_syntax::MethodKind::Constructor;
+        let can_init = wanted_ctor.is_some() && !m.is_static && m.returns.is_empty();
+        m.name == wanted && (is_constructor || can_init)
+    });
+    found.map(|m| {
         let is_method = m.kind != bayleaf_syntax::MethodKind::Constructor;
         let description = match (is_method, m.name.as_str()) {
             (true, name) => format!("method '{name}'"),
@@ -3418,6 +3391,119 @@ fn find_new_object_ctor(
             mapping,
         }
     })
+}
+
+/// The parts of a `new` expression that Dafny checks before the arguments.
+struct NewObject<'a> {
+    ty: &'a TypeExpr,
+    /// The name of the constructor or method.
+    name: Option<&'a Ident>,
+    has_args: bool,
+    span: Span,
+}
+
+/// The type must be a class with the wanted constructor or initialization method.
+fn check_new_object(
+    ctx: &mut ResolverCtx,
+    out: &Ty,
+    new: &NewObject<'_>,
+    callee: Option<&NewObjectCtor>,
+) {
+    let path = match new.ty {
+        TypeExpr::Named { path, .. } => path.as_slice(),
+        _ => &[],
+    };
+    let class = match out {
+        Ty::Error | Ty::Proxy(_) | Ty::Object { nullable: false } => return,
+        Ty::Class {
+            id,
+            nullable: false,
+            ..
+        } => ctx.class_decl(*id),
+        _ => None,
+    };
+    let Some(class) = class else {
+        let message = format!("new can be applied only to class types (got {out})");
+        ctx.error(new.span, message);
+        return;
+    };
+    let class_name = class
+        .name
+        .rsplit('.')
+        .next()
+        .unwrap_or(&class.name)
+        .to_owned();
+    let Some(name) = new.name else {
+        if new.has_args && callee.is_none() {
+            let kind = if class.is_iterator {
+                "iterator"
+            } else {
+                "class"
+            };
+            let at = path.last().map_or_else(|| new.ty.span(), |last| last.span);
+            let message = format!("{kind} {class_name} does not have an anonymous constructor");
+            ctx.error(at, message);
+        }
+        return;
+    };
+    let member = &name.name;
+    if !new.has_args {
+        let mut names: Vec<&str> = path.iter().map(|part| part.name.as_str()).collect();
+        if names.last() != Some(&member.as_str()) {
+            names.push(member);
+        }
+        let path = names.join(".");
+        ctx.error(
+            name.span,
+            format!(
+                "member '{member}' does not exist in type '{class_name}' or cannot be part of type name"
+            ),
+        );
+        let message = format!("new can be applied only to class types (got {path})");
+        ctx.error(new.span, message);
+        return;
+    }
+    if callee.is_some() {
+        return;
+    }
+    let method = (class.methods.iter())
+        .filter_map(|id| ctx.method(*id))
+        .find(|m| m.name == *member);
+    let is_member = class.fields.iter().any(|field| field.name == *member)
+        || (class.functions.iter())
+            .filter_map(|id| ctx.function(*id))
+            .any(|f| f.name == *member)
+        || (class.consts.iter())
+            .filter_map(|id| ctx.program.consts.iter().find(|c| c.id == *id))
+            .any(|c| c.name == *member);
+    let (at, message) = match method {
+        Some(m) if m.is_static => (
+            name.span,
+            "a method called as an initialization method must not be 'static'".to_owned(),
+        ),
+        Some(m) if !m.returns.is_empty() => (
+            name.span,
+            "a method called as an initialization method must not have any result arguments"
+                .to_owned(),
+        ),
+        Some(_) => return,
+        None if is_member => (
+            name.span,
+            format!(
+                "object initialization must denote an initializing method or constructor ({member})"
+            ),
+        ),
+        // A trait can have the member.
+        None if !class.extends.is_empty() => return,
+        None => {
+            let of_type = path.iter().rev().find(|part| part.name != *member);
+            (
+                of_type.map_or(name.span, |part| part.span),
+                format!("member '{member}' does not exist in class '{class_name}'"),
+            )
+        }
+    };
+    ctx.error(at, message);
 }
 
 /// The error for the number of positional arguments, as in Dafny's `ResolveActualParameters`.
@@ -3541,6 +3627,7 @@ fn resolve_new_object_args(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_new_object_expr(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -3549,18 +3636,36 @@ fn resolve_new_object_expr(
     init: Option<&Expr>,
     expected: Option<&Ty>,
     span: Span,
+    assign_span: Span,
 ) -> TypedExpr {
     let (out, stripped_ctor_name) = resolve_new_object_ty(ctx, scope, ty, expected);
     let wanted_ctor = ctor.or(stripped_ctor_name.as_ref());
     let wanted_name = wanted_ctor.map(|c| c.name.as_str());
     let callee = find_new_object_ctor(ctx, &out, wanted_name, init.is_some());
+    if let Some(ty) = ty {
+        let new = NewObject {
+            ty,
+            name: wanted_ctor,
+            has_args: init.is_some(),
+            span,
+        };
+        check_new_object(ctx, &out, &new, callee.as_ref());
+    }
+    if let Ty::Class { id, .. } = &out
+        && callee.as_ref().is_none_or(|callee| callee.is_method)
+    {
+        ctx.direct_allocations.push((assign_span, *id));
+    }
     let args = match init {
         None => &[],
         Some(Expr::Tuple(elems, _)) => elems.as_slice(),
         Some(other) => std::slice::from_ref(other),
     };
     let resolved_args = match &callee {
-        Some(callee) if init.is_some() => resolve_new_object_args(ctx, scope, callee, args, span),
+        Some(callee) if init.is_some() => {
+            let at = wanted_ctor.map_or(span, |name| name.span);
+            resolve_new_object_args(ctx, scope, callee, args, at)
+        }
         _ => resolve_args_against(ctx, scope, args, &[]),
     };
     let resolved_ctor_id = callee.map(|callee| callee.id);
@@ -6615,6 +6720,11 @@ pub(crate) fn fill_default_arg_slots(
             .filter_map(|((id, _), opt)| opt.as_ref().map(|e| (*id, e.clone())))
             .collect()
     };
+    // The position tells that this is a default value, also if the value is another argument.
+    let instantiate = |def: &TypedExpr, subst: &[(LocalId, TypedExpr)]| TypedExpr {
+        span: def.span,
+        ..instantiate_default_expr(ctx, target_mod, def, mapping, subst, receiver)
+    };
     loop {
         let mut progress = false;
         let mut subst = filled(ordered);
@@ -6623,8 +6733,7 @@ pub(crate) fn fill_default_arg_slots(
                 && let Some(def) = def_opt
                 && !expr_mentions_any_local(def, &unresolved)
             {
-                let inst =
-                    instantiate_default_expr(ctx, target_mod, def, mapping, &subst, receiver);
+                let inst = instantiate(def, &subst);
                 subst.push((*pid, inst.clone()));
                 ordered[i] = Some(inst);
                 unresolved.remove(pid);
@@ -6641,9 +6750,7 @@ pub(crate) fn fill_default_arg_slots(
             if ordered[i].is_none()
                 && let Some(def) = def_opt
             {
-                ordered[i] = Some(instantiate_default_expr(
-                    ctx, target_mod, def, mapping, &subst, receiver,
-                ));
+                ordered[i] = Some(instantiate(def, &subst));
             }
         }
     }

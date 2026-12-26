@@ -1,0 +1,2 @@
+new_methods.dfy(4,8): Error: when allocating an object of type 'E6', one of its constructor methods must be called
+1 resolution/type errors detected in new_methods.dfy

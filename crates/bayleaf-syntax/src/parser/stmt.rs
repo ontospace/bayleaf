@@ -166,6 +166,7 @@ impl Parser<'_> {
                     dims,
                     init,
                     span,
+                    assign_span,
                 } => Expr::New {
                     attrs,
                     ty,
@@ -173,6 +174,7 @@ impl Parser<'_> {
                     dims,
                     init: init.map(Box::new),
                     span,
+                    assign_span,
                 },
                 AssignRhs::Havoc(sp) => Expr::Wildcard(sp),
                 AssignRhs::Expr(expr)
@@ -301,6 +303,7 @@ impl Parser<'_> {
                 dims: parts.dims,
                 init: parts.init,
                 span: parts.span,
+                assign_span: parts.assign_span,
             }
         } else if self.at(&TokenKind::Star) {
             AssignRhs::Havoc(self.advance().span)

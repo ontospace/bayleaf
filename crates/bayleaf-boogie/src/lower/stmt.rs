@@ -2031,7 +2031,10 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         auto_reveal_depth: f.auto_reveal_depth,
         type_params: f.type_params.clone(),
         this_param: f.this_param.clone(),
-        params: f.params.clone(),
+        // The procedure of the function checks the default values.
+        params: (f.params.iter().cloned())
+            .map(|p| VarDeclHir { default: None, ..p })
+            .collect(),
         returns: vec![result],
         requires: f.requires.clone(),
         ensures: vec![postcondition],

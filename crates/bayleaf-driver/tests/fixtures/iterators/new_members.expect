@@ -1,0 +1,10 @@
+new_members.dfy(5,18): Error: a method called as an initialization method must not have any result arguments
+new_members.dfy(6,18): Error: a method called as an initialization method must not be 'static'
+new_members.dfy(9,18): Error: object initialization must denote an initializing method or constructor (Fn)
+new_members.dfy(10,18): Error: object initialization must denote an initializing method or constructor (x)
+new_members.dfy(11,15): Error: member 'Zz' does not exist in class 'E5'
+new_members.dfy(12,11): Error: new can be applied only to class types (got T)
+new_members.dfy(13,11): Error: new can be applied only to class types (got T)
+new_members.dfy(14,11): Error: new can be applied only to class types (got int)
+new_members.dfy(15,11): Error: new can be applied only to class types (got int)
+9 resolution/type errors detected in new_members.dfy

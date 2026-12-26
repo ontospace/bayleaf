@@ -4651,6 +4651,7 @@ fn resolve_assign_rhs(
             dims,
             init,
             span,
+            assign_span,
             ..
         } => TypedAssignRhs::Expr(resolve_new_expr(
             ctx,
@@ -4661,6 +4662,7 @@ fn resolve_assign_rhs(
             init.as_ref(),
             expected,
             *span,
+            *assign_span,
         )),
         AssignRhs::Expect { expr, msg, .. } => {
             let re = resolve_failure_rhs(ctx, scope, expr, expected);

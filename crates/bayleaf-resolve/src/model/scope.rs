@@ -163,6 +163,8 @@ pub struct ResolverCtx {
     pub warn_shadowing: bool,
     /// The warnings about the clauses of members without a body, with the places of the members.
     pub clause_warnings: Vec<(Span, Diagnostic)>,
+    /// The `new` expressions without a call of a constructor: the assignment and the class.
+    pub direct_allocations: Vec<(Span, DefId)>,
     /// The warnings about `{:induction}`.
     pub induction_warnings: Vec<Diagnostic>,
     /// The statements of the form `assert!(..)`.
@@ -245,6 +247,7 @@ impl ResolverCtx {
             allow_external_contracts: false,
             warn_shadowing: false,
             clause_warnings: Vec::new(),
+            direct_allocations: Vec::new(),
             induction_warnings: Vec::new(),
             negated_asserts: HashSet::new(),
             exists_implications: HashSet::new(),

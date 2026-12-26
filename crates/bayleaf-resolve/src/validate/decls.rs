@@ -683,3 +683,33 @@ fn check_at_attrs_on(attrs: &[Attribute], target: AttrTarget, diags: &mut Vec<(S
         }
     }
 }
+
+/// An object of a class with a constructor, or of another module, needs the call of a constructor.
+pub(super) fn check_direct_allocations(
+    ctx: &ResolverCtx,
+    pending: &PendingUnits,
+    meta: &ValidationMeta,
+) -> Vec<(Span, String)> {
+    let module_at = |span| pending.module_spans.module_at(span);
+    (ctx.direct_allocations.iter())
+        .filter(|(at, _)| !meta.has_failed(*at))
+        .filter_map(|(at, class)| Some((*at, ctx.class_decl(*class)?)))
+        .filter_map(|(at, class)| {
+            let has_constructor = (class.methods.iter())
+                .filter_map(|id| ctx.method(*id))
+                .any(|m| m.kind == bayleaf_syntax::MethodKind::Constructor);
+            let imported = match (has_constructor, module_at(class.span) == module_at(at)) {
+                (true, _) => "",
+                (false, false) => "imported ",
+                (false, true) => return None,
+            };
+            let name = class.name.rsplit('.').next().unwrap_or(&class.name);
+            Some((
+                at,
+                format!(
+                    "when allocating an object of {imported}type '{name}', one of its constructor methods must be called"
+                ),
+            ))
+        })
+        .collect()
+}

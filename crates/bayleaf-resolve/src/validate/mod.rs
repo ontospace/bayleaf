@@ -55,6 +55,9 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     let bounds_errors = bounds::validate_bounds(ctx, pending, &meta);
     meta.fail_modules(&bounds_errors);
     diags.extend(bounds_errors);
+    let constructor_errors = decls::check_direct_allocations(ctx, pending, &meta);
+    meta.fail_modules(&constructor_errors);
+    diags.extend(constructor_errors);
     let mut ghost_errors = Vec::new();
     let ghost_locals =
         ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
