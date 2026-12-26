@@ -771,3 +771,47 @@ fn a_reads_check_hides_the_same_check_after_it() {
         assert_eq!(count, expected, "{code}\n{errors:#?}");
     }
 }
+
+/// A fact about a bound variable, such as "the argument is allocated", stays below its binder. As a
+/// fact about all objects it would contradict `new`. Dafny reports the postcondition in each row.
+#[test]
+fn no_fact_about_a_bound_variable_leaves_its_scope() {
+    const CLASS: &str =
+        "class C { var v: int constructor () { } function F(): int reads this { v } }
+function S(c: C): int reads c { c.v }
+method K(f: C ~> int) { }";
+    for program in [
+        "method M() ensures false { ghost var f := (x: C) reads x => S(x); var c := new C(); }",
+        "method M() ensures false { ghost var f := (x: C) reads x => x.F(); var c := new C(); }",
+        "method M() ensures false { ghost var f := (x: C) reads x requires S(x) > 0 => 1; var c := new C(); }",
+        "method M() ensures false { ghost var f := (x: C) reads if S(x) > 0 then {x} else {x} => 1; var c := new C(); }",
+        "method M() ensures false { K((x: C) reads x => S(x)); var c := new C(); }",
+        "method M() ensures false { ghost var s := iset x: C | S(x) > 0; var c := new C(); }",
+        "method M() ensures false { ghost var s := iset x: C | true :: S(x); var c := new C(); }",
+        "method M(t: set<C>) ensures false { ghost var s := set x: C | x in t && S(x) > 0 :: S(x); var c := new C(); }",
+        "method M(t: set<C>) ensures false { ghost var s := map x: C | x in t :: S(x); var c := new C(); }",
+        "method M() ensures false { ghost var s := imap x: C | S(x) > 0 :: S(x); var c := new C(); }",
+        "method M(t: seq<C>) ensures false { ghost var s := seq(|t|, i requires 0 <= i < |t| reads t => S(t[i])); var c := new C(); }",
+        "method M() ensures false { ghost var s := seq(3, i => ((x: C) reads x => S(x))); var c := new C(); }",
+        "method M() ensures false { ghost var b := forall x: C :: S(x) == S(x); var c := new C(); }",
+        "method M() ensures false { ghost var b := exists x: C :: S(x) == 1; var c := new C(); }",
+        "method M() ensures false { forall x: C ensures S(x) == S(x) { } var c := new C(); }",
+        "method M() ensures false { forall x: C | S(x) > 0 ensures x.F() > 0 { } var c := new C(); }",
+        "method M(d: C) ensures false { ghost var b := var x: C :| S(x) == S(x); S(x); var c := new C(); }",
+        "method M(d: C) ensures false { ghost var x: C :| S(x) == S(x); var c := new C(); }",
+        "method M(g: C ~> int) requires forall x: C :: g.requires(x) ensures false { ghost var f := (x: C) reads g.reads(x) => g(x); var c := new C(); }",
+        "method M(g: C ~> int) requires forall x: C :: g.requires(x) ensures false { ghost var f := (x: C) reads g.reads(x), x => g(x) + S(x); var c := new C(); }",
+        "function G(): int ensures false { var f := (x: C) reads x => S(x); 1 }",
+        "iterator I() ensures false { ghost var f := (x: C) reads x => S(x); var c := new C(); }",
+    ] {
+        let opts = parse_cli_args(["verify", "--no-cache", "--allow-warnings", "--stdin"])
+            .expect("parse opts");
+        let mut out = Vec::new();
+        run_with_options(&opts, Some(format!("{CLASS}\n{program}")), &mut out);
+        let output = String::from_utf8(out).expect("text");
+        assert!(
+            output.contains("Error: a postcondition could not be proved on this return path"),
+            "{program}\n{output}"
+        );
+    }
+}

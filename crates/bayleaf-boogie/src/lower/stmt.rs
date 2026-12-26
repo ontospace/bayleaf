@@ -17,10 +17,9 @@ use crate::ir::ast::{
 };
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
-    WfItem, array_dim_length_fn, array_index_field, contains_hide, emit_wf_cmds,
-    expr_contains_hide, fold_isolated_wf_items, forget_reads_checks, lower_assert_expr, lower_expr,
-    lower_fact_expr, obj_in_lowered_frames, postpone_reads_checks, wf_expr,
-    wf_expr_with_callee_decreases,
+    WfItem, array_dim_length_fn, array_index_field, close_wf_items, contains_hide, emit_wf_cmds,
+    expr_contains_hide, forget_reads_checks, lower_assert_expr, lower_expr, lower_fact_expr,
+    obj_in_lowered_frames, postpone_reads_checks, wf_expr, wf_expr_with_callee_decreases,
 };
 use crate::lower::loop_measure::{
     MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
@@ -4766,25 +4765,9 @@ fn emit_quantified_such_that_wf(
     let fuel = default_fuel();
     let mut pred_obs = Vec::new();
     wf_expr(pb.ctx, pred, q_env, Some(&fuel), &mut pred_obs);
-    let mut folded_pred = Vec::new();
-    fold_isolated_wf_items(pred_obs, &mut folded_pred);
-    for item in folded_pred {
-        let vars_q = qvars.to_vec();
-        let tg = type_guard.cloned();
-        let wrapped = item.map_expr(|g| {
-            let body_g = if let Some(t) = tg {
-                BoogieExpr::implies(t, g)
-            } else {
-                g
-            };
-            if vars_q.is_empty() {
-                body_g
-            } else {
-                BoogieExpr::forall(vars_q, Vec::new(), None, body_g)
-            }
-        });
-        emit_wf_cmds(pb.ctx, vec![wrapped], out);
-    }
+    let mut checks = Vec::new();
+    close_wf_items(pred_obs, qvars, type_guard, &mut checks);
+    emit_wf_cmds(pb.ctx, checks, out);
 }
 
 fn lower_var_decl_havoc(

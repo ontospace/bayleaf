@@ -5280,6 +5280,20 @@ fn close_over(
     }
 }
 
+/// Moves the checks for an expression below the binder of `qvars` out of its scope. A fact about the
+/// bound variables, such as "the argument is allocated", holds only for the checks after it in the
+/// scope. Outside, it would say the same about all values.
+pub(super) fn close_wf_items(
+    items: Vec<WfItem>,
+    qvars: &[(String, BoogieSort)],
+    guard: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) {
+    let mut checks = Vec::new();
+    fold_isolated_wf_items(items, &mut checks);
+    out.extend((checks.into_iter()).map(|item| item.map_expr(|g| close_over(qvars, guard, g))));
+}
+
 /// Well-formedness of `expr`, with every obligation conditional on `guard`.
 fn wf_expr_guarded<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
@@ -5421,9 +5435,7 @@ fn wf_lambda<S: BuildHasher + Clone>(
     );
     ctx.cur_reads_frames = prev_frames;
     let tg = type_guards.into_iter().reduce(BoogieExpr::and);
-    for item in inner_obs {
-        out.push(item.map_expr(|g| close_over(&qvars, tg.as_ref(), g)));
-    }
+    close_wf_items(inner_obs, &qvars, tg.as_ref(), out);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -6806,7 +6818,7 @@ fn wf_method_call_in_expr<S: BuildHasher + Clone>(
     ctx.cur_this_sort = prev_this_sort;
 }
 
-pub(super) fn fold_isolated_wf_items(items: Vec<WfItem>, out: &mut Vec<WfItem>) {
+fn fold_isolated_wf_items(items: Vec<WfItem>, out: &mut Vec<WfItem>) {
     let mut guard: Option<BoogieExpr> = None;
     for item in items {
         match item {
@@ -6837,11 +6849,7 @@ fn wf_var_decl_such_that<S: BuildHasher + Clone>(
     let (qvars, type_guard) = wf_bind_vars(ctx, vars, "wst_st", &mut q_env);
     let mut pred_obs = Vec::new();
     wf_expr_inner(ctx, pred, &q_env, current_fn, fuel, &mut pred_obs);
-    let mut folded_pred = Vec::new();
-    fold_isolated_wf_items(pred_obs, &mut folded_pred);
-    for item in folded_pred {
-        out.push(item.map_expr(|g| close_over(&qvars, type_guard.as_ref(), g)));
-    }
+    close_wf_items(pred_obs, &qvars, type_guard.as_ref(), out);
     if !has_assume {
         let lp = lower_expr(ctx, pred, &q_env, None);
         let exists_body = match type_guard {
@@ -7661,11 +7669,7 @@ fn wf_quantifier_expr<S: BuildHasher + Clone>(
         range_guard.as_ref(),
         &mut inner_obs,
     );
-    let mut folded_obs = Vec::new();
-    fold_isolated_wf_items(inner_obs, &mut folded_obs);
-    for item in folded_obs {
-        out.push(item.map_expr(|g| close_over(&qvars, tg.as_ref(), g)));
-    }
+    close_wf_items(inner_obs, &qvars, tg.as_ref(), out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7731,9 +7735,7 @@ fn wf_let_such_that<S: BuildHasher + Clone>(
     };
     let mut pred_obs = Vec::new();
     wf_expr_inner(ctx, pred, &q_env, current_fn, fuel, &mut pred_obs);
-    for item in pred_obs {
-        out.push(item.map_expr(|g| close_over(&qvars, type_guard.as_ref(), g)));
-    }
+    close_wf_items(pred_obs, &qvars, type_guard.as_ref(), out);
     let lp = lower_expr(ctx, pred, &q_env, None);
     let exists_body = match type_guard {
         Some(t) => BoogieExpr::and(t, lp),
@@ -7771,9 +7773,7 @@ fn wf_let_such_that<S: BuildHasher + Clone>(
     }
     let mut b_obs = Vec::new();
     wf_expr_inner(ctx, body, &q_env, current_fn, fuel, &mut b_obs);
-    for item in b_obs {
-        out.push(item.map_expr(|g| close_over(&qvars, Some(&exists_body), g)));
-    }
+    close_wf_items(b_obs, &qvars, Some(&exists_body), out);
 }
 
 fn wf_let_tuple<S: BuildHasher + Clone>(
@@ -8966,11 +8966,7 @@ fn wf_set_comprehension<S: BuildHasher + Clone>(
             &mut inner_obs,
         );
     }
-    let mut folded_obs = Vec::new();
-    fold_isolated_wf_items(inner_obs, &mut folded_obs);
-    for item in folded_obs {
-        out.push(item.map_expr(|g| close_over(&qvars, tg.as_ref(), g)));
-    }
+    close_wf_items(inner_obs, &qvars, tg.as_ref(), out);
     if matches!(kind, CompKind::Map | CompKind::Imap)
         && let Some(t) = term
         && let Some(mv) = map_val
