@@ -1,0 +1,11 @@
+exit 0
+Code at inlined_named_result.dfy(1,170) is reachable.
+Code at inlined_named_result.dfy(1,141) is reachable.
+Code at inlined_named_result.dfy(1,172) is reachable.
+Code at inlined_named_result.dfy(1,130):initialstate is reachable.
+Code at inlined_named_result.dfy(1,58):initialstate is reachable.
+Code at inlined_named_result.dfy(1,72)#thenBranch is reachable.
+Code at inlined_named_result.dfy(1,79) is reachable.
+Code at inlined_named_result.dfy(1,160) is potentially unreachable.
+Code at inlined_named_result.dfy(1,79)#elseBranch is reachable.
+Out of 9 basic blocks, 8 are reachable.

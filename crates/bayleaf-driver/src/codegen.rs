@@ -177,10 +177,15 @@ fn write_translated_files(
         Target::Go => folder.join(format!("{stem}-go")).join("src"),
         Target::Rs => folder.join(format!("{stem}-rust")).join("src"),
     };
-    let java_name: String = (stem.chars())
+    let class_name: String = (stem.chars())
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
-        .chain(".java".chars())
         .collect();
+    let class_name = if class_name.is_empty() {
+        "_"
+    } else {
+        &class_name
+    };
+    let java_name = format!("{class_name}.java");
     for (rel_path, content) in &generated.files {
         let is_entry = *rel_path == generated.entry_file;
         let mut content = Cow::Borrowed(content.as_str());
@@ -214,6 +219,10 @@ fn output_base(opts: &DafnyOptions) -> (PathBuf, String) {
         let first = opts.inputs.first();
         first.map(PathBuf::as_path)
     });
+    // Without a name after the last `/`, the name of the output is empty.
+    if let Some(folder) = path.filter(|path| path.to_string_lossy().ends_with('/')) {
+        return (folder.to_path_buf(), String::new());
+    }
     let folder = path
         .and_then(non_empty_parent)
         .unwrap_or_else(|| Path::new("."));

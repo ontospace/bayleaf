@@ -1,0 +1,14 @@
+exit 0
+Code at nested_loop_bodies.dfy(1,202) is reachable.
+Code at nested_loop_bodies.dfy(1,101) is reachable.
+Code at nested_loop_bodies.dfy(1,208) is reachable.
+Code at nested_loop_bodies.dfy(1,96):initialstate is reachable.
+Code at nested_loop_bodies.dfy(1,105)#elseBranch is reachable.
+Code at nested_loop_bodies.dfy(1,138) is reachable.
+Code at nested_loop_bodies.dfy(1,140):aftersomeloopiterations is reachable.
+Code at nested_loop_bodies.dfy(1,176) is reachable.
+Code at nested_loop_bodies.dfy(1,164) is reachable.
+Code at nested_loop_bodies.dfy(1,178):aftersomeloopiterations is reachable.
+Code at nested_loop_bodies.dfy(1,124) is reachable.
+Code at nested_loop_bodies.dfy(1,110)#thenBranch is reachable.
+Out of 12 basic blocks, 12 are reachable.

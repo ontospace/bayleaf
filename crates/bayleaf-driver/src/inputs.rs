@@ -7,7 +7,9 @@ use bayleaf_core::options::option_kind;
 use bayleaf_core::{
     Command, DafnyOptions, Diagnostic, ExitValue, SourceFile, SourceMap, Span, is_dafny_option,
 };
-use bayleaf_syntax::{expand_project_includes, load_project_config, read_source_text};
+use bayleaf_syntax::{
+    expand_project_includes, load_project_config, read_source_text, source_files_in,
+};
 
 use crate::pipeline::write_diagnostic;
 
@@ -47,20 +49,27 @@ pub fn prepare_inputs(
             failed = true;
         }
     }
-    // Like Dafny, ignore a library with another extension.
-    opts.libraries
-        .retain(|path| has_extension(path, "dfy") || has_extension(path, "doo"));
-    for library in (opts.libraries.iter()).filter(|path| has_extension(path, "dfy")) {
+    opts.libraries = library_files(&opts.libraries);
+    // Dafny reads the files of these commands one after another, and stops at the first one with
+    // a message that fails the command.
+    let stops_at_warning =
+        is_batch && !opts.allow_warnings && !matches!(opts.command, Command::Audit | Command::Doc);
+    for library in (opts.libraries.clone().iter()).filter(|path| has_extension(path, "dfy")) {
         let shown = print_path(library, &opts);
         if !library.exists() {
-            let _ = writeln!(stdout, "CLI: Error: file {shown} not found");
+            let message = format!("file {shown} not found");
+            write_option_message(&message, true, &opts, stdout);
             failed = true;
         } else if opts.command != Command::Resolve {
-            let _ = writeln!(
-                stdout,
-                "CLI: Warning: The file '{shown}' was passed to --library. Verification for that file might have used options incompatible with the current ones, or might have been skipped entirely. Use a .doo file to enable Dafny to check that compatible options were used"
+            let message = format!(
+                "The file '{shown}' was passed to --library. Verification for that file might have used options incompatible with the current ones, or might have been skipped entirely. Use a .doo file to enable Dafny to check that compatible options were used"
             );
+            write_option_message(&message, false, &opts, stdout);
             opts.has_project_warning = true;
+            failed |= stops_at_warning;
+        }
+        if failed && is_batch {
+            break;
         }
     }
     if failed {
@@ -92,17 +101,60 @@ fn report_no_inputs(opts: &DafnyOptions, stdout: &mut impl io::Write) {
         );
         return;
     }
-    let message = "no Dafny source files were specified as input";
-    let project =
-        (opts.project_file.as_ref()).and_then(|path| Some((path, read_source_text(path).ok()?)));
-    if let Some((path, text)) = project {
-        let mut sources = SourceMap::new();
-        let file = sources.add_file(path, false, text);
-        let error = Diagnostic::error(Span::new(file, 0, 0), message);
-        write_diagnostic(&error, &sources, opts, stdout);
-    } else {
-        let _ = writeln!(stdout, "CLI: Error: {message}");
+    write_option_message(
+        "no Dafny source files were specified as input",
+        true,
+        opts,
+        stdout,
+    );
+}
+
+/// The files of `--library`. A value can have several paths with commas between them, and a folder
+/// stands for its source files. Like Dafny, this ignores a file with another extension.
+fn library_files(values: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for value in values {
+        for path in value.to_string_lossy().split(',') {
+            let path = PathBuf::from(path.trim());
+            let found = if path.is_dir() {
+                source_files_in(&path)
+            } else {
+                vec![path]
+            };
+            for file in found {
+                let is_known = files.iter().any(|known| is_same_file(known, &file));
+                if !is_known && (has_extension(&file, "dfy") || has_extension(&file, "doo")) {
+                    files.push(file);
+                }
+            }
+        }
     }
+    files
+}
+
+/// Writes a message about an option. Its place is the start of the project file, if there is one.
+pub fn write_option_message(
+    message: &str,
+    is_error: bool,
+    opts: &DafnyOptions,
+    stdout: &mut impl io::Write,
+) {
+    let project = (opts.project_file.as_ref())
+        .filter(|_| uses_new_pipeline(opts.command))
+        .and_then(|path| Some((path, read_source_text(path).ok()?)));
+    let Some((path, text)) = project else {
+        let kind = if is_error { "Error" } else { "Warning" };
+        let _ = writeln!(stdout, "CLI: {kind}: {message}");
+        return;
+    };
+    let mut sources = SourceMap::new();
+    let start = Span::new(sources.add_file(path, false, text), 0, 0);
+    let diagnostic = if is_error {
+        Diagnostic::error(start, message)
+    } else {
+        Diagnostic::warning(start, message)
+    };
+    write_diagnostic(&diagnostic, &sources, opts, stdout);
 }
 
 fn has_extension(path: &Path, extension: &str) -> bool {

@@ -1,0 +1,10 @@
+exit 0
+Code at dead_branch_predicate.dfy(1,100) is reachable.
+Code at dead_branch_predicate.dfy(1,11) is reachable.
+Code at dead_branch_predicate.dfy(1,102) is reachable.
+Code at dead_branch_predicate.dfy(1,11):initialstate is reachable.
+Code at dead_branch_predicate.dfy(1,60)#thenBranch is reachable.
+Code at dead_branch_predicate.dfy(1,71)#elseBranch is reachable.
+Code at dead_branch_predicate.dfy(1,96)#elseBranch is reachable.
+Code at dead_branch_predicate.dfy(1,85)#thenBranch is reachable.
+Out of 8 basic blocks, 8 are reachable.

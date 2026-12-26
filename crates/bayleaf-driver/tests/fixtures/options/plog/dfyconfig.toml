@@ -1,0 +1,4 @@
+includes = ["a.dfy"]
+
+[options]
+log-format = ["foo"]
