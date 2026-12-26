@@ -401,6 +401,12 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
         }
     }
     body_scope.in_ghost_or_spec = false;
+    let fields = ctx.class_decl(it.class_id).map_or(&[][..], |c| &c.fields);
+    body_scope.yield_tys = (it.decl.yields.iter())
+        .filter_map(|y| y.name.as_ref())
+        .filter_map(|name| fields.iter().find(|f| f.name == name.name))
+        .map(|f| f.ty.clone())
+        .collect();
     let iter_body = it
         .decl
         .body
@@ -415,6 +421,7 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
         .collect();
     if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
         ch.iterator_body = iter_body;
+        ch.iterator_body_span = it.decl.body.as_ref().map(|b| b.span);
         ch.iterator_yields = iter_yields;
     }
 }
@@ -2957,6 +2964,41 @@ fn return_var_lhs(scope: &LocalScope, var: &LocalBinding, span: Span) -> TypedAs
     TypedAssignLhs::Local(var.id, name, var.ty.clone(), span)
 }
 
+/// `yield e;` assigns the values to the yield parameters.
+fn resolve_yield_values(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    values: &[Expr],
+    span: Span,
+) -> Vec<TypedExpr> {
+    let mut tys = scope.yield_tys.clone();
+    let keyword = super::warnings::keyword(span, "yield");
+    if !values.is_empty() && values.len() != tys.len() {
+        let (found, expected) = (values.len(), tys.len());
+        ctx.error(
+            keyword,
+            format!(
+                "number of yield parameters does not match declaration (found {found}, expected {expected})"
+            ),
+        );
+        tys.clear();
+    }
+    let resolve = |(i, value): (usize, &Expr)| match value {
+        Expr::Wildcard(_) => resolve_expr(ctx, scope, value, None),
+        Expr::New { .. } => {
+            let resolved = resolve_expr(ctx, scope, value, None);
+            if let Some(want) = tys.get(i) {
+                super::expr_resolve::check_assignable_object(ctx, &resolved.ty, want, keyword);
+            }
+            resolved
+        }
+        _ => {
+            super::expr_resolve::resolve_assigned_expr(ctx, scope, value, tys.get(i), Some(keyword))
+        }
+    };
+    values.iter().enumerate().map(resolve).collect()
+}
+
 /// `return *, e;` is `x, y := *, e; return;`, where `x` and `y` are the out-parameters.
 fn resolve_return_havoc(
     ctx: &mut ResolverCtx,
@@ -3085,16 +3127,10 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
                 span: *span,
             }
         }
-        Stmt::Yield { values, span } => {
-            let r_vals = values
-                .iter()
-                .map(|v| resolve_expr(ctx, scope, v, None))
-                .collect();
-            TypedStmt {
-                kind: TypedStmtKind::Yield(r_vals),
-                span: *span,
-            }
-        }
+        Stmt::Yield { values, span } => TypedStmt {
+            kind: TypedStmtKind::Yield(resolve_yield_values(ctx, scope, values, *span)),
+            span: *span,
+        },
         Stmt::New(span) => {
             ctx.new_phase_spans.insert(*span);
             TypedStmt {

@@ -1,0 +1,8 @@
+yield_values.dfy(1,40): Error: number of yield parameters does not match declaration (found 1, expected 2)
+yield_values.dfy(2,49): Error: RHS (of type int) not assignable to LHS (of type bool)
+yield_values.dfy(5,15): Error: number of yield parameters does not match declaration (found 1, expected 0)
+yield_values.dfy(6,40): Error: RHS (of type bool) not assignable to LHS (of type nat)
+yield_values.dfy(11,30): Error: type array<int> is not assignable to LHS (of type K?)
+yield_values.dfy(12,41): Error: number of yield parameters does not match declaration (found 2, expected 1)
+yield_values.dfy(12,57): Error: RHS (of type bool) not assignable to LHS (of type int)
+7 resolution/type errors detected in yield_values.dfy

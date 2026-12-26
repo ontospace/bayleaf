@@ -1500,7 +1500,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         &env,
     )
     .map(std::rc::Rc::new);
-    if uses_heap && !f.reads_star {
+    if !f.reads_star {
         let frame = ReadsFrame::new(ctx, &f.reads, f.enclosing_datatype, &env, None);
         ctx.cur_reads_frames = Some(Rc::new(frame));
     }
@@ -9021,7 +9021,7 @@ fn mark_first_assert_split_here(cmds: &mut [BoogieCmd]) -> bool {
     for cmd in cmds {
         match cmd {
             BoogieCmd::Assert(meta, _) => {
-                meta.is_split_here = true;
+                meta.is_path_split = true;
                 return true;
             }
             BoogieCmd::Block(inner) => {

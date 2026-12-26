@@ -129,3 +129,20 @@ fn new_follows_the_rules_of_dafny() {
 fn only_yield_parameters_can_be_assigned() {
     check("fixed_fields");
 }
+
+#[test]
+fn yield_assigns_the_yield_parameters() {
+    check("yield_values");
+}
+
+/// The error is at the start of the body, not at the name of the iterator.
+#[test]
+fn the_postcondition_error_is_at_the_body() {
+    let program = "iterator G(x: int) yields (y: int)\n  ensures |ys| == 2\n{\n  yield 3;\n}\n";
+    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("parse opts");
+    let mut out = Vec::new();
+    run_with_options(&opts, Some(program.to_owned()), &mut out);
+    let output = String::from_utf8(out).expect("read the output");
+    let error = "(3,0): Error: a postcondition could not be proved on this return path";
+    assert!(output.contains(error), "{output}");
+}

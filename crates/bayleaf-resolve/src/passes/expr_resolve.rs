@@ -111,6 +111,22 @@ pub(crate) fn resolve_assigned_expr(
     }
 }
 
+/// The error of Dafny for a new object of the type `got` that goes to a variable of type `want`.
+pub(crate) fn check_assignable_object(ctx: &mut ResolverCtx, got: &Ty, want: &Ty, at: Span) {
+    if ctx.unifier.unify(got, want) {
+        return;
+    }
+    let got = resolve_failed_ty(&ctx.unifier, got);
+    let want = resolve_failed_ty(&ctx.unifier, want);
+    if !matches!(got, Ty::Error | Ty::Proxy(_))
+        && !matches!(want, Ty::Error | Ty::Proxy(_))
+        && !is_assignable_subtype_opts(ctx.type_system_refresh, &ctx.program, &got, &want)
+    {
+        let message = format!("type {got} is not assignable to LHS (of type {want})");
+        ctx.error(at, message);
+    }
+}
+
 fn is_assignable_subtype_opts(
     type_system_refresh: bool,
     program: &ResolvedProgram,

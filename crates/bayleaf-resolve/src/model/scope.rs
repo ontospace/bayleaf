@@ -825,6 +825,8 @@ pub struct LocalScope {
     pub type_params: HashMap<String, u32>,
     pub frames: Vec<HashMap<String, LocalBinding>>,
     pub return_vars: Vec<LocalBinding>,
+    /// The types of the yield parameters in the body of an iterator.
+    pub yield_tys: Vec<Ty>,
     pub unannotated_locals: HashSet<LocalId>,
     pub widened_locals: HashMap<LocalId, Ty>,
     pub assert_labels: HashSet<String>,
@@ -849,6 +851,7 @@ impl LocalScope {
             type_params: HashMap::new(),
             frames: vec![HashMap::new()],
             return_vars: Vec::new(),
+            yield_tys: Vec::new(),
             unannotated_locals: HashSet::new(),
             widened_locals: HashMap::new(),
             assert_labels: HashSet::new(),

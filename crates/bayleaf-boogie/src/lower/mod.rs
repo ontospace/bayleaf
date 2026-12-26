@@ -715,6 +715,7 @@ impl<'a> LowerCtx<'a> {
             message,
             kind,
             is_split_here,
+            is_path_split: false,
             is_focus,
             is_forced: false,
         }

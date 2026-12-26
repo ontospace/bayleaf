@@ -184,6 +184,7 @@ impl BoogieExpr {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AssertMeta {
     pub id: usize,
     pub span: Span,
@@ -192,6 +193,8 @@ pub struct AssertMeta {
     pub message: String,
     pub kind: &'static str,
     pub is_split_here: bool,
+    /// Starts a new query for a branch of `if *`. For Dafny, it is the same verification condition.
+    pub is_path_split: bool,
     pub is_focus: bool,
     /// Whether the check stays when the code comes from a refined module.
     pub is_forced: bool,

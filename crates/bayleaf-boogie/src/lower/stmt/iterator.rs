@@ -24,7 +24,7 @@ const YIELD_COUNT: &str = "$_yieldCount";
 #[derive(Clone)]
 pub(super) struct IteratorState {
     boogie_name: String,
-    class_span: Span,
+    body_span: Span,
     /// `this`, `this._reads`, `this._new`: the objects that `yield` keeps.
     kept: Vec<TypedExpr>,
     new_field: TypedExpr,
@@ -102,7 +102,7 @@ impl IteratorState {
             .collect();
         Some(Self {
             boogie_name: cls.boogie_name.clone(),
-            class_span: cls.span,
+            body_span: cls.iterator_body_span.unwrap_or(cls.span),
             kept: members.valid_reads.to_vec(),
             new_field,
             yields,
@@ -834,7 +834,7 @@ fn lower_body(
         let cond = lower_assert_expr(pb.ctx, &ens.expr, &pb.env, Some(default_fuel()));
         pb.ensures_list.push((ens.span, cond, None));
     }
-    pb.emit_postconditions(it.class_span, true, &mut body);
+    pb.emit_postconditions(it.body_span, true, &mut body);
     ensure_reveal_lbl_locals(&body, &mut pb.locals);
     Some(ProcSpec {
         name: format!("Impl$${}", cls.boogie_name),

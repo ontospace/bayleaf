@@ -1513,9 +1513,10 @@ fn lower_expr_ops<S: BuildHasher + Clone>(
             updates,
         } => lower_datatype_update(ctx, receiver, *datatype, updates, env, fuel.as_ref()),
         TypedExprKind::FunctionCall { .. } => lower_function_call(ctx, expr, env, fuel.as_ref()),
-        TypedExprKind::Apply { callee, args } => {
-            lower_arrow_call(ctx, expr, callee, args, env, fuel.as_ref())
-        }
+        TypedExprKind::Apply { callee, args } => match function_member_call(expr) {
+            Some(call) => lower_expr(ctx, &call, env, fuel),
+            None => lower_arrow_call(ctx, expr, callee, args, env, fuel.as_ref()),
+        },
         TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
             lower_arrow_meta(ctx, expr, callee, args, env, fuel.as_ref())
@@ -6627,7 +6628,13 @@ pub(super) fn postpone_reads_checks(items: &mut Vec<WfItem>, postponed: &mut Vec
         .into_iter()
         .partition::<Vec<_>, _>(|item| matches!(item, WfItem::Reads(..)));
     *items = others;
-    postponed.extend(reads);
+    // Dafny keeps the result in a variable and asserts it later, so it is a fact after that.
+    for check in reads {
+        if let WfItem::Reads(_, _, goal) = &check {
+            let fact = WfItem::Assume(goal.clone());
+            postponed.extend([check, fact]);
+        }
+    }
 }
 
 pub fn emit_wf_cmds(
@@ -8649,6 +8656,78 @@ fn wf_datatype_update_values<S: BuildHasher + Clone>(
     }
 }
 
+/// `f.requires(x)` or `f.reads(x)`, if `expr` is `(f.requires)(x)` or `(f.reads)(x)`.
+pub(super) fn function_member_call(expr: &TypedExpr) -> Option<TypedExpr> {
+    let TypedExprKind::Apply { callee, args } = &expr.kind else {
+        return None;
+    };
+    let TypedExprKind::FieldRead {
+        receiver, field, ..
+    } = &callee.kind
+    else {
+        return None;
+    };
+    if !matches!(receiver.ty.unwrap_subset_base(), Ty::Arrow { .. }) {
+        return None;
+    }
+    let (callee, args) = (receiver.clone(), args.clone());
+    let kind = match field.as_str() {
+        "requires" => TypedExprKind::ArrowRequires { callee, args },
+        "reads" => TypedExprKind::ArrowReads { callee, args },
+        _ => return None,
+    };
+    Some(TypedExpr {
+        kind,
+        ty: expr.ty.clone(),
+        span: expr.span,
+    })
+}
+
+/// The checks of `(f.requires)(x)` and `(f.reads)(x)`. These are the ones of `f.requires(x)` and
+/// `f.reads(x)`, but Dafny knows that a `-->` reads nothing only if the precondition holds.
+fn wf_function_member_call<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    call: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) {
+    wf_expr_inner(ctx, call, env, current_fn, fuel, out);
+    let (TypedExprKind::ArrowRequires { callee, args }
+    | TypedExprKind::ArrowReads { callee, args }) = &call.kind
+    else {
+        return;
+    };
+    let Ty::Arrow {
+        kind: ArrowKind::Partial,
+        params,
+        ..
+    } = ctx.own_type(callee).unwrap_subset_base().clone()
+    else {
+        return;
+    };
+    let mut call_args = vec![lower_expr(ctx, callee, env, None)];
+    for (a, ty) in args.iter().zip(&params) {
+        let arg = lower_expr(ctx, a, env, None);
+        call_args.push(ctx.box_expr(arg, ty));
+    }
+    let requires = ensure_requires_decl(ctx, args.len());
+    let precondition = BoogieExpr::app(requires, call_args.clone());
+    if matches!(call.kind, TypedExprKind::ArrowReads { .. }) {
+        let message = "function precondition could not be proved".to_owned();
+        out.push(WfItem::Assert(call.span, message, precondition));
+        return;
+    }
+    let mut checks = Vec::new();
+    check_function_value_reads(ctx, call.span, callee, call_args, current_fn, &mut checks);
+    out.extend(
+        checks
+            .into_iter()
+            .map(|item| item.map_expr(|goal| BoogieExpr::or(precondition.clone(), goal))),
+    );
+}
+
 fn wf_apply_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -8657,6 +8736,10 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<WfItem>,
 ) {
+    if let Some(call) = function_member_call(expr) {
+        wf_function_member_call(ctx, &call, env, current_fn, fuel, out);
+        return;
+    }
     let TypedExprKind::Apply { callee, args } = &expr.kind else {
         return;
     };
@@ -8687,66 +8770,80 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
             "function precondition could not be proved".to_owned(),
             BoogieExpr::app(req_fn, req_args.clone()),
         ));
-        let caller_covers_callee_reads = current_fn.is_some_and(|(cur_id, _, _)| {
-            ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
-                f.reads_star
-                    || f.reads.iter().any(|r| {
-                        matches!(
-                            &r.kind,
-                            TypedExprKind::FieldRead { receiver, field, .. }
-                                if field == "reads"
-                                    && matches!(
-                                        receiver.ty.unwrap_subset_base(),
-                                        Ty::Arrow { .. }
-                                    )
-                                    && (receiver.as_ref() == callee.as_ref()
-                                        || matches!(
-                                            (&receiver.kind, &callee.kind),
-                                            (
-                                                TypedExprKind::Local(a, _),
-                                                TypedExprKind::Local(b, _)
-                                            ) if a == b
-                                        ))
-                        )
-                    })
-            })
-        });
-        if matches!(kind, ArrowKind::Total)
-            && (current_fn.is_some() || ctx.cur_reads_frames.is_some())
-            && !ctx.skips_reads_checks
-            && !caller_covers_callee_reads
-        {
-            let reads_fn = ensure_reads_decl(ctx, args.len());
-            let reads_set = BoogieExpr::app(reads_fn, req_args);
-            let o = BoogieExpr::var("$o");
-            let mem = BoogieExpr::Select(
-                Box::new(reads_set),
-                Box::new(BoogieExpr::app("Box_Ref", vec![o.clone()])),
-            );
-            let in_frames = (ctx.cur_reads_frames.clone())
-                .map_or(BoogieExpr::BoolLit(false), |frame| {
-                    frame.includes(ctx, &o, FrameTarget::WholeObject)
-                });
-            let mem_trig = mem.clone();
-            let antecedent = if ctx.heap_in_scope {
-                BoogieExpr::and(
-                    BoogieExpr::and(mem, BoogieExpr::neq(o.clone(), BoogieExpr::var("null"))),
-                    is_allocated_ref(&ctx.cur_heap, o),
-                )
-            } else {
-                BoogieExpr::and(mem, BoogieExpr::neq(o, BoogieExpr::var("null")))
-            };
-            out.push(WfItem::Reads(
-                sp,
-                "insufficient reads clause to invoke function".to_owned(),
-                BoogieExpr::forall(
-                    vec![("$o".to_owned(), BoogieSort::Ref)],
-                    vec![vec![mem_trig]],
-                    None,
-                    BoogieExpr::implies(antecedent, in_frames),
-                ),
-            ));
+        if matches!(kind, ArrowKind::Total) {
+            check_function_value_reads(ctx, sp, callee, req_args, current_fn, out);
         }
+    }
+}
+
+/// A function value of type `~>` reads only what the current `reads` clause permits. `req_args`
+/// are the function and its arguments. `f.requires(x)` and `f.reads(x)` read the same as `f(x)`.
+fn check_function_value_reads(
+    ctx: &mut LowerCtx<'_>,
+    sp: Span,
+    callee: &TypedExpr,
+    req_args: Vec<BoogieExpr>,
+    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
+    out: &mut Vec<WfItem>,
+) {
+    let caller_covers_callee_reads = current_fn.is_some_and(|(cur_id, _, _)| {
+        ctx.functions_by_id.get(&cur_id).is_some_and(|f| {
+            f.reads_star
+                || f.reads.iter().any(|r| {
+                    matches!(
+                        &r.kind,
+                        TypedExprKind::FieldRead { receiver, field, .. }
+                            if field == "reads"
+                                && matches!(
+                                    receiver.ty.unwrap_subset_base(),
+                                    Ty::Arrow { .. }
+                                )
+                                && (receiver.as_ref() == callee
+                                    || matches!(
+                                        (&receiver.kind, &callee.kind),
+                                        (
+                                            TypedExprKind::Local(a, _),
+                                            TypedExprKind::Local(b, _)
+                                        ) if a == b
+                                    ))
+                    )
+                })
+        })
+    });
+    if (current_fn.is_some() || ctx.cur_reads_frames.is_some())
+        && !ctx.skips_reads_checks
+        && !caller_covers_callee_reads
+    {
+        let reads_fn = ensure_reads_decl(ctx, req_args.len() - 1);
+        let reads_set = BoogieExpr::app(reads_fn, req_args);
+        let o = BoogieExpr::var("$o");
+        let mem = BoogieExpr::Select(
+            Box::new(reads_set),
+            Box::new(BoogieExpr::app("Box_Ref", vec![o.clone()])),
+        );
+        let in_frames = (ctx.cur_reads_frames.clone())
+            .map_or(BoogieExpr::BoolLit(false), |frame| {
+                frame.includes(ctx, &o, FrameTarget::WholeObject)
+            });
+        let mem_trig = mem.clone();
+        let antecedent = if ctx.heap_in_scope {
+            BoogieExpr::and(
+                BoogieExpr::and(mem, BoogieExpr::neq(o.clone(), BoogieExpr::var("null"))),
+                is_allocated_ref(&ctx.cur_heap, o),
+            )
+        } else {
+            BoogieExpr::and(mem, BoogieExpr::neq(o, BoogieExpr::var("null")))
+        };
+        out.push(WfItem::Reads(
+            sp,
+            "insufficient reads clause to invoke function".to_owned(),
+            BoogieExpr::forall(
+                vec![("$o".to_owned(), BoogieSort::Ref)],
+                vec![vec![mem_trig]],
+                None,
+                BoogieExpr::implies(antecedent, in_frames),
+            ),
+        ));
     }
 }
 
@@ -9215,9 +9312,7 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
             for a in args {
                 wf_expr_inner(ctx, a, env, current_fn, fuel, out);
             }
-            // `f.reads(x)` of a `~>` has the precondition of `f(x)`.
-            if matches!(expr.kind, TypedExprKind::ArrowReads { .. })
-                && let Ty::Arrow {
+            if let Ty::Arrow {
                     kind: ArrowKind::Total,
                     params,
                     ..
@@ -9228,12 +9323,19 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                     let arg = lower_expr(ctx, a, env, None);
                     call_args.push(ctx.box_expr(arg, ty));
                 }
-                let requires = ensure_requires_decl(ctx, args.len());
-                out.push(WfItem::Assert(
-                    sp,
-                    "function precondition could not be proved".to_owned(),
-                    BoogieExpr::app(requires, call_args),
-                ));
+                // `f.reads(x)` has the precondition of `f(x)`.
+                if matches!(expr.kind, TypedExprKind::ArrowReads { .. }) {
+                    let requires = ensure_requires_decl(ctx, args.len());
+                    out.push(WfItem::Assert(
+                        sp,
+                        "function precondition could not be proved".to_owned(),
+                        BoogieExpr::app(requires, call_args.clone()),
+                    ));
+                }
+                check_function_value_reads(ctx, sp, callee, call_args, current_fn, out);
+            } else if ctx.cur_reads_frames.is_some() {
+                // Dafny has a check here too, which always holds.
+                ctx.has_call = true;
             }
         }
         TypedExprKind::DatatypeUpdate {

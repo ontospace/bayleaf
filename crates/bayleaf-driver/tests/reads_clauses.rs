@@ -534,3 +534,184 @@ fn reads_checks_come_after_the_clauses_of_the_same_kind() {
         ],
     );
 }
+
+/// `f.requires(x)` and `f.reads(x)` read the same as `f(x)`, also with parentheses. Only with
+/// parentheses, Dafny does not know that a `-->` reads nothing.
+#[test]
+fn the_members_of_a_function_value_read_the_same_as_its_call() {
+    same_as_dafny(
+        "--reads-clauses-on-methods:false",
+        &[
+            (
+                "ghost function A1(f: int ~> int, a: int): bool { (f.requires)(a) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "ghost function A2(f: int ~> int, a: int): bool { f.requires(a) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "ghost function A3(f: int ~> int, a: int): bool requires f.requires(a) reads f.reads(a) { (f.requires)(a) }",
+                &[],
+            ),
+            (
+                "ghost function A5(f: int --> int, a: int): bool { (f.requires)(a) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "lemma L(f: int ~> int, a: int) requires (f.requires)(a) ensures f.requires(a) { }",
+                &[],
+            ),
+            (
+                "ghost function A6(f: int ~> int, a: int): set<object?> { (f.reads)(a) }",
+                &[
+                    "function precondition could not be proved",
+                    "insufficient reads clause to invoke function",
+                ],
+            ),
+            (
+                "ghost function A7(f: int ~> int, a: int): set<object?> requires f.requires(a) reads f.reads(a) { (f.reads)(a) }",
+                &[],
+            ),
+            (
+                "ghost function A8(f: int -> int, a: int): set<object?> { (f.reads)(a) }",
+                &[],
+            ),
+            (
+                "ghost function B1(f: int ~> int): bool requires f.requires(1) { true }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "ghost function B2(f: int ~> int): bool reads f.reads(1) requires f.requires(1) { true }",
+                &[],
+            ),
+            (
+                "ghost function B3(f: int --> int): bool requires f.requires(1) { true }",
+                &[],
+            ),
+            (
+                "ghost function B4(f: int ~> int): bool ensures B4(f) ==> f.requires(1) { false }",
+                &[],
+            ),
+            (
+                "ghost function B5(f: int ~> int): bool reads * requires f.requires(1) { true }",
+                &[],
+            ),
+            ("lemma B6(f: int ~> int) requires f.requires(1) { }", &[]),
+            (
+                "ghost function B7(f: () ~> int): bool requires f.requires() { true }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "ghost function B8(f: (int, int) ~> int): bool requires f.requires(1, 2) { true }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "ghost const B9: int := (var f: int ~> int := x => x; if f.requires(1) then 1 else 0)",
+                &[],
+            ),
+            (
+                "type B10 = f: int ~> int | f.requires(1) witness *",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "ghost function A1(f: int --> int, a: int): bool { f.requires(a) }",
+                &[],
+            ),
+            (
+                "ghost function A2(f: int --> int, a: int): bool { (f.requires)(a) }",
+                &["insufficient reads clause to invoke function"],
+            ),
+            (
+                "ghost function A3(f: int --> int, a: int): bool requires (f.requires)(a) { true }",
+                &[],
+            ),
+            (
+                "ghost function A4(f: int --> int, a: int): bool requires f.requires(a) { (f.requires)(a) }",
+                &[],
+            ),
+            (
+                "ghost function A5(f: int --> int, a: int): bool { f.reads(a) == {} }",
+                &[],
+            ),
+            (
+                "ghost function A6(f: int --> int, a: int): bool { (f.reads)(a) == {} }",
+                &["function precondition could not be proved"],
+            ),
+            (
+                "ghost function A7(f: int --> int, a: int): bool requires f.requires(a) { f.reads(a) == {} }",
+                &[],
+            ),
+            (
+                "ghost function A8(f: int --> int, a: int): bool requires f.requires(a) { (f.reads)(a) == {} }",
+                &[],
+            ),
+            (
+                "ghost function A9(f: int -> int, a: int): bool { (f.requires)(a) }",
+                &[],
+            ),
+            (
+                "ghost function B1(f: int -> int, a: int): bool { f.reads(a) == {} }",
+                &[],
+            ),
+            (
+                "ghost function B2(f: int --> int, a: int): bool { f.requires(a) && f.requires(a + 1) }",
+                &[],
+            ),
+            (
+                "ghost function B3(f: int --> int, a: int): bool requires f.requires(a) { f.requires(a + 1) }",
+                &[],
+            ),
+            (
+                "ghost function B4(f: int --> int, a: int): bool { f.requires(a) ==> f(a) == f(a) }",
+                &[],
+            ),
+            (
+                "ghost function B5(f: int --> int, a: int): bool requires f.requires(a) ==> true { true }",
+                &[],
+            ),
+            (
+                "ghost function B6(f: int --> int, a: int): bool { assert f.reads(a) == {} by { assume {:axiom} f.requires(a); } true }",
+                &[],
+            ),
+        ],
+    );
+}
+
+/// An argument of type `-->` reads nothing, whatever the form of the `reads` clause is.
+#[test]
+fn arguments_that_read_nothing_need_no_reads_clause() {
+    const CALLEES: &str = "function Ap(f: int ~> int, x: int): int \
+        reads f.reads(x) requires f.requires(x) { f(x) } \
+        function Both(f: int ~> int, x: int): int \
+        reads f.reads(x), f.reads(x + 1) requires f.requires(x) && f.requires(x + 1) { f(x) } \
+        function Union(f: int ~> int, x: int): int \
+        requires f.requires(x) reads set o | o in f.reads(x) { f(x) } ";
+    let call = "insufficient reads clause to invoke function";
+    for (code, expected) in [
+        (
+            "function A(f: int --> int): int requires f.requires(2) { Ap(f, 2) }",
+            &[][..],
+        ),
+        ("function B(f: int -> int): int { Both(f, 2) }", &[]),
+        (
+            "function C(f: int --> int): int requires f.requires(2) { Union(f, 2) }",
+            &[],
+        ),
+        (
+            "function D(f: int ~> int): int requires f.requires(2) && f.reads(2) == {} { Ap(f, 2) }",
+            &[],
+        ),
+        (
+            "function E(f: int ~> int): int reads f.reads(2) requires f.requires(2) { Ap(f, 2) }",
+            &[],
+        ),
+        (
+            "function F(f: int ~> int): int reads f.reads(1) requires f.requires(2) { Ap(f, 2) }",
+            &["function precondition could not be proved", call],
+        ),
+    ] {
+        let program = format!("{CALLEES}{code}");
+        same_as_dafny("--reads-clauses-on-methods:false", &[(&program, expected)]);
+    }
+}

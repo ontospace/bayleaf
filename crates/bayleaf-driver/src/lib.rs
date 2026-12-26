@@ -558,8 +558,13 @@ fn verify_collecting_logs(
             }
             continue;
         };
+        // The queries for the branches of `if *` count as one verification condition.
+        let (mut is_counted, mut has_failed) = (false, false);
         for vc_idx in vc_idxs {
             let vc = &vcs[vc_idx];
+            if !vc.assertions.first().is_some_and(|a| a.is_path_split) {
+                (is_counted, has_failed) = (false, false);
+            }
             let res = &report.results[vc_idx];
             let assertions_desc: Vec<String> = vc
                 .assertions
@@ -576,10 +581,7 @@ fn verify_collecting_logs(
             };
 
             let outcome = match res.status {
-                Z3Status::Unsat => {
-                    verified_count += 1;
-                    LogMemberOutcome::Correct
-                }
+                Z3Status::Unsat => LogMemberOutcome::Correct,
                 Z3Status::Sat => {
                     let mut vc_errors = 0_usize;
                     // The proof of an `assert` and the code after it can have the same check.
@@ -642,6 +644,14 @@ fn verify_collecting_logs(
                     LogMemberOutcome::Inconclusive
                 }
             };
+
+            has_failed |= !matches!(outcome, LogMemberOutcome::Correct);
+            if has_failed && is_counted {
+                verified_count -= 1;
+            } else if !has_failed && !is_counted {
+                verified_count += 1;
+            }
+            is_counted = !has_failed;
 
             let assertion_details: Vec<LogAssertionDetail> = vc
                 .assertions

@@ -95,9 +95,9 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
                         BoogieExpr::and(BoogieExpr::var(&cur_reach), BoogieExpr::not(e.clone())),
                     ));
                     assertions.push((meta.clone(), fail_flag));
-                    if meta.kind == AssertMeta::READS_CHECK
-                        || meta.kind == "well-formedness" && contains_quant(e, false)
-                    {
+                    let is_opaque =
+                        meta.kind == AssertMeta::READS_CHECK || meta.kind == "well-formedness";
+                    if is_opaque && contains_quant(e, false) {
                         continue;
                     }
                     e
@@ -125,7 +125,8 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
     if isolate_assertions {
         assertions
             .into_iter()
-            .map(|(meta, flag)| {
+            .map(|(mut meta, flag)| {
+                meta.is_path_split = false;
                 let goal = BoogieExpr::var(&flag);
                 build_sliced_plan(&bool_defs, &dsa.vars, vec![(meta, flag)], goal)
             })
@@ -134,7 +135,7 @@ pub fn generate_vc_plans(dsa: &DsaResult, isolate_assertions: bool) -> Vec<VcPla
         let mut groups: Vec<Vec<(AssertMeta, String)>> = Vec::new();
         for item in assertions {
             match groups.last_mut() {
-                Some(last) if !item.0.is_split_here => last.push(item),
+                Some(last) if !item.0.is_split_here && !item.0.is_path_split => last.push(item),
                 _ => groups.push(vec![item]),
             }
         }

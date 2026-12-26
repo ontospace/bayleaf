@@ -61,6 +61,19 @@ impl FunctionFrame {
         })
     }
 
+    /// The function reads nothing for all arguments.
+    fn has_no_reads(&self, ctx: &mut LowerCtx<'_>) -> BoogieExpr {
+        let args = (0..self.arity).map(|i| format!("$arg{i}"));
+        let mut binders: Vec<_> = args.map(|a| (a, BoogieSort::Box)).collect();
+        let mut call_args = vec![self.value.clone()];
+        call_args.extend(binders.iter().map(|(a, _)| BoogieExpr::var(a)));
+        let set = BoogieExpr::app(ensure_reads_decl(ctx, self.arity), call_args);
+        let member = select_ref(set, &BoogieExpr::var("$o"));
+        binders.push(("$o".to_owned(), BoogieSort::Ref));
+        let trigger = vec![vec![member.clone()]];
+        BoogieExpr::forall(binders, trigger, None, BoogieExpr::not(member))
+    }
+
     /// Whether `obj` is in the frame for some arguments.
     fn includes(&self, ctx: &mut LowerCtx<'_>, obj: &BoogieExpr) -> BoogieExpr {
         let args: Vec<String> = (0..self.arity).map(|i| format!("$arg{i}")).collect();
@@ -98,6 +111,16 @@ fn select_ref(set: BoogieExpr, obj: &BoogieExpr) -> BoogieExpr {
         Box::new(set),
         Box::new(BoogieExpr::app("Box_Ref", vec![obj.clone()])),
     )
+}
+
+/// The function `f`, if `frame` is `f.reads` or `f.reads(x)`.
+fn read_function(frame: &TypedExpr) -> Option<&TypedExpr> {
+    match &frame.kind {
+        TypedExprKind::ArrowReads { callee, .. } => Some(callee),
+        // `(f.reads)(x)`
+        TypedExprKind::Apply { callee, .. } => function_of_reads(callee),
+        _ => function_of_reads(frame),
+    }
 }
 
 /// The function `f`, if `frame` is `f.reads`.
@@ -209,10 +232,11 @@ fn is_collection(ty: &Ty) -> bool {
 
 /// `obj` is an object of the current heap. Other references have nothing to read.
 fn is_readable(ctx: &LowerCtx<'_>, obj: &BoogieExpr) -> BoogieExpr {
-    BoogieExpr::and(
-        BoogieExpr::neq(obj.clone(), BoogieExpr::var("null")),
-        is_allocated_ref(&ctx.cur_heap, obj.clone()),
-    )
+    let is_object = BoogieExpr::neq(obj.clone(), BoogieExpr::var("null"));
+    if !ctx.heap_in_scope {
+        return is_object;
+    }
+    BoogieExpr::and(is_object, is_allocated_ref(&ctx.cur_heap, obj.clone()))
 }
 
 /// Each object `$o` that is a `member` is in the frame of the caller.
@@ -270,7 +294,7 @@ pub(super) fn check_function_call<S: BuildHasher + Clone>(
     call: &TypedExpr,
     callee: &FunctionHir,
     env: &HashMap<LocalId, BoogieExpr, S>,
-) -> Option<WfItem> {
+) -> Vec<WfItem> {
     let TypedExprKind::FunctionCall {
         owner_args,
         type_args,
@@ -279,14 +303,14 @@ pub(super) fn check_function_call<S: BuildHasher + Clone>(
         ..
     } = &call.kind
     else {
-        return None;
+        return Vec::new();
     };
     if ctx.cur_reads_frames.is_none() || !callee.reads_star && callee.reads.is_empty() {
-        return None;
+        return Vec::new();
     }
     let message = "insufficient reads clause to invoke function";
     if callee.reads_star {
-        return check_callee_frame(ctx, call.span, message, None);
+        return Vec::from_iter(check_callee_frame(ctx, call.span, message, None));
     }
     let mut callee_env = HashMap::new();
     for (p, a) in callee.params.iter().zip(args) {
@@ -316,9 +340,24 @@ pub(super) fn check_function_call<S: BuildHasher + Clone>(
     }
     // A function of type `-->` or `->` reads nothing.
     let reads: Vec<TypedExpr> = (callee.reads.iter())
-        .filter(|r| !function_of_reads(r).is_some_and(|f| reads_nothing(callee, args, f)))
+        .filter(|r| !read_function(r).is_some_and(|f| reads_nothing(callee, args, f)))
         .cloned()
         .collect();
+    let mut items = Vec::new();
+    for (p, a) in callee.params.iter().zip(args) {
+        if !reads.is_empty()
+            && is_function_without_reads(&a.ty)
+            && let Ty::Arrow { params, .. } = a.ty.unwrap_subset_base()
+            && let Some(value) = callee_env.get(&p.id)
+        {
+            let function = FunctionFrame {
+                value: value.clone(),
+                arity: params.len(),
+                result: None,
+            };
+            items.push(WfItem::Assume(function.has_no_reads(ctx)));
+        }
+    }
     let owner = callee.enclosing_datatype;
     let frame = ReadsFrame::new(ctx, &reads, owner, &callee_env, None);
     (
@@ -327,7 +366,16 @@ pub(super) fn check_function_call<S: BuildHasher + Clone>(
         ctx.active_type_param_tags,
         ctx.active_type_param_tys,
     ) = saved;
-    check_callee_frame(ctx, call.span, message, Some(&frame))
+    items.extend(check_callee_frame(ctx, call.span, message, Some(&frame)));
+    items
+}
+
+/// A function of type `-->` or `->`.
+fn is_function_without_reads(ty: &Ty) -> bool {
+    matches!(
+        ty.unwrap_subset_base(),
+        Ty::Arrow { kind, .. } if !matches!(kind, bayleaf_syntax::ArrowKind::Total)
+    )
 }
 
 /// The parameter `function` of `callee` has an argument with a type that does not read.
@@ -335,11 +383,5 @@ fn reads_nothing(callee: &FunctionHir, args: &[TypedExpr], function: &TypedExpr)
     let TypedExprKind::Local(id, _) = &function.kind else {
         return false;
     };
-    callee.params.iter().zip(args).any(|(p, a)| {
-        p.id == *id
-            && matches!(
-                a.ty.unwrap_subset_base(),
-                Ty::Arrow { kind, .. } if !matches!(kind, bayleaf_syntax::ArrowKind::Total)
-            )
-    })
+    (callee.params.iter().zip(args)).any(|(p, a)| p.id == *id && is_function_without_reads(&a.ty))
 }
