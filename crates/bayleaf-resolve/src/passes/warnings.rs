@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use bayleaf_core::{Diagnostic, FileId, Span};
 use bayleaf_syntax::{
     ArrowKind, Attribute, BinOp, BlockStmt, Expr, FunctionDecl, FunctionKind, LoadedUnit,
-    MethodDecl, MethodKind, SpecClause, Stmt, UnOp,
+    MethodDecl, MethodKind, SpecClause, Stmt, TypeCharacteristic, TypeParam, UnOp,
 };
 
 use crate::model::hir::{
@@ -42,6 +42,17 @@ struct Callable<'a> {
     span: Span,
 }
 
+/// Warns about each `(==)` of a ghost member: only compiled code needs it.
+fn warn_equality_params(ctx: &mut ResolverCtx, kind: &str, name: &str, params: &[TypeParam]) {
+    let is_equality = |c: &TypeCharacteristic| matches!(c, TypeCharacteristic::Equality);
+    for param in params {
+        if param.characteristics.iter().any(is_equality) {
+            let tp = &param.name;
+            ctx.warning(tp.span, format!("type parameter {} of ghost {kind} {name} is declared (==), which is unnecessary because the {kind} doesn't contain any compiled code", tp.name));
+        }
+    }
+}
+
 pub fn warn_function(ctx: &mut ResolverCtx, module: usize, decl: &FunctionDecl, f: &FunctionHir) {
     let kind = match decl.kind {
         FunctionKind::Function | FunctionKind::FunctionMethod => "function",
@@ -68,6 +79,9 @@ pub fn warn_function(ctx: &mut ResolverCtx, module: usize, decl: &FunctionDecl, 
     );
     if needs_axiom {
         warn_bodyless(ctx, "function", decl.span, &decl.specs);
+    }
+    if f.is_ghost {
+        warn_equality_params(ctx, kind, &decl.name.name, &decl.type_params);
     }
 }
 
@@ -96,6 +110,11 @@ pub fn warn_method(ctx: &mut ResolverCtx, module: usize, decl: &MethodDecl, m: &
     };
     if warn_callable(ctx, &callable) {
         warn_bodyless(ctx, "method", decl.span, &decl.specs);
+    }
+    if m.is_ghost
+        && let Some(name) = &decl.name
+    {
+        warn_equality_params(ctx, kind, &name.name, &decl.type_params);
     }
     if m.is_ghost && decl.body.is_some() && m.returns.is_empty() {
         let names: Vec<&str> = m.params.iter().map(|param| param.name.as_str()).collect();

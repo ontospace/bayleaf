@@ -15,11 +15,11 @@ use crate::model::scope::{
     CastTypes, DeferredMemberCheck, LocalBinding, LocalScope, OperandCheck, PatternPlace,
     ResolverCtx, TypeDef, ValueDef,
 };
-use crate::model::types::{DefId, LocalId, Ty};
+use crate::model::types::{DefId, LocalId, Ty, arrow_generality};
 use crate::passes::decl_resolve::resolve_local_type_expr;
 use crate::passes::local_types::{
-    check_inferred_operand, is_display_with_type, is_reference, join_references, join_values,
-    needs_downcast, resolve_call_args, variance_of,
+    check_inferred_operand, declare_open_var, inferred_type, is_display_with_type, is_reference,
+    join_references, join_values, needs_downcast, resolve_call_args, variance_of,
 };
 use crate::passes::mismatch::{Callee, Target, report, report_value, resolve_value, retarget};
 use crate::passes::stmt_resolve::ty_has_proxy;
@@ -2780,8 +2780,13 @@ fn declare_let_vars(
     for (idx, bv) in spec.vars.iter().enumerate() {
         let id = ctx.alloc_local();
         let ty = resolve_let_var_ty(ctx, scope, spec, bv, idx, r_rhs);
+        let value = r_rhs.get(idx).filter(|_| bv.destruct_path.is_none());
+        let is_open = spec.is_such_that
+            || value.is_some_and(|v| inferred_type(ctx, v) != ctx.unifier.resolve(&v.ty));
         if bv.ty.is_some() {
             ctx.typed_locals.insert(id);
+        } else if is_open {
+            declare_open_var(ctx, scope, id, bv.name.span);
         }
         let eff_ghost = spec.is_ghost || is_let_var_field_ghost(ctx, spec, bv, idx, r_rhs);
         let zero_ctor = if !spec.is_such_that && bv.destruct_path.is_some() && bv.ty.is_none() {
@@ -7546,7 +7551,14 @@ fn resolve_display_elements(
             let re = resolve_expr(ctx, scope, e, None);
             let cur_res = ctx.unifier.resolve(&cur_elem);
             let re_res = ctx.unifier.resolve(&re.ty);
-            if !ctx.unifier.unify(&cur_res, &re_res) {
+            if ctx.unifier.unify(&cur_res, &re_res) {
+                // An element with a precondition makes the type of all elements partial.
+                if let (Ty::Arrow { kind, .. }, Ty::Arrow { kind: later, .. }) = (&cur_res, &re_res)
+                    && arrow_generality(*later) > arrow_generality(*kind)
+                {
+                    cur_elem = re_res;
+                }
+            } else {
                 let cur_res = resolve_failed_ty(&ctx.unifier, &cur_res);
                 let re_res = resolve_failed_ty(&ctx.unifier, &re_res);
                 let refresh = ctx.type_system_refresh;
@@ -7869,9 +7881,11 @@ pub fn resolve_bound_vars_with_domains(
         let dom_ty = resolved_dom
             .as_ref()
             .map(|rd| collection_elem_ty(ctx, &rd.ty));
-        let ty = match &bv.ty {
-            Some(te) => resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te),
-            None => dom_ty.unwrap_or_else(|| ctx.unifier.fresh_proxy()),
+        let ty = if let Some(te) = &bv.ty {
+            resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te)
+        } else {
+            declare_open_var(ctx, scope, id, bv.name.span);
+            dom_ty.unwrap_or_else(|| ctx.unifier.fresh_proxy())
         };
         ctx.check_new_name(scope, kind, &bv.name.name, bv.name.span);
         scope.insert(

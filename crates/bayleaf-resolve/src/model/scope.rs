@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, FileId, Span};
@@ -222,6 +223,8 @@ pub struct ResolverCtx {
     /// and no use that needs a subset type, with their names. A value of such a variable has the
     /// base type.
     pub open_vars: HashMap<LocalId, Span>,
+    /// The open variables whose base type went into the type of another variable.
+    pub used_open_vars: RefCell<HashSet<LocalId>>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     /// Operands that must be bitvectors or integers when all types are known.
     pub deferred_operands: Vec<OperandCheck>,
@@ -324,6 +327,7 @@ impl ResolverCtx {
             provisional_types: Vec::new(),
             inferred_locals: HashSet::new(),
             open_vars: HashMap::new(),
+            used_open_vars: RefCell::new(HashSet::new()),
             deferred_in_bounds: Vec::new(),
             deferred_operands: Vec::new(),
             mismatches: Vec::new(),

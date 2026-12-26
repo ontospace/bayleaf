@@ -27,8 +27,8 @@ use crate::passes::expr_resolve::{
     resolve_frame, resolve_new_expr, resolve_pattern, try_extract_module_path,
 };
 use crate::passes::local_types::{
-    check_method_results, declare_open_vars, is_display_with_type, is_reference, is_wrong_sum,
-    needs_downcast, number_type, resolve_body, resolve_call_args, type_from_value,
+    check_method_results, declare_open_var, inferred_type, is_display_with_type, is_reference,
+    is_wrong_sum, needs_downcast, number_type, resolve_body, resolve_call_args,
 };
 use crate::passes::local_types::{check_value, method_kind};
 use crate::passes::mismatch::{
@@ -3419,7 +3419,7 @@ fn infer_var_decl_ty(
                 {
                     return Some(ext_val);
                 }
-                Some(type_from_value(ctx, e))
+                Some(inferred_type(ctx, e))
             }
             TypedAssignRhs::Havoc(_) => None,
         })
@@ -3649,7 +3649,9 @@ fn resolve_var_decl_exprs(
     };
     let mut r_vars = build_var_decl_bindings(ctx, scope, attrs, is_ghost, vars, &rhs_state);
     if matches!(init, Some(VarInit::SuchThat { .. })) {
-        declare_open_vars(ctx, scope, vars, &r_vars);
+        for (bv, var) in vars.iter().zip(&r_vars).filter(|(bv, _)| bv.ty.is_none()) {
+            declare_open_var(ctx, scope, var.id, bv.name.span);
+        }
     }
 
     let in_start = ctx.deferred_in_bounds.len();
@@ -4666,7 +4668,6 @@ fn resolve_forall_stmt(
     scope.push_frame();
     let (r_binders, dom_preds) =
         resolve_bound_vars_with_domains(ctx, scope, "local-variable", binders);
-    declare_open_vars(ctx, scope, binders, &r_binders);
     let r_range = conjoin_binder_ranges(ctx, scope, binders, dom_preds, range, span);
     let r_ensures: Vec<TypedExpr> = ensures
         .iter()
@@ -6930,7 +6931,6 @@ fn resolve_guard_vars(
     scope.push_frame();
     let first_warning = ctx.warnings.len();
     let mut bs = resolve_bound_vars(ctx, scope, guard_vars);
-    declare_open_vars(ctx, scope, guard_vars, &bs);
     // Dafny resolves the variables of a binding guard two times: for the guard and for the branch.
     ctx.warnings.extend_from_within(first_warning..);
     if !scope.in_ghost_or_spec {

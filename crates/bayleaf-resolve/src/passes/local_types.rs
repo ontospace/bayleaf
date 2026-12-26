@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, Span};
-use bayleaf_syntax::{BinOp, BlockStmt, BoundVar, Expr, MethodKind, TypeVariance, UnOp};
+use bayleaf_syntax::{BinOp, BlockStmt, Expr, MethodKind, TypeVariance, UnOp};
 
 use crate::model::hir::{
     ResolvedProgram, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind,
@@ -74,6 +74,7 @@ impl Snapshot {
         let is_kept = |id: &LocalId| id.0 < self.next_local_id;
         ctx.inferred_locals.retain(is_kept);
         ctx.open_vars.retain(|id, _| is_kept(id));
+        ctx.used_open_vars.borrow_mut().retain(is_kept);
         ctx.typed_locals.retain(is_kept);
         ctx.deferred_members.truncate(self.deferred_members);
         ctx.deferred_in_bounds.truncate(self.deferred_in_bounds);
@@ -100,8 +101,8 @@ pub fn resolve_body(
     for round in 0.. {
         let snapshot = Snapshot::take(ctx);
         let body = resolve_block(ctx, scope, block);
-        let next = final_types(ctx, scope, &body, &final_locals);
-        let next_vars = find_subset_vars(ctx, &body, &subset_vars);
+        let mut next = final_types(ctx, scope, &body, &final_locals);
+        let next_vars = find_subset_vars(ctx, scope, &body, &subset_vars, &mut next);
         if round == MAX_ROUNDS || next == final_locals && next_vars == subset_vars {
             snapshot.keep(ctx);
             return body;
@@ -116,46 +117,74 @@ pub fn resolve_body(
     Vec::new()
 }
 
-/// Records the variables without a declared type that a statement binds.
-pub fn declare_open_vars(
-    ctx: &mut ResolverCtx,
-    scope: &LocalScope,
-    binders: &[BoundVar],
-    vars: &[VarDeclHir],
-) {
-    let open = (binders.iter().zip(vars))
-        .filter(|(binder, _)| binder.ty.is_none() && !scope.subset_vars.contains(&binder.name.span))
-        .map(|(binder, var)| (var.id, binder.name.span));
-    ctx.open_vars.extend(open);
+/// Records a bound variable without a declared type.
+pub fn declare_open_var(ctx: &mut ResolverCtx, scope: &LocalScope, id: LocalId, name: Span) {
+    if !scope.subset_vars.contains(&name) {
+        ctx.open_vars.insert(id, name);
+    }
 }
 
-/// Finds the bound variables with a use as a value of a declared subset type, such as an argument
-/// for `n: nat`. The old type system gives such a variable the subset type.
-fn find_subset_vars(ctx: &ResolverCtx, body: &[TypedStmt], known: &HashSet<Span>) -> HashSet<Span> {
+/// Finds the types that the uses of bound variables give them in the old type system.
+///
+/// - A variable that is a value for one declared subset type, such as an argument for `n: nat`, has
+///   that type. The result has the names of these variables.
+/// - Any other variable has the base type. It goes to `locals` if the body assigns to it.
+fn find_subset_vars(
+    ctx: &ResolverCtx,
+    scope: &LocalScope,
+    body: &[TypedStmt],
+    known: &HashSet<Span>,
+    locals: &mut HashMap<Span, FinalLocal>,
+) -> HashSet<Span> {
+    let mut result = known.clone();
+    if ctx.open_vars.is_empty() {
+        return result;
+    }
     let mut finder = SubsetUses {
         ctx,
-        used: HashSet::new(),
+        used: HashMap::new(),
+        assigned: HashSet::new(),
     };
-    if !ctx.type_system_refresh && !ctx.open_vars.is_empty() {
-        for stmt in body {
-            finder.visit_stmt(stmt);
+    for stmt in body {
+        finder.visit_stmt(stmt);
+    }
+    let is_subset = |id: &LocalId| {
+        !ctx.type_system_refresh && finder.used.get(id).is_some_and(|types| types.len() == 1)
+    };
+    let used = ctx.used_open_vars.borrow();
+    result.extend(
+        (used.iter().filter(|id| is_subset(id))).filter_map(|id| ctx.open_vars.get(id).copied()),
+    );
+    for id in &finder.assigned {
+        if let (Some(name), Some(first)) = (ctx.open_vars.get(id), scope.first_types.get(id))
+            && !is_subset(id)
+            && !locals.contains_key(name)
+        {
+            let ty = ctx.unifier.resolve(&first.ty);
+            if matches!(ty, Ty::Nat | Ty::Subset { .. }) {
+                let ty = base_type(&ty);
+                let is_fixed = false;
+                locals.insert(*name, FinalLocal { ty, is_fixed });
+            }
         }
     }
-    let used = finder.used.iter().filter_map(|id| ctx.open_vars.get(id));
-    known.iter().chain(used).copied().collect()
+    result
 }
 
 struct SubsetUses<'a> {
     ctx: &'a ResolverCtx,
-    used: HashSet<LocalId>,
+    /// The declared subset types for which a variable is a value.
+    used: HashMap<LocalId, HashSet<Ty>>,
+    assigned: HashSet<LocalId>,
 }
 
 impl SubsetUses<'_> {
     fn value(&mut self, value: &TypedExpr, want: &Ty) {
+        let want = self.ctx.unifier.resolve(want);
         if let TypedExprKind::Local(id, _) = &value.kind
-            && matches!(self.ctx.unifier.resolve(want), Ty::Nat | Ty::Subset { .. })
+            && matches!(want, Ty::Nat | Ty::Subset { .. })
         {
-            self.used.insert(*id);
+            self.used.entry(*id).or_default().insert(want);
         }
     }
 
@@ -166,6 +195,9 @@ impl SubsetUses<'_> {
     }
 
     fn assigned(&mut self, lhs: &TypedAssignLhs, rhs: &TypedAssignRhs) {
+        if let TypedAssignLhs::Local(id, ..) = lhs {
+            self.assigned.insert(*id);
+        }
         let is_inferred =
             matches!(lhs, TypedAssignLhs::Local(id, ..) if self.ctx.inferred_locals.contains(id));
         if let TypedAssignRhs::Expr(value) = rhs
@@ -241,18 +273,113 @@ impl HirVisitor for SubsetUses<'_> {
     }
 }
 
-/// The type that a variable without a declared type gets from its first value.
+/// The type that a variable without a declared type gets from a value.
+///
+/// Dafny gives the type `nat` or another subset type only to a value whose type a declaration
+/// states. An operation such as `|s|` or `n + 1` has the type `int`, and a bound variable without a
+/// declared type has the base type.
 #[must_use]
-pub fn type_from_value(ctx: &ResolverCtx, value: &TypedExpr) -> Ty {
+pub fn inferred_type(ctx: &ResolverCtx, value: &TypedExpr) -> Ty {
     let ty = ctx.unifier.resolve(&value.ty);
-    let is_open =
-        matches!(&value.kind, TypedExprKind::Local(id, _) if ctx.open_vars.contains_key(id));
-    match (&ty, ty.unwrap_subset_base()) {
-        (Ty::Nat, _) if !is_declared_nat(ctx, value) => Ty::Int,
-        (Ty::Subset { .. }, Ty::Nat) if is_open => Ty::Int,
-        (Ty::Subset { .. }, base) if is_open => base.clone(),
+    let part = |part: &TypedExpr| inferred_type(ctx, part);
+    let variable = |var: &VarDeclHir| inferred_variable(ctx, var.id, ctx.unifier.resolve(&var.ty));
+    match (&value.kind, &ty) {
+        (TypedExprKind::Local(id, _), _) => inferred_variable(ctx, *id, ty),
+        (
+            TypedExprKind::IntLit(_)
+            | TypedExprKind::Cardinality(_)
+            | TypedExprKind::Unary { .. }
+            | TypedExprKind::Binary { .. },
+            Ty::Nat,
+        ) => Ty::Int,
+        (TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. }, _) => {
+            part(body)
+        }
+        (
+            TypedExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            },
+            _,
+        ) => common_type(ctx, ty, [&**then_branch, &**else_branch].map(part)),
+        (TypedExprKind::Match { cases, .. }, _) => {
+            common_type(ctx, ty, cases.iter().map(|case| part(&case.body)))
+        }
+        (TypedExprKind::Tuple(parts), Ty::Tuple(_)) => Ty::Tuple(parts.iter().map(part).collect()),
+        (TypedExprKind::SeqDisplay(elems), Ty::Seq(elem)) => {
+            Ty::Seq(Box::new(element_type(ctx, elem, elems)))
+        }
+        (TypedExprKind::SetDisplay { elems, .. }, Ty::Set(elem)) => {
+            Ty::Set(Box::new(element_type(ctx, elem, elems)))
+        }
+        (TypedExprKind::SetDisplay { elems, .. }, Ty::ISet(elem)) => {
+            Ty::ISet(Box::new(element_type(ctx, elem, elems)))
+        }
+        (TypedExprKind::MultiSetDisplay(elems), Ty::MultiSet(elem)) => {
+            Ty::MultiSet(Box::new(element_type(ctx, elem, elems)))
+        }
+        (
+            TypedExprKind::SetComprehension {
+                binders,
+                term,
+                map_val,
+                ..
+            },
+            _,
+        ) => {
+            let key = match (term, binders.as_slice()) {
+                (Some(term), _) => Some(part(term)),
+                (None, [binder]) => Some(variable(binder)),
+                (None, _) => None,
+            };
+            let value = map_val.as_ref().map(|value| part(value));
+            match (&ty, key, value) {
+                (Ty::Set(_), Some(key), _) => Ty::Set(Box::new(key)),
+                (Ty::ISet(_), Some(key), _) => Ty::ISet(Box::new(key)),
+                (Ty::Map(..), Some(key), Some(value)) => Ty::Map(Box::new(key), Box::new(value)),
+                (Ty::IMap(..), Some(key), Some(value)) => Ty::IMap(Box::new(key), Box::new(value)),
+                _ => ty,
+            }
+        }
         _ => ty,
     }
+}
+
+fn inferred_variable(ctx: &ResolverCtx, id: LocalId, ty: Ty) -> Ty {
+    if !matches!(ty, Ty::Nat | Ty::Subset { .. }) || !ctx.open_vars.contains_key(&id) {
+        return ty;
+    }
+    ctx.used_open_vars.borrow_mut().insert(id);
+    base_type(&ty)
+}
+
+fn base_type(ty: &Ty) -> Ty {
+    match ty.unwrap_subset_base() {
+        Ty::Nat => Ty::Int,
+        base => base.clone(),
+    }
+}
+
+/// The type of an expression with one of several values.
+fn common_type(ctx: &ResolverCtx, ty: Ty, values: impl IntoIterator<Item = Ty>) -> Ty {
+    let mut values = values.into_iter();
+    let first = values.next();
+    let joined = first.and_then(|first| {
+        values.try_fold(first, |a, b| {
+            join_types(&ctx.program, ctx.type_system_refresh, &a, &b)
+        })
+    });
+    joined.unwrap_or(ty)
+}
+
+/// The type of the elements of a display. One element with a declared type decides it.
+fn element_type(ctx: &ResolverCtx, elem: &Ty, elems: &[TypedExpr]) -> Ty {
+    let types: Vec<Ty> = elems.iter().map(|e| inferred_type(ctx, e)).collect();
+    if types.contains(elem) {
+        return elem.clone();
+    }
+    common_type(ctx, elem.clone(), types)
 }
 
 fn final_types(
@@ -339,29 +466,6 @@ impl HirVisitor for FixedLocals {
     }
 }
 
-/// Whether the declaration of a variable or function gives the value the type `nat`. Dafny gives
-/// other values of that kind, such as `|s|` and `n + 1`, the type `int`.
-#[must_use]
-pub fn is_declared_nat(ctx: &ResolverCtx, value: &TypedExpr) -> bool {
-    match &value.kind {
-        TypedExprKind::IntLit(_)
-        | TypedExprKind::Cardinality(_)
-        | TypedExprKind::Unary { .. }
-        | TypedExprKind::Binary { .. } => false,
-        TypedExprKind::Local(id, _) if ctx.open_vars.contains_key(id) => false,
-        TypedExprKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => is_declared_nat(ctx, then_branch) && is_declared_nat(ctx, else_branch),
-        TypedExprKind::Match { cases, .. } => {
-            cases.iter().all(|case| is_declared_nat(ctx, &case.body))
-        }
-        TypedExprKind::Let { body, .. } => is_declared_nat(ctx, body),
-        _ => matches!(ctx.unifier.resolve(&value.ty), Ty::Nat),
-    }
-}
-
 /// The type `nat` or `int` that a later value gives a local variable. The old type system keeps
 /// `nat` for `x := x - 1` and `x := 3`, and the verifier checks the value.
 #[must_use]
@@ -395,7 +499,7 @@ pub fn number_type(
     let is_number = (scope.first_types.get(&local)).is_some_and(|first| first.is_number);
     if uses_only(local, value, &mut is_used) && (!ctx.type_system_refresh || is_number && is_used) {
         Ty::Nat
-    } else if is_declared_nat(ctx, value) {
+    } else if matches!(inferred_type(ctx, value), Ty::Nat) {
         ty
     } else {
         Ty::Int
@@ -868,6 +972,7 @@ pub fn resolve_call_args(
     snapshot.restore(ctx);
     let snapshot = Snapshot::take(ctx);
     let mut bounds = Bounds::default();
+    let mut literals = Vec::new();
     for (arg, formal) in args.iter().zip(formals) {
         if let Some(formal) = formal
             && (!needs_expected_context(arg) || has_own_type(arg))
@@ -875,9 +980,18 @@ pub fn resolve_call_args(
             let value = resolve_expr(ctx, scope, arg, None);
             let actual = resolve_failed_ty(&ctx.unifier, &value.ty);
             let formal = ctx.unifier.resolve(formal);
+            if let Ty::Proxy(id) = formal
+                && is_literal_number(arg)
+            {
+                literals.push((id, Position::Lower, actual));
+                continue;
+            }
             bounds.collect(&ctx.program, &open, &formal, &actual, Position::Lower);
         }
     }
+    // A number takes the type of the other arguments. It decides only if there are none.
+    literals.retain(|(id, ..)| bounds.entries.iter().all(|(other, ..)| other != id));
+    bounds.entries.extend(literals);
     snapshot.restore(ctx);
     let snapshot = Snapshot::take(ctx);
     let mut chosen = bounds.choose(ctx);
@@ -912,6 +1026,26 @@ fn with_new_variables(
             .or_insert_with(|| ctx.unifier.fresh_proxy())
             .clone(),
         _ => ty.map_children(&mut |child| with_new_variables(ctx, child, first_new, renamed)),
+    }
+}
+
+/// A number without variables, such as `-1` or `1 - 2`.
+fn is_literal_number(expr: &Expr) -> bool {
+    match expr {
+        Expr::IntLit(..) | Expr::RealLit(..) => true,
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+            ..
+        }
+        | Expr::Paren(expr, _) => is_literal_number(expr),
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+            left,
+            right,
+            ..
+        } => is_literal_number(left) && is_literal_number(right),
+        _ => false,
     }
 }
 
