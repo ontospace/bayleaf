@@ -4045,7 +4045,14 @@ fn lower_rhs_with_alloc(
             if dim_exprs.len() == 1
                 && let Some(init_e) = init
             {
-                pb.emit_wf(init_e, out);
+                if let TypedExprKind::SeqDisplay(elems) = &init_e.kind {
+                    // Each element has a check for the element type of the array.
+                    for elem in elems {
+                        pb.emit_wf(elem, out);
+                    }
+                } else {
+                    pb.emit_wf(init_e, out);
+                }
                 let arr_len = dim_exprs[0].clone();
                 match &init_e.kind {
                     TypedExprKind::Lambda { params, body, .. } => {
@@ -4090,12 +4097,7 @@ fn lower_rhs_with_alloc(
                         }
                         for (k, el) in es.iter().enumerate() {
                             let le = lower_expr(pb.ctx, el, &pb.env, fuel.clone());
-                            // The elements of another display were checked with the display.
-                            if init_e.is_null_display()
-                                || super::element_type(&init_e.ty) != Some(elem_ty)
-                            {
-                                assert_value_type(pb, el, &le, elem_ty, out);
-                            }
+                            assert_value_type(pb, el, &le, elem_ty, out);
                             out.push(BoogieCmd::Assume(BoogieExpr::eq(
                                 BoogieExpr::app(
                                     "read",

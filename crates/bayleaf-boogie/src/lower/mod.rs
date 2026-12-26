@@ -1551,6 +1551,28 @@ impl<'a> LowerCtx<'a> {
         parts.into_iter().flatten().reduce(BoogieExpr::and)
     }
 
+    /// Each function of type `src` is a value of the arrow type `dst`, which has a kind that is not more
+    /// specific. Only `~>` also allows other types, in the direction of the variance.
+    fn is_wider_arrow(&self, src: &Ty, dst: &Ty) -> bool {
+        let (
+            Ty::Arrow { params, ret, .. },
+            Ty::Arrow {
+                params: to_params,
+                ret: to_ret,
+                kind,
+            },
+        ) = (src, dst)
+        else {
+            return false;
+        };
+        let is_same = params == to_params && ret == to_ret;
+        let is_allowed = matches!(kind, bayleaf_syntax::ArrowKind::Total)
+            && params.len() == to_params.len()
+            && (to_params.iter().zip(params)).all(|(to, from)| self.is_static_subtype(to, from))
+            && self.is_static_subtype(ret, to_ret);
+        (is_same || is_allowed) && !narrows_arrow(src, dst)
+    }
+
     /// The part of the obligation "`expr` of type `src` has the type `dst`" that comes from other type
     /// arguments of a datatype or an abstract type, where the declared variance does not allow them.
     /// As in Dafny, a value whose constructor has no such field has the type `dst` too.
@@ -1570,9 +1592,14 @@ impl<'a> LowerCtx<'a> {
             BoogieExpr::app("$IsType", vec![self.box_expr(value.clone(), ty), tag])
         };
         match (src, dst) {
-            (Ty::Opaque { id: from, .. }, Ty::Opaque { id: to, .. }) if from == to => {
-                Some(unprovable(expr, dst))
-            }
+            (
+                Ty::Opaque {
+                    id: from,
+                    args: own,
+                    ..
+                },
+                Ty::Opaque { id: to, args, .. },
+            ) if from == to && own != args => Some(unprovable(expr, dst)),
             (
                 Ty::Datatype {
                     id: from,
@@ -1598,7 +1625,7 @@ impl<'a> LowerCtx<'a> {
                     let value = self.coerce_to_expected_sort(value, &field.ty, &to);
                     let is_recursive = matches!(&to, Ty::Datatype { id, .. } if *id == dt.id);
                     let part = if matches!(to, Ty::Arrow { .. }) {
-                        Some(unprovable(&value, &to))
+                        (!self.is_wider_arrow(&from, &to)).then(|| unprovable(&value, &to))
                     } else if is_recursive || depth > 3 {
                         // The predicate for `dst` has the condition for the fields of its fields.
                         (!self.ty_has_refinement_constraint(dst)).then(|| unprovable(&value, &to))
@@ -1823,6 +1850,29 @@ impl<'a> LowerCtx<'a> {
         // Each value of a basic type has that type.
         if matches!(e.ty, Ty::Bool | Ty::Int | Ty::Real | Ty::Char) {
             return true;
+        }
+        // The context gives such a type to a literal or an operation, whose value can be outside of it.
+        let is_new_value = matches!(
+            e.kind,
+            TypedExprKind::StringLit(..)
+                | TypedExprKind::SeqDisplay(_)
+                | TypedExprKind::SetDisplay { .. }
+                | TypedExprKind::MultiSetDisplay(_)
+                | TypedExprKind::MapDisplay { .. }
+                | TypedExprKind::DatatypeCtor { .. }
+                | TypedExprKind::DatatypeUpdate { .. }
+                | TypedExprKind::IndexUpdate { .. }
+                | TypedExprKind::MapMember { .. }
+                | TypedExprKind::Slice { .. }
+                | TypedExprKind::Lambda { .. }
+                | TypedExprKind::Binary { .. }
+                | TypedExprKind::SeqComprehension { .. }
+                | TypedExprKind::SetComprehension { .. }
+                | TypedExprKind::MultiSetFrom(_)
+                | TypedExprKind::Tuple(_)
+        );
+        if is_new_value && matches!(e.ty, Ty::Subset { .. } | Ty::Newtype { .. }) {
+            return false;
         }
         match &e.kind {
             TypedExprKind::Local(..)

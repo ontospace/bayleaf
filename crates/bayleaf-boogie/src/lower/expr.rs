@@ -8498,6 +8498,100 @@ fn wf_argument_type(
     }
 }
 
+/// The values of a collection display that need a check, each with the type that it must have.
+fn display_elements(display: &TypedExpr) -> Vec<(&TypedExpr, &Ty)> {
+    let is_checked = !display.is_null_display();
+    match (&display.kind, display.ty.unwrap_subset_base()) {
+        (
+            TypedExprKind::SeqDisplay(elems)
+            | TypedExprKind::SetDisplay { elems, .. }
+            | TypedExprKind::MultiSetDisplay(elems),
+            Ty::Seq(ty) | Ty::Set(ty) | Ty::ISet(ty) | Ty::MultiSet(ty),
+        ) if is_checked => elems.iter().map(|x| (x, ty.as_ref())).collect(),
+        (
+            TypedExprKind::MapDisplay { entries, .. },
+            Ty::Map(key_ty, value_ty) | Ty::IMap(key_ty, value_ty),
+        ) => (entries.iter())
+            .flat_map(|(k, v)| {
+                let value = is_checked.then_some((v, value_ty.as_ref()));
+                std::iter::once((k, key_ty.as_ref())).chain(value)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Checks the values in a collection display. Dafny
+/// infers the type of the display from its elements without the constraints of subset types, so it is
+/// the display that has the wrong type, and not the element.
+fn wf_display_elements<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    display: &TypedExpr,
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    out: &mut Vec<WfItem>,
+) {
+    let elems = display_elements(display);
+    let mut checks = Vec::new();
+    for (e, ty) in &elems {
+        wf_element_type(ctx, e, ty, env, &mut checks);
+    }
+    let dst = display.ty.unwrap_subset_base();
+    // The type of an element, for a type whose constraint the display does not have.
+    let source = |ty: &Ty| -> Option<Ty> {
+        match ty {
+            Ty::Nat => Some(Ty::Int),
+            Ty::Subset { .. } => {
+                let base = ty.unwrap_subset_base();
+                Some(if *base == Ty::Nat {
+                    Ty::Int
+                } else {
+                    base.clone()
+                })
+            }
+            Ty::Arrow { .. } => elems.iter().filter(|(_, to)| *to == ty).find_map(|(e, _)| {
+                let own = ctx.own_type(e);
+                let fits = super::is_value_subtype(&own, ty) && !super::narrows_arrow(&own, ty);
+                (!fits).then(|| own.into_owned())
+            }),
+            _ => None,
+        }
+    };
+    let source_entry = |k: &Ty, v: &Ty| match (source(k), source(v)) {
+        (None, None) => None,
+        (key, value) => {
+            let (key, value) = (
+                key.unwrap_or_else(|| k.clone()),
+                value.unwrap_or_else(|| v.clone()),
+            );
+            Some((Box::new(key), Box::new(value)))
+        }
+    };
+    let src = match dst {
+        Ty::Seq(t) => source(t).map(|t| Ty::Seq(Box::new(t))),
+        Ty::Set(t) => source(t).map(|t| Ty::Set(Box::new(t))),
+        Ty::ISet(t) => source(t).map(|t| Ty::ISet(Box::new(t))),
+        Ty::MultiSet(t) => source(t).map(|t| Ty::MultiSet(Box::new(t))),
+        Ty::Map(k, v) => source_entry(k, v).map(|(k, v)| Ty::Map(k, v)),
+        Ty::IMap(k, v) => source_entry(k, v).map(|(k, v)| Ty::IMap(k, v)),
+        _ => None,
+    };
+    let Some(src) = src else {
+        out.append(&mut checks);
+        return;
+    };
+    let mut conditions = Vec::new();
+    for check in checks {
+        match check {
+            WfItem::AssertType(_, _, condition) => conditions.push(condition),
+            other => out.push(other),
+        }
+    }
+    if let Some(condition) = conditions.into_iter().reduce(BoogieExpr::and) {
+        let message = ctx.type_check_message(&src, dst);
+        out.push(WfItem::AssertType(display.span, message, condition));
+    }
+}
+
 /// Checks that `e`, an element of a collection or a tuple, has the type `ty`.
 fn wf_element_type<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
@@ -9324,37 +9418,32 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
                 }
             }
         }
-        TypedExprKind::Tuple(xs)
-        | TypedExprKind::SeqDisplay(xs)
-        | TypedExprKind::SetDisplay { elems: xs, .. }
-        | TypedExprKind::MultiSetDisplay(xs) => {
+        TypedExprKind::Tuple(xs) => {
+            let tys = match expr.ty.unwrap_subset_base() {
+                Ty::Tuple(tys) => tys.as_slice(),
+                _ => &[],
+            };
             for (i, x) in xs.iter().enumerate() {
                 wf_expr_inner(ctx, x, env, current_fn, fuel, out);
-                let elem_ty = match expr.ty.unwrap_subset_base() {
-                    Ty::Tuple(tys) => tys.get(i),
-                    Ty::Seq(t) | Ty::Set(t) | Ty::ISet(t) | Ty::MultiSet(t) => Some(t.as_ref()),
-                    _ => None,
-                };
-                if let Some(elem_ty) = elem_ty
-                    && !expr.is_null_display()
-                {
-                    wf_element_type(ctx, x, elem_ty, env, out);
+                if let Some(ty) = tys.get(i) {
+                    wf_element_type(ctx, x, ty, env, out);
                 }
             }
+        }
+        TypedExprKind::SeqDisplay(xs)
+        | TypedExprKind::SetDisplay { elems: xs, .. }
+        | TypedExprKind::MultiSetDisplay(xs) => {
+            for x in xs {
+                wf_expr_inner(ctx, x, env, current_fn, fuel, out);
+            }
+            wf_display_elements(ctx, expr, env, out);
         }
         TypedExprKind::MapDisplay { entries, .. } => {
             for (k, v) in entries {
                 wf_expr_inner(ctx, k, env, current_fn, fuel, out);
                 wf_expr_inner(ctx, v, env, current_fn, fuel, out);
-                if let Ty::Map(key_ty, value_ty) | Ty::IMap(key_ty, value_ty) =
-                    expr.ty.unwrap_subset_base()
-                {
-                    wf_element_type(ctx, k, key_ty, env, out);
-                    if !expr.is_null_display() {
-                        wf_element_type(ctx, v, value_ty, env, out);
-                    }
-                }
             }
+            wf_display_elements(ctx, expr, env, out);
         }
         TypedExprKind::IndexUpdate { .. } => {
             wf_index_update_expr(ctx, expr, env, current_fn, fuel, out);

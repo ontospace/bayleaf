@@ -31,7 +31,8 @@ fn check(options: &[&str], src: &str, expected: &[(usize, &str)]) {
     let (exit, found) = errors(options, src);
     let found: Vec<(usize, &str)> = found.iter().map(|(l, t)| (*l, t.as_str())).collect();
     assert_eq!(found, expected);
-    assert_eq!(exit, ExitValue::VerificationError);
+    let is_verified = expected.is_empty();
+    assert_eq!(exit == ExitValue::Success, is_verified, "{exit:?}");
 }
 
 /// Each implicit or explicit downcast needs a proof of the dynamic type.
@@ -1761,4 +1762,381 @@ method Good2(x: int) returns (r: nat) { if x < 0 { return -x; } return x; }
         ),
     ];
     check(&[], src, &expected);
+}
+
+/// A value with a function inside fits only if the function fits, for each pair of arrow kinds.
+#[test]
+fn arrow_types_as_type_arguments_have_a_check() {
+    let src = r"
+datatype Pack<T> = Pack(ghost c: T)
+datatype Cov<+T> = Cov(c: T)
+method PackPP(x: Pack<()->bool>) returns (y: Pack<()->bool>) { y := x; }
+method PackPQ(x: Pack<()->bool>) returns (y: Pack<()-->bool>) { y := x; }
+method PackPR(x: Pack<()->bool>) returns (y: Pack<()~>bool>) { y := x; }
+method PackQP(x: Pack<()-->bool>) returns (y: Pack<()->bool>) { y := x; }
+method PackQQ(x: Pack<()-->bool>) returns (y: Pack<()-->bool>) { y := x; }
+method PackQR(x: Pack<()-->bool>) returns (y: Pack<()~>bool>) { y := x; }
+method PackRP(x: Pack<()~>bool>) returns (y: Pack<()->bool>) { y := x; }
+method PackRQ(x: Pack<()~>bool>) returns (y: Pack<()-->bool>) { y := x; }
+method PackRR(x: Pack<()~>bool>) returns (y: Pack<()~>bool>) { y := x; }
+method CovPP(x: Cov<()->bool>) returns (y: Cov<()->bool>) { y := x; }
+method CovPQ(x: Cov<()->bool>) returns (y: Cov<()-->bool>) { y := x; }
+method CovPR(x: Cov<()->bool>) returns (y: Cov<()~>bool>) { y := x; }
+method CovQP(x: Cov<()-->bool>) returns (y: Cov<()->bool>) { y := x; }
+method CovQQ(x: Cov<()-->bool>) returns (y: Cov<()-->bool>) { y := x; }
+method CovQR(x: Cov<()-->bool>) returns (y: Cov<()~>bool>) { y := x; }
+method CovRP(x: Cov<()~>bool>) returns (y: Cov<()->bool>) { y := x; }
+method CovRQ(x: Cov<()~>bool>) returns (y: Cov<()-->bool>) { y := x; }
+method CovRR(x: Cov<()~>bool>) returns (y: Cov<()~>bool>) { y := x; }
+method Vintmgboolnatmgbool(x: Pack<int->bool>) returns (y: Pack<nat->bool>) { y := x; }
+method Vnatmgboolintmgbool(x: Pack<nat->bool>) returns (y: Pack<int->bool>) { y := x; }
+method Vintmgnatintmgint(x: Pack<int->nat>) returns (y: Pack<int->int>) { y := x; }
+method Vintmgnatintmmgint(x: Pack<int->nat>) returns (y: Pack<int-->int>) { y := x; }
+method Vintmgnatnattgint(x: Pack<int->nat>) returns (y: Pack<nat~>int>) { y := x; }
+method Vintmgintintmgnat(x: Pack<int->int>) returns (y: Pack<int->nat>) { y := x; }
+method Vintmgintintmmgint(x: Pack<int->int>) returns (y: Pack<int-->int>) { y := x; }
+method Vintmgintnattgint(x: Pack<int->int>) returns (y: Pack<nat~>int>) { y := x; }
+method K1(r: array<Pack<() ~> bool>>) requires r.Length != 0 modifies r { var p: Pack<() -> bool> := Pack(() reads {} => false); r[0] := p; }
+";
+    let expected = [
+        (
+            7,
+            "value of expression (of type 'Pack<() --> bool>') is not known to be an instance of type 'Pack<() -> bool>'",
+        ),
+        (
+            10,
+            "value of expression (of type 'Pack<() ~> bool>') is not known to be an instance of type 'Pack<() -> bool>'",
+        ),
+        (
+            11,
+            "value of expression (of type 'Pack<() ~> bool>') is not known to be an instance of type 'Pack<() --> bool>'",
+        ),
+        (
+            16,
+            "value of expression (of type 'Cov<() --> bool>') is not known to be an instance of type 'Cov<() -> bool>'",
+        ),
+        (
+            19,
+            "value of expression (of type 'Cov<() ~> bool>') is not known to be an instance of type 'Cov<() -> bool>'",
+        ),
+        (
+            20,
+            "value of expression (of type 'Cov<() ~> bool>') is not known to be an instance of type 'Cov<() --> bool>'",
+        ),
+        (
+            22,
+            "value of expression (of type 'Pack<int -> bool>') is not known to be an instance of type 'Pack<nat -> bool>'",
+        ),
+        (
+            23,
+            "value of expression (of type 'Pack<nat -> bool>') is not known to be an instance of type 'Pack<int -> bool>'",
+        ),
+        (
+            24,
+            "value of expression (of type 'Pack<int -> nat>') is not known to be an instance of type 'Pack<int -> int>'",
+        ),
+        (
+            25,
+            "value of expression (of type 'Pack<int -> nat>') is not known to be an instance of type 'Pack<int --> int>'",
+        ),
+        (
+            27,
+            "value of expression (of type 'Pack<int -> int>') is not known to be an instance of type 'Pack<int -> nat>'",
+        ),
+    ];
+    check(&[], src, &expected);
+}
+
+/// A literal, a variable and a result have a check in each place.
+#[test]
+fn values_of_a_subset_type_of_string_have_a_check() {
+    let src = r#"
+type Str = s: string | |s| < 3
+function F(): string { "abcd" }
+function G(): Str { "ab" }
+const K: string := "abcd"
+method M() returns (r: string) { r := "abcd"; }
+method P(x: Str) { }
+method A1() { var x: Str := "abcd"; }
+method A2() { var x: Str; x := "abcd"; }
+method A3(s: string) { var x: Str := s; }
+method A4(s: string) { var x: Str; x := s; }
+method A5() { var x: Str := F(); }
+method A6() { var x: Str; x := F(); }
+method A7() { var x: Str; x := M(); }
+method A8() { var x: Str := M(); }
+method A9() { var x: Str := K; }
+method B1() { P("abcd"); }
+method B2(s: string) { P(s); }
+method B3() { P(F()); }
+method B4() returns (r: Str) { return "abcd"; }
+method B5(s: string) returns (r: Str) { return s; }
+method B6() { var x := "abcd"; var y: Str := x; }
+method B7() { var x: Str := @"abcd"; }
+method Good(s: string) requires |s| < 2 { var x: Str := "ab"; x := s; x := G(); var y: string := x; P(""); }
+"#;
+    let expected = [
+        (8, "value does not satisfy the subset constraints of 'Str'"),
+        (9, "value does not satisfy the subset constraints of 'Str'"),
+        (10, "value does not satisfy the subset constraints of 'Str'"),
+        (11, "value does not satisfy the subset constraints of 'Str'"),
+        (12, "value does not satisfy the subset constraints of 'Str'"),
+        (13, "value does not satisfy the subset constraints of 'Str'"),
+        (14, "value does not satisfy the subset constraints of 'Str'"),
+        (15, "value does not satisfy the subset constraints of 'Str'"),
+        (16, "value does not satisfy the subset constraints of 'Str'"),
+        (17, "value does not satisfy the subset constraints of 'Str'"),
+        (18, "value does not satisfy the subset constraints of 'Str'"),
+        (19, "value does not satisfy the subset constraints of 'Str'"),
+        (20, "value does not satisfy the subset constraints of 'Str'"),
+        (21, "value does not satisfy the subset constraints of 'Str'"),
+        (22, "value does not satisfy the subset constraints of 'Str'"),
+        (23, "value does not satisfy the subset constraints of 'Str'"),
+    ];
+    check(&[], src, &expected);
+}
+
+/// The context gives its type to a display or an operation, but the value can be outside of it.
+#[test]
+fn new_values_have_a_check_for_a_subset_type() {
+    let src = r#"
+type Str = s: string | |s| < 3
+type Sq = s: seq<int> | |s| < 3
+type St = s: set<int> | 3 !in s
+type Mp = m: map<int, int> | 3 !in m
+type Ms = m: multiset<int> | 3 !in m
+datatype P = P(a: int, b: int)
+type Pp = p: P | p.a < p.b witness P(0, 1)
+type Tp = p: (int, int) | p.0 < p.1 witness (0, 1)
+type Fn = f: int -> int | f(0) == 0 witness x => x
+method A1() { var x: Str := "abcd"; }
+method A2() { var x: Str := "ab" + "cd"; }
+method A3() { var x: Sq := [1, 2, 3, 4]; }
+method A4() { var x: St := {1, 3}; }
+method A5() { var x: Mp := map[3 := 1]; }
+method A6() { var x: Ms := multiset{3}; }
+method A7() { var x: Pp := P(2, 1); }
+method A8() { var x: Tp := (2, 1); }
+method A9() { var x: Fn := y => y + 1; }
+method B1(s: Sq) { var x: Sq := s + s; }
+method B2(s: Sq) { var x: Sq := s[0..]; }
+method B3(s: St) { var x: St := s + {3}; }
+method B4(s: Mp) { var x: Mp := s[3 := 1]; }
+method B5(s: Sq) { var x: Sq := s + [1]; }
+method B6(p: Pp) { var x: Pp := p.(a := 9); }
+method B7(b: bool) { var x: Sq := if b then [1] else [1, 2, 3]; }
+method B8() { var x: Sq := seq(5, i => i); }
+method C1() returns (r: Sq) { return [1, 2, 3]; }
+method C2() returns (r: Str) { return "abc"; }
+function C3(): Sq { [1, 2, 3] }
+function C4(): Str { "abc" }
+method C5(x: Sq) { }
+method C6() { C5([1, 2, 3]); }
+method C7() { var x: seq<Sq> := [[1, 2, 3]]; }
+method C8() { var x: seq<Str> := ["abc"]; }
+method C9() { var x := new Str[] ["abc"]; }
+method D1(m: Mp) { var x: St := m.Keys; }
+method D2(m: Mp) { var x: St := m.Values; }
+method D3(s: seq<int>) { var x: Ms := multiset(s); }
+method D5(a: array<int>) { var x: Sq := a[..]; }
+method Good() { var x: Str := "ab"; var y: Sq := [1]; var z: St := {1}; var p: Pp := P(1, 2); }
+"#;
+    let expected = [
+        (11, "value does not satisfy the subset constraints of 'Str'"),
+        (12, "value does not satisfy the subset constraints of 'Str'"),
+        (13, "value does not satisfy the subset constraints of 'Sq'"),
+        (14, "value does not satisfy the subset constraints of 'St'"),
+        (15, "value does not satisfy the subset constraints of 'Mp'"),
+        (16, "value does not satisfy the subset constraints of 'Ms'"),
+        (17, "value does not satisfy the subset constraints of 'Pp'"),
+        (18, "value does not satisfy the subset constraints of 'Tp'"),
+        (19, "value does not satisfy the subset constraints of 'Fn'"),
+        (20, "value does not satisfy the subset constraints of 'Sq'"),
+        (22, "value does not satisfy the subset constraints of 'St'"),
+        (23, "value does not satisfy the subset constraints of 'Mp'"),
+        (24, "value does not satisfy the subset constraints of 'Sq'"),
+        (25, "value does not satisfy the subset constraints of 'Pp'"),
+        (26, "value does not satisfy the subset constraints of 'Sq'"),
+        (27, "value does not satisfy the subset constraints of 'Sq'"),
+        (28, "value does not satisfy the subset constraints of 'Sq'"),
+        (29, "value does not satisfy the subset constraints of 'Str'"),
+        (30, "value does not satisfy the subset constraints of 'Sq'"),
+        (31, "value does not satisfy the subset constraints of 'Str'"),
+        (33, "value does not satisfy the subset constraints of 'Sq'"),
+        (
+            34,
+            "value of expression (of type 'seq<seq<int>>') is not known to be an instance of type 'seq<Sq>'",
+        ),
+        (
+            35,
+            "value of expression (of type 'seq<seq<char>>') is not known to be an instance of type 'seq<Str>'",
+        ),
+        (36, "value does not satisfy the subset constraints of 'Str'"),
+        (38, "value does not satisfy the subset constraints of 'St'"),
+        (39, "value does not satisfy the subset constraints of 'Ms'"),
+        (40, "value does not satisfy the subset constraints of 'Sq'"),
+    ];
+    check(&[], src, &expected);
+}
+
+/// A branch of type `object` lets the target decide the type.
+#[test]
+fn a_branch_of_type_object_has_a_check() {
+    let src = r"
+trait Tr extends object { }
+class D extends Tr { constructor () { } }
+class K { constructor () { } }
+method C4(b: bool, d: D, k: K) returns (r: object) { r := if b then d else k; }
+method C5(b: bool, d: D, o: object) returns (r: Tr) { r := if b then d else if b then o else d; }
+method C6(b: bool, d: D, k: K, o: object) returns (r: Tr) { r := if b then d else if b then k else o; }
+method C8(b: bool, d: D, o: object) returns (r: Tr) { r := match b case true => d case false => o; }
+method C9(b: bool, d: D, o: object) returns (r: Tr) requires !b ==> o is Tr { r := if b then d else o; }
+";
+    let expected = [7, 8];
+    let (exit, found) = errors(&[], src);
+    // The text names another type for the value than Dafny.
+    let lines: Vec<usize> = found.iter().map(|(line, _)| *line).collect();
+    assert_eq!(lines, expected);
+    assert_eq!(exit, ExitValue::VerificationError);
+}
+
+/// The display has the wrong type, and not its element. An array has a check for each element.
+#[test]
+fn a_display_gets_its_type_from_its_elements() {
+    let src = r"
+type Even = x: int | x % 2 == 0
+method P(s: seq<nat>) { }
+method A1(x: int) { var s: seq<nat> := [1, x]; }
+method A2(x: int) { var s: seq<Even> := [2, x, 4]; }
+method A3(x: int) { var s: set<nat> := {1, x}; }
+method A4(x: int) { var s: multiset<nat> := multiset{1, x}; }
+method A5(x: int) { var s: map<int, nat> := map[1 := x]; }
+method A6(x: int) { var s: map<nat, int> := map[x := 1]; }
+method A7(x: int) { P([x]); }
+method A8(x: int, y: int) { var s: seq<nat> := [x, y]; }
+method A9(x: int) returns (r: seq<nat>) { return [x]; }
+method B1(x: int) { var s: (nat, int) := (x, x); }
+method B2(x: int) { var s := new nat[] [1, x]; }
+method B3(x: int) { var s := new nat[2] [1, x]; }
+method B4(x: int) { var s := new Even[] [2, x]; }
+method B5(f: int ~> int) { var g: seq<int -> int> := [f]; }
+method B6(f: int --> int) { var g: seq<int -> int> := [x => x, f]; }
+method B7(x: int) requires x >= 0 { var s: seq<nat> := [1, x]; var t: map<nat, nat> := map[x := x]; var u := new nat[] [x]; }
+method B8(x: int) { var s: seq<nat> := [10 / x]; }
+method B9(x: int) requires x != 0 { var s: seq<nat> := [10 / x, x]; assert s[0] >= 0; }
+class C { var n: nat constructor () { } }
+method C1(c: C?) { var s := new C[] [c]; }
+method C2(c: C?) { var s := new C[] [null]; }
+";
+    let expected = [
+        (
+            4,
+            "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<nat>'",
+        ),
+        (
+            5,
+            "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<Even>'",
+        ),
+        (
+            6,
+            "value of expression (of type 'set<int>') is not known to be an instance of type 'set<nat>'",
+        ),
+        (
+            7,
+            "value of expression (of type 'multiset<int>') is not known to be an instance of type 'multiset<nat>'",
+        ),
+        (
+            8,
+            "value of expression (of type 'map<int, int>') is not known to be an instance of type 'map<int, nat>'",
+        ),
+        (
+            9,
+            "value of expression (of type 'map<int, int>') is not known to be an instance of type 'map<nat, int>'",
+        ),
+        (
+            10,
+            "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<nat>'",
+        ),
+        (
+            11,
+            "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<nat>'",
+        ),
+        (
+            12,
+            "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<nat>'",
+        ),
+        (
+            13,
+            "value of expression (of type '(int, int)') is not known to be an instance of type '(nat, int)'",
+        ),
+        (14, "value does not satisfy the subset constraints of 'nat'"),
+        (15, "value does not satisfy the subset constraints of 'nat'"),
+        (
+            16,
+            "value does not satisfy the subset constraints of 'Even'",
+        ),
+        (
+            17,
+            "value of expression (of type 'seq<int ~> int>') is not known to be an instance of type 'seq<int -> int>'",
+        ),
+        (
+            18,
+            "value of expression (of type 'seq<int --> int>') is not known to be an instance of type 'seq<int -> int>'",
+        ),
+        (20, "possible division by zero"),
+        (
+            20,
+            "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<nat>'",
+        ),
+        (
+            21,
+            "value of expression (of type 'seq<int>') is not known to be an instance of type 'seq<nat>'",
+        ),
+        (
+            23,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+        (
+            24,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+    ];
+    check(&[], src, &expected);
+}
+
+/// The module does not show that the type is a subset type. Its values have no new check.
+#[test]
+fn a_provided_type_is_the_same_type_in_each_import() {
+    let src = r"
+module ValueType {
+  export S provides Value, Gimmie
+  type Value = s: seq<bool> | |s| <= 10
+  function Gimmie(): Value { [true, true, false] }
+}
+module UI {
+  import ValueType`S
+  datatype Op = GetOp(value: ValueType.Value)
+  datatype Op2 = GetOps(v: ValueType.Value, v': ValueType.Value)
+}
+import V = ValueType`S
+method M() {
+  var op := UI.GetOp(V.Gimmie());
+  var op2 := UI.GetOps(V.Gimmie(), V.Gimmie());
+}
+";
+    check(&[], src, &[]);
+}
+
+/// A value of the type `Pack<() -> bool>` is one of `Pack<() ~> bool>`: `Landin/Knot18.dfy`.
+#[test]
+fn a_total_function_in_a_datatype_fits_a_wider_arrow_type() {
+    let src = r"
+datatype Pack<T> = Pack(ghost c: T)
+method R0(r: array<Pack<() ~> bool>>) requires r.Length != 0 modifies r
+{
+  var p: Pack<() -> bool> := Pack(() reads {} => false);
+  r[0] := p;
+}
+";
+    check(&[], src, &[]);
 }
