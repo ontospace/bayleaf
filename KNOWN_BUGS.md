@@ -2,37 +2,36 @@
 
 `KNOWN_BUGS.md` tracks **open** bugs in upstream Dafny so we can file upstream tickets. Entries are removed once they are fixed upstream.
 
-Every entry below was tested on 2026-12-27 against the pinned upstream Dafny nightly in [`.dafny-version`](.dafny-version) (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`). Five entries fixed on nightly were removed. The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`).
+Every entry below was tested on 2026-12-27 against the pinned upstream Dafny nightly in [`.dafny-version`](.dafny-version) (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) and audited against `dafny-lang/dafny` `origin/master` (`2f03ebe9`) and existing upstream issues. Six entries fixed upstream were removed (five fixed on nightly, plus `match` statement in an iterator fixed on `origin/master` by [#6886](https://github.com/dafny-lang/dafny/pull/6886) / [#6871](https://github.com/dafny-lang/dafny/issues/6871)). The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`), so the five C# entries were verified from `dafny translate cs` output and `origin/master` source.
 
-| Bug | Kind | bayleaf | Dafny nightly (`4.11.1+97b3bc0`) |
-| --- | --- | --- | --- |
-| [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | reproduces (`2 verified, 0 errors`) |
-| [Postcondition of an iterator whose body has no assertion](#postcondition-of-an-iterator-whose-body-has-no-assertion) | unsound | same: accepts | reproduces (`verify` accepts `ensures false`; C# run needs .NET 10 SDK) |
-| [Precondition of a two-state call at a label](#precondition-of-a-two-state-call-at-a-label) | unsound | different: rejects at `assert false` | reproduces (`2 verified, 0 errors`) |
-| [Body of a refining iterator](#body-of-a-refining-iterator) | unsound | `verify` same; `run` different: runs the program | reproduces (`verify`: `2 verified, 0 errors`; `run`: fails assertion) |
-| [Call of a method with `requires false` and an empty result type](#call-of-a-method-with-requires-false-and-an-empty-result-type) | unsound | different: rejects | reproduces (`1 verified, 0 errors`) |
-| [Loop without `decreases` whose guard mixes types](#loop-without-decreases-whose-guard-mixes-types) | crash | different: verifies | reproduces (internal error, exit 4: Boogie type errors) |
-| [Quantifier over `field`](#quantifier-over-field) | crash | different: reports a solver error | reproduces (internal error, exit 4: `Cce+UnreachableException`) |
-| [`match` statement in an iterator](#match-statement-in-an-iterator) | crash | different: accepts | reproduces (internal error, exit 4: `NullReferenceException`) |
-| [Refining iterator that adds `yield ensures`](#refining-iterator-that-adds-yield-ensures) | crash | different: accepts | reproduces (internal error, exit 4: `Cce+UnreachableException`) |
-| [`break` to the label of an `if`](#break-to-the-label-of-an-if) | rejects a correct program | different: compiles and runs | reproduces (JS/Py/Java fail; CS emits `goto after_0;`) |
-| [Index of an array target after a call](#index-of-an-array-target-after-a-call) | wrong output | same | reproduces (Go/JS/Java print `0 7`; CS run needs .NET 10 SDK) |
-| [Rust: array target of a call that changes the index](#rust-array-target-of-a-call-that-changes-the-index) | wrong output | same | reproduces (`4 verified, 0 errors`, prints `0 7`) |
-| [JavaScript: bit operations above 31 bits](#javascript-bit-operations-above-31-bits) | wrong output | same | reproduces (prints `-1` and `-2147483648`) |
-| [Java: shift count of a wide bit-vector](#java-shift-count-of-a-wide-bit-vector) | wrong output | same | reproduces (prints `false`) |
-| [JavaScript: set comprehension over all characters](#javascript-set-comprehension-over-all-characters) | wrong output | same | reproduces (prints `false 0`) |
-| [JavaScript: print of the arguments of `Main`](#javascript-print-of-the-arguments-of-main) | wrong output | same | reproduces (prints `['y'],['z']`) |
-| [`dafny test`: failure value of a subset type](#dafny-test-failure-value-of-a-subset-type) | wrong output | same | reproduces on `-t:py`/`-t:java` (`Plain: FAILED`, `Subset: PASSED`; CS run needs .NET 10 SDK) |
-| [Go: rotation of `bv64`](#go-rotation-of-bv64) | crash | different: correct result | reproduces (halts with `integer divide by zero`) |
-| [Go: failed `expect` in an iterator](#go-failed-expect-in-an-iterator) | wrong output | different: normal halt | reproduces (panics with stack trace) |
-| [Go: field with the name of its datatype](#go-field-with-the-name-of-its-datatype) | rejects a correct program | different: compiles and runs | reproduces (`Id (parameter) is not a type`) |
-| [JavaScript: print of a default value of a datatype with a ghost constructor](#javascript-print-of-a-default-value-of-a-datatype-with-a-ghost-constructor) | crash | different: prints `null` | reproduces (`TypeError: Cannot read properties of undefined`) |
-| [Java: statement after an endless loop](#java-statement-after-an-endless-loop) | rejects a correct program | different: compiles and runs | reproduces (`error: unreachable statement`) |
-| [Rust: addition of reals](#rust-addition-of-reals) | rejects a correct program | different: compiles and runs | reproduces (exit 3: `unresolved import dafny_runtime::BigRational`) |
-| [C#: replaced abstract type](#c-replaced-abstract-type) | rejects a correct program | different: compiles and runs | reproduces (`translate cs` assigns `BigInteger` to `A.T`; CS build needs .NET 10 SDK) |
-| [`find-dead-code`: labeled `break`](#find-dead-code-labeled-break) | rejects a correct program | same: fails | reproduces (exit 2: failed at resolving/translating inlined Dafny code) |
-| [`find-dead-code`: end of a loop body](#find-dead-code-end-of-a-loop-body) | wrong output | same | reproduces (line 5 reported potentially unreachable) |
-| [`find-dead-code` with `--loop-unroll`](#find-dead-code-with---loop-unroll) | wrong output | same | reproduces (`Out of 7 basic blocks, 0 are reachable.`) |
+| Bug | Kind | bayleaf | Dafny nightly (`4.11.1+97b3bc0`) | Upstream issue |
+| --- | --- | --- | --- | --- |
+| [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
+| [Postcondition of an iterator whose body has no assertion](#postcondition-of-an-iterator-whose-body-has-no-assertion) | unsound | same: accepts | reproduces (`verify` accepts `ensures false`; C# run needs .NET 10 SDK) | [#6888](https://github.com/dafny-lang/dafny/issues/6888) |
+| [Precondition of a two-state call at a label](#precondition-of-a-two-state-call-at-a-label) | unsound | different: rejects at precondition | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
+| [Body of a refining iterator](#body-of-a-refining-iterator) | unsound | `verify` same; `run` different: runs the program | reproduces (`verify`: `2 verified, 0 errors`; `run`: fails assertion) | not filed (verified valid) |
+| [Call of a method with `requires false` and an empty result type](#call-of-a-method-with-requires-false-and-an-empty-result-type) | unsound | different: rejects | reproduces (`1 verified, 0 errors`) | not filed (verified valid) |
+| [Loop without `decreases` whose guard mixes types](#loop-without-decreases-whose-guard-mixes-types) | crash | different: verifies | reproduces (internal error, exit 4: Boogie type errors) | not filed (verified valid) |
+| [Quantifier over `field`](#quantifier-over-field) | crash | different: reports a solver error | reproduces (internal error, exit 4: `Cce+UnreachableException`) | not filed (verified valid) |
+| [Refining iterator that adds `yield ensures`](#refining-iterator-that-adds-yield-ensures) | crash | different: accepts | reproduces (internal error, exit 4: `Cce+UnreachableException`) | not filed (verified valid) |
+| [`break` to the label of an `if`](#break-to-the-label-of-an-if) | rejects a correct program | different: compiles and runs | reproduces (JS/Py/Java fail; CS emits `goto after_0;`) | not filed (verified valid) |
+| [Index of an array target after a call](#index-of-an-array-target-after-a-call) | wrong output | same | reproduces (Go/JS/Java print `0 7`; CS run needs .NET 10 SDK) | not filed (verified valid) |
+| [Rust: array target of a call that changes the index](#rust-array-target-of-a-call-that-changes-the-index) | wrong output | same | reproduces (`4 verified, 0 errors`, prints `0 7`) | not filed (verified valid) |
+| [JavaScript: bit operations above 31 bits](#javascript-bit-operations-above-31-bits) | wrong output | same | reproduces (prints `-1` and `-2147483648`) | [#6584](https://github.com/dafny-lang/dafny/issues/6584) |
+| [Java: shift count of a wide bit-vector](#java-shift-count-of-a-wide-bit-vector) | wrong output | same | reproduces (prints `false`) | [#6589](https://github.com/dafny-lang/dafny/issues/6589) |
+| [JavaScript: set comprehension over all characters](#javascript-set-comprehension-over-all-characters) | wrong output | same | reproduces (prints `false 0`) | [#6598](https://github.com/dafny-lang/dafny/issues/6598) |
+| [JavaScript: print of the arguments of `Main`](#javascript-print-of-the-arguments-of-main) | wrong output | same | reproduces (prints `['y'],['z']`) | not filed (verified valid) |
+| [`dafny test`: failure value of a subset type](#dafny-test-failure-value-of-a-subset-type) | wrong output | same | reproduces on `-t:py`/`-t:java` (`Plain: FAILED`, `Subset: PASSED`; CS run needs .NET 10 SDK) | not filed (verified valid) |
+| [Go: rotation of `bv64`](#go-rotation-of-bv64) | crash | different: correct result | reproduces (halts with `integer divide by zero`) | [#6614](https://github.com/dafny-lang/dafny/issues/6614) |
+| [Go: failed `expect` in an iterator](#go-failed-expect-in-an-iterator) | wrong output | different: normal halt | reproduces (panics with stack trace) | not filed (verified valid) |
+| [Go: field with the name of its datatype](#go-field-with-the-name-of-its-datatype) | rejects a correct program | different: compiles and runs | reproduces (`Id (parameter) is not a type`) | [#6562](https://github.com/dafny-lang/dafny/issues/6562) |
+| [JavaScript: print of a default value of a datatype with a ghost constructor](#javascript-print-of-a-default-value-of-a-datatype-with-a-ghost-constructor) | crash | different: prints `null` | reproduces (`TypeError: Cannot read properties of undefined`) | not filed (verified valid) |
+| [Java: statement after an endless loop](#java-statement-after-an-endless-loop) | rejects a correct program | different: compiles and runs | reproduces (`error: unreachable statement`) | [#540](https://github.com/dafny-lang/dafny/issues/540) |
+| [Rust: addition of reals](#rust-addition-of-reals) | rejects a correct program | different: compiles and runs | reproduces (exit 3: `unresolved import dafny_runtime::BigRational`) | [#6626](https://github.com/dafny-lang/dafny/issues/6626) |
+| [C#: replaced abstract type](#c-replaced-abstract-type) | rejects a correct program | different: compiles and runs | reproduces (`translate cs` assigns `BigInteger` to `A.T`; CS build needs .NET 10 SDK) | not filed (verified valid) |
+| [`find-dead-code`: labeled `break`](#find-dead-code-labeled-break) | rejects a correct program | same: fails | reproduces (exit 2: failed at resolving/translating inlined Dafny code) | not filed (verified valid) |
+| [`find-dead-code`: end of a loop body](#find-dead-code-end-of-a-loop-body) | wrong output | same | reproduces (line 5 reported potentially unreachable) | not filed (verified valid) |
+| [`find-dead-code` with `--loop-unroll`](#find-dead-code-with---loop-unroll) | wrong output | same | reproduces (`Out of 7 basic blocks, 0 are reachable.`) | not filed (verified valid) |
 
 ## Upper bound for a product of reals
 
@@ -56,7 +55,7 @@ method Wrong()
 
 `dafny verify a.dfy`
 
-- Dafny 4.11.1+97b3bc0: No errors (`2 verified, 0 errors`). It proves `p <= 4.0`, but `Wrong` passes 10.0 and 10.0, so `p` is 100.0. `Wrong` then proves `false`. The interval analysis of Boogie takes the product of two negative lower bounds as an upper bound (`IntervalDomain.cs`, also in Boogie 3.5.8).
+- Dafny 4.11.1+97b3bc0: No errors (`2 verified, 0 errors`). It proves `p <= 4.0`, but `Wrong` passes 10.0 and 10.0, so `p` is 100.0. `Wrong` then proves `false`. The interval analysis of Boogie takes the product of two negative lower bounds as an upper bound (`Source/AbstractInterpretation/IntervalDomain.cs:1297-1300` in Boogie 3.5.8 sets `Hi = isReal ? lo0 * lo1 : lo0 * lo1 + 1` when `lo0 < 0 && lo1 < 0`). Not filed as a separate issue; [#488](https://github.com/dafny-lang/dafny/issues/488) tracks a different non-negative integer multiplication bug in `IntervalDomain.cs`.
 - Correct: The postcondition `p <= 4.0` does not hold.
 
 ## Postcondition of an iterator whose body has no assertion
@@ -77,7 +76,7 @@ method Main() {
 
 `dafny run a.dfy`
 
-- Dafny 4.11.1+97b3bc0: Verifier reports `2 verified, 0 errors` (does not check `ensures false`). Dafny creates no proof task for a body without assertions (`EmitImplementation`). C# execution was not re-run locally because the .NET 10 SDK is not installed (`NETSDK1045`).
+- Dafny 4.11.1+97b3bc0: Verifier reports `2 verified, 0 errors` (does not check `ensures false`). `AddIteratorImpl` in `BoogieGenerator.Iterators.cs:323` on `origin/master` still emits the Boogie implementation only when `EmitImplementation(iter.Attributes)` is true (`assertionCount > 0`), while `MoveNext` carries `ensures !more ==> false` in `dafny translate cs`. Tracked upstream in [#6888](https://github.com/dafny-lang/dafny/issues/6888). C# execution was not re-run locally because the .NET 10 SDK is not installed (`NETSDK1045`).
 - Correct: An error: the postcondition of the iterator does not hold.
 
 ## Precondition of a two-state call at a label
@@ -105,7 +104,7 @@ method M(c: C)
 
 `dafny verify a.dfy`
 
-- Dafny 4.11.1+97b3bc0: No errors (`2 verified, 0 errors`), so `assert false` is proved. The precondition of `TS@L(c)` is checked with `old` as the start of the method and not as label `L`.
+- Dafny 4.11.1+97b3bc0: No errors (`2 verified, 0 errors`), so `assert false` is proved. In `BoogieGenerator.ExpressionWellformed.cs:827-830` on `origin/master`, the precondition of `TS@L(c)` is translated with `etran` without attaching `e.AtLabel` to `old(...)`, so `old` denotes the start of the method instead of label `L`. (Distinct from [#6884](https://github.com/dafny-lang/dafny/pull/6884), which fixes losing the method's old state when copying `etran` for another heap.)
 - Correct: An error: the precondition of `TS@L(c)` does not hold, because `c.x` did not change after `L`.
 
 ## Body of a refining iterator
@@ -132,7 +131,7 @@ module B refines A {
 
 `dafny verify a.dfy`
 
-- Dafny 4.11.1+97b3bc0: `dafny verify` reports `2 verified, 0 errors`. `dafny run` reports the assertion failure at line 8 (`assert 1 == 2`, exit 4). `bayleaf run` prints 5.
+- Dafny 4.11.1+97b3bc0: `dafny verify` reports `2 verified, 0 errors`. `dafny run` reports the assertion failure at line 8 (`assert 1 == 2`, exit 4). `bayleaf run` prints 5. Distinct from [#6787](https://github.com/dafny-lang/dafny/issues/6787), which covers inherited `ensures`/`yield ensures` skipped by `IsInherited`; here `A.I` has no `ensures` clause and `B.I`'s own `assert 1 == 2` is skipped.
 - Correct: An error: `assert 1 == 2` does not hold.
 
 ## Call of a method with `requires false` and an empty result type
@@ -184,21 +183,6 @@ lemma L()
 - Dafny 4.11.1+97b3bc0: Internal error (exit 4): `Encountered internal compilation exception: Exception of type 'Cce+UnreachableException' was thrown` in `BoogieGenerator.TrType`.
 - Correct: No errors.
 
-## `match` statement in an iterator
-
-```dafny
-iterator It(n: int) yields (x: int)
-{
-  match n
-  case _ =>
-}
-```
-
-`dafny verify a.dfy`
-
-- Dafny 4.11.1+97b3bc0: Internal error (exit 4): `Encountered internal compilation exception: Object reference not set to an instance of an object` in `BoogieGenerator.TrStmt`.
-- Correct: No errors.
-
 ## Refining iterator that adds `yield ensures`
 
 ```dafny
@@ -231,7 +215,7 @@ method Main() {
 
 `dafny run -t:cs a.dfy`
 
-- Dafny 4.11.1+97b3bc0: Verification passes (`0 verified, 0 errors`), then generated code fails on JavaScript (`SyntaxError: Undefined label 'L0'`), Python (runtime traceback after printing `in `), and Java (`error: undefined label: goto_0`). `dafny translate cs` emits `goto after_0;` (C# build was not re-run locally because the .NET 10 SDK is not installed).
+- Dafny 4.11.1+97b3bc0: Verification passes (`0 verified, 0 errors`), then generated code fails on JavaScript (`SyntaxError: Undefined label 'L0'`), Python (runtime traceback after printing `in `), and Java (`error: undefined label: goto_0`). `dafny translate cs` emits `goto after_0;` with no `after_0:` label (`CsharpCodeGenerator.cs:2048` on `origin/master`; C# build was not re-run locally because the .NET 10 SDK is not installed).
 - Correct: Prints `in after`.
 
 ## Index of an array target after a call
@@ -254,7 +238,7 @@ method Main() {
 
 `dafny run -t:cs a.dfy`
 
-- Dafny 4.11.1+97b3bc0: Proves `a[0] == 7` (`2 verified, 0 errors`), then prints `0 7` on Go, JavaScript, and Java. The compiled code uses the new value of `i` as the index. C# execution was not re-run locally because the .NET 10 SDK is not installed (`NETSDK1045`).
+- Dafny 4.11.1+97b3bc0: Proves `a[0] == 7` (`2 verified, 0 errors`), then prints `0 7` on Go, JavaScript, and Java. `dafny translate cs` emits `__default.M(out _out0, out _out1); _2_i = _out0; (_0_a)[(int)((_2_i))] = _out1;`, updating `i` before indexing `a`. C# execution was not re-run locally because the .NET 10 SDK is not installed (`NETSDK1045`).
 - Correct: Prints `7 0`.
 
 ## Rust: array target of a call that changes the index
@@ -304,7 +288,7 @@ method Main() {
 
 `dafny run -t:js a.dfy`
 
-- Dafny 4.11.1+97b3bc0: Verifies (`1 verified, 0 errors`), then prints `-1` and `-2147483648`.
+- Dafny 4.11.1+97b3bc0: Verifies (`1 verified, 0 errors`), then prints `-1` and `-2147483648`. Tracked upstream in [#6584](https://github.com/dafny-lang/dafny/issues/6584) (see also [#6647](https://github.com/dafny-lang/dafny/issues/6647) for `bv32`).
 - Correct: Prints `1099511627775` and `2147483648`.
 
 ## Java: shift count of a wide bit-vector
@@ -320,7 +304,7 @@ method Main() {
 
 `dafny run -t:java a.dfy`
 
-- Dafny 4.11.1+97b3bc0: Proves `y != 0` (`1 verified, 0 errors`), then prints `false`.
+- Dafny 4.11.1+97b3bc0: Proves `y != 0` (`1 verified, 0 errors`), then prints `false`. Tracked upstream in [#6589](https://github.com/dafny-lang/dafny/issues/6589).
 - Correct: Prints `true`.
 
 ## JavaScript: set comprehension over all characters
@@ -335,7 +319,7 @@ method Main() {
 
 `dafny run -t:js --allow-warnings a.dfy`
 
-- Dafny 4.11.1+97b3bc0: Proves `0xE000 in s` (`1 verified, 0 errors`), then prints `false 0`.
+- Dafny 4.11.1+97b3bc0: Proves `0xE000 in s` (`1 verified, 0 errors`), then prints `false 0` (`Source/DafnyRuntime/DafnyRuntimeJs/DafnyRuntime.js:1077` on `origin/master` loops from `0xE0000` instead of `0xE000`). Tracked upstream in [#6598](https://github.com/dafny-lang/dafny/issues/6598).
 - Correct: Prints `true 2`.
 
 ## JavaScript: print of the arguments of `Main`
@@ -375,7 +359,7 @@ method {:test} Subset() returns (r: Checked) {
 
 `dafny test a.dfy`
 
-- Dafny 4.11.1+97b3bc0: With `-t:py` and `-t:java`, `Plain: FAILED` but `Subset: PASSED` (exit 3). C# execution (`dafny test a.dfy`) was not re-run locally because the .NET 10 SDK is not installed (`NETSDK1045`).
+- Dafny 4.11.1+97b3bc0: With `-t:py` and `-t:java`, `Plain: FAILED` but `Subset: PASSED` (exit 3). `dafny translate cs --include-test-runner` likewise omits the `IsFailure()` check on `Subset()` and unconditionally prints `PASSED`: `RunAllTestsMainMethod.cs:198` on `origin/master` checks `udt.ResolvedClass is TopLevelDeclWithMembers` (false for `SubsetTypeDecl`, which extends `TypeSynonymDecl`), and `CsharpCodeGenerator.cs:3727` has the same `AsTopLevelTypeWithMembers` check. C# execution (`dafny test a.dfy`) was not re-run locally because the .NET 10 SDK is not installed (`NETSDK1045`).
 - Correct: Both tests fail.
 
 ## Go: rotation of `bv64`
@@ -389,7 +373,7 @@ method Main() {
 
 `dafny run -t:go a.dfy`
 
-- Dafny 4.11.1+97b3bc0: Verifies (`1 verified, 0 errors`), then halts with `[Program halted] runtime error: integer divide by zero` (exit 3).
+- Dafny 4.11.1+97b3bc0: Verifies (`1 verified, 0 errors`), then halts with `[Program halted] runtime error: integer divide by zero` (exit 3). Tracked upstream in [#6614](https://github.com/dafny-lang/dafny/issues/6614).
 - Correct: Prints `8 2305843009213693952`.
 
 ## Go: failed `expect` in an iterator
@@ -425,7 +409,7 @@ method Main() {
 
 `dafny run -t:go a.dfy`
 
-- Dafny 4.11.1+97b3bc0: Generated Go code does not compile (`a-go/src/a.go:83:9: Id (parameter) is not a type`, exit 3).
+- Dafny 4.11.1+97b3bc0: Generated Go code does not compile (`a-go/src/a.go:83:9: Id (parameter) is not a type`, exit 3). Tracked upstream in [#6562](https://github.com/dafny-lang/dafny/issues/6562).
 - Correct: Prints `3`.
 
 ## JavaScript: print of a default value of a datatype with a ghost constructor
@@ -441,7 +425,7 @@ method Main() {
 
 `dafny run -t:js a.dfy`
 
-- Dafny 4.11.1+97b3bc0: Verifies (`1 verified, 0 errors`), then throws `TypeError: Cannot read properties of undefined (reading '_tname')` (exit 3).
+- Dafny 4.11.1+97b3bc0: Verifies (`1 verified, 0 errors`), then throws `TypeError: Cannot read properties of undefined (reading '_tname')` (exit 3). On `origin/master`, `JavaScriptCodeGenerator.cs:543-544` emits `ForcePlaceboValue` (`undefined`) when `groundingCtor.IsGhost`, and `DafnyRuntime.js:37` reads `a._tname` without guarding `undefined`.
 - Correct: No crash. The program prints a value.
 
 ## Java: statement after an endless loop
@@ -466,7 +450,7 @@ method Main()
 
 `dafny run -t:java a.dfy`
 
-- Dafny 4.11.1+97b3bc0: Generated Java code does not compile (`error: unreachable statement`, exit 3).
+- Dafny 4.11.1+97b3bc0: Generated Java code does not compile (`error: unreachable statement`, exit 3). Tracked upstream in [#540](https://github.com/dafny-lang/dafny/issues/540).
 - Correct: Prints `ok`.
 
 ## Rust: addition of reals
@@ -481,7 +465,7 @@ method Main() {
 
 `dafny run -t:rs --enforce-determinism a.dfy`
 
-- Dafny 4.11.1+97b3bc0: Exit code 3. The generated Rust code does not compile (`error[E0432]: unresolved import dafny_runtime::BigRational`).
+- Dafny 4.11.1+97b3bc0: Exit code 3. The generated Rust code does not compile (`error[E0432]: unresolved import dafny_runtime::BigRational`). Tracked upstream in [#6626](https://github.com/dafny-lang/dafny/issues/6626).
 - Correct: Prints `3.0`.
 
 ## C#: replaced abstract type
