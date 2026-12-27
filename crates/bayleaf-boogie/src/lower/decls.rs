@@ -3754,7 +3754,7 @@ fn emit_const_wf_proc(
             file_id: c.file_id,
             is_included: c.is_included,
             resource_limit: None,
-        isolate_assertions: false,
+            isolate_assertions: false,
             time_limit: None,
             span: c.span,
             params: wf_params,
