@@ -2946,10 +2946,14 @@ fn py_new_object(
             return Ok(alloc);
         }
         let mname = g.ctx.method_name(ctor);
-        let cargs = py_exprs(
+        let own = owner_type_params(g.ctx.cp, cid).len();
+        let own_args = type_args.get(own..).unwrap_or_default();
+        let ctor_params = ctor_hir.map_or(&[][..], |m| m.type_params.as_slice());
+        let mut cargs = py_tp_default_args(g, ctor_params, own_args)?;
+        cargs.extend(py_exprs(
             g,
             exec_call_args(ctor_hir.map(|m| m.params.as_slice()), args),
-        )?;
+        )?);
         let obj = g.ctx.fresh_tmp("_o");
         Ok(format!(
             "(lambda {obj}: ({obj}.{mname}({}), {obj})[1])({alloc})",

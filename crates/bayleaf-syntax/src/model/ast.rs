@@ -119,9 +119,18 @@ pub enum TypeCharacteristic {
     NoReference,
 }
 
+/// The constructor `N<T>` in `new C.N<T>()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtorName {
+    pub name: Ident,
+    pub type_args: Vec<TypeExpr>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeParam {
     pub variance: TypeVariance,
+    /// Declared with `*`, `!` or `-`: the parameter can also be left of an arrow.
+    pub is_permissive: bool,
     pub name: Ident,
     pub characteristics: Vec<TypeCharacteristic>,
     pub bounds: Vec<TypeExpr>,
@@ -656,7 +665,7 @@ pub enum AssignRhs {
     New {
         attrs: Vec<Attribute>,
         ty: Option<TypeExpr>,
-        ctor: Option<Ident>,
+        ctor: Option<CtorName>,
         dims: Vec<Expr>,
         /// Without dimensions, a tuple of the arguments, or the only argument. `None` if there are
         /// no parentheses.
@@ -1016,7 +1025,7 @@ pub enum Expr {
     New {
         attrs: Vec<Attribute>,
         ty: Option<TypeExpr>,
-        ctor: Option<Ident>,
+        ctor: Option<CtorName>,
         dims: Vec<Self>,
         /// Without dimensions, a tuple of the arguments, or the only argument. `None` if there are
         /// no parentheses.

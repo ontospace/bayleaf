@@ -1,9 +1,10 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
-use bayleaf_core::Span;
+use bayleaf_core::{Diagnostic, Span};
 use bayleaf_syntax::{
-    ArrowKind, BinOp, CompKind, Expr, FrameExpr, FunctionKind, Ident, Pattern, QuantKind, Stmt,
-    TypeExpr, TypeVariance, UnOp,
+    ArrowKind, BinOp, CompKind, CtorName, Expr, FrameExpr, FunctionKind, Ident, Pattern, QuantKind,
+    Stmt, TypeExpr, TypeVariance, UnOp,
 };
 
 use crate::model::datatypes::without_constraints;
@@ -16,7 +17,7 @@ use crate::model::scope::{
     ResolverCtx, TypeDef, ValueDef,
 };
 use crate::model::types::{DefId, LocalId, Ty, arrow_generality};
-use crate::passes::decl_resolve::resolve_local_type_expr;
+use crate::passes::decl_resolve::{check_receiver_type_args, resolve_local_type_expr};
 use crate::passes::local_types::{
     check_inferred_operand, declare_open_var, deep_base_type, fixed_type_arg, function_type,
     has_kept_type, inferred_type, is_display_with_type, is_reference, join_display_elements,
@@ -832,6 +833,81 @@ fn resolve_type_args(ctx: &mut ResolverCtx, scope: &LocalScope, type_args: &[Typ
         .collect()
 }
 
+/// The last name of a callee, such as `F` in `M.F`.
+pub(crate) fn callee_name(callee: &Expr) -> Option<&Ident> {
+    match callee {
+        Expr::Ident(name)
+        | Expr::Member { member: name, .. }
+        | Expr::TypeAppliedIdent { ident: name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+/// The error for a wrong number of type arguments of a function or method.
+pub(crate) fn wrong_type_arg_count(
+    kind: &str,
+    name: &str,
+    wanted: usize,
+    given: usize,
+) -> Option<String> {
+    let s = if wanted == 1 { "" } else { "s" };
+    (given != 0 && given != wanted)
+        .then(|| format!("{kind} '{name}' expects {wanted} type argument{s} (got {given})"))
+}
+
+/// Reports type arguments that the member `value` does not have. The error comes before the errors
+/// after the first `start` errors, which are about the arguments. `unqualified` are the arguments of
+/// a name without a type or module before it.
+fn check_member_type_args(
+    ctx: &mut ResolverCtx,
+    value: &TypedExpr,
+    given: usize,
+    unqualified: Option<&[Ty]>,
+    span: Span,
+    start: usize,
+) {
+    if given == 0 {
+        return;
+    }
+    let message = match &value.kind {
+        TypedExprKind::FunctionCall { func: id, .. } => ctx
+            .function(*id)
+            .and_then(|f| wrong_type_arg_count("function", &f.name, f.type_params.len(), given)),
+        TypedExprKind::DatatypeCtor {
+            datatype, ctor_idx, ..
+        } => ctx.datatype(*datatype).and_then(|datatype| {
+            let ctor = &datatype.ctors.get(*ctor_idx)?.name;
+            let mut message =
+                format!("datatype constructor does not take any type parameters ('{ctor}')");
+            if let Some(given) = unqualified
+                && ctx.type_system_refresh
+                && !datatype.type_params.is_empty()
+            {
+                let given: Vec<String> = given.iter().map(ToString::to_string).collect();
+                let given = given.join(", ");
+                let name = &datatype.name;
+                let _ = write!(
+                    message,
+                    "; did you perhaps mean to write '{name}<{given}>.{ctor}'?"
+                );
+            }
+            Some(message)
+        }),
+        TypedExprKind::DatatypeDestructor {
+            field_name: name, ..
+        }
+        | TypedExprKind::FieldRead { field: name, .. }
+        | TypedExprKind::ConstRef(_, name, ..) => Some(format!(
+            "a field ({name}) does not take any type arguments (got {given})"
+        )),
+        _ => None,
+    };
+    if let Some(message) = message {
+        let error = Diagnostic::error(span, message);
+        ctx.diagnostics.insert(start, error);
+    }
+}
+
 /// Resolves each argument against the parameter type at the same position, if any.
 fn resolve_args_against(
     ctx: &mut ResolverCtx,
@@ -891,7 +967,12 @@ fn resolve_expr_inner(
             span,
         } => {
             let targs = resolve_type_args(ctx, scope, type_args);
-            resolve_ident_expr(ctx, scope, &ident.name, &targs, *span, expected)
+            let start = ctx.diagnostics.len();
+            let value = resolve_ident_expr(ctx, scope, &ident.name, &targs, *span, expected);
+            let given = type_args.len();
+            ctx.member_tokens.insert(value.span, ident.span);
+            check_member_type_args(ctx, &value, given, Some(&targs), ident.span, start);
+            value
         }
         Expr::Tuple(..)
         | Expr::TupleIndex { .. }
@@ -929,18 +1010,43 @@ fn resolve_expr_inner(
             callee,
             type_args,
             args,
+            open,
             span,
-            ..
         } => {
+            let start = ctx.diagnostics.len();
+            ctx.call_tokens.insert(*span, *open);
             let call = resolve_call_expr(ctx, scope, callee, type_args, args, *span, expected);
+            if let Some(name) = callee_name(callee) {
+                if matches!(call.kind, TypedExprKind::DatatypeCtor { .. }) {
+                    ctx.member_tokens.insert(*span, name.span);
+                }
+                let is_unqualified = !type_args.is_empty() && matches!(&**callee, Expr::Ident(_));
+                let written = is_unqualified.then(|| resolve_type_args(ctx, scope, type_args));
+                let written = written.as_deref();
+                check_member_type_args(ctx, &call, type_args.len(), written, name.span, start);
+            }
             match at_label {
                 Some(label) => call_at_label(ctx, call, label),
                 None => call,
             }
         }
         Expr::Apply {
-            callee, args, span, ..
-        } => resolve_apply_expr(ctx, scope, callee, args, *span, expected),
+            callee,
+            args,
+            open,
+            span,
+        } => {
+            if callee_name(callee).is_some() {
+                ctx.call_tokens.insert(*span, *open);
+            }
+            let value = resolve_apply_expr(ctx, scope, callee, args, *span, expected);
+            if let (TypedExprKind::DatatypeCtor { .. }, Some(name)) =
+                (&value.kind, callee_name(callee))
+            {
+                ctx.member_tokens.insert(*span, name.span);
+            }
+            value
+        }
         Expr::If { .. }
         | Expr::Let { .. }
         | Expr::Match { .. }
@@ -1071,15 +1177,16 @@ fn resolve_access_or_cast_expr(
             member,
             type_args,
             span,
-        } => resolve_member_expr(
-            ctx,
-            scope,
-            receiver,
-            &member.name,
-            type_args,
-            *span,
-            expected,
-        ),
+        } => {
+            let name = &member.name;
+            let start = ctx.diagnostics.len();
+            let value = resolve_member_expr(ctx, scope, receiver, name, type_args, *span, expected);
+            if !type_args.is_empty() {
+                ctx.member_tokens.insert(*span, member.span);
+            }
+            check_member_type_args(ctx, &value, type_args.len(), None, member.span, start);
+            value
+        }
         Expr::MemLoc {
             receiver,
             field,
@@ -1559,9 +1666,10 @@ fn resolve_spec_expr(
             type_args,
             k,
             args,
+            open,
             span,
-            ..
         } => {
+            ctx.call_tokens.insert(*span, *open);
             let rk = resolve_prefix_bound(ctx, scope, k);
             let mut res = resolve_call_expr(ctx, scope, callee, type_args, args, *span, expected);
             if let TypedExprKind::FunctionCall {
@@ -3520,7 +3628,7 @@ pub fn resolve_new_expr(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     ty: Option<&TypeExpr>,
-    ctor: Option<&Ident>,
+    ctor: Option<&CtorName>,
     dims: &[Expr],
     init: Option<&Expr>,
     expected: Option<&Ty>,
@@ -3643,9 +3751,8 @@ fn resolve_new_object_ty(
     scope: &LocalScope,
     ty: Option<&TypeExpr>,
     expected: Option<&Ty>,
-) -> (Ty, Option<Ident>, Vec<TypeExpr>) {
-    let mut stripped_ctor_name: Option<Ident> = None;
-    let mut ctor_type_args: Vec<TypeExpr> = Vec::new();
+) -> (Ty, Option<CtorName>) {
+    let mut stripped_ctor_name: Option<CtorName> = None;
     let mut out = match ty {
         Some(t) => {
             let mut resolved = if let TypeExpr::Named {
@@ -3660,11 +3767,13 @@ fn resolve_new_object_ty(
                 let attempt = resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t);
                 ctx.report_unresolved_types = prev;
                 if matches!(attempt, Ty::Error) {
-                    stripped_ctor_name = path.last().cloned();
-                    ctor_type_args.clone_from(args);
+                    stripped_ctor_name = path.last().map(|name| CtorName {
+                        name: name.clone(),
+                        type_args: args.clone(),
+                    });
                     let stripped = TypeExpr::Named {
                         path: path[..path.len() - 1].to_vec(),
-                        args: args.clone(),
+                        args: Vec::new(),
                         span: *tspan,
                     };
                     resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, &stripped)
@@ -3704,7 +3813,7 @@ fn resolve_new_object_ty(
         let _ = ctx.unifier.unify(&out, exp);
         out = ctx.unifier.resolve(&out);
     }
-    (out, stripped_ctor_name, ctor_type_args)
+    (out, stripped_ctor_name)
 }
 
 /// The constructor, or the method without results, that a `new` expression calls.
@@ -4071,7 +4180,7 @@ fn resolve_new_object_expr(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     ty: Option<&TypeExpr>,
-    ctor: Option<&Ident>,
+    ctor: Option<&CtorName>,
     init: Option<&Expr>,
     expected: Option<&Ty>,
     span: Span,
@@ -4080,17 +4189,46 @@ fn resolve_new_object_expr(
     if matches!(ty, Some(TypeExpr::Named { args, .. }) if !args.is_empty()) {
         ctx.typed_objects.insert(span);
     }
-    let (out, stripped_ctor_name, ctor_type_args) = resolve_new_object_ty(ctx, scope, ty, expected);
-    let wanted_ctor = ctor.or(stripped_ctor_name.as_ref());
+    let start = ctx.diagnostics.len();
+    let (out, stripped_ctor_name) = resolve_new_object_ty(ctx, scope, ty, expected);
+    let is_wrong_count = |d: &Diagnostic| d.message.starts_with("Wrong number of type arguments");
+    if ctx.diagnostics.iter().skip(start).any(is_wrong_count) && matches!(out, Ty::Class { .. }) {
+        let message = format!("new can be applied only to class types (got {out})");
+        ctx.error(span, message);
+        return err_expr(span);
+    }
+    let wanted = ctor.or(stripped_ctor_name.as_ref());
+    let wanted_ctor = wanted.map(|c| &c.name);
     let wanted_name = wanted_ctor.map(|c| c.name.as_str());
+    let ctor_type_args = wanted.map_or(&[][..], |c| &c.type_args);
     let callee = find_new_object_ctor(
         ctx,
         scope,
         &out,
         wanted_name,
-        &ctor_type_args,
+        ctor_type_args,
         init.is_some(),
     );
+    if let Some(name) = wanted_ctor
+        && let Some(callee) = &callee
+        && let Some(ctor_decl) = ctx.method(callee.id)
+        && let Some(message) = wrong_type_arg_count(
+            "method",
+            &name.name,
+            ctor_decl.type_params.len(),
+            ctor_type_args.len(),
+        )
+    {
+        // Dafny gives the start of the type here, and not the name.
+        let first = match ty {
+            Some(TypeExpr::Named { path, .. }) => path.first(),
+            _ => None,
+        };
+        ctx.error(first.unwrap_or(name).span, message);
+    }
+    if !ctor_type_args.is_empty() {
+        ctx.explicit_type_args.insert(span);
+    }
     if let Some(ty) = ty {
         let new = NewObject {
             ty,
@@ -4118,12 +4256,24 @@ fn resolve_new_object_expr(
         }
         _ => resolve_args_against(ctx, scope, &Callee::default(), args, &[]),
     };
+    let ctor_args: Vec<Ty> = match (&callee, &out) {
+        (Some(callee), Ty::Class { args, .. }) => callee
+            .mapping
+            .iter()
+            .skip(args.len())
+            .map(|(_, ty)| ctx.unifier.resolve(ty))
+            .collect(),
+        _ => Vec::new(),
+    };
     let resolved_ctor_id = callee.map(|callee| callee.id);
     ctx.call_tokens
         .insert(span, wanted_ctor.map_or(span, |name| name.span));
     let out_ty = ctx.unifier.resolve(&out);
     let (class_id, ctor_id, type_args) = match &out_ty {
-        Ty::Class { id, args, .. } => (Some(*id), resolved_ctor_id, args.clone()),
+        Ty::Class { id, args, .. } => {
+            let args = (args.iter().chain(&ctor_args)).map(|arg| ctx.unifier.resolve(arg));
+            (Some(*id), resolved_ctor_id, args.collect())
+        }
         _ => (None, None, Vec::new()),
     };
     TypedExpr {
@@ -4740,22 +4890,26 @@ pub(crate) fn extract_receiver_type_path(
     match receiver {
         Expr::TypeAppliedIdent {
             ident, type_args, ..
-        } => (
-            Some(vec![ident.name.clone()]),
-            resolve_type_args(ctx, scope, type_args),
-        ),
+        } => {
+            let path = vec![ident.name.clone()];
+            check_receiver_type_args(ctx, scope.mod_idx, &path, type_args.len(), ident.span);
+            (Some(path), resolve_type_args(ctx, scope, type_args))
+        }
         Expr::Member {
             receiver: inner_rec,
             member,
             type_args,
             ..
-        } if allow_nested_member_ta && !type_args.is_empty() => (
-            try_extract_module_path(inner_rec).map(|mut p| {
+        } if allow_nested_member_ta && !type_args.is_empty() => {
+            let path = try_extract_module_path(inner_rec).map(|mut p| {
                 p.push(member.name.clone());
                 p
-            }),
-            resolve_type_args(ctx, scope, type_args),
-        ),
+            });
+            if let Some(path) = &path {
+                check_receiver_type_args(ctx, scope.mod_idx, path, type_args.len(), member.span);
+            }
+            (path, resolve_type_args(ctx, scope, type_args))
+        }
         _ => (try_extract_module_path(receiver), Vec::new()),
     }
 }

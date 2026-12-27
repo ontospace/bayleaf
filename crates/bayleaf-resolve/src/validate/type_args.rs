@@ -1796,31 +1796,25 @@ impl<'a> TypeArgCheck<'a> {
         })
     }
 
-    /// The type arguments of the constructor in `new C.Init<K>()`. The resolver puts them after the
-    /// class, so only those for a class without type parameters are known.
+    /// Checks the type arguments of the constructor in `new C.Init<K>()`.
     fn constructor_args(&mut self, expr: &TypedExpr) {
         if let TypedExprKind::NewObject {
-            class_id: Some(class),
             ctor_id: Some(ctor),
+            type_args,
+            args,
             ..
-        } = expr.kind
-            && let Some(ctor) = self.ctx.method(ctor)
+        } = &expr.kind
+            && let Some(ctor) = self.ctx.method(*ctor)
             && !ctor.type_params.is_empty()
-            && self.meta.type_params.get(&class).is_none_or(Vec::is_empty)
-            && let Some((_, mut shape)) =
-                self.meta.written.outer_types(expr.span).into_iter().next()
-            && let Some(first) = shape.args.first()
         {
-            let length = u32::try_from(ctor.name.len()).unwrap_or_default();
-            let at = Span {
-                start: (first.origin.start).saturating_sub(length.saturating_add(1)),
-                ..expr.span
-            };
-            for arg in &mut shape.args {
-                self.fill(arg, None);
-            }
+            let own = type_args.len().saturating_sub(ctor.type_params.len());
+            let own = type_args.get(own..).unwrap_or_default();
+            let token = self.ctx.call_tokens.get(&expr.span);
+            let at = token.copied().unwrap_or(expr.span);
+            let shapes = self.call_args(ctor.id, expr.span, at, own, &ctor.params, args);
             let kind = method_kind(ctor.kind, false);
-            self.instantiate(at, kind, &ctor.name, ctor.id, &shape.args, self.in_ghost);
+            let name = call_name(&ctor.name, false);
+            self.instantiate(at, kind, &name, ctor.id, &shapes, self.in_ghost);
         }
     }
 

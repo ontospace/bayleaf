@@ -42,10 +42,13 @@ impl Parser<'_> {
 
     fn parse_type_param(&mut self, allow_variance: bool) -> TypeParam {
         let start = self.la_span();
+        let is_permissive = matches!(
+            self.peek_kind(0),
+            TokenKind::Minus | TokenKind::Star | TokenKind::Bang
+        );
         let explicit = match self.peek_kind(0) {
-            TokenKind::Plus => Some(TypeVariance::Covariant),
+            TokenKind::Plus | TokenKind::Star => Some(TypeVariance::Covariant),
             TokenKind::Minus => Some(TypeVariance::Contravariant),
-            TokenKind::Star => Some(TypeVariance::Nonvariant),
             TokenKind::Bang => Some(TypeVariance::Invariant),
             _ => None,
         };
@@ -66,6 +69,7 @@ impl Parser<'_> {
         }
         TypeParam {
             variance: explicit.unwrap_or(TypeVariance::Invariant),
+            is_permissive,
             name,
             characteristics,
             bounds,

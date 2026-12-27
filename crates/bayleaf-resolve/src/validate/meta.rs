@@ -89,6 +89,10 @@ pub(super) struct ValidationMeta {
     pub(super) ghost_ctors: HashSet<(DefId, usize)>,
     pub(super) ghost_ctor_params: HashMap<(DefId, usize), Vec<bool>>,
     pub(super) ghost_dt_fields: HashMap<(DefId, String), bool>,
+    /// The fields that are ghost only because their constructors are ghost.
+    pub(super) ghost_ctor_fields: HashSet<(DefId, String)>,
+    /// The syntax of functions, for the advice in an error about a ghost function.
+    pub(super) function_syntax: bayleaf_core::FunctionSyntax,
     pub(super) fn_is_ghost: HashMap<DefId, bool>,
     pub(super) fn_has_ghost_param: HashSet<DefId>,
     pub(super) class_has_ctor: HashSet<DefId>,
@@ -107,6 +111,8 @@ pub(super) struct ValidationMeta {
     pub(super) ghost_frames: RefCell<HashSet<Span>>,
     /// Filled by the ghost checks, see `ResolvedProgram::by_method_calls`.
     pub(super) by_method_calls: RefCell<HashSet<Span>>,
+    /// The expressions `var x :| P; e` with ghost variables, because `P` is ghost.
+    pub(super) spec_lets: RefCell<HashSet<Span>>,
     pub(super) datatype_rules: DatatypeRules,
     pub(super) newtype_witness: HashMap<DefId, WitnessKind>,
     pub(super) module_spans: ModuleSpans,
@@ -204,6 +210,11 @@ impl ValidationMeta {
             .iter()
             .map(|(span, _)| self.module_spans.module_at(*span));
         self.failed_modules.extend(modules);
+    }
+
+    /// The modules that an earlier stage found an error in.
+    pub(super) fn failed_modules(&self) -> HashSet<usize> {
+        self.failed_modules.clone()
     }
 
     /// Whether an earlier stage found an error in the module at `span`. Then Dafny does not check
@@ -316,6 +327,7 @@ impl ValidationMeta {
         let mut ghost_ctors = HashSet::new();
         let mut ghost_ctor_params: HashMap<(DefId, usize), Vec<bool>> = HashMap::new();
         let mut ghost_dt_fields: HashMap<(DefId, String), bool> = HashMap::new();
+        let mut ghost_ctor_fields = HashSet::new();
         let mut type_param_reqs: HashMap<DefId, Vec<ParamBounds>> = HashMap::new();
 
         for pd in &pending.datatypes {
@@ -331,6 +343,9 @@ impl ValidationMeta {
                             .entry((pd.id, n.name.clone()))
                             .or_insert(true);
                         *entry &= c.is_ghost || p.is_ghost;
+                        if c.is_ghost && !p.is_ghost {
+                            ghost_ctor_fields.insert((pd.id, n.name.clone()));
+                        }
                     }
                 }
                 ghost_ctor_params.insert((pd.id, cidx), p_ghosts);
@@ -614,6 +629,8 @@ impl ValidationMeta {
         }
 
         Self {
+            ghost_ctor_fields,
+            function_syntax: opts.function_syntax,
             fn_arity,
             method_arity,
             ctor_arity,
@@ -645,6 +662,7 @@ impl ValidationMeta {
             subset_witness,
             ghost_frames: RefCell::default(),
             by_method_calls: RefCell::default(),
+            spec_lets: RefCell::default(),
             newtype_witness,
             module_spans: pending.module_spans.clone(),
             failed_modules: (ctx.diagnostics.iter())

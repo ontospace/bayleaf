@@ -3279,10 +3279,14 @@ fn java_new_object(
             return Ok(alloc);
         }
         let mname = java_method_name(g, ctor);
-        let cargs = java_exprs(
+        let own = owner_type_params(g.ctx.cp, cid).len();
+        let own_args = type_args.get(own..).unwrap_or_default();
+        let ctor_params = ctor_hir.map_or(&[][..], |m| m.type_params.as_slice());
+        let mut cargs = java_tp_default_args(g, ctor_params, own_args)?;
+        cargs.extend(java_exprs(
             g,
             exec_call_args(ctor_hir.map(|m| m.params.as_slice()), args),
-        )?;
+        )?);
         let obj = g.ctx.fresh_tmp("_o");
         let body_s = format!(
             "{cname} {obj} = {alloc}; {obj}.{mname}({}); return {obj};",

@@ -3106,7 +3106,7 @@ fn js_new_object(
         let mut cargs = js_tp_default_args(
             g,
             ctor_hir.map_or(&[][..], |m| m.type_params.as_slice()),
-            type_args,
+            type_args.get(class_tps.len()..).unwrap_or_default(),
         )?;
         for a in exec_call_args(ctor_hir.map(|m| m.params.as_slice()), args) {
             cargs.push(js_expr(g, a)?);

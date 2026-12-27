@@ -2454,6 +2454,8 @@ struct ProcBuilder<'a, 'b> {
     return_trackers: BTreeMap<String, (String, String)>,
     /// The local that holds the value of each body-less const until `new;` in a constructor.
     ctor_consts: Vec<CtorConst>,
+    /// The object of a constructor before `new;`. It has no fields yet, only values for them.
+    new_object: Option<BoogieExpr>,
     k_param_ref: Option<(LocalId, String, TypedExpr)>,
     loop_labels: Vec<String>,
     /// The number of open scopes for `hide` and `reveal`, here and at each label.
@@ -3480,6 +3482,9 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         };
         tracked_defass.insert(r.id, tracker);
     }
+    let new_object = (m.this_param.as_ref())
+        .filter(|_| matches!(m.kind, bayleaf_syntax::MethodKind::Constructor))
+        .map(|this| BoogieExpr::var(format!("v_{}", this.id.0)));
     let mut pb = ProcBuilder {
         ctx,
         locals,
@@ -3491,6 +3496,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         tracked_defass,
         return_trackers,
         ctor_consts,
+        new_object,
         k_param_ref,
         loop_labels: Vec::new(),
         reveal_scopes: 0,
@@ -4054,9 +4060,14 @@ fn lower_rhs_with_alloc(
                 if let Some(tp) = &callee.this_param {
                     c_env.insert(tp.id, nw_e.clone());
                 }
-                let mapping = pb
-                    .ctx
-                    .call_type_args(callee.enclosing_datatype, type_args, &[], &[]);
+                let own = type_args.len().saturating_sub(callee.type_params.len());
+                let (owner_args, own_args) = type_args.split_at(own);
+                let mapping = pb.ctx.call_type_args(
+                    callee.enclosing_datatype,
+                    owner_args,
+                    &callee.type_params,
+                    own_args,
+                );
                 for (p, a) in callee.params.iter().zip(args.iter()) {
                     let la = lower_expr(pb.ctx, a, &pb.env, fuel.clone());
                     pb.check_argument_type(&la, a, p, &mapping, out);
@@ -4076,6 +4087,17 @@ fn lower_rhs_with_alloc(
                 let prev_this = pb.ctx.cur_this.replace(nw_e.clone());
                 let prev_this_sort = pb.ctx.cur_this_sort.replace(BoogieSort::Ref);
                 let prev_focal_preds = pb.ctx.focal_body_preds.take();
+                let prev_tp_tys = pb.ctx.active_type_param_tys.clone();
+                let class_tags = (pb.ctx).class_tag_args(callee.enclosing_datatype, owner_args);
+                let own_tags: Vec<BoogieExpr> = own_args
+                    .iter()
+                    .map(|arg| pb.ctx.type_tag_expr(arg))
+                    .collect();
+                pb.ctx.bind_class_tags(class_tags);
+                for ((tp, arg), tag) in callee.type_params.iter().zip(own_args).zip(own_tags) {
+                    pb.ctx.active_type_param_tags.insert(tp.id, tag);
+                    pb.ctx.active_type_param_tys.insert(tp.id, arg.clone());
+                }
                 for req in &callee.requires {
                     let cond = lower_call_requires(pb.ctx, callee, &req.expr, &c_env);
                     let meta = pb.ctx.alloc_assert(
@@ -4119,6 +4141,7 @@ fn lower_rhs_with_alloc(
                 pb.ctx.cur_this = prev_this;
                 pb.ctx.cur_this_sort = prev_this_sort;
                 pb.ctx.active_type_param_tags = prev_tags;
+                pb.ctx.active_type_param_tys = prev_tp_tys;
                 pb.ctx.focal_body_preds = prev_focal_preds;
                 iterator::record_new_objects(pb, &pre_h_e, out);
             } else {
@@ -4552,6 +4575,9 @@ fn emit_field_write_checks(
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) {
+    if pb.new_object.as_ref() == Some(lr) {
+        return;
+    }
     let meta_null = pb.ctx.alloc_assert(
         lhs_span,
         None,
@@ -7025,7 +7051,14 @@ fn bind_method_call_inputs(
             pb.emit_wf(a, out);
         }
     }
-    let owner_tags = (pb.ctx).callee_owner_tags(callee.enclosing_datatype, site.owner_args);
+    let owner_tags =
+        pb.ctx
+            .owner_tag_args(callee.enclosing_datatype, callee.is_static, site.owner_args);
+    let class_tags = if callee.is_static {
+        Vec::new()
+    } else {
+        (pb.ctx).class_tag_args(callee.enclosing_datatype, site.owner_args)
+    };
     let (mut c_env, prev_this, prev_this_sort) =
         bind_method_call_this_and_args(pb, callee, site, out);
     let prev_tp_tags = pb.ctx.active_type_param_tags.clone();
@@ -7042,6 +7075,7 @@ fn bind_method_call_inputs(
         .collect();
     pb.ctx
         .bind_owner_tags(callee.enclosing_datatype, owner_tags);
+    pb.ctx.bind_class_tags(class_tags);
     for (tp_id, tag, arg) in bound_tp_tags {
         pb.ctx.active_type_param_tags.insert(tp_id, tag);
         pb.ctx.active_type_param_tys.insert(tp_id, arg);
@@ -9089,6 +9123,7 @@ fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             pb.assert_ctor_fields(sp, out);
             pb.assume_ctor_consts(out);
             pb.ctor_consts.clear();
+            pb.new_object = None;
         }
         TypedStmtKind::Assign { lhs, rhs } => lower_assign_stmt(pb, lhs, rhs, sp, out),
         TypedStmtKind::AssignSuchThat { lhs, predicate } => {

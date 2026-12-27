@@ -23,6 +23,7 @@ mod type_args;
 mod type_identity;
 mod types;
 mod underspecified;
+mod variance;
 mod written_types;
 
 use bayleaf_core::{DafnyOptions, Severity, Span};
@@ -178,8 +179,8 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     initial_value_errors.retain(|(span, _)| {
         !meta.has_failed(*span) && !failed.contains(&pending.module_spans.module_at(*span))
     });
+    let modules_without_initial_errors = meta.failed_modules();
     meta.fail_modules(&initial_value_errors);
-    diags.extend(initial_value_errors);
     ghost_errors.retain(|(span, msg)| ghost::is_resolution_error(msg) || !meta.has_failed(*span));
     diags.extend(ghost_errors);
     let type_arg_errors = type_arg_errors.into_iter();
@@ -192,10 +193,23 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     diags.extend(statement_errors);
     refinement::validate_refinements(ctx, pending, &meta, &mut diags);
     meta.fail_modules(&diags);
+    let module_of = |span: Span| pending.module_spans.module_at(span);
+    let mut before_variance = modules_without_initial_errors;
+    before_variance.extend(diags.iter().map(|(span, _)| module_of(*span)));
     let mut const_errors = graph.const_cycle_errors(ctx, pending, &mut reported_cycles);
     const_errors.extend(graph.extreme_lemma_errors(ctx, pending));
     const_errors.retain(|(span, _)| !meta.has_failed(*span));
+    let mut variance_errors = variance::check_variance(ctx, pending, &meta, &graph, &failed);
+    before_variance.extend(const_errors.iter().map(|(span, _)| module_of(*span)));
+    variance_errors.retain(|(span, _)| !before_variance.contains(&module_of(*span)));
+    // Dafny looks at the constructors only if the variance has no errors.
+    let wrong_variance: HashSet<usize> = (variance_errors.iter())
+        .map(|(span, _)| module_of(*span))
+        .collect();
+    initial_value_errors.retain(|(span, _)| !wrong_variance.contains(&module_of(*span)));
+    diags.extend(initial_value_errors);
     diags.extend(const_errors);
+    diags.extend(variance_errors);
     graph.store(&mut ctx.program);
     ctx.program.ghost_locals = ghost.into_locals();
     ctx.program.ghost_witnesses = meta.ghost_witnesses();

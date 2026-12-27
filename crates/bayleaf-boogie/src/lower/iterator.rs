@@ -615,6 +615,7 @@ fn in_iterator_proc(
         tracked_defass: BTreeMap::new(),
         return_trackers: BTreeMap::new(),
         ctor_consts: Vec::new(),
+        new_object: None,
         k_param_ref: None,
         loop_labels: Vec::new(),
         reveal_scopes: 0,

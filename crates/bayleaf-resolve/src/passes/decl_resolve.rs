@@ -3,12 +3,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::BuildHasher;
 
-use bayleaf_core::{DafnyOptions, FileId, Span};
+use bayleaf_core::{DafnyOptions, Diagnostic, FileId, Span};
 use bayleaf_syntax::{
     Attribute, ClassDecl, ConstDecl, DatatypeDecl, ExportDecl, Expr, FieldDecl, FunctionDecl,
     FunctionKind, ImportDecl, IteratorDecl, MethodDecl, MethodKind, ModuleDecl, NewtypeDecl,
     TopDecl, TraitDecl, TypeCharacteristic, TypeDecl, TypeExpr, TypeParam, TypeSynonymRhs,
-    TypeVariance,
 };
 
 use crate::model::hir::{
@@ -547,6 +546,9 @@ fn build_type_params(
         let id = ctx.alloc_type_param();
         map.insert(p.name.name.clone(), id);
         ctx.program.type_param_variances.insert(id, p.variance);
+        if p.is_permissive {
+            ctx.program.lax_type_params.insert(id);
+        }
         out.push(TypeParamHir {
             id,
             name: p.name.name.clone(),
@@ -1726,10 +1728,13 @@ fn resolve_export_ty(
     te: Option<&TypeExpr>,
     osubst: &[(DefId, Ty)],
 ) -> Ty {
+    // The declaration itself has the errors.
+    let reports = std::mem::replace(&mut ctx.report_unresolved_types, false);
     let ty = match te {
         Some(t) => resolve_type_expr(ctx, view_idx, type_params, t),
         None => ctx.unifier.fresh_proxy(),
     };
+    ctx.report_unresolved_types = reports;
     ty.substitute_opaques(osubst)
 }
 
@@ -2654,6 +2659,7 @@ fn resolve_type_synonyms_pass(
             && let Some((tp_hirs, tp_map)) = syn_params.get(&pt.id)
         {
             let params = &pt.decl.type_params;
+            ctx.typed_name = pt.decl.name.span;
             let rhs = resolve_definition_type(ctx, pt.mod_idx, tp_map, params, rhs_te);
             ctx.modules[pt.mod_idx].types.insert(
                 pt.decl.name.name.clone(),
@@ -2666,6 +2672,7 @@ fn resolve_type_synonyms_pass(
         }
     }
     for pn in &pending.newtypes {
+        ctx.typed_name = pn.decl.name.span;
         let base = if let Some(b) = &pn.decl.base {
             resolve_type_expr(ctx, pn.mod_idx, &pn.type_param_map, b)
         } else if let Some(nh) = ctx.newtype(pn.id) {
@@ -2694,7 +2701,14 @@ fn resolve_type_synonyms_pass(
             base: Some(base), ..
         }) = &ps.decl.rhs
         {
-            let base_ty = resolve_type_expr(ctx, ps.mod_idx, &ps.type_param_map, base);
+            ctx.typed_name = ps.decl.name.span;
+            let base_ty = resolve_definition_type(
+                ctx,
+                ps.mod_idx,
+                &ps.type_param_map,
+                &ps.decl.type_params,
+                base,
+            );
             if let Some(sub) = ctx.program.subsets.iter_mut().find(|s| s.id == ps.id) {
                 sub.base = base_ty.clone();
                 sub.binder.ty = base_ty;
@@ -2780,6 +2794,7 @@ fn resolve_datatype_ctors_and_extends(ctx: &mut ResolverCtx, pending: &PendingUn
         for c in &pd.decl.ctors {
             let mut fields = Vec::with_capacity(c.params.len());
             for (p_idx, p) in c.params.iter().enumerate() {
+                ctx.typed_name = p.name.as_ref().map_or(p.span, |name| name.span);
                 let ty =
                     p.ty.as_ref()
                         .map_or(Ty::Error, |t| {
@@ -3362,6 +3377,7 @@ fn resolve_type_fields(
     let mut fields = Vec::new();
     for (fld, _, _) in decl_fields {
         for (name, ty_opt) in &fld.names {
+            ctx.typed_name = name.span;
             let ty = match ty_opt {
                 Some(t) => resolve_type_expr(ctx, mod_idx, tp_map, t),
                 None => ctx.unifier.fresh_proxy(),
@@ -3438,7 +3454,10 @@ fn populate_newtype_and_opaque_signatures(ctx: &mut ResolverCtx, pending: &Pendi
             .map(|e| resolve_type_expr(ctx, pn.mod_idx, &pn.type_param_map, e))
             .collect();
         let base_ty = match &pn.decl.base {
-            Some(b) => resolve_type_expr(ctx, pn.mod_idx, &pn.type_param_map, b),
+            Some(b) => {
+                ctx.typed_name = pn.decl.name.span;
+                resolve_type_expr(ctx, pn.mod_idx, &pn.type_param_map, b)
+            }
             None => {
                 if let Some(nh) = ctx.newtype(pn.id) {
                     nh.base.clone()
@@ -3482,7 +3501,7 @@ fn populate_iterator_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         for p in &it.decl.params {
             if let Some(n) = &p.name {
                 let ty = match &p.ty {
-                    Some(t) => resolve_type_expr(ctx, it.mod_idx, &it.type_param_map, t),
+                    Some(t) => resolve_iterator_type(ctx, it, n.span, t),
                     None => ctx.unifier.fresh_proxy(),
                 };
                 immutable_fields.push(n.name.clone());
@@ -3508,7 +3527,7 @@ fn populate_iterator_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         for y in &it.decl.yields {
             if let Some(n) = &y.name {
                 let ty = match &y.ty {
-                    Some(t) => resolve_type_expr(ctx, it.mod_idx, &it.type_param_map, t),
+                    Some(t) => resolve_iterator_type(ctx, it, n.span, t),
                     None => ctx.unifier.fresh_proxy(),
                 };
                 fields.push(FieldHir {
@@ -3560,8 +3579,15 @@ fn populate_iterator_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
 fn populate_subset_and_const_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
     for ps in &pending.subsets {
         if let Some(TypeSynonymRhs::Subset { base, .. }) = &ps.decl.rhs {
+            ctx.typed_name = ps.decl.name.span;
             let base_ty = match base {
-                Some(b) => resolve_type_expr(ctx, ps.mod_idx, &ps.type_param_map, b),
+                Some(b) => resolve_definition_type(
+                    ctx,
+                    ps.mod_idx,
+                    &ps.type_param_map,
+                    &ps.decl.type_params,
+                    b,
+                ),
                 None => ctx.unifier.fresh_proxy(),
             };
             if let Some(sub) = ctx.program.subsets.iter_mut().find(|s| s.id == ps.id) {
@@ -3574,6 +3600,7 @@ fn populate_subset_and_const_signatures(ctx: &mut ResolverCtx, pending: &Pending
         let owner_tp = pc
             .enclosing_type
             .map_or_else(HashMap::new, |eid| type_param_map_for_owner(pending, eid));
+        ctx.typed_name = pc.decl.name.span;
         let ty = match &pc.decl.ty {
             Some(te) => resolve_type_expr(ctx, pc.mod_idx, &owner_tp, te),
             None => ctx.unifier.fresh_proxy(),
@@ -3581,6 +3608,22 @@ fn populate_subset_and_const_signatures(ctx: &mut ResolverCtx, pending: &Pending
         if let Some(c) = ctx.program.consts.iter_mut().find(|c| c.id == pc.id) {
             c.ty = ty;
         }
+    }
+}
+
+/// Resolves the type of the parameter or result `name` of an iterator.
+fn resolve_iterator_type(
+    ctx: &mut ResolverCtx,
+    iterator: &PendingIterator,
+    name: Span,
+    te: &TypeExpr,
+) -> Ty {
+    ctx.typed_name = name;
+    let params = &iterator.decl.type_params;
+    if params.is_empty() {
+        resolve_local_type_expr(ctx, iterator.mod_idx, &iterator.type_param_map, te)
+    } else {
+        resolve_definition_type(ctx, iterator.mod_idx, &iterator.type_param_map, params, te)
     }
 }
 
@@ -3609,6 +3652,7 @@ fn populate_function_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
         let mut params = Vec::with_capacity(pf.decl.params.len());
         for p in &pf.decl.params {
             let id = ctx.alloc_local();
+            ctx.typed_name = p.name.as_ref().map_or(p.span, |name| name.span);
             let ty = match &p.ty {
                 Some(t) => resolve_type_expr_impl(
                     ctx,
@@ -3636,6 +3680,7 @@ fn populate_function_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
                 span: p.span,
             });
         }
+        ctx.typed_name = pf.decl.name.span;
         let return_ty = match &pf.decl.return_type {
             Some(t) if !is_predicate_kind(pf.decl.kind) => resolve_type_expr_impl(
                 ctx,
@@ -3697,6 +3742,7 @@ fn resolve_method_param_list(
     let mut out = Vec::with_capacity(decls.len());
     for p in decls {
         let id = ctx.alloc_local();
+        ctx.typed_name = p.name.as_ref().map_or(p.span, |name| name.span);
         let ty = match &p.ty {
             Some(t) => resolve_type_expr_impl(
                 ctx,
@@ -3790,22 +3836,12 @@ fn register_type_param_bounds(
     }
 }
 
-pub fn check_extends_and_overrides(
-    ctx: &mut ResolverCtx,
-    pending: &PendingUnits,
-    _opts: &DafnyOptions,
-) {
+pub fn check_extends_and_overrides(ctx: &mut ResolverCtx) {
     let mut errors: Vec<(Span, String)> = Vec::new();
     check_trait_cycles(ctx, &mut errors);
 
     for (sp, msg) in errors {
         ctx.error(sp, msg);
-    }
-
-    let mut variance_errors = Vec::new();
-    check_variance_constraints(ctx, pending, &mut variance_errors);
-    for (sp, msg) in variance_errors {
-        ctx.late_error(sp, msg);
     }
 }
 
@@ -3850,205 +3886,6 @@ pub(crate) fn type_param_args(type_params: &[TypeParamHir]) -> Vec<Ty> {
         .collect()
 }
 
-fn check_variance_constraints(
-    ctx: &ResolverCtx,
-    pending: &PendingUnits,
-    variance_errors: &mut Vec<(Span, String)>,
-) {
-    for pd in &pending.datatypes {
-        for tp in &pd.decl.type_params {
-            if matches!(tp.variance, TypeVariance::Covariant) {
-                for c in &pd.decl.ctors {
-                    for p in &c.params {
-                        if let Some(ty) = &p.ty
-                            && type_expr_uses_in_arrow_domain(ty, &tp.name.name)
-                        {
-                            variance_errors.push((
-                                tp.span,
-                                format!(
-                                    "formal type parameter '{}' is not used according to its variance specification",
-                                    tp.name.name
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        if !ctx.included_files.contains(&pd.decl.span.file.source())
-            && let Some(hir) = ctx.datatype(pd.id)
-        {
-            check_extends_variance(
-                ctx,
-                &pd.decl.type_params,
-                &hir.type_params,
-                &hir.extends,
-                variance_errors,
-            );
-        }
-    }
-    for po in &pending.opaques {
-        if !ctx.included_files.contains(&po.decl.span.file.source())
-            && let Some(hir) = ctx.opaque(po.id)
-        {
-            check_extends_variance(
-                ctx,
-                &po.decl.type_params,
-                &hir.type_params,
-                &hir.extends,
-                variance_errors,
-            );
-        }
-    }
-    for pc in &pending.classes {
-        if !ctx.included_files.contains(&pc.decl.span.file.source())
-            && let Some(hir) = ctx.class_decl(pc.id)
-        {
-            check_extends_variance(
-                ctx,
-                &pc.decl.type_params,
-                &hir.type_params,
-                &hir.extends,
-                variance_errors,
-            );
-        }
-    }
-    for pt in &pending.traits {
-        if !ctx.included_files.contains(&pt.decl.span.file.source())
-            && let Some(hir) = ctx.trait_decl(pt.id)
-        {
-            check_extends_variance(
-                ctx,
-                &pt.decl.type_params,
-                &hir.type_params,
-                &hir.extends,
-                variance_errors,
-            );
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum VarPolarity {
-    Pos,
-    Neg,
-    Strict,
-}
-
-impl VarPolarity {
-    fn flip(self) -> Self {
-        match self {
-            Self::Pos => Self::Neg,
-            Self::Neg => Self::Pos,
-            Self::Strict => Self::Strict,
-        }
-    }
-
-    fn combine(self, inner: TypeVariance) -> Self {
-        match (self, inner) {
-            (Self::Strict, _) | (_, TypeVariance::Invariant | TypeVariance::Nonvariant) => {
-                Self::Strict
-            }
-            (p, TypeVariance::Covariant) => p,
-            (p, TypeVariance::Contravariant) => p.flip(),
-        }
-    }
-}
-
-fn check_extends_variance(
-    ctx: &ResolverCtx,
-    ast_tps: &[bayleaf_syntax::TypeParam],
-    hir_tps: &[TypeParamHir],
-    extends: &[Ty],
-    out: &mut Vec<(Span, String)>,
-) {
-    for (ast_tp, hir_tp) in ast_tps.iter().zip(hir_tps.iter()) {
-        if !matches!(
-            ast_tp.variance,
-            TypeVariance::Covariant | TypeVariance::Contravariant
-        ) {
-            continue;
-        }
-        let violated = extends.iter().any(|ext| {
-            ty_violates_variance(ctx, ext, VarPolarity::Pos, hir_tp.id, ast_tp.variance)
-        });
-        if violated {
-            out.push((
-                ast_tp.span,
-                format!(
-                    "formal type parameter '{}' is not used according to its variance specification",
-                    ast_tp.name.name
-                ),
-            ));
-        }
-    }
-}
-
-fn ty_violates_variance(
-    ctx: &ResolverCtx,
-    ty: &Ty,
-    pol: VarPolarity,
-    tp_id: u32,
-    decl_var: TypeVariance,
-) -> bool {
-    match ty {
-        Ty::TypeParam { id, .. } if *id == tp_id => match decl_var {
-            TypeVariance::Covariant => pol != VarPolarity::Pos,
-            TypeVariance::Contravariant => pol != VarPolarity::Neg,
-            _ => false,
-        },
-        Ty::Seq(a) | Ty::Set(a) | Ty::ISet(a) | Ty::MultiSet(a) => {
-            ty_violates_variance(ctx, a, pol, tp_id, decl_var)
-        }
-        Ty::Array { elem, .. } | Ty::Ghost(elem) => {
-            ty_violates_variance(ctx, elem, VarPolarity::Strict, tp_id, decl_var)
-        }
-        Ty::Tuple(ts) => ts
-            .iter()
-            .any(|t| ty_violates_variance(ctx, t, pol, tp_id, decl_var)),
-        Ty::Arrow { params, ret, .. } => {
-            params
-                .iter()
-                .any(|p| ty_violates_variance(ctx, p, pol.flip(), tp_id, decl_var))
-                || ty_violates_variance(ctx, ret, pol, tp_id, decl_var)
-        }
-        Ty::Trait { id, args, .. } => {
-            let tps = ctx.trait_decl(*id).map(|t| t.type_params.as_slice());
-            args_violate_variance(ctx, args, tps, pol, tp_id, decl_var)
-        }
-        Ty::Datatype { id, args, .. } => {
-            let tps = ctx.datatype(*id).map(|d| d.type_params.as_slice());
-            args_violate_variance(ctx, args, tps, pol, tp_id, decl_var)
-        }
-        Ty::Class { id, args, .. } => {
-            let tps = ctx.class_decl(*id).map(|c| c.type_params.as_slice());
-            args_violate_variance(ctx, args, tps, pol, tp_id, decl_var)
-        }
-        Ty::Opaque { id, args, .. } => {
-            let tps = ctx.opaque(*id).map(|o| o.type_params.as_slice());
-            args_violate_variance(ctx, args, tps, pol, tp_id, decl_var)
-        }
-        _ => false,
-    }
-}
-
-fn args_violate_variance(
-    ctx: &ResolverCtx,
-    args: &[Ty],
-    type_params: Option<&[TypeParamHir]>,
-    pol: VarPolarity,
-    tp_id: u32,
-    decl_var: TypeVariance,
-) -> bool {
-    args.iter().enumerate().any(|(i, a)| {
-        let pv = type_params
-            .and_then(|tps| tps.get(i))
-            .and_then(|tp| ctx.program.type_param_variances.get(&tp.id).copied())
-            .unwrap_or(TypeVariance::Nonvariant);
-        ty_violates_variance(ctx, a, pol.combine(pv), tp_id, decl_var)
-    })
-}
-
 fn detect_trait_cycle(
     tid: DefId,
     span: Span,
@@ -4071,37 +3908,6 @@ fn detect_trait_cycle(
     }
     visiting.remove(&tid);
     visited.insert(tid);
-}
-
-fn type_expr_uses_in_arrow_domain(te: &TypeExpr, tp_name: &str) -> bool {
-    match te {
-        TypeExpr::Arrow { params, ret, .. } => {
-            params.iter().any(|p| type_expr_mentions(p, tp_name))
-                || type_expr_uses_in_arrow_domain(ret, tp_name)
-        }
-        TypeExpr::Tuple { elems, .. } => elems
-            .iter()
-            .any(|e| type_expr_uses_in_arrow_domain(e, tp_name)),
-        TypeExpr::Named { args, .. } => args
-            .iter()
-            .any(|a| type_expr_uses_in_arrow_domain(a, tp_name)),
-        _ => false,
-    }
-}
-
-fn type_expr_mentions(te: &TypeExpr, tp_name: &str) -> bool {
-    match te {
-        TypeExpr::Named { path, args, .. } => {
-            (path.len() == 1 && path[0].name == tp_name)
-                || args.iter().any(|a| type_expr_mentions(a, tp_name))
-        }
-        TypeExpr::Tuple { elems, .. } => elems.iter().any(|e| type_expr_mentions(e, tp_name)),
-        TypeExpr::Arrow { params, ret, .. } => {
-            params.iter().any(|p| type_expr_mentions(p, tp_name))
-                || type_expr_mentions(ret, tp_name)
-        }
-        _ => false,
-    }
 }
 
 pub fn resolve_type_expr<S: BuildHasher>(
@@ -4188,6 +3994,81 @@ fn fill_omitted_named_args(
                 ctx.unifier.fresh_proxy()
             },
         );
+    }
+}
+
+/// Reports a wrong number of type arguments. Omitted arguments are inferred in a body, and they are
+/// the type parameters of the declaration in a definition or signature.
+fn check_type_arg_count(
+    ctx: &mut ResolverCtx,
+    (kind, name): (&str, &str),
+    (given, wanted): (usize, usize),
+    allows_omitted: bool,
+    span: Span,
+) {
+    if given == wanted || given == 0 && allows_omitted || !reports_type_name(ctx, span) {
+        return;
+    }
+    let message = format!(
+        "Wrong number of type arguments ({given} instead of {wanted}) passed to {kind}: {name}"
+    );
+    // A receiver can be resolved more than once.
+    let is_known = |d: &Diagnostic| d.span == span && d.message == message;
+    if !ctx.diagnostics.iter().any(is_known) {
+        ctx.error(span, message);
+    }
+}
+
+/// What Dafny calls a type with this definition. `C?` is the class and `C` its non-null type.
+fn type_def_kind(ctx: &ResolverCtx, td: &TypeDef, nullable: bool) -> &'static str {
+    match td {
+        TypeDef::Datatype(id) if ctx.datatype(*id).is_some_and(|d| d.is_codatatype) => "codatatype",
+        TypeDef::Datatype(_) => "datatype",
+        TypeDef::Subset(_) => "subset type",
+        TypeDef::Opaque(id) if ctx.opaque(*id).is_some() => "abstract type",
+        TypeDef::Opaque(id) => hidden_type(ctx, *id).map_or("abstract type", |(_, kind)| kind),
+        TypeDef::Synonym { .. } => "type synonym",
+        TypeDef::Newtype { .. } => "newtype",
+        TypeDef::Class { .. } if nullable => "class",
+        TypeDef::Trait { .. } if nullable => "trait",
+        TypeDef::Class { .. } | TypeDef::Trait { .. } => "non-null type",
+    }
+}
+
+/// The type parameters of a type that an export set hides, and what Dafny calls the type.
+fn hidden_type(ctx: &ResolverCtx, id: DefId) -> Option<(&Vec<TypeParamHir>, &'static str)> {
+    let datatype = |id| {
+        let datatype = ctx.datatype(id)?;
+        let kind = if datatype.is_codatatype {
+            "codatatype"
+        } else {
+            "datatype"
+        };
+        Some((&datatype.type_params, kind))
+    };
+    (ctx.subset(id).map(|s| (&s.type_params, "subset type")))
+        .or_else(|| datatype(id))
+        .or_else(|| ctx.newtype(id).map(|n| (&n.type_params, "newtype")))
+        .or_else(|| (ctx.class_decl(id)).map(|c| (&c.type_params, "non-null type")))
+        .or_else(|| (ctx.trait_decl(id)).map(|t| (&t.type_params, "non-null type")))
+        .or_else(|| (ctx.synonym_tps.get(&id)).map(|params| (params, "type synonym")))
+}
+
+/// Reports a wrong number of type arguments of a type that is the receiver of a static member.
+pub(crate) fn check_receiver_type_args(
+    ctx: &mut ResolverCtx,
+    mod_idx: usize,
+    path: &[String],
+    given: usize,
+    span: Span,
+) {
+    if let Some(td) = ctx.lookup_type_def(mod_idx, path)
+        && let Some(name) = path.last()
+    {
+        let td = revealed_type(ctx, mod_idx, td);
+        let kind = type_def_kind(ctx, &td, false);
+        let wanted = type_def_params(ctx, &td).1.len();
+        check_type_arg_count(ctx, (kind, name), (given, wanted), true, span);
     }
 }
 
@@ -4506,6 +4387,9 @@ fn resolve_named_type_expr(
     span: Span,
 ) -> Ty {
     let segs: Vec<String> = path.iter().map(|i| i.name.clone()).collect();
+    let has_implicit = implicit_tps.is_some();
+    let allows_omitted =
+        |count: usize| has_implicit || ordered_tps.is_none_or(|declared| declared.len() >= count);
     let mut resolved_args: Vec<Ty> = Vec::with_capacity(args.len());
     for a in args {
         resolved_args.push(resolve_type_expr_impl(
@@ -4520,6 +4404,12 @@ fn resolve_named_type_expr(
     if segs.len() == 1 {
         let first = segs[0].as_str();
         let built_in = if let Some(&tp_id) = type_params.get(first) {
+            if !args.is_empty() && reports_type_name(ctx, span) {
+                ctx.error(
+                    span,
+                    format!("Type parameter expects no type arguments: {first}"),
+                );
+            }
             Some(Ty::TypeParam {
                 id: tp_id,
                 name: first.to_owned(),
@@ -4530,6 +4420,19 @@ fn resolve_named_type_expr(
                 "map" | "imap" => 2,
                 name => usize::from(parse_array_type(ctx, name, &[Ty::Error]).is_some()),
             };
+            let is_array = !matches!(first, "seq" | "set" | "iset" | "multiset" | "map" | "imap");
+            let kind = match first {
+                name if is_array && name.ends_with('?') => "array type",
+                _ if is_array => "non-null type",
+                _ => "type",
+            };
+            if count > 0 {
+                // Dafny reports a collection type at the name of the declaration.
+                let is_at_name = !is_array && ctx.typed_name != Span::dummy();
+                let at = if is_at_name { ctx.typed_name } else { span };
+                let numbers = (args.len(), count);
+                check_type_arg_count(ctx, (kind, first), numbers, allows_omitted(count), at);
+            }
             fill_omitted_named_args(
                 ctx,
                 count,
@@ -4584,6 +4487,12 @@ fn resolve_named_type_expr(
     }
     ctx.check_type_ambiguity(mod_idx, &lookup_segs, span);
     let (def, params) = type_def_params(ctx, &td);
+    if let Some(name) = path.last() {
+        let kind = type_def_kind(ctx, &td, nullable);
+        let numbers = (args.len(), params.len());
+        let allows_omitted = allows_omitted(params.len());
+        check_type_arg_count(ctx, (kind, &name.name), numbers, allows_omitted, name.span);
+    }
     fill_omitted_named_args(
         ctx,
         params.len(),
@@ -4621,13 +4530,18 @@ fn resolve_named_type_expr(
 }
 
 /// The type parameters that a use of this type has arguments for.
+///
+/// The definition of a type that an export set hides is not known here, but its parameters are.
 fn type_def_params(ctx: &ResolverCtx, td: &TypeDef) -> (DefId, Vec<TypeParamHir>) {
     let (id, params) = match td {
         TypeDef::Datatype(id) => (*id, ctx.datatype(*id).map(|d| &d.type_params)),
         TypeDef::Subset(id) => (*id, ctx.subset(*id).map(|s| &s.type_params)),
         TypeDef::Opaque(id) => {
             let declared = ctx.opaque(*id).map(|o| &o.type_params);
-            (*id, declared.or_else(|| ctx.synonym_tps.get(id)))
+            (
+                *id,
+                declared.or_else(|| hidden_type(ctx, *id).map(|(params, _)| params)),
+            )
         }
         TypeDef::Synonym { id, params, .. } => (*id, Some(params)),
         TypeDef::Newtype { id, .. } => (*id, ctx.newtype(*id).map(|n| &n.type_params)),

@@ -279,6 +279,8 @@ pub struct ResolverCtx {
     /// The byte offset of the start of each line.
     pub line_starts: HashMap<FileId, Vec<u32>>,
     pub report_unresolved_types: bool,
+    /// The name of the declaration that has the type in resolution.
+    pub typed_name: Span,
     /// The operand and the type of each `as` and `is`.
     pub casts: Vec<CastTypes>,
     /// Tests of variables that got the type `real` from their first value. In the old resolver of
@@ -297,7 +299,8 @@ pub struct ResolverCtx {
     pub assume_such_that_spans: HashSet<Span>,
     /// The token at which Dafny reports a call, for the span of each call statement and `new`.
     pub call_tokens: HashMap<Span, Span>,
-    /// The token of the member name in a field read, destructor, or datatype constructor call.
+    /// The token of the member name in a field read, destructor, or datatype constructor call,
+    /// including uses that do not end with this name (such as `d.F<int>`).
     pub member_tokens: HashMap<Span, Span>,
     /// The `:- E;` of each expression `:- E; e`.
     pub let_or_fail_spans: HashSet<Span>,
@@ -380,6 +383,7 @@ impl ResolverCtx {
             written_types: Vec::new(),
             line_starts: HashMap::new(),
             report_unresolved_types: false,
+            typed_name: Span::dummy(),
             casts: Vec::new(),
             inferred_real_tests: HashSet::new(),
             call_positions: Vec::new(),

@@ -5434,18 +5434,19 @@ fn rust_new_obj_or_array_expr(g: &mut RustGen<'_>, expr: &TypedExpr) -> Result<S
                 if ctor_hir.is_some_and(|m| m.is_ghost) {
                     return Ok(format!("DafnyRef::new({cname}{cls_targs}::default())"));
                 }
+                let own_args = type_args.get(cls_tps..).unwrap_or_default();
                 let mname = g.ctx.method_name(*ctor);
                 let mut cargs = rust_tp_default_args(
                     g,
                     ctor_hir.map_or(&[][..], |m| m.type_params.as_slice()),
-                    type_args,
+                    own_args,
                 )?;
                 let mut tp_map = crate::rust_poly::build_tp_subst_map(
                     g.ctx.cp,
                     Some(*cid),
                     Some(expr),
                     ctor_hir.map_or(&[][..], |m| m.type_params.as_slice()),
-                    type_args,
+                    own_args,
                     &[],
                 );
                 if let Some(cls) = cls_hir {

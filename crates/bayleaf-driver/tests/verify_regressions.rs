@@ -171,8 +171,8 @@ method Foo() returns (x: int)
 #[test]
 fn callable_datatype_field_and_seqgen_dedup() {
     let src = r"
-type FnAlias<T> = T -> int
-datatype BoxFn<T> = BoxFn(apply: FnAlias<T>) {
+type FnAlias<-T> = T -> int
+datatype BoxFn<-T> = BoxFn(apply: FnAlias<T>) {
   function Call(x: T): int { apply(x) }
 }
 datatype Opt<T> = None | Some(val: T)

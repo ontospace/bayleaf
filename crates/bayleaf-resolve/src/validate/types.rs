@@ -503,77 +503,8 @@ pub(super) fn validate_types(
     pending: &PendingUnits,
     diags: &mut Vec<(Span, String)>,
 ) {
-    check_datatype_positivity(ctx, pending, diags);
     check_datatype_shared_destructors(ctx, pending, diags);
     validate_newtype_native_types(ctx, pending, diags);
-}
-
-fn check_datatype_positivity(
-    ctx: &ResolverCtx,
-    pending: &PendingUnits,
-    diags: &mut Vec<(Span, String)>,
-) {
-    for dt in &ctx.program.datatypes {
-        if is_inc(pending, dt.span) {
-            continue;
-        }
-        for ctor in &dt.ctors {
-            for p in &ctor.params {
-                if ty_has_non_strict_self_ref(&p.ty, dt.id, false) {
-                    diags.push((
-                        p.span,
-                        format!(
-                            "using the type being defined ('{}') here violates strict positivity",
-                            dt.name
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-}
-
-fn ty_has_non_strict_self_ref(ty: &Ty, self_id: DefId, non_strict: bool) -> bool {
-    match ty {
-        Ty::Datatype { id, args, .. } => {
-            if *id == self_id && non_strict {
-                return true;
-            }
-            args.iter()
-                .any(|a| ty_has_non_strict_self_ref(a, self_id, non_strict))
-        }
-        Ty::ISet(inner) => ty_has_non_strict_self_ref(inner, self_id, true),
-        Ty::IMap(k, v) => {
-            ty_has_non_strict_self_ref(k, self_id, true)
-                || ty_has_non_strict_self_ref(v, self_id, non_strict)
-        }
-        Ty::Arrow { params, ret, .. } => {
-            params
-                .iter()
-                .any(|p| ty_has_non_strict_self_ref(p, self_id, true))
-                || ty_has_non_strict_self_ref(ret, self_id, non_strict)
-        }
-        Ty::Seq(t) | Ty::Set(t) | Ty::MultiSet(t) => {
-            ty_has_non_strict_self_ref(t, self_id, non_strict)
-        }
-        Ty::Map(k, v) => {
-            ty_has_non_strict_self_ref(k, self_id, non_strict)
-                || ty_has_non_strict_self_ref(v, self_id, non_strict)
-        }
-        Ty::Tuple(elems) => elems
-            .iter()
-            .any(|e| ty_has_non_strict_self_ref(e, self_id, non_strict)),
-        Ty::Subset { base, args, .. } => {
-            ty_has_non_strict_self_ref(base, self_id, non_strict)
-                || args
-                    .iter()
-                    .any(|a| ty_has_non_strict_self_ref(a, self_id, non_strict))
-        }
-        Ty::Opaque { args, .. } | Ty::Class { args, .. } | Ty::Trait { args, .. } => args
-            .iter()
-            .any(|a| ty_has_non_strict_self_ref(a, self_id, non_strict)),
-        _ => false,
-    }
 }
 
 fn check_datatype_shared_destructors(
