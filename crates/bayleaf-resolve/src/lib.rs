@@ -86,7 +86,7 @@ pub fn resolve_units(
     populate_signatures(&mut ctx, &pending);
     refresh_cached_export_views(&mut ctx);
     populate_export_member_sigs(&mut ctx, &pending);
-    check_extends_and_overrides(&mut ctx, &pending, opts);
+    check_extends_and_overrides(&mut ctx);
     let signature_errors = ctx.diagnostics.len();
     resolve_all_bodies(&mut ctx, &pending, opts);
     let body_errors = signature_errors..ctx.diagnostics.len();

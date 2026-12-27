@@ -295,7 +295,7 @@ impl WrittenTypes {
     }
 
     /// The type `ty` that is written in `span`.
-    fn at(&self, span: Span, ty: &Ty) -> Shape {
+    pub(super) fn at(&self, span: Span, ty: &Ty) -> Shape {
         if let Ty::Ghost(inner) = ty {
             return Shape::built_in(ty.clone(), vec![self.at(span, inner)], span);
         }

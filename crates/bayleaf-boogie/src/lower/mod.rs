@@ -1005,6 +1005,29 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// The tags of the type arguments of the receiver of a call, for [`Self::bind_class_tags`].
+    pub(super) fn class_tag_args(
+        &self,
+        owner: Option<DefId>,
+        owner_args: &[Ty],
+    ) -> Vec<(u32, BoogieExpr, Ty)> {
+        let Some(owner) = owner.filter(|_| self.owner_tag_params(owner, false).is_empty()) else {
+            return Vec::new();
+        };
+        (self.type_params_of(owner).iter().zip(owner_args))
+            .map(|(tp, arg)| (tp.id, self.type_tag_expr(arg), arg.clone()))
+            .collect()
+    }
+
+    /// Gives the type parameters of the class or trait of a callee the arguments of the receiver.
+    /// The clauses of the callee name them.
+    pub(super) fn bind_class_tags(&mut self, tags: Vec<(u32, BoogieExpr, Ty)>) {
+        for (id, tag, arg) in tags {
+            self.active_type_param_tags.insert(id, tag);
+            self.active_type_param_tys.insert(id, arg);
+        }
+    }
+
     /// True if the tag of `ty`, as an owner type argument, is a function of `this`.
     pub(super) fn owner_tag_mentions_this(&self, ty: &Ty) -> bool {
         self.class_type_params.iter().any(|(tp, _)| {

@@ -6,11 +6,11 @@
 use bayleaf_core::Span;
 
 use crate::model::ast::{
-    AssignRhs, Attribute, BinOp, BlockStmt, BoundVar, CalcLine, ClassDecl, ConstDecl, DatatypeCtor,
-    DatatypeDecl, DecreasesItem, ExportDecl, ExportItem, Expr, FieldDecl, FrameExpr, FunctionDecl,
-    Ident, ImportDecl, IteratorDecl, MatchCaseExpr, MatchCaseStmt, MethodDecl, ModuleDecl,
-    NewtypeDecl, Param, Pattern, SpecClause, Stmt, TopDecl, TraitDecl, TypeDecl, TypeExpr,
-    TypeParam, TypeSynonymRhs, VarInit, Witness,
+    AssignRhs, Attribute, BinOp, BlockStmt, BoundVar, CalcLine, ClassDecl, ConstDecl, CtorName,
+    DatatypeCtor, DatatypeDecl, DecreasesItem, ExportDecl, ExportItem, Expr, FieldDecl, FrameExpr,
+    FunctionDecl, Ident, ImportDecl, IteratorDecl, MatchCaseExpr, MatchCaseStmt, MethodDecl,
+    ModuleDecl, NewtypeDecl, Param, Pattern, SpecClause, Stmt, TopDecl, TraitDecl, TypeDecl,
+    TypeExpr, TypeParam, TypeSynonymRhs, VarInit, Witness,
 };
 
 /// A part of the syntax tree that has locations.
@@ -84,7 +84,8 @@ respan_struct!(ModuleDecl { attrs, name, refines, decls, span } keep { is_abstra
 respan_struct!(ImportDecl { attrs, local_name, target, export_sets, span } keep { opened, is_abstract });
 respan_struct!(ExportDecl { attrs, name, extends, provides, reveals, span } keep { is_refining });
 respan_struct!(ExportItem { path, span } keep { all_members });
-respan_struct!(TypeParam { name, bounds, span } keep { variance, characteristics });
+respan_struct!(CtorName { name, type_args } keep {});
+respan_struct!(TypeParam { name, bounds, span } keep { variance, is_permissive, characteristics });
 respan_struct!(Param { attrs, name, ty, default, span } keep { is_ghost, is_new, is_older });
 respan_struct!(DatatypeCtor { attrs, name, params, span } keep { is_ghost });
 respan_struct!(DatatypeDecl { attrs, name, type_params, extends, ctors, members, span } keep { is_codatatype, is_refining });

@@ -254,7 +254,11 @@ impl Uses<'_> {
                 let class = self.ctx.class_decl(*class);
                 let ctor = self.ctx.method(*ctor);
                 if let (Some(class), Some(ctor)) = (class, ctor) {
-                    self.type_args(&class.type_params, type_args, &ctor.params);
+                    let params: Vec<_> = (class.type_params.iter())
+                        .chain(&ctor.type_params)
+                        .cloned()
+                        .collect();
+                    self.type_args(&params, type_args, &ctor.params);
                     for arg in args {
                         self.visit_expr(arg);
                     }
@@ -573,13 +577,21 @@ impl HirVisitor for Checker<'_> {
                 let class = self.ctx.class_decl(*class);
                 let ctor = self.ctx.method(*ctor);
                 if let (Some(class), Some(ctor)) = (class, ctor) {
-                    let what = format!("to the constructor '{}'", ctor.name);
+                    let name = match ctor.name.as_str() {
+                        "constructor" => "_ctor",
+                        name => name,
+                    };
+                    let what = format!("to the constructor '{name}'");
                     // After `new `.
                     let span = Span {
                         start: expr.span.start + 4,
                         ..expr.span
                     };
-                    self.type_args(span, &class.type_params, type_args, &what);
+                    let params: Vec<_> = (class.type_params.iter())
+                        .chain(&ctor.type_params)
+                        .cloned()
+                        .collect();
+                    self.type_args(span, &params, type_args, &what);
                 }
             }
             TypedExprKind::Let { vars, .. } if !self.refresh => {

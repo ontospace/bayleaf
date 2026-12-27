@@ -117,6 +117,8 @@ fn is_early_error(message: &str) -> bool {
 fn is_unknown_type(message: &str) -> bool {
     message.starts_with("Type or type parameter is not declared in this scope: ")
         || message.contains("' does not declare a type '")
+        || message.starts_with("Wrong number of type arguments (")
+        || message.starts_with("Type parameter expects no type arguments: ")
 }
 
 /// Whether an error is about the names of modules and imports.

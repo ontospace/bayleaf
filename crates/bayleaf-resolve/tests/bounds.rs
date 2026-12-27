@@ -219,7 +219,6 @@ fn errors_for_functions_in_reads_have_the_position_of_dafny() {
 fn only_errors_of_earlier_stages_hide_ghost_errors() {
     let ghost = "method R(ghost g: int) { print g; }";
     for late in [
-        "datatype V<+X> = V(f: X -> int)",
         "ghost function F(older x: int): int { x }",
         "method {:rlimit 3} {:resource_limit 4} Q() { }",
     ] {

@@ -3060,7 +3060,7 @@ fn return_var_lhs(scope: &LocalScope, var: &LocalBinding, span: Span) -> TypedAs
 /// The parts of `new C.Name(args)` or `new T[dims]`.
 struct NewParts<'a> {
     ty: Option<&'a TypeExpr>,
-    ctor: Option<&'a Ident>,
+    ctor: Option<&'a bayleaf_syntax::CtorName>,
     dims: &'a [Expr],
     init: Option<&'a Expr>,
     span: Span,
@@ -3483,6 +3483,14 @@ fn resolve_assign_such_that_stmt(
         .filter_map(|l| resolve_assign_lhs(ctx, scope, l))
         .collect();
     let pred = resolve_expr(ctx, scope, predicate, Some(&Ty::Bool));
+    if !has_assume {
+        for target in (r_lhs.iter()).filter(|l| !matches!(l, TypedAssignLhs::Local(..))) {
+            ctx.error(
+                target_token(target),
+                "an assign-such-that statement (without an 'assume' clause) currently only supports local-variable LHSs",
+            );
+        }
+    }
     TypedStmt {
         kind: TypedStmtKind::AssignSuchThat {
             lhs: r_lhs,
@@ -6840,6 +6848,22 @@ fn try_resolve_method_call(
     };
     let (m_id, receiver, target_mod, extra_type_args) = resolve_method_callee(ctx, scope, callee)?;
     let m = MethodSig::new(ctx.method(m_id)?);
+    if let Some(name) = crate::passes::expr_resolve::callee_name(callee)
+        && let Some(decl) = ctx.method(m_id)
+    {
+        let method_name = match prefix_k {
+            Some(_) => format!("{}#", decl.name),
+            None => decl.name.clone(),
+        };
+        if let Some(message) = crate::passes::expr_resolve::wrong_type_arg_count(
+            "method",
+            &method_name,
+            decl.type_params.len(),
+            type_args.len(),
+        ) {
+            ctx.error(name.span, message);
+        }
+    }
     let rk = prefix_k.map(|k| crate::passes::expr_resolve::resolve_prefix_bound(ctx, scope, k));
     let mut targs: Vec<Ty> = if type_args.is_empty() {
         m.type_params
@@ -6852,6 +6876,9 @@ fn try_resolve_method_call(
             .map(|t| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
             .collect()
     };
+    while targs.len() < m.type_params.len() {
+        targs.push(ctx.unifier.fresh_proxy());
+    }
     let clean_receiver = match receiver {
         Some(TypedExpr {
             kind: TypedExprKind::This,

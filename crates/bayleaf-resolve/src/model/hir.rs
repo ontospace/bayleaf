@@ -816,6 +816,7 @@ pub enum TypedExprKind {
     NewObject {
         class_id: Option<DefId>,
         ctor_id: Option<DefId>,
+        /// The arguments of the class, and then those of the constructor.
         type_args: Vec<Ty>,
         args: Vec<TypedExpr>,
     },
@@ -1114,6 +1115,8 @@ pub struct ResolvedProgram {
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
     /// The traits whose values are not all references. They are not subtypes of `object`.
     pub value_traits: std::collections::HashSet<DefId>,
+    /// The type parameters that can be left of an arrow.
+    pub lax_type_params: std::collections::HashSet<u32>,
     /// The names of the modules in the order in which Dafny resolves them.
     pub module_order: Vec<Span>,
     /// The whole text of each module declaration.

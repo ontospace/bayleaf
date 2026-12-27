@@ -1531,10 +1531,13 @@ impl Parser<'_> {
         } else if self.at_type() {
             parts.ty = Some(self.parse_new_type());
             if self.eat(&TokenKind::Dot) {
-                parts.ctor = Some(self.parse_ident_or_int());
-                if self.at(&TokenKind::Lt) {
-                    self.parse_type_args();
-                }
+                let name = self.parse_ident_or_int();
+                let type_args = if self.at(&TokenKind::Lt) {
+                    self.parse_type_args()
+                } else {
+                    Vec::new()
+                };
+                parts.ctor = Some(crate::model::ast::CtorName { name, type_args });
             }
             if self.at(&TokenKind::LBracket) {
                 self.parse_new_array(&mut parts, start);
@@ -1998,7 +2001,7 @@ fn at_label(call: Expr, label: Option<Ident>) -> Expr {
 pub(crate) struct NewParts {
     pub(crate) attrs: Vec<crate::model::ast::Attribute>,
     pub(crate) ty: Option<crate::model::ast::TypeExpr>,
-    pub(crate) ctor: Option<Ident>,
+    pub(crate) ctor: Option<crate::model::ast::CtorName>,
     pub(crate) dims: Vec<Expr>,
     pub(crate) init: Option<Expr>,
     pub(crate) span: Span,

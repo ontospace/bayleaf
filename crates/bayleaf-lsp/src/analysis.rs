@@ -518,11 +518,13 @@ mod tests {
         let cold = run_front_end(&opts, &uri, edited, None);
         let (warm_program, warm_sources) = resolved(&warm);
         let (cold_program, cold_sources) = resolved(&cold);
-        // The debug text of a hash set has no fixed order, so compare that field on its own.
+        // The debug text of a hash map/set has no fixed order, so compare those fields on their own.
         assert_eq!(warm_program.included_files, cold_program.included_files);
+        assert_eq!(warm_program.call_tokens, cold_program.call_tokens);
         let without_file_set = |program: &ResolvedProgram| {
             let mut program = program.clone();
             program.included_files.clear();
+            program.call_tokens.clear();
             format!("{program:?}")
         };
         assert_eq!(

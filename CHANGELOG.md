@@ -39,6 +39,9 @@
 - A function of type `D -> R` is a function without a precondition also after an assignment to a variable of type `D --> R`, if `D` is a datatype, an opaque type or a type parameter.
 - Operators such as `in` and `==` require operands that support equality, matching Dafny.
 - Rejects assigning a value-trait expression to an `object` array element under `--type-system-refresh` and `--general-traits`, and checks type arguments of objects in collections and tuples.
+- The variance of type parameters, and the number of type arguments of types, functions, methods, constructors and datatype values are checked as in Dafny. Before, for example, `D<int, int>` was accepted for a type `D<T>`.
+- Constructors can have type parameters, and a constructor of a generic class can use its precondition with the type arguments of the class.
+- A statement with a ghost guard is a ghost statement, so an empty `if` with a ghost condition is accepted. Ghost witnesses, ghost components of tuples, and `x :| P` with a ghost `P` or a field as target give the errors of Dafny. Errors about ghost members have the text and the position of Dafny.
 
 ## [0.5.0] - 2026-12-23
 
