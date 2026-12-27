@@ -2861,7 +2861,8 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::MapMember { receiver, .. }
             | TypedExprKind::Slice { receiver, .. } => self.has_checked_type(receiver),
             TypedExprKind::IndexUpdate { receiver, .. } => {
-                !joins_null_display(receiver) && self.has_checked_type(receiver)
+                (self.prog.program.type_system_refresh || !joins_null_display(receiver))
+                    && self.has_checked_type(receiver)
             }
             TypedExprKind::Lambda { params, body, .. } => match &e.ty {
                 Ty::Arrow {
@@ -2884,10 +2885,9 @@ impl<'a> LowerCtx<'a> {
                         | Ty::MultiSet(_)
                         | Ty::Map(..)
                         | Ty::IMap(..)
-                ) && !(matches!(e.ty, Ty::Map(..) | Ty::IMap(..)) && joins_null_display(e))
-                    && [left, right]
-                    .into_iter()
-                    .all(|x| has_type(x, &e.ty))
+                ) && (self.prog.program.type_system_refresh
+                    || !(matches!(e.ty, Ty::Map(..) | Ty::IMap(..)) && joins_null_display(e)))
+                    && [left, right].into_iter().all(|x| has_type(x, &e.ty))
             }
             TypedExprKind::SeqComprehension { init, .. } => match (&init.kind, element_type(&e.ty)) {
                 (TypedExprKind::Lambda { body, .. }, Some(ty)) => {
@@ -4159,8 +4159,8 @@ fn is_inline_constraint(ty: &Ty) -> bool {
     )
 }
 
-/// True for `[c] + [null]`. An update of this value, and the same operation on maps, decide the type
-/// of the elements before the context does.
+/// True for `[c] + [null]`. Under legacy `--type-system-refresh=false`, an update of this value,
+/// and the same operation on maps, decide the type of the elements before the context does.
 fn joins_null_display(e: &TypedExpr) -> bool {
     matches!(
         &e.kind,

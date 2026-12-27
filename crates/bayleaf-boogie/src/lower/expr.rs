@@ -9558,7 +9558,7 @@ fn is_number(e: &TypedExpr) -> bool {
 /// For an argument whose type has a type parameter, Dafny infers `seq<int>` for `[-1]`, and reports
 /// the display and not the element.
 fn merge_number_checks(ctx: &LowerCtx<'_>, display: &TypedExpr, out: &mut Vec<WfItem>) {
-    let elems = display_elements(display);
+    let elems = display_elements(ctx, display);
     if elems.is_empty()
         || matches!(display.kind, TypedExprKind::MapDisplay { .. })
         || !(elems.iter()).all(|(x, ty)| is_number(x) && **ty == Ty::Nat)
@@ -9582,8 +9582,11 @@ fn merge_number_checks(ctx: &LowerCtx<'_>, display: &TypedExpr, out: &mut Vec<Wf
 }
 
 /// The values of a collection display that need a check, each with the type that it must have.
-fn display_elements(display: &TypedExpr) -> Vec<(&TypedExpr, &Ty)> {
-    let is_checked = !display.is_null_display();
+fn display_elements<'a>(
+    ctx: &LowerCtx<'_>,
+    display: &'a TypedExpr,
+) -> Vec<(&'a TypedExpr, &'a Ty)> {
+    let is_checked = ctx.prog.program.type_system_refresh || !display.is_null_display();
     match (&display.kind, display.ty.unwrap_subset_base()) {
         (
             TypedExprKind::SeqDisplay(elems)
@@ -10598,7 +10601,7 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
             for x in xs {
                 wf_expr_inner(ctx, x, env, current_fn, fuel, out);
             }
-            for (x, ty) in display_elements(expr) {
+            for (x, ty) in display_elements(ctx, expr) {
                 wf_element_type(ctx, x, ty, env, out);
             }
         }
@@ -10607,7 +10610,7 @@ fn wf_expr_inner_collections<S: BuildHasher + Clone>(
                 wf_expr_inner(ctx, k, env, current_fn, fuel, out);
                 wf_expr_inner(ctx, v, env, current_fn, fuel, out);
             }
-            for (x, ty) in display_elements(expr) {
+            for (x, ty) in display_elements(ctx, expr) {
                 wf_element_type(ctx, x, ty, env, out);
             }
         }

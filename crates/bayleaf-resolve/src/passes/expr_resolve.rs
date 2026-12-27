@@ -6807,8 +6807,9 @@ fn inferred_args(ctx: &ResolverCtx, targs: &[Ty]) -> Vec<Ty> {
     targs.iter().map(|t| ctx.unifier.resolve(t)).collect()
 }
 
-/// In `Ap(F, null)`, with a function `F` that takes a `C` and `Ap<T>(f: T -> int, x: T)`, the type
-/// argument is `C?`. Dafny then has no obligation for `F`, so `F` gets the type `C? -> int`.
+/// Under legacy `--type-system-refresh=false`, in `Ap(F, null)` with a function `F` that takes a
+/// `C` and `Ap<T>(f: T -> int, x: T)`, the type argument is `C?`. Dafny then has no obligation for
+/// `F`, so `F` gets the type `C? -> int`.
 fn accept_null(tp_ids: &[u32], params: &[Ty], args: &mut [TypedExpr], targs: &[Ty]) {
     for (tp, targ) in tp_ids.iter().zip(targs) {
         let is_param = |ty: &Ty| matches!(ty, Ty::TypeParam { id, .. } if id == tp);
@@ -6970,7 +6971,9 @@ fn resolve_fn_call_target_in_mod(
     let inferred: Vec<Ty> = targs.iter().map(|t| ctx.unifier.resolve(t)).collect();
     let (final_targs, final_ret) = if spec.type_args.is_empty() {
         let param_tys: Vec<Ty> = subst_params.iter().map(|p| p.ty.clone()).collect();
-        accept_null(&tp_ids, &param_tys, &mut r_args, &inferred);
+        if !ctx.type_system_refresh {
+            accept_null(&tp_ids, &param_tys, &mut r_args, &inferred);
+        }
         let widened = widen_type_args(ctx, &tp_ids, &param_tys, &r_args, &targs);
         let ret_ty = if widened == inferred {
             ret_ty
@@ -7070,12 +7073,14 @@ fn resolve_ctor_call_target(
     let final_targs: Vec<Ty> = if spec.type_args.is_empty() {
         let tp_ids: Vec<u32> = type_params.iter().map(|tp| tp.id).collect();
         let param_tys: Vec<Ty> = ctor_params.iter().map(|p| p.ty.clone()).collect();
-        accept_null(
-            &tp_ids,
-            &param_tys,
-            &mut r_args,
-            &inferred_args(ctx, &targs),
-        );
+        if !ctx.type_system_refresh {
+            accept_null(
+                &tp_ids,
+                &param_tys,
+                &mut r_args,
+                &inferred_args(ctx, &targs),
+            );
+        }
         widen_type_args(ctx, &tp_ids, &param_tys, &r_args, &targs)
     } else {
         ctx.explicit_type_args.insert(spec.span);

@@ -368,8 +368,9 @@ impl TypedExpr {
         self.span.file != call.file || self.span.start < call.start || call.end < self.span.end
     }
 
-    /// True for a display in which each element is `null`, such as `[null]`. In Dafny, its element type
-    /// comes from the context only, so it is accepted as a `seq<C>`. See `KNOWN_BUGS.md`.
+    /// True for a display in which each element is `null`, such as `[null]`. Under legacy
+    /// `--type-system-refresh=false`, Dafny takes its element type from the context only, so it is
+    /// accepted as a `seq<C>`.
     #[must_use]
     pub fn is_null_display(&self) -> bool {
         let has_only_nulls =
@@ -1165,6 +1166,8 @@ pub struct ResolvedProgram {
     pub ghost_witnesses: std::collections::HashSet<DefId>,
     /// Whether an expression has a type `~>`. A proof can then need that a function reads nothing.
     pub has_reading_functions: bool,
+    /// Whether `--type-system-refresh` was enabled during resolution.
+    pub type_system_refresh: bool,
     /// The `modify` statements and loops in compiled methods that are ghost: they can change only
     /// ghost fields.
     pub ghost_frames: std::collections::HashSet<Span>,
