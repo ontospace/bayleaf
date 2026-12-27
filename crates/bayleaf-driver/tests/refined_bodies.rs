@@ -20,17 +20,24 @@ const BASE: &str = "abstract module A {
 ";
 
 fn verify(name: &str, src: &str) -> (ExitValue, String) {
-    let dir = std::env::temp_dir().join(format!("bayleaf_refined_{name}_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create folder");
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let guard = TempDir(
+        std::env::temp_dir().join(format!("bayleaf_refined_{name}_{}", std::process::id())),
+    );
+    let dir = &guard.0;
+    std::fs::create_dir_all(dir).expect("create folder");
     let file = dir.join("t.dfy");
     std::fs::write(&file, src).expect("write source");
     let file = file.to_string_lossy();
-    let result = cli(
+    cli(
         &["verify", "--no-cache", "--use-basename-for-filename", &file],
         None,
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    )
 }
 
 #[test]

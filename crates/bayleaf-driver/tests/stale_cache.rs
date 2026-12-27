@@ -123,15 +123,21 @@ const CHANGES: &[Change] = &[
 /// The cache root comes from the environment, so the runs are in a child process.
 #[test]
 fn a_change_makes_old_results_invalid() {
-    let dir = std::env::temp_dir().join(format!("bayleaf_stale_{}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create cache root");
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let guard = TempDir(std::env::temp_dir().join(format!("bayleaf_stale_{}", std::process::id())));
+    let dir = &guard.0;
+    fs::create_dir_all(dir).expect("create cache root");
     let output = Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", "runs_with_one_cache", "--ignored"])
-        .env(CHILD, &dir)
+        .env(CHILD, dir)
         .env("BAYLEAF_CACHE_DIR", dir.join("cache"))
         .output()
         .expect("run child test");
-    let _ = fs::remove_dir_all(&dir);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),

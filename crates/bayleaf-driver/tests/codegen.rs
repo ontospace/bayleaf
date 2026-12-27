@@ -15,6 +15,13 @@ fn run(args: &[&str], stdin: Option<&str>) -> (ExitValue, String) {
     (exit, String::from_utf8_lossy(&out).into_owned())
 }
 
+struct TempDir(std::path::PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn codegen_translate_emits_all_six_targets() {
     let src = r#"
@@ -29,8 +36,9 @@ method Main() {
   print "val=", o, "\n";
 }
 "#;
-    let dir = std::env::temp_dir().join(format!("bayleaf_cg_tr_{}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    let guard = TempDir(std::env::temp_dir().join(format!("bayleaf_cg_tr_{}", std::process::id())));
+    let dir = &guard.0;
+    let _ = fs::create_dir_all(dir);
     let in_file = dir.join("prog.dfy");
     fs::write(&in_file, src).expect("write prog.dfy");
     let in_s = in_file.to_string_lossy().into_owned();
@@ -63,7 +71,6 @@ method Main() {
             "target {target} missing '{marker}' in:\n{code}"
         );
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -193,8 +200,10 @@ method Main() {
   print "Built OK!\n";
 }
 "#;
-    let dir = std::env::temp_dir().join(format!("bayleaf_cg_bin_{}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    let guard =
+        TempDir(std::env::temp_dir().join(format!("bayleaf_cg_bin_{}", std::process::id())));
+    let dir = &guard.0;
+    let _ = fs::create_dir_all(dir);
     let dfy_path = dir.join("hello.dfy");
     let bin_path = dir.join("hello_bin");
     fs::write(&dfy_path, prog_src).expect("write hello.dfy");
@@ -217,7 +226,7 @@ method Main() {
         .expect("exec built binary");
     assert!(run_out.status.success());
     assert_eq!(String::from_utf8_lossy(&run_out.stdout), "Built OK!\n");
-    let _ = fs::remove_dir_all(&dir);
+    drop(guard);
 
     let test_src = r#"
 method {:test} PassingTest() {

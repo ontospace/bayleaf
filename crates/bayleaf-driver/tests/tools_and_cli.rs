@@ -18,6 +18,12 @@ fn run(args: &[&str], stdin: Option<&str>) -> (ExitValue, String) {
 
 #[test]
 fn format_preserves_comments_verbatim_strings_and_is_idempotent() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
     let messy = concat!(
         "\nmethod   Test(x: int) returns (y: int)\n",
         "requires x > 0\n",
@@ -46,8 +52,10 @@ fn format_preserves_comments_verbatim_strings_and_is_idempotent() {
     assert!(once.contains("  var a'b' := 1;\n"));
     assert!(once.contains("  } else {\n    y := x;\n  }"));
 
-    let dir = std::env::temp_dir().join(format!("bayleaf_fmt_test_{}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    let guard =
+        TempDir(std::env::temp_dir().join(format!("bayleaf_fmt_test_{}", std::process::id())));
+    let dir = &guard.0;
+    let _ = fs::create_dir_all(dir);
     let file = dir.join("sample.dfy");
     fs::write(&file, messy).expect("write messy");
     let file_s = file.to_string_lossy().into_owned();
@@ -96,7 +104,6 @@ fn format_preserves_comments_verbatim_strings_and_is_idempotent() {
     assert!(err_s.contains("sample.dfy"), "err={err_s}");
     assert!(!err_s.contains("<stdin>"), "err={err_s}");
     assert_eq!(fs::read_to_string(&file).expect("preserved"), broken);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Dafny has no `free` clauses, so an audit stops at the syntax error.
@@ -307,8 +314,16 @@ fn doc_without_an_input_is_a_preprocessing_error() {
 
 #[test]
 fn experimental_merge_coverage_reports_merges_csvs_rfc4180() {
-    let dir = std::env::temp_dir().join(format!("bayleaf_cov_merge_{}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let guard =
+        TempDir(std::env::temp_dir().join(format!("bayleaf_cov_merge_{}", std::process::id())));
+    let dir = &guard.0;
+    let _ = fs::create_dir_all(dir);
     let f1 = dir.join("c1.csv");
     let f2 = dir.join("c2.csv");
     let out_file = dir.join("merged.csv");
@@ -341,13 +356,20 @@ fn experimental_merge_coverage_reports_merges_csvs_rfc4180() {
     assert!(merged.contains("\"foo.dfy(20,5)\",5"), "merged={merged}");
     assert!(merged.contains("foo.dfy:20,0"), "merged={merged}");
     assert!(merged.contains("foo.dfy:30,1"), "merged={merged}");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn verify_propagates_bprint_and_log_write_errors() {
-    let dir = std::env::temp_dir().join(format!("bayleaf_io_err_{}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let guard =
+        TempDir(std::env::temp_dir().join(format!("bayleaf_io_err_{}", std::process::id())));
+    let dir = &guard.0;
+    let _ = fs::create_dir_all(dir);
     // Pointing --bprint / --log-format at an existing directory triggers an I/O write error.
     let dir_s = dir.to_string_lossy().into_owned();
     let src = "lemma Ok() ensures true {}\n";
@@ -364,8 +386,6 @@ fn verify_propagates_bprint_and_log_write_errors() {
         Some(src),
     );
     assert_eq!(exit, ExitValue::PreprocessingError, "out={out}");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The positions are those of Dafny 4.11.0. Statements in lemmas and ghost methods are allowed, but

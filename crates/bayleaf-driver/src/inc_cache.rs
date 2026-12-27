@@ -609,7 +609,23 @@ fn decode_program_entry(bytes: &[u8]) -> Option<ProgramCacheEntry> {
 mod tests {
     use super::*;
 
-    fn temp_dir(label: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(label: &str) -> TempDir {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "bayleaf_inc_unit_{label}_{}_{seq}",
@@ -617,7 +633,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
-        dir
+        TempDir(dir)
     }
 
     #[test]
@@ -654,7 +670,6 @@ mod tests {
         assert_eq!(cache.lookup("abc123"), Some(entry));
         fs::write(&src_file, "method M() { assert true; }\n").expect("rewrite");
         assert_eq!(cache.lookup("abc123"), None);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -667,6 +682,5 @@ mod tests {
         assert_eq!(cache.lookup_correct(&key), Some(999));
         fs::write(cache.entry_path(&key), b"corrupt").expect("corrupt");
         assert_eq!(cache.lookup_correct(&key), None);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

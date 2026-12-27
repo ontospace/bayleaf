@@ -55,16 +55,23 @@ fn output_is_the_same_for_any_core_count_with_and_without_batches() {
 /// The cache root comes from the environment, so the cached half runs in a child process.
 #[test]
 fn unbatched_vcs_hit_the_cache_before_the_prover() {
-    let dir = std::env::temp_dir().join(format!("bayleaf_prover_pass_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create cache root");
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let guard =
+        TempDir(std::env::temp_dir().join(format!("bayleaf_prover_pass_{}", std::process::id())));
+    let dir = &guard.0;
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).expect("create cache root");
     let output = Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", "cached_vcs_skip_the_prover_child", "--ignored"])
         .env(CHILD_ENV, "1")
-        .env("BAYLEAF_CACHE_DIR", &dir)
+        .env("BAYLEAF_CACHE_DIR", dir)
         .output()
         .expect("run child test");
-    let _ = fs::remove_dir_all(&dir);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),

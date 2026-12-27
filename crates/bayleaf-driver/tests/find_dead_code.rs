@@ -101,23 +101,43 @@ fn warnings_stop_the_command_unless_they_are_allowed() {
     assert!(allowed.contains(&"Out of 6 basic blocks, 4 are reachable.".to_owned()));
 }
 
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn the_printed_program_has_the_captured_states() {
-    let path = std::env::temp_dir().join(format!("bayleaf-dead-code-{}.bpl", std::process::id()));
+    let guard = TempFile(
+        std::env::temp_dir().join(format!("bayleaf-dead-code-{}.bpl", std::process::id())),
+    );
+    let path = &guard.0;
     let target = path.to_string_lossy().into_owned();
     let lines = observe(
         "two_dead_branches",
         &["--print-bpl", &target, "--force-prune"],
     );
     assert_eq!(lines[0], "exit 0");
-    let program = fs::read_to_string(&path).expect("printed program");
-    fs::remove_file(&path).expect("remove");
+    let program = fs::read_to_string(path).expect("printed program");
     assert!(program.contains("{:captureState"), "{program}");
 }
 
 #[test]
 fn a_coverage_report_marks_the_lines() {
-    let root = std::env::temp_dir().join(format!("bayleaf-coverage-{}", std::process::id()));
+    let guard =
+        TempDir(std::env::temp_dir().join(format!("bayleaf-coverage-{}", std::process::id())));
+    let root = &guard.0;
     let target = root.to_string_lossy().into_owned();
     assert_eq!(
         observe(
@@ -126,13 +146,12 @@ fn a_coverage_report_marks_the_lines() {
         )[0],
         "exit 0"
     );
-    let session = fs::read_dir(&root).expect("report").next();
+    let session = fs::read_dir(root).expect("report").next();
     let session = session.expect("session").expect("entry").path();
     let page = fs::read_to_string(session.join("two_dead_branches.dfy_tests_expected.html"))
         .expect("page");
     let index = fs::read_to_string(session.join("index_tests_expected.html")).expect("index");
     assert!(session.join(".resources/coverage.css").exists());
-    fs::remove_dir_all(&root).expect("remove");
     // Line 7 is dead and line 10 is not.
     assert!(page.contains("<span class=\"nc\" id=\"7:1\">"), "{page}");
     assert!(page.contains("<span class=\"fc\" id=\"10:1\">"), "{page}");
@@ -153,11 +172,11 @@ fn long_methods_and_many_loop_copies_are_fast() {
     }
     src.push_str("} }\n");
     let root = fs::canonicalize(std::env::temp_dir()).expect("directory");
-    let path = root.join(format!("bayleaf-long-{}.dfy", std::process::id()));
-    fs::write(&path, src).expect("write");
+    let guard = TempFile(root.join(format!("bayleaf-long-{}.dfy", std::process::id())));
+    let path = &guard.0;
+    fs::write(path, src).expect("write");
     let path = path.to_string_lossy().into_owned();
     let (exit, out) = run(&[&path]);
-    fs::remove_file(&path).expect("remove");
     assert_eq!(exit, ExitValue::Success, "{out}");
     assert!(
         out.ends_with("Out of 123 basic blocks, 123 are reachable.\n"),

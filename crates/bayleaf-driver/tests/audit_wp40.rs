@@ -14,10 +14,43 @@ const PROGRAM: &str = r"module A.B { class K { method f() { assert true; } const
 method z() { assert 1 == 1; }
 ";
 
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TempFile(PathBuf);
+
+impl std::ops::Deref for TempFile {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Writes `source` to a new folder and runs `command` on it.
-fn run(name: &str, source: &str, command: &str, args: &[&str]) -> (PathBuf, ExitValue, String) {
-    let dir = std::env::temp_dir().join(format!("bayleaf_wp40_{name}_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create folder");
+fn run(name: &str, source: &str, command: &str, args: &[&str]) -> (TempDir, ExitValue, String) {
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("bayleaf_wp40_{name}_{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).expect("create folder");
     let file = dir.join("t.dfy");
     std::fs::write(&file, source).expect("write source");
     let file = file.to_string_lossy();
@@ -35,18 +68,17 @@ fn run(name: &str, source: &str, command: &str, args: &[&str]) -> (PathBuf, Exit
 /// BUG-D-029: the header, the columns and the names of the CSV log, and the line with its name.
 #[test]
 fn bug_d_029_csv_log() {
-    let log = std::env::temp_dir().join(format!("bayleaf_wp40_{}.csv", std::process::id()));
+    let log =
+        TempFile(std::env::temp_dir().join(format!("bayleaf_wp40_{}.csv", std::process::id())));
     let format = format!("csv;LogFileName={}", log.display());
     let args = ["--isolate-assertions", "--log-format", &format];
-    let (dir, exit, out) = run("csv", PROGRAM, "verify", &args);
+    let (_dir, exit, out) = run("csv", PROGRAM, "verify", &args);
     assert_eq!(exit, ExitValue::VerificationError, "{out}");
     assert!(
         out.ends_with(&format!(" 1 error\nResults File: {}\n", log.display())),
         "{out}"
     );
-    let text = std::fs::read_to_string(&log).expect("read log");
-    let _ = std::fs::remove_file(&log);
-    let _ = std::fs::remove_dir_all(dir);
+    let text = std::fs::read_to_string(&*log).expect("read log");
     let (header, rows) = text.split_once('\n').expect("a header");
     assert_eq!(
         header,
@@ -79,23 +111,22 @@ fn bug_d_029_csv_log() {
 #[test]
 fn bug_d_030_trx_log() {
     // A relative name is in the folder `TestResults`.
-    let log = std::env::temp_dir().join(format!("bayleaf_wp40_{}.trx", std::process::id()));
+    let log =
+        TempFile(std::env::temp_dir().join(format!("bayleaf_wp40_{}.trx", std::process::id())));
     let format = format!("trx;LogFileName={}", log.display());
     let (dir, _, out) = run("trx", PROGRAM, "verify", &["--log-format", &format]);
     assert!(
         out.ends_with(&format!("\nResults File: {}\n", log.display())),
         "{out}"
     );
-    let (_, _, out) = run("trx", PROGRAM, "verify", &["--log-format", &format]);
+    let (_dir2, _, out) = run("trx", PROGRAM, "verify", &["--log-format", &format]);
     let lines = format!(
         "\nWARNING: Overwriting results file: {0}\nResults File: {0}\n",
         log.display()
     );
     assert!(out.ends_with(&lines), "{out}");
-    let text = std::fs::read_to_string(&log).expect("read log");
-    let _ = std::fs::remove_file(&log);
+    let text = std::fs::read_to_string(&*log).expect("read log");
     let source = dir.join("t.dfy");
-    let _ = std::fs::remove_dir_all(&dir);
     let source = source.display();
     for (part, count) in [
         ("<UnitTestResult ", 4),
@@ -119,8 +150,7 @@ fn bug_d_030_trx_log() {
 #[test]
 fn text_log_goes_to_the_output() {
     let source = "method A(a: int) { assert a == a; assume a == 3; }\n";
-    let (dir, exit, out) = run("text", source, "verify", &["--log-format", "text"]);
-    let _ = std::fs::remove_dir_all(dir);
+    let (_dir, exit, out) = run("text", source, "verify", &["--log-format", "text"]);
     assert_eq!(exit, ExitValue::DafnyError, "{out}");
     let start = "Dafny program verifier finished with 1 verified, 0 errors\n\nResults for A (correctness)\n  Overall outcome: Correct\n  Overall time: ";
     assert!(out.contains(start), "{out}");
@@ -141,14 +171,12 @@ fn wrong_log_formats() {
             "unknown parameter to `/verificationLogger:csv`: x",
         ),
     ] {
-        let (dir, exit, out) = run("wrong", correct, "verify", &["--log-format", format]);
-        let _ = std::fs::remove_dir_all(dir);
+        let (_dir, exit, out) = run("wrong", correct, "verify", &["--log-format", format]);
         assert_eq!(out, format!("CLI: Error: {message}\n{summary}"));
         assert_eq!(exit, ExitValue::VerificationError);
     }
     let wrong = "method A() { assert x; }\n";
-    let (dir, exit, out) = run("wrong_id", wrong, "verify", &["--log-format", "foo"]);
-    let _ = std::fs::remove_dir_all(dir);
+    let (_dir, exit, out) = run("wrong_id", wrong, "verify", &["--log-format", "foo"]);
     let end = "\n1 resolution/type errors detected in t.dfy\nCLI: Error: unsupported verification logger config: foo\n";
     assert!(out.ends_with(end), "{out}");
     assert_eq!(exit, ExitValue::VerificationError);
@@ -175,8 +203,7 @@ fn bug_d_014_measure_complexity() {
     let args = ["--mutations", "2", "--worst-amount", "3"];
     let isolated = [&args[..], &["--isolate-assertions"]].concat();
     for (args, position) in [(&args[..], "1,7"), (&isolated, "1,19")] {
-        let (dir, exit, out) = run("complexity", source, "measure-complexity", args);
-        let _ = std::fs::remove_dir_all(dir);
+        let (_dir, exit, out) = run("complexity", source, "measure-complexity", args);
         assert_eq!(exit, ExitValue::Success, "{out}");
         let report = without_counts(&out);
         let (start, worst) = report.split_once("resources:\n").expect("a list");
