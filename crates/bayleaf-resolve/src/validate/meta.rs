@@ -3,22 +3,19 @@ use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, FunctionSyntax, Span};
 use bayleaf_syntax::{
-    AssignRhs, Attribute, BinOp, Expr, FunctionKind, MethodKind, SpecClause, Stmt,
-    TypeCharacteristic, TypeParam, TypeSynonymRhs, VarInit, Witness,
+    AssignRhs, Attribute, Expr, FunctionKind, MethodKind, SpecClause, Stmt, TypeCharacteristic,
+    TypeParam, TypeSynonymRhs, VarInit, Witness,
 };
 
 use crate::model::datatypes::DatatypeRules;
-use crate::model::hir::{
-    FunctionHir, MethodHir, TypeParamHir, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind,
-    TypedVarInit,
-};
+use crate::model::hir::{FunctionHir, MethodHir, TypeParamHir, TypedExpr, TypedExprKind};
 use crate::model::scope::{ResolverCtx, TypeDef};
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::passes::decl_resolve::{ModuleSpans, PendingUnits};
 
 use super::required_equality::infer_required_equality;
 use super::written_types::WrittenTypes;
-use crate::model::visitor::{HirVisitor, walk_expr, walk_stmt};
+use crate::model::visitor::{HirVisitor, walk_expr};
 
 #[inline]
 pub(super) fn is_inc(pending: &PendingUnits, span: Span) -> bool {
@@ -122,7 +119,6 @@ pub(super) struct ValidationMeta {
     /// Compiled-function tail `if` expressions eligible for Ghost-ITE branch erasure (`then`, `else`).
     pub(super) ghost_ite_ifs: HashMap<Span, (bool, bool)>,
     /// `==` conjunct spans inside `:|` predicates whose equality serves as an assignment witness.
-    pub(super) such_that_eq_spans: HashSet<Span>,
     /// Trait inheritance map for checking type bounds (`implements_trait`).
     pub(super) trait_extends: HashMap<DefId, Vec<DefId>>,
     pub(super) class_extends: HashMap<DefId, Vec<DefId>>,
@@ -578,9 +574,6 @@ impl ValidationMeta {
         );
 
         let mut ghost_ite_ifs = HashMap::new();
-        let mut such_that_collector = SuchThatEqCollector {
-            spans: HashSet::new(),
-        };
         for f in &ctx.program.functions {
             if !is_inc(pending, f.span)
                 && f.by_method.is_none()
@@ -589,32 +582,6 @@ impl ValidationMeta {
             {
                 let empty_ok = HashSet::new();
                 collect_ghost_ite_ifs(f, &empty_ok, body, &mut ghost_ite_ifs);
-            }
-            if !is_inc(pending, f.span) {
-                if let Some(body) = &f.body {
-                    such_that_collector.visit_expr(body);
-                }
-                if let Some(bm) = &f.by_method {
-                    for s in bm {
-                        such_that_collector.visit_stmt(s);
-                    }
-                }
-            }
-        }
-        for m in &ctx.program.methods {
-            if !is_inc(pending, m.span)
-                && let Some(body) = &m.body
-            {
-                for s in body {
-                    such_that_collector.visit_stmt(s);
-                }
-            }
-        }
-        for c in &ctx.program.consts {
-            if !is_inc(pending, c.span)
-                && let Some(init) = &c.init
-            {
-                such_that_collector.visit_expr(init);
             }
         }
 
@@ -687,7 +654,6 @@ impl ValidationMeta {
             inferred_eq_tps,
             explicit_tp_ids,
             ghost_ite_ifs,
-            such_that_eq_spans: such_that_collector.spans,
             trait_extends,
             class_extends,
             datatype_extends,
@@ -1147,110 +1113,10 @@ fn collect_ghost_ite_ifs(
     }
 }
 
-struct SuchThatEqCollector {
-    spans: HashSet<Span>,
-}
-
-impl HirVisitor for SuchThatEqCollector {
-    fn visit_expr(&mut self, expr: &TypedExpr) {
-        if let TypedExprKind::Let {
-            vars,
-            is_such_that: true,
-            rhs,
-            ..
-        } = &expr.kind
-            && let Some(pred) = rhs.first()
-        {
-            let ids: Vec<LocalId> = vars.iter().map(|v| v.id).collect();
-            mark_witness_eq_conjuncts(&ids, pred, &mut self.spans);
-        }
-        walk_expr(self, expr);
-    }
-
-    fn visit_stmt(&mut self, stmt: &TypedStmt) {
-        match &stmt.kind {
-            TypedStmtKind::VarDecl {
-                vars,
-                init:
-                    Some(TypedVarInit::SuchThat {
-                        predicate: pred, ..
-                    }),
-            } => {
-                let ids: Vec<LocalId> = vars.iter().map(|v| v.id).collect();
-                mark_witness_eq_conjuncts(&ids, pred, &mut self.spans);
-            }
-            TypedStmtKind::AssignSuchThat { lhs, predicate } => {
-                let ids: Vec<LocalId> = lhs
-                    .iter()
-                    .filter_map(|l| match l {
-                        crate::model::hir::TypedAssignLhs::Local(id, ..) => Some(*id),
-                        _ => None,
-                    })
-                    .collect();
-                mark_witness_eq_conjuncts(&ids, predicate, &mut self.spans);
-            }
-            _ => {}
-        }
-        walk_stmt(self, stmt);
-    }
-}
-
-fn mark_witness_eq_conjuncts(ids: &[LocalId], expr: &TypedExpr, out: &mut HashSet<Span>) {
-    match &expr.kind {
-        TypedExprKind::Binary {
-            op: BinOp::And,
-            left,
-            right,
-        } => {
-            mark_witness_eq_conjuncts(ids, left, out);
-            mark_witness_eq_conjuncts(ids, right, out);
-        }
-        TypedExprKind::Binary {
-            op: BinOp::Eq,
-            left,
-            right,
-        } => {
-            let left_ok = matches!(&left.kind, TypedExprKind::Local(id, _) if ids.contains(id) && !expr_mentions_local(right, *id));
-            let right_ok = matches!(&right.kind, TypedExprKind::Local(id, _) if ids.contains(id) && !expr_mentions_local(left, *id));
-            if left_ok || right_ok {
-                out.insert(expr.span);
-            }
-        }
-        _ => {}
-    }
-}
-
 pub(super) fn is_local(expr: &TypedExpr, target: LocalId) -> bool {
     match &expr.kind {
         TypedExprKind::Local(id, _) => *id == target,
         TypedExprKind::Cast { expr: inner, .. } => is_local(inner, target),
         _ => false,
     }
-}
-
-pub(super) fn expr_mentions_local(expr: &TypedExpr, target: LocalId) -> bool {
-    struct LocalFinder {
-        target: LocalId,
-        found: bool,
-    }
-    impl HirVisitor for LocalFinder {
-        fn visit_expr(&mut self, expr: &TypedExpr) {
-            if self.found {
-                return;
-            }
-            if let TypedExprKind::Local(id, _) = &expr.kind
-                && *id == self.target
-            {
-                self.found = true;
-                return;
-            }
-            walk_expr(self, expr);
-        }
-    }
-    let mut finder = LocalFinder {
-        target,
-        found: false,
-    };
-    finder.visit_expr(expr);
-    finder.found
 }

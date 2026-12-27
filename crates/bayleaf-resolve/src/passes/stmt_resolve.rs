@@ -30,12 +30,13 @@ use crate::passes::expr_resolve::{
     resolve_new_expr, resolve_pattern, try_extract_module_path, without_number_constraints,
 };
 use crate::passes::local_types::{
-    check_method_results, declare_open_var, inferred_type, is_display_with_type, is_reference,
-    is_wrong_sum, needs_downcast, number_type, resolve_body, resolve_call_args,
+    check_method_results, declare_open_var, deep_base_type, inferred_type, is_display_with_type,
+    is_open_object, is_reference, is_wrong_sum, needs_downcast, number_type, resolve_body,
+    resolve_call_args,
 };
 use crate::passes::local_types::{check_value, method_kind, note_array};
 use crate::passes::mismatch::{
-    Callee, Target, inferred, report, report_value, resolve_value, retarget,
+    Callee, Target, has_other_arguments, inferred, report, report_value, resolve_value, retarget,
 };
 use crate::passes::warnings::{warn_assert, warn_function, warn_method};
 
@@ -3956,8 +3957,14 @@ fn resolve_var_decl_exprs(
                 .map(|t| resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, t))
         })
         .collect();
+    let object_types: Vec<Option<Ty>> = (vars.iter().zip(&pre_exps))
+        .map(|(var, declared)| {
+            let known = || scope.object_types.get(&var.name.span).cloned();
+            declared.clone().or_else(known)
+        })
+        .collect();
     let (pre_rhs, is_bind0, shift_void, is_ok) =
-        resolve_var_decl_rhs_list(ctx, scope, vars.len(), &pre_exps, init, span);
+        resolve_var_decl_rhs_list(ctx, scope, vars.len(), &object_types, init, span);
 
     let rhs_state = VarDeclRhsState {
         pre_exps: &pre_exps,
@@ -3967,6 +3974,14 @@ fn resolve_var_decl_exprs(
         is_assign: matches!(init, Some(VarInit::Assign(_))),
     };
     let mut r_vars = build_var_decl_bindings(ctx, scope, attrs, is_ghost, vars, &rhs_state);
+    for (var, value) in r_vars.iter().zip(&pre_rhs) {
+        if let TypedAssignRhs::Expr(value) = value
+            && scope.unannotated_locals.contains(&var.id)
+            && is_open_object(ctx, value)
+        {
+            scope.open_objects.insert(var.id);
+        }
+    }
     if matches!(init, Some(VarInit::SuchThat { .. })) {
         for (bv, var) in vars.iter().zip(&r_vars).filter(|(bv, _)| bv.ty.is_none()) {
             declare_open_var(ctx, scope, var.id, bv.name.span);
@@ -4373,7 +4388,19 @@ fn try_resolve_unannotated_local_rhs(
         } else {
             join_types(&ctx.program, ctx.type_system_refresh, &first, &later)
         };
+        let agree_in_parts = joined.is_none()
+            && !ctx.type_system_refresh
+            && deep_base_type(&first) == deep_base_type(&later);
+        let has_other_arguments =
+            agree_in_parts && has_other_arguments(&ctx.program, &later, &first);
+        let joined = if has_other_arguments && scope.open_objects.contains(lid) {
+            Some(later.clone())
+        } else {
+            joined
+        };
+        // The verifier finds the differences inside of a type argument.
         if joined.is_none()
+            && (!agree_in_parts || has_other_arguments)
             && (is_wider || is_sum_wrong || !agree_in_base_types(ctx, &first, &later))
         {
             let start = ctx.diagnostics.len();
@@ -4500,6 +4527,40 @@ fn is_same_element_array_local(
         && is_assignable_subtype(&ctx.program, &e1, &e2)
 }
 
+/// The token of an assignment target: the name of the variable or the field, or the `[`.
+#[must_use]
+pub fn target_token(lhs: &TypedAssignLhs) -> Span {
+    match lhs {
+        TypedAssignLhs::Local(_, _, _, span) => *span,
+        TypedAssignLhs::Field { field, span, .. } => {
+            let len = u32::try_from(field.len()).unwrap_or(0);
+            let start = span.end.saturating_sub(len).max(span.start);
+            Span::new(span.file, start, span.end)
+        }
+        TypedAssignLhs::Index { receiver, span, .. } => {
+            Span::new(span.file, receiver.span.end.max(span.start), span.end)
+        }
+    }
+}
+
+/// The value `rhs` for the array element `lhs`, which has its own error text in the new type system.
+fn resolve_array_element_value(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    lhs: Option<&TypedAssignLhs>,
+    rhs: &AssignRhs,
+) -> Option<TypedAssignRhs> {
+    let (AssignRhs::Expr(e), Some(element @ TypedAssignLhs::Index { .. })) = (rhs, lhs) else {
+        return None;
+    };
+    if !ctx.type_system_refresh {
+        return None;
+    }
+    let target = Target::ArrayElement(target_token(element));
+    let value = resolve_value(ctx, scope, e, Some(element.ty()), &target);
+    Some(TypedAssignRhs::Expr(value))
+}
+
 fn resolve_assign_exprs(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -4534,6 +4595,10 @@ fn resolve_assign_exprs(
             }
         }
         let exp = (r_lhs.get(idx).map(TypedAssignLhs::ty)).filter(|_| !has_effect);
+        if let Some(value) = resolve_array_element_value(ctx, scope, r_lhs.get(idx), r) {
+            r_rhs.push(value);
+            continue;
+        }
         if is_same_element_array_local(ctx, scope, exp, r)
             && let AssignRhs::Expr(e) = r
         {
@@ -6322,6 +6387,8 @@ struct ResolvedMethodCall {
     prefix_k: Option<TypedExpr>,
     args: Vec<TypedExpr>,
     returns: Vec<Ty>,
+    /// The type arguments are in the text.
+    has_written_types: bool,
     /// The `(` of the call.
     open: Span,
 }
@@ -6335,6 +6402,9 @@ impl ResolvedMethodCall {
         span: Span,
     ) -> TypedStmt {
         ctx.call_tokens.entry(span).or_insert(self.open);
+        if self.has_written_types {
+            ctx.explicit_type_args.insert(span);
+        }
         TypedStmt {
             kind: TypedStmtKind::MethodCall {
                 at_label: self.at_label,
@@ -6863,6 +6933,7 @@ fn try_resolve_method_call(
         at_label: two_state_lemma_label(ctx, m_id, expr),
         method: m_id,
         owner_args,
+        has_written_types: !type_args.is_empty(),
         type_args: targs.into_iter().map(|t| ctx.unifier.resolve(&t)).collect(),
         receiver: clean_receiver,
         prefix_k: rk,

@@ -1,13 +1,14 @@
 //! Checks of the operand types of shifts, bitwise operators and equalities.
 
+use bayleaf_core::Span;
 use bayleaf_syntax::BinOp;
 
 use crate::model::hir::ResolvedProgram;
 use crate::model::scope::{OperandCheck, ResolverCtx};
 use crate::model::types::Ty;
-use crate::passes::expr_resolve::resolve_failed_ty;
-use crate::passes::local_types::{is_reference, needs_downcast};
-use crate::passes::mismatch::nullable;
+use crate::passes::expr_resolve::{is_assignable_subtype, resolve_failed_ty};
+use crate::passes::local_types::{deep_base_type, is_reference, needs_downcast};
+use crate::passes::mismatch::{has_other_arguments, nullable};
 
 /// Reports the operands that are no bitvectors. A number without another type is an `int` now.
 pub fn check_deferred_operands(ctx: &mut ResolverCtx) {
@@ -28,6 +29,10 @@ pub fn check_deferred_operands(ctx: &mut ResolverCtx) {
                     format!("arguments must have comparable types (got {left} and {right})"),
                 );
             }
+            continue;
+        }
+        if matches!(op, BinOp::In | BinOp::NotIn) {
+            check_membership(ctx, op, &left, &right, span);
             continue;
         }
         let symbol = match op {
@@ -73,6 +78,47 @@ pub fn check_deferred_operands(ctx: &mut ResolverCtx) {
             );
         }
     }
+}
+
+/// Reports a value of type `left` that cannot be an element of a value of type `right`.
+fn check_membership(ctx: &mut ResolverCtx, op: BinOp, left: &Ty, right: &Ty, span: Span) {
+    let left = resolve_failed_ty(&ctx.unifier, left);
+    let right = resolve_failed_ty(&ctx.unifier, right);
+    let is_known = |ty: &Ty| !matches!(ty, Ty::Error | Ty::Proxy(_));
+    if !is_known(&left) || !is_known(&right) {
+        return;
+    }
+    let detail = match right.unwrap_newtype_and_subset_base() {
+        Ty::Seq(elem)
+        | Ty::Set(elem)
+        | Ty::ISet(elem)
+        | Ty::MultiSet(elem)
+        | Ty::Map(elem, _)
+        | Ty::IMap(elem, _) => {
+            let program = &ctx.program;
+            let is_element = !is_known(elem)
+                || (is_assignable_subtype(program, &left, elem)
+                    || is_assignable_subtype(program, elem, &left))
+                    && !has_other_arguments(program, &left, elem);
+            if ctx.type_system_refresh || is_element {
+                return;
+            }
+            format!(" (expecting element type to be assignable to {elem} (got {left}))")
+        }
+        _ => String::new(),
+    };
+    let op = if op == BinOp::In { "in" } else { "!in" };
+    let (op, kinds) = if ctx.type_system_refresh {
+        (format!("'{op}'"), "a set, a multiset, a sequence")
+    } else {
+        (format!("\"{op}\""), "a set, multiset, or sequence")
+    };
+    ctx.error(
+        span,
+        format!(
+            "second argument to {op} must be {kinds} with elements of type {left}, or a map with domain {left} (instead got {right}){detail}"
+        ),
+    );
 }
 
 /// Whether values of these types can be equal. Only references and collections of them can fail:
@@ -135,7 +181,9 @@ fn can_be_same(refresh: bool, a: &Ty, b: &Ty) -> bool {
         || if refresh {
             without_constraint(a).to_string() == without_constraint(b).to_string()
         } else {
-            a.to_string() == b.to_string()
+            // The verifier compares the types inside of a type argument.
+            let head = |ty: &Ty| ty.map_children(&mut deep_base_type).to_string();
+            head(a) == head(b)
         }
 }
 

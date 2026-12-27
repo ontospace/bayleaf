@@ -18,9 +18,10 @@ use crate::model::scope::{
 use crate::model::types::{DefId, LocalId, Ty, arrow_generality};
 use crate::passes::decl_resolve::resolve_local_type_expr;
 use crate::passes::local_types::{
-    check_inferred_operand, declare_open_var, fixed_type_arg, has_kept_type, inferred_type,
-    is_display_with_type, is_reference, join_display_elements, join_references, join_values,
-    keep_nulls, needs_downcast, resolve_call_args, variance_of,
+    check_inferred_operand, declare_open_var, deep_base_type, fixed_type_arg, function_type,
+    has_kept_type, inferred_type, is_display_with_type, is_reference, join_display_elements,
+    join_references, join_values, keep_nulls, keep_pattern_types, needs_downcast,
+    resolve_call_args, variance_of,
 };
 use crate::passes::mismatch::{Callee, Target, report, report_value, resolve_value, retarget};
 use crate::passes::stmt_resolve::ty_has_proxy;
@@ -297,7 +298,7 @@ fn is_assignable_compound(program: &ResolvedProgram, got: &Ty, want: &Ty) -> Opt
             Ty::Array {
                 dims: d2, elem: e2, ..
             },
-        ) => d1 == d2 && e1 == e2,
+        ) => d1 == d2 && deep_base_type(e1) == deep_base_type(e2),
         _ => return None,
     };
     Some(res)
@@ -331,12 +332,18 @@ pub fn is_assignable_subtype(program: &ResolvedProgram, got: &Ty, want: &Ty) -> 
                 .any(|b| is_assignable_subtype(program, b, want))
         }),
         (_, Ty::Trait { id, .. }) => crate::passes::pretype::implements_trait(program, got, *id),
+        (Ty::Trait { id, .. }, Ty::Object { .. }) => !program.value_traits.contains(id),
         (_, Ty::Object { .. }) => matches!(
             got,
             Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. }
         ),
         _ => false,
     }
+}
+
+/// Whether the type is a trait whose values are not all references.
+pub(crate) fn is_value_trait(program: &ResolvedProgram, ty: &Ty) -> bool {
+    matches!(ty.unwrap_subset_base(), Ty::Trait { id, .. } if program.value_traits.contains(id))
 }
 
 fn type_param_mapping(tps: &[TypeParamHir], args: &[Ty]) -> Vec<(u32, Ty)> {
@@ -525,7 +532,7 @@ pub fn common_supertype(program: &ResolvedProgram, a: &Ty, b: &Ty) -> Option<Ty>
             Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Object { .. }
         )
     };
-    if is_ref(a) && is_ref(b) {
+    if is_ref(a) && is_ref(b) && ![a, b].into_iter().any(|ty| is_value_trait(program, ty)) {
         return Some(Ty::Object {
             nullable: is_nullable_ref(a) || is_nullable_ref(b),
         });
@@ -713,7 +720,7 @@ fn mentions_proxy(ty: &Ty) -> bool {
     !proxies.is_empty()
 }
 
-const fn more_general_arrow(a: ArrowKind, b: ArrowKind) -> ArrowKind {
+pub(crate) const fn more_general_arrow(a: ArrowKind, b: ArrowKind) -> ArrowKind {
     match (a, b) {
         (ArrowKind::Total, _) | (_, ArrowKind::Total) => ArrowKind::Total,
         (ArrowKind::Partial, _) | (_, ArrowKind::Partial) => ArrowKind::Partial,
@@ -845,6 +852,7 @@ fn unify_if_not_int(ctx: &mut ResolverCtx, ty: &Ty, target: &Ty) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_expr_inner(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -1947,7 +1955,10 @@ fn resolve_seq_comprehension_expr(
     };
     let r_init = resolve_expr(ctx, scope, init, Some(&exp_init));
     let elem_ty = match ctx.unifier.resolve(&r_init.ty) {
-        Ty::Arrow { ret, .. } => *ret,
+        Ty::Arrow { ret, .. } => match &r_init.kind {
+            TypedExprKind::Lambda { body, .. } => function_type(ctx, [&**body]).unwrap_or(*ret),
+            _ => *ret,
+        },
         _ => exp_elem.unwrap_or_else(|| ctx.unifier.fresh_proxy()),
     };
     let out_ty = newtype_over(resolved_exp.as_ref(), |b| matches!(b, Ty::Seq(_)))
@@ -2177,7 +2188,23 @@ fn resolve_chained_rel_expr(
             };
             resolve_expr(ctx, scope, rhs, exp_rhs)
         };
-        check_rel_binary_operands(ctx, *op, &prev_ty, &r_rhs.ty, span);
+        let prev_is_local = matches!(
+            resolved_ops.last().map_or(&r_first, |(_, e)| e).kind,
+            TypedExprKind::Local(..)
+        );
+        check_rel_binary_operands(ctx, *op, &prev_ty, &r_rhs.ty, prev_is_local, span);
+        if matches!(op, BinOp::In | BinOp::NotIn) {
+            let before = resolved_ops
+                .last()
+                .map_or(r_first.span, |(_, e): &(_, TypedExpr)| e.span);
+            ctx.deferred_operands.push(OperandCheck {
+                op: *op,
+                left: prev_ty.clone(),
+                right: r_rhs.ty.clone(),
+                is_open: false,
+                span: operator_span(before, r_rhs.span, *op),
+            });
+        }
         prev_ty = ctx.unifier.resolve(&r_rhs.ty);
         resolved_ops.push((*op, r_rhs));
     }
@@ -2730,6 +2757,7 @@ fn resolve_if_expr(
     });
     let r_else = resolve_expr(ctx, scope, spec.else_branch, else_exp);
     let ty = join_if_branch_tys(ctx, &r_then.ty, &r_else.ty, expected, spec.span);
+    let ty = function_type(ctx, [&r_then, &r_else]).unwrap_or(ty);
     let (final_cond, final_then) = if has_guards {
         wrap_if_guard_vars(ctx, scope.in_ghost_or_spec, r_binders, r_cond, r_then)
     } else {
@@ -3239,6 +3267,7 @@ fn resolve_match_expr(
         scope.push_frame();
         let before = ctx.diagnostics.len();
         let pat = resolve_pattern(ctx, scope, &case.pattern, &scrut_ty);
+        keep_pattern_types(ctx, &r_scrut, &pat);
         let after = ctx.diagnostics.len();
         pattern_errors.append(&mut ctx.pattern_errors);
         let has_type = !needs_expected_context(&case.body) || is_display_with_type(&case.body);
@@ -3272,7 +3301,9 @@ fn resolve_match_expr(
         });
     }
     ctx.keep_pattern_errors(errors, pattern_errors);
-    let ty = if let Some(t) = result_ty {
+    let ty = if let Some(ty) = function_type(ctx, r_cases.iter().map(|case| &case.body)) {
+        ty
+    } else if let Some(t) = result_ty {
         ctx.unifier.resolve(&t)
     } else {
         ctx.unifier.fresh_proxy()
@@ -4046,6 +4077,9 @@ fn resolve_new_object_expr(
     span: Span,
     assign_span: Span,
 ) -> TypedExpr {
+    if matches!(ty, Some(TypeExpr::Named { args, .. }) if !args.is_empty()) {
+        ctx.typed_objects.insert(span);
+    }
     let (out, stripped_ctor_name, ctor_type_args) = resolve_new_object_ty(ctx, scope, ty, expected);
     let wanted_ctor = ctor.or(stripped_ctor_name.as_ref());
     let wanted_name = wanted_ctor.map(|c| c.name.as_str());
@@ -6592,6 +6626,20 @@ fn accept_null(tp_ids: &[u32], params: &[Ty], args: &mut [TypedExpr], targs: &[T
     }
 }
 
+fn mentions_invariant_tp(ty: &Ty, tp_ids: &[u32]) -> bool {
+    match ty {
+        Ty::Class { args, .. } | Ty::Trait { args, .. } => args
+            .iter()
+            .any(|arg| tp_ids.iter().any(|id| ty_mentions_tp(arg, *id))),
+        Ty::Array { elem, .. } => tp_ids.iter().any(|id| ty_mentions_tp(elem, *id)),
+        _ => {
+            let mut found = false;
+            ty.for_each_child(&mut |child| found |= mentions_invariant_tp(child, tp_ids));
+            found
+        }
+    }
+}
+
 fn is_int_or_nat(ty: &Ty) -> bool {
     matches!(ty.unwrap_subset_base(), Ty::Int | Ty::Nat)
 }
@@ -6685,7 +6733,14 @@ fn resolve_fn_call_target_in_mod(
         ret_ty
     };
     let ret_ty = instantiate_ret(&mapping);
-    if let Some(exp) = spec.expected {
+    let has_invariant_param = !ctx.type_system_refresh
+        && spec.type_args.is_empty()
+        && subst_params
+            .iter()
+            .any(|p| mentions_invariant_tp(&p.ty, &tp_ids));
+    if let Some(exp) = spec.expected
+        && !has_invariant_param
+    {
         let _ = ctx.unifier.unify(&ret_ty, exp);
     }
     let mut r_args = resolve_positional_or_named_args_in_mod(
@@ -7978,13 +8033,23 @@ fn tys_eq_compat(program: &ResolvedProgram, lt: &Ty, rt: &Ty) -> bool {
 }
 
 /// Checks that `lhs` can be tested for membership in a collection of `elem`.
-fn check_membership_elem(ctx: &mut ResolverCtx, lhs: &Ty, elem: &Ty, span: Span) {
+fn check_membership_elem(
+    ctx: &mut ResolverCtx,
+    lhs: &Ty,
+    elem: &Ty,
+    lhs_is_local: bool,
+    span: Span,
+) {
     bind_numbers_to_base(ctx, elem, lhs);
-    bind_numbers_to_base(ctx, lhs, elem);
+    if !lhs_is_local || ctx.type_system_refresh {
+        bind_numbers_to_base(ctx, lhs, elem);
+    }
     if !ctx.unifier.unify(lhs, elem) {
         let lt = ctx.unifier.resolve(lhs);
         let rt = ctx.unifier.resolve(elem);
-        if !tys_eq_compat(&ctx.program, &lt, &rt)
+        // See `check_deferred_operands` for the old type system.
+        if ctx.type_system_refresh
+            && !tys_eq_compat(&ctx.program, &lt, &rt)
             && !matches!(lt, Ty::Error | Ty::Proxy(_))
             && !matches!(rt, Ty::Error | Ty::Proxy(_))
         {
@@ -7993,7 +8058,14 @@ fn check_membership_elem(ctx: &mut ResolverCtx, lhs: &Ty, elem: &Ty, span: Span)
     }
 }
 
-fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty, span: Span) {
+fn check_rel_binary_operands(
+    ctx: &mut ResolverCtx,
+    op: BinOp,
+    lhs: &Ty,
+    rhs: &Ty,
+    lhs_is_local: bool,
+    span: Span,
+) {
     if matches!(op, BinOp::Eq | BinOp::Neq) {
         bind_numbers_to_base(ctx, lhs, rhs);
         bind_numbers_to_base(ctx, rhs, lhs);
@@ -8011,7 +8083,7 @@ fn check_rel_binary_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &T
             {
                 ctx.deferred_in_bounds.push((lhs.clone(), elem, span));
             } else {
-                check_membership_elem(ctx, lhs, &elem, span);
+                check_membership_elem(ctx, lhs, &elem, lhs_is_local, span);
             }
         }
         BinOp::Lt | BinOp::Gt
@@ -8122,7 +8194,8 @@ fn resolve_arith_binary_ty(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty,
 /// The position of the operator, when the space before it is the same as the space after it.
 fn operator_span(left: Span, right: Span, op: BinOp) -> Span {
     let length = match op {
-        BinOp::ShiftLeft | BinOp::ShiftRight | BinOp::Eq | BinOp::Neq => 2,
+        BinOp::ShiftLeft | BinOp::ShiftRight | BinOp::Eq | BinOp::Neq | BinOp::In => 2,
+        BinOp::NotIn => 3,
         _ => 1,
     };
     let space = right.start.saturating_sub(left.end).saturating_sub(length) / 2;
@@ -8160,7 +8233,8 @@ fn resolve_binary(
         | BinOp::Disjoint
         | BinOp::In
         | BinOp::NotIn => {
-            check_rel_binary_operands(ctx, op, &r_left.ty, &r_right.ty, span);
+            let lhs_is_local = matches!(r_left.kind, TypedExprKind::Local(..));
+            check_rel_binary_operands(ctx, op, &r_left.ty, &r_right.ty, lhs_is_local, span);
             Ty::Bool
         }
         BinOp::DecreasesTo | BinOp::NonincreasesTo => Ty::Bool,
@@ -8196,6 +8270,8 @@ fn resolve_binary(
             | BinOp::BitXor
             | BinOp::Eq
             | BinOp::Neq
+            | BinOp::In
+            | BinOp::NotIn
     ) {
         ctx.deferred_operands.push(OperandCheck {
             op,
@@ -8569,7 +8645,7 @@ pub(crate) fn flush_deferred_in_bounds(ctx: &mut ResolverCtx, start_idx: usize) 
     }
     let deferred: Vec<_> = ctx.deferred_in_bounds.drain(start_idx..).collect();
     for (lt, rt, sp) in deferred {
-        check_membership_elem(ctx, &lt, &rt, sp);
+        check_membership_elem(ctx, &lt, &rt, false, sp);
     }
 }
 

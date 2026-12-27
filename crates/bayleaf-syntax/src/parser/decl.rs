@@ -808,7 +808,7 @@ impl Parser<'_> {
         }
         Some(Witness::Expr {
             is_ghost,
-            expr: self.parse_expr_with(false, true),
+            expr: Box::new(self.parse_expr_with(false, true)),
         })
     }
 

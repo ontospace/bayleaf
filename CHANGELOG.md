@@ -34,6 +34,11 @@
 - Modules that import or contain a module with errors are not checked, as in Dafny.
 - The verifier knows that a function value of type `->` has no precondition if its parameters have scalar types, or collections and tuples of them.
 - Added `KNOWN_BUGS.md`, a list of the bugs of Dafny that bayleaf found and how bayleaf treats them.
+- The verifier accepts a declared function for an arrow type only if the declaration gives that type, as in Dafny: `var f: nat -> nat := Abs` with `function Abs(x: int): int` is an error, also if all results are in `nat`. The body decides only for lambda expressions.
+- An `if` or `match` expression between functions of different types gets the arrow type that Dafny gives it.
+- A function of type `D -> R` is a function without a precondition also after an assignment to a variable of type `D --> R`, if `D` is a datatype, an opaque type or a type parameter.
+- Operators such as `in` and `==` require operands that support equality, matching Dafny.
+- Rejects assigning a value-trait expression to an `object` array element under `--type-system-refresh` and `--general-traits`, and checks type arguments of objects in collections and tuples.
 
 ## [0.5.0] - 2026-12-23
 

@@ -4,7 +4,9 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::Span;
-use bayleaf_syntax::{BinOp, FieldDecl, FunctionKind, MethodKind, TypeExpr, TypeParam};
+use bayleaf_syntax::{
+    ArrowKind, BinOp, ExportItem, FieldDecl, FunctionKind, MethodKind, TypeExpr, TypeParam,
+};
 
 use crate::model::datatypes::EqualitySupport;
 use crate::model::hir::{
@@ -19,7 +21,7 @@ use super::ghost::{GhostFacts, assign_lhs_is_ghost, expr_references_ghost, stmts
 use super::meta::{ParamBounds, TypeCharReq, ValidationMeta, is_inc};
 use super::types::{
     contains_no_references_in_mod, supports_auto_init_in_mod, supports_equality_except,
-    supports_nonempty_in_mod,
+    supports_equality_operator, supports_nonempty_in_mod,
 };
 use super::visitor::{HirVisitor, walk_expr, walk_stmt};
 use super::written_types::Shape;
@@ -30,6 +32,25 @@ pub(super) struct TypeArgError {
     pub(super) module: usize,
     pub(super) span: Span,
     pub(super) message: String,
+}
+
+/// The operators whose operands can need equality.
+const fn needs_equality(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Eq | BinOp::Neq | BinOp::In | BinOp::NotIn | BinOp::Lt | BinOp::Le
+    )
+}
+
+const fn operator_text(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Neq => "!=",
+        BinOp::In => "in",
+        BinOp::NotIn => "!in",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        _ => "==",
+    }
 }
 
 /// Checks all modules that are not in `skipped`.
@@ -689,6 +710,18 @@ impl<'a> TypeArgCheck<'a> {
 
     fn scan_expr(&mut self, expr: &TypedExpr) {
         self.may_fail |= match &expr.kind {
+            TypedExprKind::Binary { op, left, right } => {
+                needs_equality(*op)
+                    && [left, right]
+                        .iter()
+                        .any(|operand| !self.supports_equality(&operand.ty))
+            }
+            TypedExprKind::ChainedRel { first, ops } => {
+                ops.iter().any(|(op, _)| needs_equality(*op))
+                    && (ops.iter().map(|(_, operand)| operand))
+                        .chain([&**first])
+                        .any(|operand| !self.supports_equality(&operand.ty))
+            }
             TypedExprKind::FunctionCall {
                 func,
                 type_args,
@@ -837,6 +870,175 @@ impl<'a> TypeArgCheck<'a> {
                 self.error(at, format!("type parameter{index} ('{param}') passed to {kind} '{name}' must meet type bound '{bound}' (got '{shown}')"));
             }
         }
+    }
+
+    /// Checks that the types of the operands of `op` support equality.
+    fn compared(&mut self, op: BinOp, left: &TypedExpr, right: &TypedExpr) {
+        if self.is_first_pass || self.in_ghost || !needs_equality(op) {
+            return;
+        }
+        let is_sequence =
+            |operand: &TypedExpr| matches!(operand.ty.unwrap_newtype_and_subset_base(), Ty::Seq(_));
+        let is_trait =
+            |operand: &TypedExpr| matches!(operand.ty.unwrap_subset_base(), Ty::Trait { .. });
+        let supports = |operand: &TypedExpr| self.supports_equality(&operand.ty);
+        let (wrong, kind) = if matches!(op, BinOp::Eq | BinOp::Neq) {
+            let is_strict = is_trait(left) || is_trait(right);
+            if !is_strict
+                && [left, right]
+                    .iter()
+                    .any(|value| self.can_compare_with(value))
+            {
+                return;
+            }
+            let can_compare = |operand: &&&TypedExpr| {
+                supports(operand) || !is_strict && self.supports_equality_partially(&operand.ty)
+            };
+            (
+                [left, right]
+                    .iter()
+                    .find(|operand| !can_compare(operand))
+                    .copied(),
+                "types",
+            )
+        } else if !is_sequence(right) {
+            return;
+        } else if !supports(right) {
+            (Some(right), "sequence types")
+        } else if supports(left) {
+            return;
+        } else {
+            (
+                Some(left),
+                if op == BinOp::NotIn {
+                    "types"
+                } else {
+                    "sequence types"
+                },
+            )
+        };
+        let Some(wrong) = wrong else {
+            return;
+        };
+        let mut shape = self.infer(wrong);
+        while (shape.def.as_ref()).is_none_or(|(id, _)| self.reveals_definition(*id))
+            && let Some(right_side) = self.meta.written.expand_one(&shape)
+        {
+            shape = right_side;
+        }
+        if let Ty::Arrow { kind, .. } = &mut shape.ty {
+            *kind = ArrowKind::Total;
+        }
+        let is_revealed = (shape.def.as_ref()).is_none_or(|(id, _)| self.reveals_definition(*id));
+        let hint = if is_revealed {
+            self.equality_hint(&shape)
+        } else {
+            String::new()
+        };
+        let shown = self.show(&shape);
+        let at = Span {
+            start: self.operand_start(wrong),
+            ..wrong.span
+        };
+        let op = operator_text(op);
+        let message = format!(
+            "{op} can only be applied to expressions of {kind} that support equality (got {shown}){hint}"
+        );
+        // The guard of `if x :| P(x)` is in the program two times.
+        if (self.errors.iter()).all(|error| error.span != at || error.message != message) {
+            self.error(at, message);
+        }
+    }
+
+    /// Where Dafny gives an error for the operand `expr`: the bracket, the parenthesis of a call, or
+    /// the name of a member.
+    fn operand_start(&self, expr: &TypedExpr) -> u32 {
+        let from_end = |name: &str| {
+            let length = u32::try_from(name.len()).unwrap_or_default();
+            expr.span.end.saturating_sub(length)
+        };
+        match &expr.kind {
+            TypedExprKind::Index { receiver, .. }
+            | TypedExprKind::IndexUpdate { receiver, .. }
+            | TypedExprKind::Slice { receiver, .. } => receiver.span.end,
+            TypedExprKind::Apply { callee, .. } => callee.span.end,
+            TypedExprKind::FieldRead { .. } | TypedExprKind::DatatypeDestructor { .. } => {
+                (self.ctx.member_tokens.get(&expr.span)).map_or_else(
+                    || match &expr.kind {
+                        TypedExprKind::DatatypeDestructor { field_name, .. } => {
+                            from_end(field_name)
+                        }
+                        TypedExprKind::FieldRead { field, .. } => from_end(field),
+                        _ => expr.span.start,
+                    },
+                    |token| token.start,
+                )
+            }
+            TypedExprKind::DatatypeCtor { args, .. } => (args.first())
+                .filter(|arg| !arg.is_default_argument(expr.span))
+                .map_or(expr.span.start, |arg| arg.span.start.saturating_sub(1)),
+            // The operator is in the middle between its operands.
+            TypedExprKind::Binary { left, right, .. } => {
+                let gap = right.span.start.saturating_sub(left.span.end);
+                left.span.end.saturating_add(gap.saturating_sub(1) / 2)
+            }
+            _ => super::frames::position(self.ctx, expr).start,
+        }
+    }
+
+    /// Whether this module can see the definition of the type `id`, and not only its name.
+    fn reveals_definition(&self, id: DefId) -> bool {
+        let Some((span, name)) = self.names.get(&id) else {
+            return true;
+        };
+        let owner = self.pending.module_spans.module_at(*span);
+        let exports = self
+            .ctx
+            .modules
+            .get(owner)
+            .map_or(&[][..], |module| &module.exports);
+        let names_type = |item: &ExportItem| matches!(item.path.as_slice(), [only] if only.name == *name || only.name == "*");
+        owner == self.module
+            || exports.is_empty()
+            || exports
+                .iter()
+                .any(|export| export.reveals.iter().any(names_type))
+    }
+
+    /// Whether each value can be compared with `value`, such as `[]` or a constructor without
+    /// arguments.
+    fn can_compare_with(&self, value: &TypedExpr) -> bool {
+        if self.supports_equality(&value.ty) {
+            return true;
+        }
+        match &value.kind {
+            TypedExprKind::Null => true,
+            TypedExprKind::SeqDisplay(elems)
+            | TypedExprKind::MultiSetDisplay(elems)
+            | TypedExprKind::SetDisplay { elems, .. } => elems.is_empty(),
+            TypedExprKind::MapDisplay { entries, .. } => entries.is_empty(),
+            TypedExprKind::DatatypeCtor {
+                datatype,
+                ctor_idx,
+                args,
+                ..
+            } => self.ctx.datatype(*datatype).is_some_and(|datatype| {
+                datatype.ctors.iter().all(|ctor| !ctor.is_ghost)
+                    && (datatype.ctors.get(*ctor_idx))
+                        .is_some_and(|ctor| ctor.params.iter().all(|param| !param.is_ghost))
+                    && args.iter().all(|arg| self.can_compare_with(arg))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether `==` is allowed in compiled code for a datatype with ghost constructors.
+    fn supports_equality_partially(&self, ty: &Ty) -> bool {
+        let is_visible = match ty.unwrap_subset_base() {
+            Ty::Datatype { id, .. } => self.ctx.module_reveals_datatype(self.module, *id),
+            _ => false,
+        };
+        is_visible && supports_equality_operator(self.ctx, self.meta, ty)
     }
 
     fn supports_equality(&self, ty: &Ty) -> bool {
@@ -2321,6 +2523,18 @@ impl HirVisitor for TypeArgCheck<'_> {
                     if updates.iter().all(|(name, _)| has(name)) {
                         self.visit_type_of(expr, expr.span);
                     }
+                }
+                walk_expr(self, expr);
+            }
+            TypedExprKind::Binary { op, left, right } => {
+                self.compared(*op, left, right);
+                walk_expr(self, expr);
+            }
+            TypedExprKind::ChainedRel { first, ops } => {
+                let mut left = &**first;
+                for (op, right) in ops {
+                    self.compared(*op, left, right);
+                    left = right;
                 }
                 walk_expr(self, expr);
             }

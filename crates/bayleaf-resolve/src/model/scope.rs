@@ -226,6 +226,8 @@ pub struct ResolverCtx {
     pub open_vars: HashMap<LocalId, Span>,
     /// The open variables whose base type went into the type of another variable.
     pub used_open_vars: RefCell<HashSet<LocalId>>,
+    /// See `ResolvedProgram::has_reading_functions`.
+    pub has_reading_functions: std::cell::Cell<bool>,
     /// The variables of `var` expressions whose value has an inferred type. See `inferred_type`.
     pub kept_vars: HashSet<LocalId>,
     /// The element type of an array in a local variable, if the initial values give another type
@@ -233,6 +235,8 @@ pub struct ResolverCtx {
     pub array_elements: HashMap<LocalId, Ty>,
     /// The calls and arrays with written type arguments, such as `F<nat>(1)`.
     pub explicit_type_args: HashSet<Span>,
+    /// The `new` expressions with type arguments for the class.
+    pub typed_objects: HashSet<Span>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
     /// Operands that must be bitvectors or integers when all types are known.
     pub deferred_operands: Vec<OperandCheck>,
@@ -246,6 +250,7 @@ pub struct ResolverCtx {
     pub synonym_ast: HashMap<DefId, SynonymAstEntry>,
     pub datatype_owner_mod: HashMap<DefId, usize>,
     pub type_system_refresh: bool,
+    pub general_traits: bayleaf_core::GeneralTraits,
     pub general_newtypes: bool,
     pub referrers: bool,
     pub allow_axioms: bool,
@@ -292,6 +297,8 @@ pub struct ResolverCtx {
     pub assume_such_that_spans: HashSet<Span>,
     /// The token at which Dafny reports a call, for the span of each call statement and `new`.
     pub call_tokens: HashMap<Span, Span>,
+    /// The token of the member name in a field read, destructor, or datatype constructor call.
+    pub member_tokens: HashMap<Span, Span>,
     /// The `:- E;` of each expression `:- E; e`.
     pub let_or_fail_spans: HashSet<Span>,
     /// The `new;` that ends the first phase of each constructor.
@@ -338,9 +345,11 @@ impl ResolverCtx {
             inferred_locals: HashSet::new(),
             open_vars: HashMap::new(),
             used_open_vars: RefCell::new(HashSet::new()),
+            has_reading_functions: std::cell::Cell::new(false),
             kept_vars: HashSet::new(),
             array_elements: HashMap::new(),
             explicit_type_args: HashSet::new(),
+            typed_objects: HashSet::new(),
             deferred_in_bounds: Vec::new(),
             deferred_operands: Vec::new(),
             mismatches: Vec::new(),
@@ -352,6 +361,7 @@ impl ResolverCtx {
             synonym_ast: HashMap::new(),
             datatype_owner_mod: HashMap::new(),
             type_system_refresh: true,
+            general_traits: bayleaf_core::GeneralTraits::Legacy,
             general_newtypes: true,
             referrers: false,
             allow_axioms: false,
@@ -379,6 +389,7 @@ impl ResolverCtx {
             declaration_error_count: 0,
             assume_such_that_spans: HashSet::new(),
             call_tokens: HashMap::new(),
+            member_tokens: HashMap::new(),
             let_or_fail_spans: HashSet::new(),
             new_phase_spans: HashSet::new(),
             loop_frame_tokens: HashMap::new(),
@@ -1068,6 +1079,10 @@ pub struct LocalScope {
     pub yield_tys: Vec<Ty>,
     pub unannotated_locals: HashSet<LocalId>,
     pub widened_locals: HashMap<LocalId, Ty>,
+    /// The local variables whose uses choose the type arguments of their class.
+    pub open_objects: HashSet<LocalId>,
+    /// The final types of these variables.
+    pub object_types: HashMap<Span, Ty>,
     /// The first value of each local variable without a declared type.
     pub first_types: HashMap<LocalId, FirstType>,
     /// Keyed by the position of the name in the declaration.
@@ -1100,6 +1115,8 @@ impl LocalScope {
             yield_tys: Vec::new(),
             unannotated_locals: HashSet::new(),
             widened_locals: HashMap::new(),
+            open_objects: HashSet::new(),
+            object_types: HashMap::new(),
             first_types: HashMap::new(),
             final_locals: HashMap::new(),
             subset_vars: HashSet::new(),

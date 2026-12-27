@@ -159,6 +159,10 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
         .collect();
     add_dependent_modules(ctx, pending, &mut skipped);
     let type_arg_errors = type_args::check_type_args(ctx, pending, &meta, &ghost, &skipped);
+    ghost_errors.retain(|(span, msg)| {
+        let module = pending.module_spans.module_at(*span);
+        !ghost::follows_type_args(msg) || type_arg_errors.iter().all(|error| error.module != module)
+    });
     let earlier_errors = (ghost_errors.iter())
         .filter(|(span, msg)| ghost::precedes_initial_values(msg) && !meta.has_failed(*span));
     let label_errors =
@@ -195,6 +199,7 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     graph.store(&mut ctx.program);
     ctx.program.ghost_locals = ghost.into_locals();
     ctx.program.ghost_witnesses = meta.ghost_witnesses();
+    ctx.program.has_reading_functions = ctx.has_reading_functions.get();
     ctx.program.ghost_frames = meta.ghost_frames.into_inner();
     bodyless::find_missing_bodies(ctx);
 

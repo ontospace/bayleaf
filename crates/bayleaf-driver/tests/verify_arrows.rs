@@ -140,3 +140,119 @@ function Bad(es: List<Expr>): int {
 ",
     );
 }
+
+/// The body of a function is not a proof of a type with other type arguments.
+#[test]
+fn function_has_the_types_of_its_declaration() {
+    check(
+        r"function Nat(x: nat): nat { x }
+function Int(x: int): int { x }
+function Abs(x: int): int { if x < 0 then -x else x }
+function Part(x: int): int requires x > 0 { x }
+method Kn(f: nat -> nat) { }
+method Kp(f: nat --> nat) { }
+method Ki(f: nat -> int) { }
+method M(f: int -> int) requires forall x: int :: f(x) >= 0 {
+  var a: nat -> nat := Abs; // error
+  var b: nat --> nat := Part; // error
+  var c: nat -> int := Abs;
+  Kn(f); // error
+  Ki(f);
+  Kn(Nat);
+}
+method Calls() { Kn(Abs); } // error
+method Partial() { Kp(Part); } // error
+method Result() returns (r: nat -> nat) { r := Abs; } // error
+function F(): nat -> nat { Abs } // error
+function G(b: bool): nat -> int { if b then Abs else Nat }
+",
+    );
+}
+
+/// A lambda expression has no declaration, so its body decides.
+#[test]
+fn lambda_expression_has_each_type_that_fits() {
+    check(
+        r"function Nat(x: nat): nat { x }
+function Int(x: int): int { x }
+function Abs(x: int): int { if x < 0 then -x else x }
+function Part(x: int): int requires x > 0 { x }
+method Kn(f: nat -> nat) { }
+method Kp(f: nat --> nat) { }
+method Ki(f: nat -> int) { }
+method M() {
+  Kn((x: int) => 5);
+  Kp((x: int) => x);
+  var c := (x: int) => x;
+  var d := c;
+  Kn(d);
+  c := Int;
+  Kn(c); // error
+}
+",
+    );
+}
+
+/// A smaller argument or result type needs a proof for each function of the type.
+#[test]
+fn subset_types_of_arrow_arguments_are_kept() {
+    check(
+        r"type Big = x: int | x > 10 witness 20
+type Mid = x: int | x > 5 witness 20
+method Results(f: int -> Big) {
+  var a: int -> Mid := f; // error
+  var b: int -> nat := f; // error
+  var c: int -> int := f;
+}
+method Arguments(f: Mid -> int) {
+  var a: Big -> int := f; // error
+  var b: int --> int := f; // error
+}
+",
+    );
+}
+
+/// The type of a choice between functions.
+#[test]
+fn conditional_function_keeps_the_types_of_its_branches() {
+    check(
+        r"function Nat(x: nat): nat { x }
+function Int(x: int): int { x }
+function Abs(x: int): int { if x < 0 then -x else x }
+function Part(x: int): int requires x > 0 { x }
+method Kn(f: nat -> nat) { }
+method Kp(f: nat --> nat) { }
+method Ki(f: nat -> int) { }
+method M(b: bool, g: int -> int, nn: nat -> nat, np: nat --> nat, f: int --> int) {
+  var a: int -> int := if b then g else Int;
+  var e: int --> int := if b then g else f;
+  var h: nat --> nat := if b then nn else np;
+  var i: nat -> nat := if b then Nat else nn;
+  var j: nat --> int := if b then Nat else Part; // error
+  var c := if b then g else Int;
+  var d: int -> int := c;
+}
+",
+    );
+}
+
+/// The parameter types whose values bayleaf can describe in full.
+#[test]
+fn total_function_has_no_precondition_as_a_partial_function() {
+    check(
+        r"datatype D = D(n: nat, c: seq<nat>)
+datatype O<T> = N0 | S0(v: T)
+datatype Ph<!T> = Ph(x: int)
+newtype B9 = x: int | 0 <= x < 9
+newtype NN = x: B9 | x > 2 witness 3
+type Q
+method M(g: D -> int, x: D) { var h: D --> int := g; assert h.requires(x); }
+method N(g: NN -> int, x: NN) { var h: NN --> int := g; assert h.requires(x); }
+method P(g: (Q, seq<O<D>>) -> int, x: Q, y: seq<O<D>>) { var h: (Q, seq<O<D>>) --> int := g; assert h.requires(x, y); }
+method T<T>(g: seq<T> -> int, x: seq<T>) { var h: seq<T> ~> int := g; assert h.requires(x); }
+method W(g: Ph<nat> -> int, x: Ph<int>) {
+  var h: Ph<int> --> int := g; // error
+}
+",
+    );
+}

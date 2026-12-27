@@ -3466,6 +3466,12 @@ fn populate_newtype_and_opaque_signatures(ctx: &mut ResolverCtx, pending: &Pendi
             oh.extends = exts;
         }
     }
+    let references =
+        crate::model::datatypes::reference_traits(&ctx.program.traits, ctx.general_traits);
+    let traits = ctx.program.traits.iter().map(|t| t.id);
+    let value_traits: HashSet<DefId> = traits.filter(|id| !references.contains(id)).collect();
+    ctx.unifier.value_traits.clone_from(&value_traits);
+    ctx.program.value_traits = value_traits;
 }
 
 fn populate_iterator_signatures(ctx: &mut ResolverCtx, pending: &PendingUnits) {
@@ -4704,6 +4710,9 @@ fn resolve_type_expr_impl(
             ret,
             span,
         } => {
+            if *kind == bayleaf_syntax::ArrowKind::Total {
+                ctx.has_reading_functions.set(true);
+            }
             let mut r_params = Vec::with_capacity(params.len());
             for p in params {
                 r_params.push(resolve_type_expr_impl(

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::model::types::Ty;
+use crate::model::types::{DefId, Ty};
 
 /// Union-find type unification engine matching Dafny's legacy `TypeProxy` semantics.
 #[derive(Debug, Default, Clone)]
@@ -14,6 +14,8 @@ pub struct TypeUnifier {
     /// Changes made while a checkpoint is open, oldest first.
     trail: Vec<UndoStep>,
     open_checkpoints: usize,
+    /// See `ResolvedProgram::value_traits`.
+    pub value_traits: HashSet<DefId>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +294,12 @@ impl TypeUnifier {
         self.widen_proxy_binding(right, &lhs);
         match (lhs, rhs) {
             (Ty::Proxy(id), other) | (other, Ty::Proxy(id)) => self.bind_proxy(id, &other),
+            (Ty::Trait { id, .. }, Ty::Object { .. })
+            | (Ty::Object { .. }, Ty::Trait { id, .. })
+                if self.value_traits.contains(&id) =>
+            {
+                false
+            }
             (Ty::Bool, Ty::Bool)
             | (Ty::Field, Ty::Field)
             | (Ty::Int | Ty::Nat, Ty::Int | Ty::Nat)
@@ -415,6 +423,14 @@ impl TypeUnifier {
         }
     }
 
+    fn unify_all_invariant(&mut self, left: &[Ty], right: &[Ty]) -> bool {
+        left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|(l, r)| self.unify_invariant(l, r))
+    }
+
     #[allow(clippy::too_many_lines)]
     fn unify_invariant(&mut self, left: &Ty, right: &Ty) -> bool {
         let l = self.resolve(left);
@@ -527,14 +543,6 @@ impl TypeUnifier {
 
     fn unify_all(&mut self, left: &[Ty], right: &[Ty]) -> bool {
         left.len() == right.len() && left.iter().zip(right).all(|(x, y)| self.unify(x, y))
-    }
-
-    fn unify_all_invariant(&mut self, left: &[Ty], right: &[Ty]) -> bool {
-        left.len() == right.len()
-            && left
-                .iter()
-                .zip(right)
-                .all(|(x, y)| self.unify_invariant(x, y))
     }
 }
 

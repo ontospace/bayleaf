@@ -2,6 +2,7 @@ pub mod bare_patterns;
 pub mod decl_resolve;
 pub mod determinism;
 pub mod expr_resolve;
+pub mod first_operands;
 pub mod local_types;
 pub mod mismatch;
 pub mod module_dependencies;

@@ -22,6 +22,7 @@ pub use passes::{decl_resolve, expr_resolve, pretype, stmt_resolve};
 fn new_context(opts: &DafnyOptions) -> ResolverCtx {
     let mut ctx = ResolverCtx::new();
     ctx.type_system_refresh = opts.type_system_refresh;
+    ctx.general_traits = opts.general_traits;
     ctx.general_newtypes = opts.general_newtypes;
     ctx.referrers = opts.referrers;
     ctx.allow_axioms = opts.allow_axioms;

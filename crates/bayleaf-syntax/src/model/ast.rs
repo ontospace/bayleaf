@@ -211,7 +211,7 @@ pub enum TypeSynonymRhs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Witness {
-    Expr { is_ghost: bool, expr: Expr },
+    Expr { is_ghost: bool, expr: Box<Expr> },
     Star,
 }
 

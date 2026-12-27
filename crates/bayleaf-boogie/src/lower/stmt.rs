@@ -248,9 +248,7 @@ fn assume_var_constraints(
     if let Some(tc) = ctx.type_constraint(var_expr, ty) {
         cmds.push(BoogieCmd::Assume(tc));
     }
-    if let Some(fact) = ctx.total_arrow_fact(var_expr, ty) {
-        cmds.push(BoogieCmd::Assume(fact));
-    }
+    cmds.extend((ctx.arrow_facts(var_expr, ty).into_iter()).map(BoogieCmd::Assume));
     if let Some(ag) = ctx.assumption_only_type_guard(var_expr, ty) {
         cmds.push(BoogieCmd::Assume(ag));
     }
@@ -1646,7 +1644,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         let result_expr = BoogieExpr::var(&ret_var);
         let fact = ctx.widened_arrow_fact(&result_expr, fbody, &f.return_ty);
         body.extend(fact.map(BoogieCmd::Assume));
-        if let Some(tc) = ctx.value_constraint(&result_expr, fbody, &f.return_ty) {
+        if let Some(tc) = ctx.result_constraint(&result_expr, fbody, &f.return_ty) {
             let message = ctx.type_check_message(&ctx.own_type(fbody), &f.return_ty);
             let mut parts = Vec::with_capacity(results.len());
             for result in &results {
@@ -1845,6 +1843,164 @@ fn ensure_reveal_lbl_locals(cmds: &[BoogieCmd], locals: &mut Vec<(String, Boogie
             }
             _ => {}
         }
+    }
+}
+
+fn ty_is_concrete(ty: &Ty) -> bool {
+    match ty {
+        Ty::Proxy(_) | Ty::Error => false,
+        Ty::Seq(inner)
+        | Ty::Set(inner)
+        | Ty::ISet(inner)
+        | Ty::MultiSet(inner)
+        | Ty::Ghost(inner) => ty_is_concrete(inner),
+        Ty::Array { elem, .. } => ty_is_concrete(elem),
+        Ty::Map(k, v) | Ty::IMap(k, v) => ty_is_concrete(k) && ty_is_concrete(v),
+        Ty::Tuple(es) => es.iter().all(ty_is_concrete),
+        Ty::Arrow { params, ret, .. } => params.iter().all(ty_is_concrete) && ty_is_concrete(ret),
+        Ty::Datatype { args, .. }
+        | Ty::Opaque { args, .. }
+        | Ty::Class { args, .. }
+        | Ty::Trait { args, .. } => args.iter().all(ty_is_concrete),
+        Ty::Subset { base, args, .. } => ty_is_concrete(base) && args.iter().all(ty_is_concrete),
+        Ty::Newtype { base, .. } => ty_is_concrete(base),
+        _ => true,
+    }
+}
+
+fn same_invariant_ty(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (
+            Ty::Subset {
+                id: id1, args: a1, ..
+            },
+            Ty::Subset {
+                id: id2, args: a2, ..
+            },
+        )
+        | (
+            Ty::Datatype {
+                id: id1, args: a1, ..
+            },
+            Ty::Datatype {
+                id: id2, args: a2, ..
+            },
+        )
+        | (
+            Ty::Opaque {
+                id: id1, args: a1, ..
+            },
+            Ty::Opaque {
+                id: id2, args: a2, ..
+            },
+        ) => {
+            id1 == id2
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2).all(|(x, y)| same_invariant_ty(x, y))
+        }
+        (Ty::Newtype { id: id1, .. }, Ty::Newtype { id: id2, .. }) => id1 == id2,
+        (
+            Ty::Class {
+                id: id1,
+                args: a1,
+                nullable: n1,
+                ..
+            },
+            Ty::Class {
+                id: id2,
+                args: a2,
+                nullable: n2,
+                ..
+            },
+        )
+        | (
+            Ty::Trait {
+                id: id1,
+                args: a1,
+                nullable: n1,
+                ..
+            },
+            Ty::Trait {
+                id: id2,
+                args: a2,
+                nullable: n2,
+                ..
+            },
+        ) => {
+            id1 == id2
+                && n1 == n2
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2).all(|(x, y)| same_invariant_ty(x, y))
+        }
+        (
+            Ty::Array {
+                dims: d1,
+                elem: e1,
+                nullable: n1,
+            },
+            Ty::Array {
+                dims: d2,
+                elem: e2,
+                nullable: n2,
+            },
+        ) => d1 == d2 && n1 == n2 && same_invariant_ty(e1, e2),
+        (Ty::Seq(e1), Ty::Seq(e2))
+        | (Ty::Set(e1), Ty::Set(e2))
+        | (Ty::ISet(e1), Ty::ISet(e2))
+        | (Ty::MultiSet(e1), Ty::MultiSet(e2))
+        | (Ty::Ghost(e1), Ty::Ghost(e2)) => same_invariant_ty(e1, e2),
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) | (Ty::IMap(k1, v1), Ty::IMap(k2, v2)) => {
+            same_invariant_ty(k1, k2) && same_invariant_ty(v1, v2)
+        }
+        (Ty::Tuple(ts1), Ty::Tuple(ts2)) => {
+            ts1.len() == ts2.len() && ts1.iter().zip(ts2).all(|(x, y)| same_invariant_ty(x, y))
+        }
+        _ => a == b,
+    }
+}
+
+/// Whether no object of the type `src` is an object of the type `dst`, because the type arguments
+/// are different.
+pub(super) fn invariant_ref_mismatch(src: &Ty, dst: &Ty) -> bool {
+    match (src.unwrap_subset_base(), dst.unwrap_subset_base()) {
+        (Ty::Array { elem: se, .. }, Ty::Array { elem: de, .. }) => {
+            !same_invariant_ty(se, de) && ty_is_concrete(se) && ty_is_concrete(de)
+        }
+        (
+            Ty::Class {
+                id: sid,
+                args: sargs,
+                ..
+            },
+            Ty::Class {
+                id: did,
+                args: dargs,
+                ..
+            },
+        )
+        | (
+            Ty::Trait {
+                id: sid,
+                args: sargs,
+                ..
+            },
+            Ty::Trait {
+                id: did,
+                args: dargs,
+                ..
+            },
+        ) => {
+            sid == did
+                && sargs.len() == dargs.len()
+                && !sargs.is_empty()
+                && !sargs
+                    .iter()
+                    .zip(dargs)
+                    .all(|(x, y)| same_invariant_ty(x, y))
+                && sargs.iter().all(ty_is_concrete)
+                && dargs.iter().all(ty_is_concrete)
+        }
+        _ => false,
     }
 }
 
