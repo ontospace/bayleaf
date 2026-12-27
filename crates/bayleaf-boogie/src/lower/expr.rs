@@ -3889,6 +3889,7 @@ fn lower_function_handle(
     }
     let handle_fn = ctx.fresh_var("FnHandle");
     ctx.fn_handles.insert(key, handle_fn.clone());
+    ctx.note_handle_type(&handle_fn, f, owner_args, type_args);
     let base_uses = vec![handle_fn.clone()];
     let handle_expr = declare_handle_symbol(
         ctx,
@@ -9909,6 +9910,28 @@ pub(super) fn function_member_call(expr: &TypedExpr) -> Option<TypedExpr> {
     })
 }
 
+/// The checks of a function value and its arguments, for `f(x)`, `f.requires(x)` and `f.reads(x)`.
+fn wf_application_parts<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    callee: &TypedExpr,
+    args: &[TypedExpr],
+    env: &HashMap<LocalId, BoogieExpr, S>,
+    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) {
+    wf_expr_inner(ctx, callee, env, current_fn, fuel, out);
+    for a in args {
+        wf_expr_inner(ctx, a, env, current_fn, fuel, out);
+    }
+    if let Ty::Arrow { params, .. } = callee.ty.unwrap_subset_base() {
+        for (param_ty, a) in params.iter().zip(args) {
+            let la = lower_expr(ctx, a, env, None);
+            wf_argument_type(ctx, a, &la, param_ty, &[], out);
+        }
+    }
+}
+
 /// The checks of `(f.requires)(x)` and `(f.reads)(x)`. These are the ones of `f.requires(x)` and
 /// `f.reads(x)`, but Dafny knows that a `-->` reads nothing only if the precondition holds.
 fn wf_function_member_call<S: BuildHasher + Clone>(
@@ -9969,16 +9992,7 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
     };
     // Dafny reports the call of a function value at the function.
     let sp = callee.span;
-    wf_expr_inner(ctx, callee, env, current_fn, fuel, out);
-    for a in args {
-        wf_expr_inner(ctx, a, env, current_fn, fuel, out);
-    }
-    if let Ty::Arrow { params, .. } = callee.ty.unwrap_subset_base() {
-        for (param_ty, a) in params.iter().zip(args) {
-            let la = lower_expr(ctx, a, env, None);
-            wf_argument_type(ctx, a, &la, param_ty, &[], out);
-        }
-    }
+    wf_application_parts(ctx, callee, args, env, current_fn, fuel, out);
     if let Ty::Arrow { kind, params, .. } = ctx.own_type(callee).unwrap_subset_base()
         && !matches!(kind, ArrowKind::Pure)
     {
@@ -10594,15 +10608,12 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
         }
         TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
-            wf_expr_inner(ctx, callee, env, current_fn, fuel, out);
-            for a in args {
-                wf_expr_inner(ctx, a, env, current_fn, fuel, out);
-            }
+            wf_application_parts(ctx, callee, args, env, current_fn, fuel, out);
             if let Ty::Arrow {
-                    kind: ArrowKind::Total,
-                    params,
-                    ..
-                } = ctx.own_type(callee).unwrap_subset_base()
+                kind: ArrowKind::Total,
+                params,
+                ..
+            } = ctx.own_type(callee).unwrap_subset_base()
             {
                 let mut call_args = vec![lower_expr(ctx, callee, env, None)];
                 for (a, ty) in args.iter().zip(params) {

@@ -86,6 +86,12 @@ pub struct LowerCtx<'a> {
     nat_from_bv_widths: std::cell::RefCell<BTreeSet<u32>>,
     /// The same for `Reads`.
     reading_arrow_arities: std::cell::Cell<u32>,
+    /// The arrow types with a number in [`HAS_FUNCTION_TYPE`], and those that an obligation wants.
+    function_types: std::cell::RefCell<Vec<Ty>>,
+    wanted_function_types: std::cell::RefCell<std::collections::BTreeSet<i64>>,
+    /// The name of each value of a declared function, with the number of its type.
+    handle_types: Vec<(String, i64)>,
+    uses_lambda_facts: std::cell::Cell<bool>,
     pub reads_arities: BTreeSet<usize>,
     pub(crate) cur_reads_frames: Option<Rc<reads::ReadsFrame>>,
     pub cur_reads_star_star: bool,
@@ -263,6 +269,13 @@ fn accepts_arguments(src: &Ty, dst: &Ty) -> bool {
     }
 }
 
+/// Whether a function has a type `->`, `-->` or `~>` because of its declaration.
+const HAS_FUNCTION_TYPE: &str = "$HasFunctionType";
+
+/// Whether a function is a lambda expression. The second argument is the number of the wanted type,
+/// so that an obligation that fails does not prove the next one.
+const IS_LAMBDA: &str = "$IsLambda";
+
 /// `src` is an arrow type that allows more preconditions or more `reads` than the arrow type `dst`,
 /// or that accepts fewer arguments.
 fn narrows_arrow(src: &Ty, dst: &Ty) -> bool {
@@ -319,6 +332,8 @@ fn is_value_subtype(a: &Ty, b: &Ty) -> bool {
         }
         (Ty::Seq(a), Ty::Seq(b)) | (Ty::Set(a), Ty::Set(b)) => is_value_subtype(a, b),
         (Ty::Nat, Ty::Int) => true,
+        // A signature can have a newtype whose base type is not final yet.
+        (Ty::Newtype { id: a, .. }, Ty::Newtype { id: b, .. }) => a == b,
         _ if a == b => true,
         (Ty::Subset { base, .. }, _) => is_value_subtype(base, b),
         _ => false,
@@ -648,6 +663,10 @@ impl<'a> LowerCtx<'a> {
             partial_arrow_arities: std::cell::Cell::new(0),
             nat_from_bv_widths: std::cell::RefCell::default(),
             reading_arrow_arities: std::cell::Cell::new(0),
+            function_types: std::cell::RefCell::default(),
+            wanted_function_types: std::cell::RefCell::default(),
+            handle_types: Vec::new(),
+            uses_lambda_facts: std::cell::Cell::new(false),
             reads_arities: BTreeSet::new(),
             cur_reads_frames: None,
             cur_reads_star_star: false,
@@ -1707,9 +1726,299 @@ impl<'a> LowerCtx<'a> {
         dst_ty: &Ty,
         is_certain: bool,
     ) -> Option<BoogieExpr> {
+        let behaves = self.assert_behavior(expr, src_ty, dst_ty, is_certain);
+        self.function_type_obligation(expr, src_ty, dst_ty, behaves, false)
+    }
+
+    /// [`Self::assert_type_constraint`] for the value `expr` of `e` with the type `src_ty`.
+    fn assert_value_type(
+        &self,
+        expr: &BoogieExpr,
+        e: &TypedExpr,
+        src_ty: &Ty,
+        dst_ty: &Ty,
+    ) -> Option<BoogieExpr> {
+        let is_choice = matches!(
+            e.kind,
+            TypedExprKind::If { .. } | TypedExprKind::Match { .. }
+        );
+        let behaves = self.assert_behavior(expr, src_ty, dst_ty, self.has_checked_type(e));
+        self.function_type_obligation(expr, src_ty, dst_ty, behaves, is_choice)
+    }
+
+    /// The obligation that the function `expr` of type `src` has the arrow type `dst`, where
+    /// `behaves` says that its results and its clauses agree with `dst`. As in Dafny, this is
+    /// sufficient only if both types have the same type arguments, or for a lambda expression. A
+    /// declared function has only the types that follow from its declaration. `is_choice` says that
+    /// `expr` is one of several functions, whose own types can be different from `src`.
+    fn function_type_obligation(
+        &self,
+        expr: &BoogieExpr,
+        src: &Ty,
+        dst: &Ty,
+        behaves: Option<BoogieExpr>,
+        is_choice: bool,
+    ) -> Option<BoogieExpr> {
+        let (src, dst) = (unwrap_ghost_ty(src), unwrap_ghost_ty(dst));
+        let (Ty::Arrow { kind, .. }, Ty::Arrow { .. }) = (src, dst) else {
+            return behaves;
+        };
+        let has_same_arguments = self.is_value_subtype_of(dst, src);
+        let can_be_choice =
+            *kind == bayleaf_syntax::ArrowKind::Total && self.prog.program.has_reading_functions;
+        let narrows = self.narrows_arrow_in(src, dst);
+        if self.is_value_subtype_of(src, dst) && (!narrows || has_same_arguments && !can_be_choice)
+        {
+            return behaves;
+        }
+        let id = self.function_type_id(dst);
+        let is_known = has_same_arguments && self.is_value_subtype_of(src, dst);
+        let behaves = if is_known && (!is_choice || behaves.is_none()) {
+            behaves?
+        } else {
+            self.uses_lambda_facts.set(true);
+            let is_lambda = BoogieExpr::app(IS_LAMBDA, vec![expr.clone(), BoogieExpr::int(id)]);
+            match behaves {
+                Some(behaves) => BoogieExpr::and(is_lambda, behaves),
+                None => is_lambda,
+            }
+        };
+        if !can_be_choice {
+            return Some(behaves);
+        }
+        self.wanted_function_types.borrow_mut().insert(id);
+        let has_type = BoogieExpr::app(HAS_FUNCTION_TYPE, vec![expr.clone(), BoogieExpr::int(id)]);
+        Some(BoogieExpr::or(has_type, behaves))
+    }
+
+    /// Like [`is_value_subtype`], also admitting declared reference subtyping (such as `C <: object`).
+    fn is_value_subtype_of(&self, a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (
+                Ty::Arrow {
+                    params: p1,
+                    ret: r1,
+                    ..
+                },
+                Ty::Arrow {
+                    params: p2,
+                    ret: r2,
+                    ..
+                },
+            ) => {
+                p1.len() == p2.len()
+                    && p1
+                        .iter()
+                        .zip(p2)
+                        .all(|(a, b)| self.is_value_subtype_of(b, a))
+                    && self.is_value_subtype_of(r1, r2)
+            }
+            (Ty::Seq(a), Ty::Seq(b)) | (Ty::Set(a), Ty::Set(b)) => self.is_value_subtype_of(a, b),
+            (Ty::Nat, Ty::Int) => true,
+            (Ty::Newtype { id: a, .. }, Ty::Newtype { id: b, .. }) => a == b,
+            _ if a == b => true,
+            (Ty::Subset { base, .. }, _) => self.is_value_subtype_of(base, b),
+            _ => self.is_static_subtype(a, b),
+        }
+    }
+
+    /// Like [`narrows_arrow`], using [`Self::is_value_subtype_of`] for argument contravariance.
+    fn narrows_arrow_in(&self, src: &Ty, dst: &Ty) -> bool {
+        if let (Some(src), Some(dst)) = (element_type(src), element_type(dst)) {
+            return self.narrows_arrow_in(src, dst);
+        }
+        if let (Ty::Map(_, src), Ty::Map(_, dst)) = (src, dst) {
+            return self.narrows_arrow_in(src, dst);
+        }
+        let arrow = |ty: &Ty| match unwrap_ghost_ty(ty) {
+            Ty::Arrow { kind, .. } => Some(arrow_freedom(*kind)),
+            _ => None,
+        };
+        let (Some(from), Some(to)) = (arrow(src), arrow(dst)) else {
+            return false;
+        };
+        let accepts = match (unwrap_ghost_ty(src), unwrap_ghost_ty(dst)) {
+            (Ty::Arrow { params: own, .. }, Ty::Arrow { params: wanted, .. }) => {
+                (wanted.iter().zip(own)).all(|(w, o)| self.is_value_subtype_of(w, o))
+            }
+            _ => true,
+        };
+        from > to || !accepts
+    }
+
+    /// The number of a function type in [`HAS_FUNCTION_TYPE`].
+    fn function_type_id(&self, ty: &Ty) -> i64 {
+        let mut types = self.function_types.borrow_mut();
+        let index = types
+            .iter()
+            .position(|known| known == ty)
+            .unwrap_or_else(|| {
+                types.push(ty.clone());
+                types.len() - 1
+            });
+        i64::try_from(index).unwrap_or_default()
+    }
+
+    /// Keeps the declared type of `f`, whose value has the name `handle`.
+    fn note_handle_type(
+        &mut self,
+        handle: &str,
+        f: &FunctionHir,
+        owner_args: &[Ty],
+        type_args: &[Ty],
+    ) {
+        if !self.prog.program.has_reading_functions {
+            return;
+        }
+        let owner = f
+            .enclosing_datatype
+            .map_or(&[][..], |id| self.type_params_of(id));
+        let owner = owner.iter().map(|tp| tp.id).zip(owner_args.iter().cloned());
+        let own = (f.type_params.iter().map(|tp| tp.id)).zip(type_args.iter().cloned());
+        let mapping: Vec<(u32, Ty)> = owner.chain(own).collect();
+        let part = |ty: &Ty| ty.substitute_params(&mapping);
+        let ty = Ty::Arrow {
+            kind: if !f.reads.is_empty() || f.reads_star {
+                bayleaf_syntax::ArrowKind::Total
+            } else if f.requires.is_empty() {
+                bayleaf_syntax::ArrowKind::Pure
+            } else {
+                bayleaf_syntax::ArrowKind::Partial
+            },
+            params: f.params.iter().map(|p| part(&p.ty)).collect(),
+            ret: Box::new(part(&f.return_ty)),
+        };
+        let id = self.function_type_id(&ty);
+        self.handle_types.push((handle.to_owned(), id));
+    }
+
+    /// Declares the predicates of [`Self::function_type_obligation`], with the subtypes of each
+    /// wanted type, the types of the declared functions, and the lambda expressions.
+    fn declare_function_types(&mut self) {
+        let value = || BoogieExpr::var("$f");
+        let binder = |sort| vec![("$f".to_owned(), sort)];
+        if self.uses_lambda_facts.get() {
+            self.decls.push(BoogieDecl::Function {
+                name: IS_LAMBDA.to_owned(),
+                params: vec![
+                    ("$f".to_owned(), BoogieSort::Handle),
+                    ("$type".to_owned(), BoogieSort::Int),
+                ],
+                ret: BoogieSort::Bool,
+                body: None,
+                uses: Vec::new(),
+            });
+            let mut names: Vec<String> = self.lambda_handles.values().cloned().collect();
+            names.sort();
+            for name in names {
+                self.declare_lambda_fact(&name);
+            }
+        }
+        if !self.prog.program.has_reading_functions {
+            return;
+        }
+        self.decls.push(BoogieDecl::Function {
+            name: HAS_FUNCTION_TYPE.to_owned(),
+            params: vec![
+                ("$f".to_owned(), BoogieSort::Handle),
+                ("$type".to_owned(), BoogieSort::Int),
+            ],
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: Vec::new(),
+        });
+        let wanted = self.wanted_function_types.borrow().clone();
+        if wanted.is_empty() {
+            return;
+        }
+        for (name, id) in std::mem::take(&mut self.handle_types) {
+            self.declare_handle_type(&name, id);
+        }
+        let types = self.function_types.borrow().clone();
+        for to in wanted {
+            let Some(target) = usize::try_from(to).ok().and_then(|to| types.get(to)) else {
+                continue;
+            };
+            for (from, ty) in (0_i64..).zip(&types) {
+                let has_same_arguments =
+                    is_value_subtype(ty, target) && is_value_subtype(target, ty);
+                if from == to || !has_same_arguments || narrows_arrow(ty, target) {
+                    continue;
+                }
+                let has =
+                    |id| BoogieExpr::app(HAS_FUNCTION_TYPE, vec![value(), BoogieExpr::int(id)]);
+                self.decls.push(BoogieDecl::Axiom {
+                    expr: BoogieExpr::forall(
+                        binder(BoogieSort::Handle),
+                        vec![vec![has(from)]],
+                        None,
+                        BoogieExpr::implies(has(from), has(to)),
+                    ),
+                    uses: vec![HAS_FUNCTION_TYPE.to_owned()],
+                });
+            }
+        }
+    }
+
+    /// The binders for the captured values of the function value `name`, and this value.
+    fn captured_handle(&self, name: &str) -> (Vec<(String, BoogieSort)>, BoogieExpr) {
+        let captured = self.decls.iter().find_map(|decl| match decl {
+            BoogieDecl::Function {
+                name: n, params, ..
+            } if n == name => Some(params.clone()),
+            _ => None,
+        });
+        let captured = captured.unwrap_or_default();
+        let handle = if captured.is_empty() {
+            BoogieExpr::var(name)
+        } else {
+            let names = captured.iter().map(|(name, _)| BoogieExpr::var(name));
+            BoogieExpr::app(name, names.collect())
+        };
+        (captured, handle)
+    }
+
+    /// Declares that the function value `name` is a lambda expression.
+    fn declare_lambda_fact(&mut self, name: &str) {
+        let (mut binders, handle) = self.captured_handle(name);
+        binders.push(("$type".to_owned(), BoogieSort::Int));
+        let fact = BoogieExpr::app(IS_LAMBDA, vec![handle, BoogieExpr::var("$type")]);
+        self.decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(binders, vec![vec![fact.clone()]], None, fact),
+            uses: vec![name.to_owned()],
+        });
+    }
+
+    /// Declares that the function value `name` has the type with the number `id`.
+    fn declare_handle_type(&mut self, name: &str, id: i64) {
+        let (binders, handle) = self.captured_handle(name);
+        let args = vec![handle.clone(), BoogieExpr::int(id)];
+        let mut expr = BoogieExpr::app(HAS_FUNCTION_TYPE, args);
+        if !binders.is_empty() {
+            expr = BoogieExpr::forall(binders, vec![vec![handle]], None, expr);
+        }
+        self.decls.push(BoogieDecl::Axiom {
+            expr,
+            uses: vec![name.to_owned()],
+        });
+    }
+
+    /// The part of the obligation that does not depend on the declaration of a function.
+    fn assert_behavior(
+        &self,
+        expr: &BoogieExpr,
+        src_ty: &Ty,
+        dst_ty: &Ty,
+        is_certain: bool,
+    ) -> Option<BoogieExpr> {
         let src = unwrap_ghost_ty(src_ty);
         let dst = unwrap_ghost_ty(dst_ty);
         let arrow = self.arrow_constraint(expr, src, dst);
+        let objects = self.object_constraint(expr, src, dst, 0);
+        let arrow = [arrow, objects]
+            .into_iter()
+            .flatten()
+            .reduce(BoogieExpr::and);
         if is_certain
             && !self.ty_has_refinement_constraint(dst)
             && same_plain_concrete_ty(src, dst)
@@ -1834,6 +2143,66 @@ impl<'a> LowerCtx<'a> {
             self.type_argument_constraint(&own_value, from.1, to.1, depth + 1),
         ];
         let fits = parts.into_iter().flatten().reduce(BoogieExpr::and)?;
+        Some(BoogieExpr::forall(
+            vec![(name, BoogieSort::Box)],
+            vec![vec![is_in.clone()]],
+            None,
+            BoogieExpr::implies(is_in, fits),
+        ))
+    }
+
+    /// An object of a class has only the type arguments of its class. The obligation that the objects
+    /// in the value `expr` of type `src` have the type arguments of `dst`: if these are different,
+    /// there is no such object.
+    fn object_constraint(
+        &self,
+        expr: &BoogieExpr,
+        src: &Ty,
+        dst: &Ty,
+        depth: usize,
+    ) -> Option<BoogieExpr> {
+        if stmt::invariant_ref_mismatch(src, dst) {
+            return Some(BoogieExpr::eq(expr.clone(), BoogieExpr::var("null")));
+        }
+        let name = format!("$object_{depth}");
+        let elem = BoogieExpr::var(&name);
+        let part = |value: BoogieExpr, src: &Ty, dst: &Ty| {
+            self.object_constraint(&self.unbox_expr(value, dst), src, dst, depth + 1)
+        };
+        let select =
+            |values: BoogieExpr| BoogieExpr::Select(Box::new(values), Box::new(elem.clone()));
+        let (is_in, fits) = match (src.unwrap_subset_base(), dst.unwrap_subset_base()) {
+            (Ty::Seq(src), Ty::Seq(dst)) => {
+                let is_in = BoogieExpr::app("Seq#Contains", vec![expr.clone(), elem.clone()]);
+                (is_in, part(elem.clone(), src, dst)?)
+            }
+            (Ty::Set(src), Ty::Set(dst)) | (Ty::ISet(src), Ty::ISet(dst)) => {
+                (select(expr.clone()), part(elem.clone(), src, dst)?)
+            }
+            (Ty::MultiSet(src), Ty::MultiSet(dst)) => {
+                let count = select(expr.clone());
+                let is_in = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), count);
+                (is_in, part(elem.clone(), src, dst)?)
+            }
+            (Ty::Map(key, value), Ty::Map(to_key, to_value))
+            | (Ty::IMap(key, value), Ty::IMap(to_key, to_value)) => {
+                let map = |part: &str| BoogieExpr::app(part, vec![expr.clone()]);
+                let value_fits = part(select(map("Map#Elements")), value, to_value);
+                let parts = [part(elem.clone(), key, to_key), value_fits];
+                let fits = parts.into_iter().flatten().reduce(BoogieExpr::and)?;
+                (select(map("Map#Domain")), fits)
+            }
+            (Ty::Tuple(src), Ty::Tuple(dst)) => {
+                let arity = src.len();
+                return (src.iter().zip(dst).enumerate())
+                    .filter_map(|(index, (src, dst))| {
+                        let name = format!("_System.Tuple{arity}._{index}");
+                        part(BoogieExpr::app(name, vec![expr.clone()]), src, dst)
+                    })
+                    .reduce(BoogieExpr::and);
+            }
+            _ => return None,
+        };
         Some(BoogieExpr::forall(
             vec![(name, BoogieSort::Box)],
             vec![vec![is_in.clone()]],
@@ -2125,6 +2494,7 @@ impl<'a> LowerCtx<'a> {
     /// - A scalar type, and a newtype or subset type of it without type parameters. The constraint
     ///   does not have the type arguments.
     /// - A built-in collection or a tuple of such types, if it is not nested too deep.
+    /// - A type that is its own widest type: see [`Self::is_widest_type`].
     fn has_complete_constraint(&self, ty: &Ty, depth: usize) -> bool {
         let is_scalar = |ty: &Ty| {
             matches!(
@@ -2138,6 +2508,9 @@ impl<'a> LowerCtx<'a> {
                 || matches!(base, Ty::Subset { .. } | Ty::Newtype { .. })
                     && self.has_complete_constraint(base, depth)
         };
+        if self.is_widest_type(ty, depth) {
+            return true;
+        }
         match ty {
             Ty::Subset { base, args, .. } => args.is_empty() && is_named_scalar(base),
             Ty::Newtype { id, base, .. } => {
@@ -2150,22 +2523,64 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    /// The fact that the function `value` of type `->` has no precondition. A proof needs it where
-    /// this function is also a value of a type `-->` or `~>`.
+    /// Whether no other type has all values of `ty` and more, so that `ty` needs no constraint.
+    fn is_widest_type(&self, ty: &Ty, depth: usize) -> bool {
+        let part = |part: &Ty| depth < 3 && self.is_widest_type(part, depth + 1);
+        let program = &self.prog.program;
+        // With a contravariant parameter, the type with the smaller argument is the wider one.
+        let is_contravariant = |id: DefId| {
+            (self.type_params_of(id).iter()).any(|tp| {
+                use bayleaf_syntax::TypeVariance::Contravariant;
+                program.type_param_variances.get(&tp.id) == Some(&Contravariant)
+            })
+        };
+        match ty {
+            Ty::Bool | Ty::Int | Ty::Real | Ty::Char | Ty::BitVec(_) | Ty::Ordinal => true,
+            Ty::Datatype { id, args, .. } => {
+                program
+                    .find_datatype(*id)
+                    .is_some_and(|d| d.extends.is_empty())
+                    && !is_contravariant(*id)
+                    && args.iter().all(part)
+            }
+            Ty::Opaque { id, args, .. } => {
+                program
+                    .find_opaque(*id)
+                    .is_some_and(|o| o.extends.is_empty())
+                    && !is_contravariant(*id)
+                    && args.iter().all(part)
+            }
+            // Where the parameter is in scope, nothing is known about a wider type.
+            Ty::TypeParam { id, .. } => {
+                (program.type_param_bounds.get(id)).is_none_or(Vec::is_empty)
+            }
+            _ => false,
+        }
+    }
+
+    /// The facts that the function `value` has its declared type, and that a function of type `->`
+    /// has no precondition. A proof needs them where this function is also a value of a type `-->`
+    /// or `~>`.
     ///
     /// The fact is only for arguments of the declared parameter types. There is no fact if our text
     /// cannot state the type of a parameter in full: see [`Self::has_complete_constraint`].
-    pub(super) fn total_arrow_fact(&self, value: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+    pub(super) fn arrow_facts(&self, value: &BoogieExpr, ty: &Ty) -> Vec<BoogieExpr> {
         let Ty::Arrow {
             params,
-            kind: bayleaf_syntax::ArrowKind::Pure,
+            kind: kind @ (bayleaf_syntax::ArrowKind::Pure | bayleaf_syntax::ArrowKind::Partial),
             ..
         } = unwrap_ghost_ty(ty)
         else {
-            return None;
+            return Vec::new();
         };
-        if !params.iter().all(|ty| self.has_complete_constraint(ty, 0)) {
-            return None;
+        let is_total = *kind == bayleaf_syntax::ArrowKind::Pure;
+        let mut facts = Vec::new();
+        if self.prog.program.has_reading_functions {
+            let id = BoogieExpr::int(self.function_type_id(unwrap_ghost_ty(ty)));
+            facts.push(BoogieExpr::app(HAS_FUNCTION_TYPE, vec![value.clone(), id]));
+        }
+        if !is_total || !params.iter().all(|ty| self.has_complete_constraint(ty, 0)) {
+            return facts;
         }
         let mut vars = Vec::new();
         let mut args = vec![value.clone()];
@@ -2177,18 +2592,50 @@ impl<'a> LowerCtx<'a> {
             vars.push((name, BoogieSort::Box));
             args.push(arg);
         }
-        let used = &self.partial_arrow_arities;
-        used.set(used.get() | 1 << params.len());
-        let requires = BoogieExpr::app(format!("Requires#{}", params.len()), args);
-        let body = (guards.into_iter().reduce(BoogieExpr::and)).map_or_else(
-            || requires.clone(),
-            |guard| BoogieExpr::implies(guard, requires.clone()),
-        );
-        Some(if vars.is_empty() {
-            body
-        } else {
-            BoogieExpr::forall(vars, vec![vec![requires]], None, body)
-        })
+        let guard = guards.into_iter().reduce(BoogieExpr::and);
+        let for_all = |trigger: BoogieExpr, fact: BoogieExpr| {
+            let body = match &guard {
+                Some(guard) => BoogieExpr::implies(guard.clone(), fact),
+                None => fact,
+            };
+            if vars.is_empty() {
+                body
+            } else {
+                BoogieExpr::forall(vars.clone(), vec![vec![trigger]], None, body)
+            }
+        };
+        let arity = params.len();
+        if is_total {
+            let used = &self.partial_arrow_arities;
+            used.set(used.get() | 1 << arity);
+            let requires = BoogieExpr::app(format!("Requires#{arity}"), args.clone());
+            facts.push(for_all(requires.clone(), requires));
+        }
+        facts
+    }
+
+    /// The obligation that the result `value` of a function with the body `body` has type `ty`. As
+    /// in Dafny, a body with several branches has no obligation if no branch has one.
+    pub(super) fn result_constraint(
+        &self,
+        value: &BoogieExpr,
+        body: &TypedExpr,
+        ty: &Ty,
+    ) -> Option<BoogieExpr> {
+        let constraint = self.value_constraint(value, body, ty)?;
+        let has_obligation =
+            |branch: &TypedExpr| self.result_constraint(value, branch, ty).is_some();
+        let is_necessary = !matches!(unwrap_ghost_ty(ty), Ty::Arrow { .. })
+            || match &body.kind {
+                TypedExprKind::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => has_obligation(then_branch) || has_obligation(else_branch),
+                TypedExprKind::Match { cases, .. } => cases.iter().any(|c| has_obligation(&c.body)),
+                _ => true,
+            };
+        is_necessary.then_some(constraint)
     }
 
     /// The value of `e` has type `e.ty` because of checks at other places: where a variable or a field
@@ -2360,7 +2807,7 @@ impl<'a> LowerCtx<'a> {
         {
             return None;
         }
-        self.assert_type_constraint(value, &own, dst_ty, self.has_checked_type(e))
+        self.assert_value_type(value, e, &own, dst_ty)
     }
 
     /// What the arrow type of `e` says about its lowered form `value`, where `e` becomes a value of
@@ -2381,13 +2828,12 @@ impl<'a> LowerCtx<'a> {
         if arrow_freedom(*to) <= arrow_freedom(*kind) || !has_checked_arrow_type(e) {
             return None;
         }
-        let requires = self.total_arrow_fact(value, &own);
-        let reads = (*to == bayleaf_syntax::ArrowKind::Total)
-            .then(|| self.reads_nothing_fact(value, params.len()));
-        [requires, reads]
-            .into_iter()
-            .flatten()
-            .reduce(BoogieExpr::and)
+        let mut facts = self.arrow_facts(value, &own);
+        facts.extend(
+            (*to == bayleaf_syntax::ArrowKind::Total)
+                .then(|| self.reads_nothing_fact(value, params.len())),
+        );
+        facts.into_iter().reduce(BoogieExpr::and)
     }
 
     /// The fact that the function `value` reads nothing for each argument.
@@ -2411,6 +2857,9 @@ impl<'a> LowerCtx<'a> {
     /// The type of `e`. As in Dafny, the clauses of a lambda expression and of a function decide
     /// the kind of its arrow type; the resolver gives them a fixed kind.
     pub(super) fn own_type<'e>(&self, e: &'e TypedExpr) -> std::borrow::Cow<'e, Ty> {
+        if let Some(ty) = self.own_object_type(e) {
+            return std::borrow::Cow::Owned(ty);
+        }
         let mut ty = std::borrow::Cow::Borrowed(&e.ty);
         if let Some(own) = self.own_arrow_kind(e)
             && let Ty::Arrow { kind, .. } = &e.ty
@@ -2443,6 +2892,80 @@ impl<'a> LowerCtx<'a> {
         ty
     }
 
+    /// The type of `e` if a part of it has an object with other type arguments than `e.ty` says.
+    fn own_object_type(&self, e: &TypedExpr) -> Option<Ty> {
+        let part = |value: &TypedExpr, want: &Ty| {
+            let own = (self.own_object_type(value)).unwrap_or_else(|| value.ty.clone());
+            let value = BoogieExpr::var("null");
+            (self.object_constraint(&value, &own, want, 0)).map(|_| own)
+        };
+        match (&e.kind, &e.ty) {
+            (TypedExprKind::SeqDisplay(elems), Ty::Seq(elem)) => {
+                let own = elems.iter().find_map(|x| part(x, elem))?;
+                Some(Ty::Seq(Box::new(own)))
+            }
+            (TypedExprKind::MultiSetDisplay(elems), Ty::MultiSet(elem)) => {
+                let own = elems.iter().find_map(|x| part(x, elem))?;
+                Some(Ty::MultiSet(Box::new(own)))
+            }
+            (TypedExprKind::SetDisplay { elems, .. }, Ty::Set(elem) | Ty::ISet(elem)) => {
+                let own = Box::new(elems.iter().find_map(|x| part(x, elem))?);
+                let is_finite = matches!(e.ty, Ty::Set(_));
+                Some(if is_finite {
+                    Ty::Set(own)
+                } else {
+                    Ty::ISet(own)
+                })
+            }
+            (
+                TypedExprKind::MapDisplay { entries, .. },
+                Ty::Map(key, value) | Ty::IMap(key, value),
+            ) => {
+                let own_key = entries.iter().find_map(|(x, _)| part(x, key));
+                let own_value = entries.iter().find_map(|(_, x)| part(x, value));
+                if own_key.is_none() && own_value.is_none() {
+                    return None;
+                }
+                let key = own_key.map_or_else(|| key.clone(), Box::new);
+                let value = own_value.map_or_else(|| value.clone(), Box::new);
+                let is_finite = matches!(e.ty, Ty::Map(..));
+                Some(if is_finite {
+                    Ty::Map(key, value)
+                } else {
+                    Ty::IMap(key, value)
+                })
+            }
+            (TypedExprKind::Tuple(parts), Ty::Tuple(types)) => {
+                let own: Vec<Option<Ty>> =
+                    parts.iter().zip(types).map(|(x, ty)| part(x, ty)).collect();
+                if own.iter().all(Option::is_none) {
+                    return None;
+                }
+                let types = own.into_iter().zip(types);
+                Some(Ty::Tuple(
+                    types
+                        .map(|(own, ty)| own.unwrap_or_else(|| ty.clone()))
+                        .collect(),
+                ))
+            }
+            (
+                TypedExprKind::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                },
+                ty,
+            ) => part(then_branch, ty).or_else(|| part(else_branch, ty)),
+            (TypedExprKind::Match { cases, .. }, ty) => {
+                cases.iter().find_map(|case| part(&case.body, ty))
+            }
+            (TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. }, ty) => {
+                part(body, ty)
+            }
+            _ => None,
+        }
+    }
+
     fn own_arrow_kind(&self, e: &TypedExpr) -> Option<bayleaf_syntax::ArrowKind> {
         use bayleaf_syntax::ArrowKind;
         let Ty::Arrow { kind, params, ret } = &e.ty else {
@@ -2457,6 +2980,12 @@ impl<'a> LowerCtx<'a> {
             kinds.flatten().max_by_key(|kind| arrow_freedom(*kind))
         };
         match &e.kind {
+            // The resolver of the old type system gives this kind only where it is correct.
+            TypedExprKind::If { .. } | TypedExprKind::Match { .. }
+                if *kind == ArrowKind::Total && self.prog.program.has_reading_functions =>
+            {
+                Some(*kind)
+            }
             TypedExprKind::Lambda {
                 reads,
                 reads_star,
@@ -2523,7 +3052,7 @@ impl<'a> LowerCtx<'a> {
             let constraint = if narrows_arrow(&own, param_ty) {
                 self.is_constraint(&value, param_ty)?
             } else {
-                self.assert_type_constraint(&value, &own, param_ty, true)?
+                self.assert_behavior(&value, &own, param_ty, true)?
             };
             return Some(ArgumentConstraint {
                 is_known: true,
@@ -2540,8 +3069,7 @@ impl<'a> LowerCtx<'a> {
             });
         }
         let value = self.coerce_to_expected_sort(value.clone(), &own, &ty);
-        let is_certain = self.has_checked_type(arg);
-        let constraint = self.assert_type_constraint(&value, &own, &ty, is_certain)?;
+        let constraint = self.assert_value_type(&value, arg, &own, &ty)?;
         Some(ArgumentConstraint {
             ty,
             constraint,
@@ -3286,6 +3814,7 @@ fn finish_translation(mut ctx: LowerCtx<'_>, opts: &DafnyOptions) -> BoogieProgr
     decls::lower_all_declarations(&mut ctx);
     expr::ensure_partial_arrow_decls(&mut ctx);
     expr::ensure_nat_from_bv_decls(&mut ctx);
+    ctx.declare_function_types();
     ctx.can_call.complete_type_axioms(&mut ctx.decls);
     ctx.can_call.complete_procs(&mut ctx.procs);
     for proc in &mut ctx.procs {

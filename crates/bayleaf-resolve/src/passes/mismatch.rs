@@ -8,7 +8,7 @@ use crate::model::scope::{LocalScope, Mismatch, ResolverCtx};
 use crate::model::types::Ty;
 use crate::passes::expr_resolve::{is_assignable_subtype_opts, resolve_expr, resolve_failed_ty};
 use crate::passes::local_types::{
-    Snapshot, check_value, has_object_branch, is_reference, needs_downcast, variance_of,
+    Snapshot, check_value, has_object_branch, is_reference, needs_downcast, trait_args, variance_of,
 };
 
 /// What a value is for.
@@ -37,6 +37,8 @@ pub enum Target {
     /// The value in `s[i := value]`, with the name of the collection type.
     Update(&'static str),
     Element,
+    /// An array element as the target of `:=` in the new type system, with its `[`.
+    ArrayElement(Span),
 }
 
 /// The parameters of a callee, for messages.
@@ -217,6 +219,77 @@ fn has_wrong_elements(ctx: &mut ResolverCtx, start: usize, display: Span) -> boo
     false
 }
 
+/// Whether the old type system finds different type arguments in two types that agree in their base
+/// types.
+///
+/// Dafny compares an argument of a class, of a trait or of an array with the constraint of a subset
+/// type, but not the types inside of that argument. All other differences are proof obligations.
+#[must_use]
+pub fn has_other_arguments(program: &ResolvedProgram, got: &Ty, want: &Ty) -> bool {
+    let is_collection = matches!(
+        want.unwrap_subset_base(),
+        Ty::Seq(_) | Ty::Set(_) | Ty::ISet(_) | Ty::MultiSet(_) | Ty::Map(..) | Ty::IMap(..)
+    );
+    let head = |ty: &Ty| ty.map_children(&mut |_| Ty::Bool);
+    let is_open = |ty: &Ty| matches!(ty, Ty::Proxy(_) | Ty::Error | Ty::Opaque { .. });
+    if let Ty::Trait { id, args, .. } = want.unwrap_subset_base()
+        && let Some(given) = trait_args(program, got.unwrap_subset_base(), *id)
+    {
+        return (given.iter().zip(args))
+            .any(|(got, want)| !is_open(got) && !is_open(want) && head(got) != head(want));
+    }
+    !is_collection
+        && !has_no_supertype(program, want)
+        && parts(program, got, want)
+            .into_iter()
+            .any(|part| match part.variance {
+                TypeVariance::Covariant => has_other_arguments(program, part.got, part.want),
+                TypeVariance::Contravariant => false,
+                TypeVariance::Invariant | TypeVariance::Nonvariant => {
+                    !is_open(part.got) && !is_open(part.want) && head(part.got) != head(part.want)
+                }
+            })
+}
+
+/// Whether no other type can have the values of `ty`. The verifier compares such a type.
+fn has_no_supertype(program: &ResolvedProgram, ty: &Ty) -> bool {
+    has_known_end(program, ty, true)
+}
+
+/// Whether no other type is a supertype or a subtype of `ty`, apart from subset types.
+#[must_use]
+pub fn has_no_other_type(program: &ResolvedProgram, ty: &Ty) -> bool {
+    has_known_end(program, ty, true) && has_known_end(program, ty, false)
+}
+
+/// Whether `ty` has no other supertype if `is_root`, or no other subtype. This is
+/// `DetermineRootLeaf` of Dafny.
+fn has_known_end(program: &ResolvedProgram, ty: &Ty, is_root: bool) -> bool {
+    let ends = |ty: &Ty| has_known_end(program, ty, is_root);
+    match ty {
+        Ty::Trait { .. } => false,
+        Ty::Object { nullable } => is_root && *nullable,
+        Ty::Nat | Ty::Subset { .. } | Ty::Class { .. } | Ty::Array { .. } => !is_root,
+        Ty::Arrow { params, ret, .. } => {
+            (params.iter()).all(|param| has_known_end(program, param, !is_root)) && ends(ret)
+        }
+        Ty::Datatype { id, args, .. } => {
+            (args.iter().enumerate()).all(|(index, arg)| match variance_of(program, *id, index) {
+                TypeVariance::Covariant => ends(arg),
+                TypeVariance::Contravariant => !is_root && has_known_end(program, arg, true),
+                TypeVariance::Invariant | TypeVariance::Nonvariant => true,
+            })
+        }
+        Ty::Tuple(parts) => parts.iter().all(ends),
+        Ty::Seq(elem) | Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) => ends(elem),
+        // Dafny looks only for the root of a map.
+        Ty::Map(key, value) | Ty::IMap(key, value) => {
+            has_known_end(program, key, true) && has_known_end(program, value, true)
+        }
+        _ => true,
+    }
+}
+
 /// Replaces the general text for `value` by the one for its target.
 pub fn retarget(
     ctx: &mut ResolverCtx,
@@ -248,6 +321,10 @@ pub fn retarget(
         Target::Assignment { op } => (
             op.unwrap_or(value.span),
             format!("RHS (of type {shown}) not assignable to LHS (of type {want})"),
+        ),
+        Target::ArrayElement(open) => (
+            *open,
+            format!("type does not agree with element type {want} (got {shown})"),
         ),
         Target::Return { stmt } if refresh => (
             stmt.unwrap_or(value.span),
@@ -444,6 +521,7 @@ impl Part<'_> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn parts<'a>(program: &ResolvedProgram, got: &'a Ty, want: &'a Ty) -> Vec<Part<'a>> {
     use TypeVariance::{Contravariant, Covariant, Nonvariant};
     let mut pairs: Vec<(TypeVariance, String, &Ty, &Ty)> = Vec::new();
@@ -501,6 +579,23 @@ fn parts<'a>(program: &ResolvedProgram, got: &'a Ty, want: &'a Ty) -> Vec<Part<'
         ) if id == id2 => {
             is_class = true;
             let decl = program.find_class(*id);
+            for (index, (a, b)) in args.iter().zip(args2).enumerate() {
+                let name = decl
+                    .and_then(|d| d.type_params.get(index))
+                    .map_or_else(String::new, |tp| tp.name.clone());
+                pairs.push((Nonvariant, name, a, b));
+            }
+        }
+        (
+            Ty::Trait { id, args, .. },
+            Ty::Trait {
+                id: id2,
+                args: args2,
+                ..
+            },
+        ) if id == id2 => {
+            is_class = true;
+            let decl = program.find_trait(*id);
             for (index, (a, b)) in args.iter().zip(args2).enumerate() {
                 let name = decl
                     .and_then(|d| d.type_params.get(index))

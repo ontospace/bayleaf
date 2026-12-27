@@ -16,8 +16,7 @@ use super::bounds::{not_enumerable_in_expr, not_enumerable_in_range};
 use super::locality::heap_update_of_forall;
 use super::meta::{ValidationMeta, has_attr, is_inc};
 use super::types::{
-    check_no_ordinal_args, check_no_ordinal_in_call, is_static_subset_of, supports_equality,
-    ty_satisfies_trait,
+    check_no_ordinal_args, check_no_ordinal_in_call, is_static_subset_of, ty_satisfies_trait,
 };
 
 /// What is ghost in the bodies of the program. The variables include each variable of a ghost
@@ -94,10 +93,14 @@ pub(super) fn precedes_initial_values(message: &str) -> bool {
         .any(|part| message.contains(part))
 }
 
+/// Whether Dafny gives this error only for a module whose types and operators have no error.
+pub(super) fn follows_type_args(message: &str) -> bool {
+    message.starts_with("Cannot compute the set of")
+}
+
 /// Whether Dafny finds this error of `validate_ghost_and_frames` before it checks type arguments.
 pub(super) fn precedes_type_args(message: &str) -> bool {
-    !message.starts_with("== can only be applied to")
-        && !message.starts_with("Cannot compute the set of")
+    !follows_type_args(message)
 }
 
 pub(super) fn validate_ghost_and_frames(
@@ -183,20 +186,7 @@ fn ghost_context_reason(sc: SemCtx) -> String {
     }
 }
 
-/// The token of an assignment target: the name of the variable or the field, or the `[`.
-pub(super) fn target_token(lhs: &TypedAssignLhs) -> Span {
-    match lhs {
-        TypedAssignLhs::Local(_, _, _, span) => *span,
-        TypedAssignLhs::Field { field, span, .. } => {
-            let len = u32::try_from(field.len()).unwrap_or(0);
-            let start = span.end.saturating_sub(len).max(span.start);
-            Span::new(span.file, start, span.end)
-        }
-        TypedAssignLhs::Index { receiver, span, .. } => {
-            Span::new(span.file, receiver.span.end.max(span.start), span.end)
-        }
-    }
-}
+pub use crate::passes::stmt_resolve::target_token;
 
 /// Dafny's name for an assignment target that is not ghost.
 const fn non_ghost_target(lhs: &TypedAssignLhs) -> &'static str {
@@ -718,24 +708,6 @@ fn check_expr_sem(
                         .to_owned(),
                 ));
             }
-            if !sc.in_ghost
-                && matches!(op, BinOp::Eq | BinOp::Neq)
-                && !meta.such_that_eq_spans.contains(&expr.span)
-                && !is_simple_ctor_value(meta, left)
-                && !is_simple_ctor_value(meta, right)
-                && !is_empty_collection_or_null(left)
-                && !is_empty_collection_or_null(right)
-                && (!super::types::supports_equality_operator(ctx, meta, &left.ty)
-                    || !super::types::supports_equality_operator(ctx, meta, &right.ty))
-            {
-                diags.push((
-                    expr.span,
-                    format!(
-                        "== can only be applied to expressions of types that support equality (got '{}')",
-                        left.ty
-                    ),
-                ));
-            }
             check_expr_sem(ctx, meta, sc, ghosts, left, diags);
             check_expr_sem(ctx, meta, sc, ghosts, right, diags);
         }
@@ -750,23 +722,7 @@ fn check_expr_sem(
         }
         TypedExprKind::ChainedRel { first, ops } => {
             check_expr_sem(ctx, meta, sc, ghosts, first, diags);
-            for (op, rhs) in ops {
-                if !sc.in_ghost
-                    && matches!(op, BinOp::Eq | BinOp::Neq)
-                    && !is_simple_ctor_value(meta, first)
-                    && !is_simple_ctor_value(meta, rhs)
-                    && !is_empty_collection_or_null(first)
-                    && !is_empty_collection_or_null(rhs)
-                    && !super::types::supports_equality_operator(ctx, meta, &rhs.ty)
-                {
-                    diags.push((
-                        expr.span,
-                        format!(
-                            "== can only be applied to expressions of types that support equality (got '{}')",
-                            rhs.ty
-                        ),
-                    ));
-                }
+            for (_, rhs) in ops {
                 check_expr_sem(ctx, meta, sc, ghosts, rhs, diags);
             }
         }
@@ -2839,25 +2795,6 @@ fn expr_has_uncompilable_type_test_bound(
             };
             ty_needs_uncompilable_runtime_type_test(ctx, meta, var_ty, elem)
         }
-        _ => false,
-    }
-}
-
-fn is_empty_collection_or_null(expr: &TypedExpr) -> bool {
-    match &expr.kind {
-        TypedExprKind::Null => true,
-        TypedExprKind::SeqDisplay(e) | TypedExprKind::MultiSetDisplay(e) => e.is_empty(),
-        TypedExprKind::SetDisplay { elems, .. } => elems.is_empty(),
-        TypedExprKind::MapDisplay { entries, .. } => entries.is_empty(),
-        _ => false,
-    }
-}
-
-fn is_simple_ctor_value(meta: &ValidationMeta, expr: &TypedExpr) -> bool {
-    match &expr.kind {
-        TypedExprKind::DatatypeCtor { args, .. } => args
-            .iter()
-            .all(|a| is_simple_ctor_value(meta, a) || supports_equality(meta, &a.ty)),
         _ => false,
     }
 }

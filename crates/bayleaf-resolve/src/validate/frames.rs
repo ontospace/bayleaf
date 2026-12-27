@@ -86,7 +86,7 @@ fn is_empty_display(expr: &TypedExpr) -> bool {
 }
 
 /// Dafny gives the position of the parenthesis for a call, and of the name for a function.
-fn position(ctx: &ResolverCtx, expr: &TypedExpr) -> Span {
+pub(super) fn position(ctx: &ResolverCtx, expr: &TypedExpr) -> Span {
     let TypedExprKind::FunctionCall { func, args, .. } = &expr.kind else {
         return frame_span(expr);
     };

@@ -1112,6 +1112,8 @@ pub struct ResolvedProgram {
     pub methods: Vec<MethodHir>,
     pub type_param_bounds: std::collections::HashMap<u32, Vec<Ty>>,
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
+    /// The traits whose values are not all references. They are not subtypes of `object`.
+    pub value_traits: std::collections::HashSet<DefId>,
     /// The names of the modules in the order in which Dafny resolves them.
     pub module_order: Vec<Span>,
     /// The whole text of each module declaration.
@@ -1141,6 +1143,8 @@ pub struct ResolvedProgram {
     pub ghost_locals: std::collections::HashSet<LocalId>,
     /// The subset types and newtypes with `ghost witness`: compiled code has no default for them.
     pub ghost_witnesses: std::collections::HashSet<DefId>,
+    /// Whether an expression has a type `~>`. A proof can then need that a function reads nothing.
+    pub has_reading_functions: bool,
     /// The `modify` statements and loops in compiled methods that are ghost: they can change only
     /// ghost fields.
     pub ghost_frames: std::collections::HashSet<Span>,
