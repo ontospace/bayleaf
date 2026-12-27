@@ -2708,10 +2708,18 @@ fn run_on_file(command: &[&str], bytes: &[u8]) -> (ExitValue, String) {
 
 /// Like [`run_on_file`], with the bytes of the file after the command.
 fn run_and_read_back(command: &[&str], bytes: &[u8]) -> (ExitValue, String, Vec<u8>) {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
     static SEQ: AtomicU32 = AtomicU32::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("bayleaf_wp30_{}_{seq}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let guard =
+        TempDir(std::env::temp_dir().join(format!("bayleaf_wp30_{}_{seq}", std::process::id())));
+    let dir = &guard.0;
+    fs::create_dir_all(dir).unwrap();
     let path = dir.join("a.dfy");
     fs::write(&path, bytes).unwrap();
     let output = dir.join("out");
@@ -2722,7 +2730,6 @@ fn run_and_read_back(command: &[&str], bytes: &[u8]) -> (ExitValue, String, Vec<
     let mut out = Vec::new();
     let exit = run_with_options(&opts, None, &mut out);
     let after = fs::read(&path).unwrap();
-    fs::remove_dir_all(&dir).unwrap();
     (exit, String::from_utf8(out).unwrap(), after)
 }
 

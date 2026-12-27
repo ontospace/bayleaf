@@ -529,14 +529,22 @@ fn hash_boogie_expr(h: &mut Sha256, expr: &BoogieExpr) {
 mod tests {
     use super::*;
 
-    fn test_temp_dir(label: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_temp_dir(label: &str) -> TempDir {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!(
             "bayleaf_vc_cache_test_{label}_{}_{seq}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        dir
+        TempDir(dir)
     }
 
     fn simple_plan(goal: BoogieExpr) -> VcPlan {
@@ -557,7 +565,8 @@ mod tests {
     #[test]
     fn structural_key_is_deterministic_and_sensitive() {
         let opts = DafnyOptions::default();
-        let cache = UnsatCache::with_dir(test_temp_dir("det"), "5.4.1.0", &opts);
+        let dir1 = test_temp_dir("det");
+        let cache = UnsatCache::with_dir(dir1.0.clone(), "5.4.1.0", &opts);
         let decls = vec![BoogieDecl::Const {
             name: "c".to_owned(),
             sort: BoogieSort::Int,
@@ -589,18 +598,16 @@ mod tests {
         opts_boogie
             .boogie_options
             .push("/proverOpt:O:foo=1".to_owned());
-        let cache2 = UnsatCache::with_dir(test_temp_dir("opt"), "5.4.1.0", &opts_boogie);
+        let dir2 = test_temp_dir("opt");
+        let cache2 = UnsatCache::with_dir(dir2.0.clone(), "5.4.1.0", &opts_boogie);
         assert_ne!(k1a, cache2.structural_key_for(&p1, &pruned, &dh));
-
-        let _ = fs::remove_dir_all(&cache.dir);
-        let _ = fs::remove_dir_all(&cache2.dir);
     }
 
     #[test]
     fn stores_and_loads_unsat_and_sat_verdicts() {
-        let dir = test_temp_dir("roundtrip");
+        let guard = test_temp_dir("roundtrip");
         let opts = DafnyOptions::default();
-        let cache = UnsatCache::with_dir(dir.clone(), "5.4.1.0", &opts);
+        let cache = UnsatCache::with_dir(guard.0.clone(), "5.4.1.0", &opts);
         cache.store_unsat("k_unsat", 12345);
         cache.store_sat("k_sat", &[0, 3], 6789);
         assert_eq!(
@@ -617,6 +624,5 @@ mod tests {
                 resource_count: 6789,
             })
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

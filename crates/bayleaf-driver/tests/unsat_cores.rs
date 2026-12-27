@@ -20,11 +20,27 @@ fn run_bayleaf(args: &[&str]) -> (ExitValue, String) {
     (exit, String::from_utf8_lossy(&out).into_owned())
 }
 
-fn temp_dir(name: &str) -> PathBuf {
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(name: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!("bayleaf_uc_{name}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    TempDir(dir)
 }
 
 fn write_dfy(dir: &Path, file: &str, src: &str) -> PathBuf {
@@ -111,7 +127,6 @@ method Vacuous(x: int)
     );
     assert!(!out.contains("contra.dfy(8,2): Warning:"), "out:\n{out}");
     assert!(!out.contains("contra.dfy(9,2): Warning:"), "out:\n{out}");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -156,7 +171,6 @@ method M(x: int)
         !out.contains("redundant.dfy(6,18): Warning:"),
         "out:\n{out}"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -208,7 +222,6 @@ method M(x: int)
         out2.contains("Info: Consider hiding this function, which is unused by the proof: Id"),
         "out2:\n{out2}"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -252,7 +265,6 @@ method CallUse()
         out.contains("This fact was only used to prove the precondition of the method call refactor.dfy(13,8)"),
         "out:\n{out}"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -289,7 +301,6 @@ method M(x: int)
     let page = fs::read_to_string(report_dir.join("cov.dfy_verification.html"))
         .expect("cov.dfy_verification.html");
     assert!(page.contains("class=\"fc\""), "page:\n{page}");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -330,7 +341,6 @@ method M(x: int)
         out.contains("Warning: unnecessary requires clause"),
         "out:\n{out}"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn dafny_lit_root() -> Option<PathBuf> {

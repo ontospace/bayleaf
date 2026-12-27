@@ -100,8 +100,16 @@ fn searches_use_direct_bounds_only() {
 /// time, a linear cost gives a factor near 20, and a quadratic one gives 250. The limit is far from
 /// both, because a busy machine slows down the long run more than the short one.
 fn assert_linear(name: &str, target: &str, count: usize, declaration: impl Fn(usize) -> String) {
-    let dir = std::env::temp_dir().join(format!("bayleaf_{name}_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create folder");
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let guard =
+        TempDir(std::env::temp_dir().join(format!("bayleaf_{name}_{}", std::process::id())));
+    let dir = &guard.0;
+    std::fs::create_dir_all(dir).expect("create folder");
     let files = [count, 16 * count].map(|count| {
         let file = dir.join(format!("n{count}.dfy"));
         let lines: Vec<String> = (0..count).map(&declaration).collect();
@@ -124,7 +132,6 @@ fn assert_linear(name: &str, target: &str, count: usize, declaration: impl Fn(us
             break;
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
     let [few, many] = best;
     assert!(
         many < few * 120,

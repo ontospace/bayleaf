@@ -214,7 +214,7 @@ No upstream changes: pinned version matches target \`$target\`.
     else
         local staging
         staging="$(mktemp -d "${TMPDIR:-/tmp}/bayleaf-upstream-diff.XXXXXX")"
-        trap 'rm -rf "$staging"' RETURN
+        trap "rm -rf '$staging'" EXIT RETURN
 
         git init -q "$staging/repo"
         git -C "$staging/repo" remote add origin "$upstream_repo"

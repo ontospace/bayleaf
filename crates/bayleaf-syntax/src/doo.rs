@@ -1262,6 +1262,12 @@ mod tests {
 
     #[test]
     fn glob_matches_recursive_and_multiline_toml_arrays() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         assert!(simple_glob_match("**/*.dfy", "a.dfy"));
         assert!(simple_glob_match("**/*.dfy", "src/sub/a.dfy"));
         assert!(simple_glob_match("src/**/*.dfy", "src/a.dfy"));
@@ -1269,8 +1275,10 @@ mod tests {
         assert!(!simple_glob_match("src/**/*.dfy", "other/a.dfy"));
         assert!(simple_glob_match("*.dfy", "a.dfy"));
 
-        let dir = std::env::temp_dir().join(format!("bayleaf_toml_test_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
+        let guard =
+            TempDir(std::env::temp_dir().join(format!("bayleaf_toml_test_{}", std::process::id())));
+        let dir = &guard.0;
+        let _ = fs::create_dir_all(dir);
         let toml_path = dir.join("dfyconfig.toml");
         fs::write(
             &toml_path,
@@ -1288,6 +1296,5 @@ mod tests {
                 ProjectValue::Scalar("False".to_owned())
             )]
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

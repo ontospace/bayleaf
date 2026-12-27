@@ -791,9 +791,17 @@ mod tests {
 
     #[test]
     fn save_verifies_again_only_when_an_input_changed() {
-        let dir = std::env::temp_dir().join(format!("bayleaf_lsp_save_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create dir");
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard =
+            TempDir(std::env::temp_dir().join(format!("bayleaf_lsp_save_{}", std::process::id())));
+        let dir = &guard.0;
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).expect("create dir");
         let include = dir.join("inc.dfy");
         fs::write(&include, "function F(): int { 1 }\n").expect("write include");
         let uri = format!("file://{}", dir.join("main.dfy").display());
@@ -826,6 +834,5 @@ mod tests {
             assert_eq!(client.recv_publish(), (3, vec!["revision 3".to_owned()]));
             client.stop();
         });
-        let _ = fs::remove_dir_all(&dir);
     }
 }

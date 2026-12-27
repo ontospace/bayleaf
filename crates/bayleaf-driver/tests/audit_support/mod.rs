@@ -68,12 +68,22 @@ pub fn check_files(
     expected: &str,
     expected_exit: ExitValue,
 ) {
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("bayleaf_audit_{}_{seq}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create folder");
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("bayleaf_audit_{}_{seq}", std::process::id())));
+    let dir_path = &dir.0;
+    std::fs::create_dir_all(dir_path).expect("create folder");
     for (name, src) in files {
-        std::fs::write(dir.join(name), src).expect("write source");
+        std::fs::write(dir_path.join(name), src).expect("write source");
     }
     // Dafny does not come to this line when the program has errors.
     let has_line = expected.contains("did not attempt verification");
@@ -82,7 +92,7 @@ pub fn check_files(
     } else {
         [NOT_VERIFIED, expected].concat()
     };
-    let main = dir.join(files[0].0).to_string_lossy().into_owned();
+    let main = dir_path.join(files[0].0).to_string_lossy().into_owned();
     for target in targets {
         let mut args = vec![cmd, "--no-verify", "--allow-warnings", "--target", target];
         args.extend(required_flags(target));
@@ -94,5 +104,4 @@ pub fn check_files(
         assert_eq!(out, expected, "target {target}");
         assert_eq!(exit, expected_exit, "target {target}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

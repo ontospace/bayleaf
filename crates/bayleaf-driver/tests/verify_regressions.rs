@@ -3252,6 +3252,12 @@ lemma PushUpCastIntoLShift(v: bv64, idx: nat)
 
 #[test]
 fn least_predicate_prefix_prunes_unrelated_and_fails_fast() {
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
     let src = r"
 datatype Cmd = Inc | Seq(Cmd, Cmd) | Repeat(Cmd)
 
@@ -3274,8 +3280,10 @@ least lemma {:induction false} MonotonicNoInd(c: Cmd, s: int, t: int)
   ensures s <= t
 {}
 ";
-    let log_path =
-        std::env::temp_dir().join(format!("bayleaf-least-prune-{}.smt2", std::process::id()));
+    let log_guard = TempFile(
+        std::env::temp_dir().join(format!("bayleaf-least-prune-{}.smt2", std::process::id())),
+    );
+    let log_path = &log_guard.0;
     let log_arg = format!("--solver-log={}", log_path.display());
     let opts = parse_cli_args([
         "verify",
@@ -3290,8 +3298,7 @@ least lemma {:induction false} MonotonicNoInd(c: Cmd, s: int, t: int)
     let exit = run_with_options(&opts, Some(src.to_owned()), &mut out_buf);
     let elapsed = start.elapsed();
     let out = String::from_utf8_lossy(&out_buf).into_owned();
-    let smt2 = std::fs::read_to_string(&log_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&log_path);
+    let smt2 = std::fs::read_to_string(log_path).unwrap_or_default();
     assert_eq!(exit, ExitValue::VerificationError, "out={out}");
     assert!(
         elapsed.as_secs() < 5,
@@ -4562,14 +4569,21 @@ method BadInit(a: C, b: C) returns (arr: array<int>)
 
 #[test]
 fn fp_codegen_emits_valid_math_and_bit_helpers_across_targets() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     use bayleaf_core::parse_cli_args;
     let src = "method M(a: fp64, r: real, n: int) returns (b: fp64, c: real, k: int) {\n  var x: fp64 := a + 1.5;\n  var y: fp64 := fp64.Round(x);\n  b := r as fp64;\n  c := y as real;\n  k := fp64.ToInt(y);\n}\n";
     for target in ["rs", "js", "py", "go", "cs", "java"] {
         let mut out_dir = std::env::temp_dir();
         out_dir.push(format!("bayleaf_fp_cg_{target}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&out_dir);
-        let _ = std::fs::create_dir_all(&out_dir);
-        let out_file = out_dir.join(format!("out.{target}"));
+        let guard = TempDir(out_dir.clone());
+        let _ = std::fs::remove_dir_all(&guard.0);
+        let _ = std::fs::create_dir_all(&guard.0);
+        let out_file = guard.0.join(format!("out.{target}"));
         let opts = parse_cli_args([
             "translate",
             target,
@@ -4589,12 +4603,11 @@ fn fp_codegen_emits_valid_math_and_bit_helpers_across_targets() {
                 text.contains("No conversion available from ::dafny_runtime::BigRational to f64"),
                 "rs: {text}"
             );
-            let _ = std::fs::remove_dir_all(&out_dir);
             continue;
         }
         assert_eq!(exit, ExitValue::Success, "{target}: {text}");
         let mut generated = String::new();
-        let mut stack = vec![out_dir.clone()];
+        let mut stack = vec![guard.0.clone()];
         while let Some(dir) = stack.pop() {
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for e in entries.flatten() {
@@ -4607,7 +4620,6 @@ fn fp_codegen_emits_valid_math_and_bit_helpers_across_targets() {
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(&out_dir);
         if target == "go" {
             assert!(generated.contains("\"math\""), "go missing math import");
         }

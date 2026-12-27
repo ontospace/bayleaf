@@ -122,11 +122,20 @@ fn bug_d_004_005_audit() {
     check("audit");
 }
 
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 #[allow(clippy::literal_string_with_formatting_args)]
 fn bug_d_005_audit_report_files() {
-    let folder = std::env::temp_dir().join(format!("bayleaf_wp41_{}", std::process::id()));
-    fs::create_dir_all(&folder).unwrap();
+    let guard = TempDir(std::env::temp_dir().join(format!("bayleaf_wp41_{}", std::process::id())));
+    let folder = &guard.0;
+    fs::create_dir_all(folder).unwrap();
     let source = folder.join("a.dfy");
     fs::write(&source, "lemma {:axiom} L()\n").unwrap();
     let source = source.to_string_lossy().into_owned();
@@ -163,14 +172,14 @@ fn bug_d_005_audit_report_files() {
 
     let (code, _, report) = audit("r.unknown", &[]);
     assert_eq!((code, report), (2, None));
-    fs::remove_dir_all(&folder).unwrap();
 }
 
 /// The file names are those that Dafny 4.11.0 writes.
 #[test]
 fn bug_d_008_translate_writes_the_file_names_of_dafny() {
-    let folder = std::env::temp_dir().join(format!("bayleaf_wp43_{}", std::process::id()));
-    fs::create_dir_all(&folder).unwrap();
+    let guard = TempDir(std::env::temp_dir().join(format!("bayleaf_wp43_{}", std::process::id())));
+    let folder = &guard.0;
+    fs::create_dir_all(folder).unwrap();
     let source = folder.join("m-n.dfy");
     fs::write(&source, "method Main() { print 1; }\n").unwrap();
     let source = source.to_string_lossy();
@@ -195,7 +204,6 @@ fn bug_d_008_translate_writes_the_file_names_of_dafny() {
             assert!(folder.join(name).is_file(), "{target}: {name}");
         }
     }
-    fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

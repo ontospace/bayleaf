@@ -2,15 +2,24 @@
 
 use std::process::Command;
 
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn resolve(name: &str, source: &str) -> (Option<i32>, String) {
-    let file = std::env::temp_dir().join(format!("bayleaf_deep_{name}_{}.dfy", std::process::id()));
-    std::fs::write(&file, source).expect("write source");
+    let file = TempFile(
+        std::env::temp_dir().join(format!("bayleaf_deep_{name}_{}.dfy", std::process::id())),
+    );
+    std::fs::write(&file.0, source).expect("write source");
     let output = Command::new(env!("CARGO_BIN_EXE_bayleaf"))
         .args(["resolve", "--no-cache"])
-        .arg(&file)
+        .arg(&file.0)
         .output()
         .expect("run bayleaf");
-    let _ = std::fs::remove_file(&file);
     let out = String::from_utf8_lossy(&output.stdout).into_owned();
     (output.status.code(), out)
 }

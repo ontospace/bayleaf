@@ -15,9 +15,17 @@ fn verify_json(src: &str, extra_args: &[&str]) -> (ExitValue, String) {
 
 #[test]
 fn emits_json_log_file_with_assertion_spans_and_counterexample() {
-    let path =
-        std::env::temp_dir().join(format!("bayleaf_json_log_test_{}.json", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let guard = TempFile(
+        std::env::temp_dir().join(format!("bayleaf_json_log_test_{}.json", std::process::id())),
+    );
+    let path = &guard.0;
+    let _ = std::fs::remove_file(path);
     let flag = format!("json;LogFileName={}", path.display());
     let src = "\
 method Bad(x: int)
@@ -29,8 +37,7 @@ method Bad(x: int)
     let (exit, _stdout) = verify_json(src, &["--extract-counterexample", "--log-format", &flag]);
     assert_eq!(exit, ExitValue::VerificationError);
 
-    let json = std::fs::read_to_string(&path).expect("json log written");
-    let _ = std::fs::remove_file(&path);
+    let json = std::fs::read_to_string(path).expect("json log written");
 
     assert!(json.contains("\"version\":1"), "json={json}");
     assert!(json.contains("\"outcome\":\"Errors\""), "json={json}");

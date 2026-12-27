@@ -272,6 +272,12 @@ method Main() { U.T(); }
 /// is far from both, because a busy machine slows down the long run more than the short one.
 #[test]
 fn time_is_linear_in_the_number_of_inherited_declarations() {
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
     let source = |count: usize| {
         let members: Vec<String> = (0..count)
             .map(|i| format!("  method M{i}() {{ print F{i}(); }}\n  function F{i}(): int\n"))
@@ -286,8 +292,9 @@ fn time_is_linear_in_the_number_of_inherited_declarations() {
         )
     };
     let sources = [250, 4000].map(source);
-    let out = std::env::temp_dir().join(format!("bayleaf_inherited_{}.js", std::process::id()));
-    let out = out.to_string_lossy();
+    let guard =
+        TempFile(std::env::temp_dir().join(format!("bayleaf_inherited_{}.js", std::process::id())));
+    let out = guard.0.to_string_lossy();
     let mut best = [Duration::MAX; 2];
     for _ in 0..10 {
         for (source, best) in sources.iter().zip(&mut best) {
@@ -301,7 +308,6 @@ fn time_is_linear_in_the_number_of_inherited_declarations() {
             break;
         }
     }
-    let _ = std::fs::remove_file(&*out);
     let [few, many] = best;
     assert!(
         many < few * 120,

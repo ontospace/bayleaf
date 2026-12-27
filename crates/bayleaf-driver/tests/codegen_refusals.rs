@@ -42,10 +42,18 @@ fn cases(text: &str) -> Vec<Case<'_>> {
 
 #[test]
 fn refusals_are_those_of_dafny() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     let cases = cases(include_str!("fixtures/dafny_refusals.txt"));
     assert!(cases.len() > 300);
-    let dir = std::env::temp_dir().join(format!("bayleaf_refusals_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create folder");
+    let guard =
+        TempDir(std::env::temp_dir().join(format!("bayleaf_refusals_{}", std::process::id())));
+    let dir = &guard.0;
+    std::fs::create_dir_all(dir).expect("create folder");
     let mut failures = Vec::new();
     for case in &cases {
         let file = dir.join(format!("{}.dfy", case.name));
@@ -82,6 +90,5 @@ fn refusals_are_those_of_dafny() {
             ));
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

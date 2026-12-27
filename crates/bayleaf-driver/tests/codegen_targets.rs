@@ -15,12 +15,19 @@ fn not_verified(output: &str) -> String {
 
 /// Writes `files` to a new folder and runs `args` on the last one.
 fn run_in_folder(args: &[&str], files: &[(&str, &str)]) -> (ExitValue, String) {
-    let dir = std::env::temp_dir().join(format!(
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let guard = TempDir(std::env::temp_dir().join(format!(
         "bayleaf_targets_{}_{}",
         std::process::id(),
         files.iter().map(|(_, text)| text.len()).sum::<usize>() + args.join("").len() * 1000
-    ));
-    std::fs::create_dir_all(&dir).expect("create folder");
+    )));
+    let dir = &guard.0;
+    std::fs::create_dir_all(dir).expect("create folder");
     let mut last = String::new();
     for (name, text) in files {
         last = dir.join(name).to_string_lossy().into_owned();
@@ -28,9 +35,7 @@ fn run_in_folder(args: &[&str], files: &[(&str, &str)]) -> (ExitValue, String) {
     }
     let mut args = args.to_vec();
     args.push(&last);
-    let result = cli(&args, None);
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    cli(&args, None)
 }
 
 #[test]

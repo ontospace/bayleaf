@@ -279,19 +279,18 @@ fn input_dir(opts: &DafnyOptions) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-/// Write the generated sources into a fresh temporary directory.
+/// Write the generated sources into a fresh temporary directory that is removed on drop.
 fn write_temp_sources(
     kind: &str,
     generated: &GeneratedCode,
     stdout: &mut impl io::Write,
-) -> Result<PathBuf, ExitValue> {
+) -> Result<TempWorkDir, ExitValue> {
     let work_dir = make_temp_dir(kind).map_err(|err| {
         let _ = writeln!(stdout, "Error creating temporary {kind} directory: {err}");
         ExitValue::PreprocessingError
     })?;
     if let Err(err) = write_generated_in_dir(&work_dir, generated) {
         let _ = writeln!(stdout, "Error writing generated source: {err}");
-        let _ = fs::remove_dir_all(&work_dir);
         return Err(ExitValue::CompileError);
     }
     Ok(work_dir)
@@ -329,7 +328,7 @@ fn build_artifact(
         Target::Js | Target::Py => write_script_outputs(opts, generated, default_out_dir, &dest),
     };
 
-    let _ = fs::remove_dir_all(&work_dir);
+    drop(work_dir);
     match res {
         Ok(()) => ExitValue::Success,
         Err(msg) => {
@@ -410,7 +409,7 @@ fn execute_generated(
         Target::Cs => execute_csharp(&work_dir, &entry_src, args, stdout),
     };
 
-    let _ = fs::remove_dir_all(&work_dir);
+    drop(work_dir);
     out
 }
 
@@ -731,9 +730,39 @@ fn write_generated_in_dir(dir: &Path, generated: &GeneratedCode) -> io::Result<(
     Ok(())
 }
 
-fn make_temp_dir(kind: &str) -> io::Result<PathBuf> {
+struct TempWorkDir(PathBuf);
+
+impl std::ops::Deref for TempWorkDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_temp_dir(kind: &str) -> io::Result<TempWorkDir> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("bayleaf_{kind}_{}_{seq}", std::process::id()));
     fs::create_dir_all(&dir)?;
-    Ok(dir)
+    Ok(TempWorkDir(dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_work_dir_is_removed_on_drop() {
+        let dir = make_temp_dir("drop_test").expect("create temp dir");
+        let path = dir.to_path_buf();
+        assert!(path.is_dir());
+        drop(dir);
+        assert!(!path.exists());
+    }
 }
