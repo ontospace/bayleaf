@@ -885,7 +885,7 @@ fn part_type(ctx: &ResolverCtx, value: &TypedExpr) -> Ty {
     let plain = widest_type(&ty);
     let found = match flexible_number(value, &ty) {
         Some(flexible) => flexible,
-        None if value.is_null_display() => return ty,
+        None if !ctx.type_system_refresh && value.is_null_display() => return ty,
         // No constraint can go away. Arithmetic on elements of a collection can have one.
         None if ty == plain && (ctx.type_system_refresh || !can_have_constraint(&ty)) => return ty,
         None => part_type_of_kind(ctx, value, &ty),
@@ -1195,7 +1195,10 @@ fn part_type_of_kind(ctx: &ResolverCtx, value: &TypedExpr, ty: &Ty) -> Ty {
     match &value.kind {
         TypedExprKind::Null => with_nullable(ty, true),
         TypedExprKind::Local(id, _) => variable_type(ctx, *id, ty),
-        TypedExprKind::Binary { left, right, .. } if element_of(ty).is_some() => {
+        TypedExprKind::Binary { op, left, right }
+            if element_of(ty).is_some()
+                || (*op == BinOp::Add && matches!(ty, Ty::Map(..) | Ty::IMap(..))) =>
+        {
             join(vec![part(left), part(right)])
         }
         _ if is_arithmetic(value) && !ctx.type_system_refresh && has_kept_type(ctx, value) => {

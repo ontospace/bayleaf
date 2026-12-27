@@ -1367,7 +1367,7 @@ fn check_forms(ty: &str, bad: &str, extra: &str, ill_typed: &[&str], text: &str)
 #[test]
 fn each_form_checks_a_class() {
     let text = "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null";
-    // Dafny does not check `[g] + [null]`.
+    // Under legacy `--type-system-refresh=false`, Dafny does not check `[g] + [null]`.
     check_forms("C", "null", "", &["concat"], text);
 }
 
@@ -1705,10 +1705,10 @@ method L(a: seq<K?>) returns (r: seq<K>) { r := a; }
     check(&[], src, &expected);
 }
 
-/// Dafny accepts a display with only `null` for each element type. See `KNOWN_BUGS.md`. A value of
-/// another type next to `null`, and each other constructor, has a check.
+/// With `--type-system-refresh`, Dafny nightly rejects a display with only `null` when a non-null
+/// element type is expected. Under legacy `--type-system-refresh=false`, it still accepts A, B, D, E.
 #[test]
-fn a_display_with_only_null_has_no_check() {
+fn a_display_with_only_null_is_checked() {
     let src = r"
 class C { constructor () { } }
 method A(g: C) returns (r: seq<C>) { r := [null]; }
@@ -1722,9 +1722,53 @@ method I(g: C, n: seq<C?>) returns (r: seq<C>) { r := [null] + n; }
 method J(g: C) returns (r: (C, int)) { r := (null, 1); }
 method K() { var a := new C[] [null]; }
 ";
-    let (_, found) = errors(&[], src);
-    let lines: Vec<usize> = found.iter().map(|(line, _)| *line).collect();
-    assert_eq!(lines, [7, 8, 9, 10, 11, 12]);
+    let expected = [
+        (
+            3,
+            "value of expression (of type 'seq<C?>') is not known to be an instance of type 'seq<C>'",
+        ),
+        (
+            4,
+            "value of expression (of type 'seq<C?>') is not known to be an instance of type 'seq<C>'",
+        ),
+        (
+            5,
+            "value of expression (of type 'set<C?>') is not known to be an instance of type 'set<C>'",
+        ),
+        (
+            6,
+            "value of expression (of type 'map<int, C?>') is not known to be an instance of type 'map<int, C>'",
+        ),
+        (
+            7,
+            "value of expression (of type 'seq<C?>') is not known to be an instance of type 'seq<C>'",
+        ),
+        (
+            8,
+            "value of expression (of type 'seq<C?>') is not known to be an instance of type 'seq<C>'",
+        ),
+        (
+            9,
+            "value of expression (of type 'map<int, C?>') is not known to be an instance of type 'map<int, C>'",
+        ),
+        (
+            10,
+            "value of expression (of type 'seq<C?>') is not known to be an instance of type 'seq<C>'",
+        ),
+        (
+            11,
+            "value of expression (of type '(C?, int)') is not known to be an instance of type '(C, int)'",
+        ),
+        (
+            12,
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+        ),
+    ];
+    check(&["--type-system-refresh"], src, &expected);
+
+    let (_, legacy) = errors(&[], src);
+    let legacy_lines: Vec<usize> = legacy.iter().map(|(line, _)| *line).collect();
+    assert_eq!(legacy_lines, [7, 8, 9, 10, 11, 12]);
 }
 
 /// Each value of a `return` statement has a check, with one and with several results.
@@ -2655,4 +2699,45 @@ method SetUpcastOk(s: set<B>) {
         ),
     ];
     check(&[], src, &expected);
+}
+
+/// Passing `null` alongside a function value with a non-null parameter type must check the
+/// contravariant parameter constraint.
+#[test]
+fn null_for_function_value_with_non_null_param_is_checked() {
+    let src = r#"
+class C { const x: int := 5 }
+function F(c: C): int { c.x }
+function Ap<A, B>(f: A -> B, a: A): B { f(a) }
+method Main() {
+  var r := Ap(F, null);
+  print r, "\n";
+}
+"#;
+    let expected = [(
+        6,
+        "value does not satisfy the subset constraints of 'C? -> int' (possible cause: it may be partial or have read effects)",
+    )];
+    check(&["--type-system-refresh"], src, &expected);
+
+    let variants = r"
+class C { const x: int := 5 }
+function F(c: C): int { c.x }
+datatype D<!A, B> = D(f: A -> B, a: A)
+method Dt() { var d := D(F, null); }
+function Ap<A, B>(f: A -> B, a: A): B { f(a) }
+method Explicit() { var r := Ap<C?, int>(F, null); }
+method Lambda() { var r := Ap((c: C) => c.x, null); }
+method Param(f: C -> int) { var r := Ap(f, null); }
+";
+    let msg = "value does not satisfy the subset constraints of 'C? -> int' (possible cause: it may be partial or have read effects)";
+    check(
+        &["--type-system-refresh"],
+        variants,
+        &[(5, msg), (7, msg), (8, msg), (9, msg)],
+    );
+
+    // Under legacy `--type-system-refresh=false`, Dafny nightly only checks explicit type args.
+    check(&[], src, &[]);
+    check(&[], variants, &[(7, msg)]);
 }
