@@ -10,12 +10,12 @@ use super::{
     TypedAssignLhs, TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind, WhileSpec,
     assign_heap, assume_heap_pred, assume_var_and_alloc_constraints, check_default_values,
     cmd_has_assert, collect_direct_fn_callees_expr, collect_direct_fn_callees_stmt,
-    collect_proc_hides_stmt, contains_hide, declare_implicit_k_locals, default_fuel,
-    default_values, emit_auto_reveal_assumptions, emit_heap_frame_preservation,
-    emit_hide_entry_assumptions, ensure_reveal_lbl_locals, is_allocated, lower_assert_expr,
+    declare_implicit_k_locals, default_fuel, default_values, emit_auto_reveal_assumptions,
+    emit_heap_frame_preservation, ensure_reveal_lbl_locals, is_allocated, lower_assert_expr,
     lower_expr, lower_stmt, obj_in_frame_expr, split_goal,
 };
 use crate::lower::goals::GoalError;
+use bayleaf_resolve::visitor::statements_contain_hide;
 use bayleaf_syntax::{BinOp, MethodKind};
 
 const OLD_ITER_HEAP: &str = "$_OldIterHeap";
@@ -598,7 +598,7 @@ fn in_iterator_proc(
         ctx.cur_this = Some(this);
     }
     ctx.has_call = false;
-    ctx.contains_hide = (cls.iterator_body.as_deref()).is_some_and(contains_hide);
+    ctx.contains_hide = (cls.iterator_body.as_deref()).is_some_and(statements_contain_hide);
     set_caller(ctx, members.move_next, method, &env);
     let mut pb = ProcBuilder {
         ctx,
@@ -617,6 +617,8 @@ fn in_iterator_proc(
         ctor_consts: Vec::new(),
         k_param_ref: None,
         loop_labels: Vec::new(),
+        reveal_scopes: 0,
+        label_scopes: HashMap::new(),
         loop_modifies: None,
         next_proof: None,
         iterator: Some(state.clone()),
@@ -857,12 +859,5 @@ fn assume_opacity(pb: &ProcBuilder<'_, '_>, stmts: &[TypedStmt], out: &mut Vec<B
         }
         let depth = pb.method.auto_reveal_depth.unwrap_or(1);
         emit_auto_reveal_assumptions(pb.ctx, &seeds, None, depth, out);
-    } else {
-        let mut hidden = HashSet::new();
-        let mut hide_all = false;
-        for s in stmts {
-            collect_proc_hides_stmt(s, &mut hidden, &mut hide_all);
-        }
-        emit_hide_entry_assumptions(pb.ctx, &hidden, hide_all, out);
     }
 }

@@ -304,6 +304,10 @@ impl Prober<'_> {
                 out.push(cmd.clone());
                 Some(cur)
             }
+            BoogieCmd::Reveal(_) => {
+                out.push(cmd.clone());
+                Some(cur)
+            }
             BoogieCmd::Assign(pairs) => {
                 for (name, _) in pairs {
                     self.set_version(cur, name);
@@ -632,6 +636,7 @@ impl Renaming<'_> {
                 heap_after: site.heap_after.as_ref().map(|e| self.expr(e)),
             })),
             BoogieCmd::Capture(_)
+            | BoogieCmd::Reveal(_)
             | BoogieCmd::Break(_)
             | BoogieCmd::Continue(_)
             | BoogieCmd::ContinueTarget => cmd.clone(),

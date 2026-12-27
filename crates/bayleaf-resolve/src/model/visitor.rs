@@ -612,6 +612,49 @@ pub fn walk_method(v: &mut (impl HirVisitor + ?Sized), m: &MethodHir) {
     }
 }
 
+struct HideFinder(bool);
+
+impl HirVisitor for HideFinder {
+    fn visit_stmt(&mut self, stmt: &TypedStmt) {
+        self.0 |= matches!(stmt.kind, TypedStmtKind::Hide { .. });
+        if !self.0 {
+            walk_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &TypedExpr) {
+        if !self.0 {
+            walk_expr(self, expr);
+        }
+    }
+}
+
+/// Whether the specification or the body of a function, but not its `by method` body, has a `hide`
+/// statement.
+#[must_use]
+pub fn function_contains_hide(f: &FunctionHir) -> bool {
+    let mut finder = HideFinder(false);
+    walk_function(&mut finder, f);
+    finder.0
+}
+
+/// Whether the specification or the body of a method has a `hide` statement.
+#[must_use]
+pub fn method_contains_hide(m: &MethodHir) -> bool {
+    let mut finder = HideFinder(false);
+    walk_method(&mut finder, m);
+    finder.0
+}
+
+#[must_use]
+pub fn statements_contain_hide(stmts: &[TypedStmt]) -> bool {
+    let mut finder = HideFinder(false);
+    for stmt in stmts {
+        finder.visit_stmt(stmt);
+    }
+    finder.0
+}
+
 /// The variables of `if x :| P { body }`, which resolution declares at the start of `body`.
 pub fn guard_vars(body: &[TypedStmt], guard: Span) -> impl Iterator<Item = LocalId> {
     let vars = match body.first() {

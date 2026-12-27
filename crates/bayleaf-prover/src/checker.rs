@@ -459,7 +459,10 @@ fn check_axiom_inst(
     subst: &[(String, BoogieExpr)],
 ) -> Result<BoogieExpr, ProofError> {
     let decl = env.decl_in_pruned(decl_idx)?;
-    let (BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. }) = decl else {
+    let (BoogieDecl::Axiom { expr, .. }
+    | BoogieDecl::Definition { expr, .. }
+    | BoogieDecl::GatedAxiom { expr, .. }) = decl
+    else {
         return Err(ProofError::InvalidDeclKind(decl_idx));
     };
     if subst.is_empty() {

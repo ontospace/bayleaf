@@ -145,7 +145,9 @@ impl<'a> TriggerIndex<'a> {
                 BoogieDecl::Const { name, uses, .. } | BoogieDecl::Function { name, uses, .. } => {
                     (Some(name), None, uses)
                 }
-                BoogieDecl::Axiom { uses, .. } => (None, None, uses),
+                BoogieDecl::Axiom { uses, .. } | BoogieDecl::Definition { uses, .. } => {
+                    (None, None, uses)
+                }
                 BoogieDecl::GatedAxiom { gate, uses, .. } => (None, Some(gate), uses),
             };
             decl_name.push(name.map(|sym| record(sym, idx)));
@@ -403,7 +405,9 @@ impl<'a, 'b> PruneState<'a, 'b> {
                     self.collect_expr(b, &mut bound);
                 }
             }
-            BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } => {
+            BoogieDecl::Axiom { expr, .. }
+            | BoogieDecl::Definition { expr, .. }
+            | BoogieDecl::GatedAxiom { expr, .. } => {
                 self.collect_expr(expr, &mut bound);
             }
         }
@@ -426,13 +430,18 @@ pub fn prune_decls_with_index<'a>(
     }
     state.collect_expr(&plan.goal_formula, &mut bound);
 
+    // What only a hidden definition mentions is not in the condition either.
+    let is_hidden = |idx: usize| match (&plan.revealed, &all_decls[idx]) {
+        (Some(revealed), BoogieDecl::Definition { name, .. }) => revealed.hides(name),
+        _ => false,
+    };
     let mut included = BitSet::new(all_decls.len());
     while let Some(sym_id) = state.worklist.pop_front() {
         let Some(indices) = index.by_sym.get(sym_id as usize) else {
             continue;
         };
         for &idx in indices {
-            if included.contains(idx) {
+            if included.contains(idx) || is_hidden(idx) {
                 continue;
             }
             if let Some(gate_id) = index.decl_gate[idx]
@@ -480,6 +489,7 @@ mod tests {
             assertions: Vec::new(),
             parts: None,
             time_limit: None,
+            revealed: None,
             resource_limit: None,
         }
     }

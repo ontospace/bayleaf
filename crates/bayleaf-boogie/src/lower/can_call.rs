@@ -75,7 +75,8 @@ impl CanCallSymbols {
             return;
         }
         for decl in decls {
-            let BoogieDecl::Axiom { expr, .. } = decl else {
+            let (BoogieDecl::Axiom { expr, .. } | BoogieDecl::Definition { expr, .. }) = decl
+            else {
                 continue;
             };
             let fact = match expr {

@@ -1052,108 +1052,9 @@ impl<'a> ReachBuilder<'a> {
     }
 }
 
-fn collect_hidden_defs_stmt(stmt: &TypedStmt, out: &mut HashSet<DefId>, hide_all: &mut bool) {
-    match &stmt.kind {
-        TypedStmtKind::Hide {
-            targets,
-            hide_all: ha,
-        } => {
-            if *ha {
-                *hide_all = true;
-            }
-            for tid in targets {
-                out.insert(*tid);
-            }
-        }
-        TypedStmtKind::Block(ss)
-        | TypedStmtKind::While { body: Some(ss), .. }
-        | TypedStmtKind::For { body: Some(ss), .. }
-        | TypedStmtKind::Forall { body: Some(ss), .. }
-        | TypedStmtKind::Opaque { body: ss, .. } => {
-            for s in ss {
-                collect_hidden_defs_stmt(s, out, hide_all);
-            }
-        }
-        TypedStmtKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            for s in then_branch {
-                collect_hidden_defs_stmt(s, out, hide_all);
-            }
-            if let Some(eb) = else_branch {
-                collect_hidden_defs_stmt(eb, out, hide_all);
-            }
-        }
-        TypedStmtKind::IfCase { cases } => {
-            for (_, b, _) in cases {
-                for s in b {
-                    collect_hidden_defs_stmt(s, out, hide_all);
-                }
-            }
-        }
-        TypedStmtKind::Match { cases, .. } => {
-            for c in cases {
-                for s in &c.body {
-                    collect_hidden_defs_stmt(s, out, hide_all);
-                }
-            }
-        }
-        TypedStmtKind::Assert {
-            by_block: Some(b), ..
-        }
-        | TypedStmtKind::MethodCall {
-            by_block: Some(b), ..
-        } => {
-            for s in b {
-                collect_hidden_defs_stmt(s, out, hide_all);
-            }
-        }
-        TypedStmtKind::Label { stmt: inner, .. } => {
-            collect_hidden_defs_stmt(inner, out, hide_all);
-        }
-        _ => {}
-    }
-}
-
-fn collect_hidden_defs_expr(expr: &TypedExpr, out: &mut HashSet<DefId>, hide_all: &mut bool) {
-    let _ = crate::lower::expr::expr_any(expr, &mut |e| {
-        if let TypedExprKind::StmtExpr { stmt, .. } = &e.kind {
-            collect_hidden_defs_stmt(stmt, out, hide_all);
-        }
-        false
-    });
-}
-
-fn collect_hidden_defs(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
-    let mut hidden = HashSet::new();
-    let mut hide_all = false;
-    let prog = &ctx.prog.program;
-    for m in &prog.methods {
-        if reachable.methods.contains(&m.id)
-            && let Some(body) = &m.body
-        {
-            for s in body {
-                collect_hidden_defs_stmt(s, &mut hidden, &mut hide_all);
-            }
-        }
-    }
-    for f in &prog.functions {
-        if reachable.funcs.contains(&f.id)
-            && let Some(body) = &f.body
-        {
-            collect_hidden_defs_expr(body, &mut hidden, &mut hide_all);
-        }
-    }
-    ctx.hidden_defs = hidden;
-    ctx.has_hide_all = hide_all;
-}
-
 pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
     let reachable = ReachBuilder::new(&ctx.prog.program, ctx.opts.verify_included_files).run();
     (ctx.heap_funcs, ctx.heap_methods) = compute_heap_usage(&ctx.prog.program);
-    collect_hidden_defs(ctx, &reachable);
     ctx.tuple_arities
         .extend(reachable.tuple_arities.iter().copied());
     ctx.bv_widths.extend(reachable.bv_widths.iter().copied());
@@ -1179,7 +1080,7 @@ pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
 /// constructors that assign a const or a field.
 fn emit_ctor_this(ctx: &mut LowerCtx<'_>) {
     let is_in_axiom = |d: &BoogieDecl| match d {
-        BoogieDecl::Axiom { expr, .. } => {
+        BoogieDecl::Axiom { expr, .. } | BoogieDecl::Definition { expr, .. } => {
             super::expr::boogie_expr_mentions_var(expr, super::CTOR_THIS)
         }
         _ => false,
@@ -4063,9 +3964,16 @@ fn emit_const(ctx: &mut LowerCtx<'_>, c: &bayleaf_resolve::ConstHir) {
             } else {
                 eq
             };
-            ctx.decls.push(BoogieDecl::Axiom {
-                expr: quantified(axiom),
-                uses,
+            let expr = quantified(axiom);
+            // `hide` has no effect on an opaque const.
+            ctx.decls.push(if c.is_opaque {
+                BoogieDecl::Axiom { expr, uses }
+            } else {
+                BoogieDecl::Definition {
+                    expr,
+                    name: c_name,
+                    uses,
+                }
             });
         }
         if !c.is_included || ctx.opts.verify_included_files {
@@ -5053,8 +4961,9 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             } else {
                 BoogieExpr::forall(def_qvars.clone(), vec![vec![def_lhs]], None, def_body)
             };
-            ctx.decls.push(BoogieDecl::Axiom {
+            ctx.decls.push(BoogieDecl::Definition {
                 expr: def_axiom,
+                name: f.boogie_name.clone(),
                 uses: uses.clone(),
             });
 
@@ -5101,7 +5010,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                         &lit_body,
                         BoogieExpr::eq(lit_lhs.clone(), lit_body.clone()),
                     );
-                    ctx.decls.push(BoogieDecl::Axiom {
+                    ctx.decls.push(BoogieDecl::Definition {
                         expr: BoogieExpr::forall(
                             def_qvars,
                             vec![vec![lit_lhs]],
@@ -5111,6 +5020,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                                 lit_eq,
                             ),
                         ),
+                        name: f.boogie_name.clone(),
                         uses,
                     });
                 }
@@ -5133,13 +5043,14 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     &lit_body,
                     BoogieExpr::eq(lit_lhs.clone(), lit_body.clone()),
                 );
-                ctx.decls.push(BoogieDecl::Axiom {
+                ctx.decls.push(BoogieDecl::Definition {
                     expr: BoogieExpr::forall(
                         req_params,
                         vec![vec![lit_lhs]],
                         Some(3),
                         BoogieExpr::implies(BoogieExpr::and(reveal_guard, lit_can_call), lit_eq),
                     ),
+                    name: f.boogie_name.clone(),
                     uses,
                 });
             }

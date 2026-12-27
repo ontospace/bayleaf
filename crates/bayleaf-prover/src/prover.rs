@@ -472,7 +472,9 @@ impl<'a> Index<'a> {
                         define_funs.insert(name.as_str(), (idx, params.len()));
                     }
                 }
-                BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } => {
+                BoogieDecl::Axiom { expr, .. }
+                | BoogieDecl::Definition { expr, .. }
+                | BoogieDecl::GatedAxiom { expr, .. } => {
                     if let Some(ax) = classify_axiom(idx, expr) {
                         if let Some(trigger) = &ax.trigger {
                             axiom_trigger_fns.insert(trigger.func);
@@ -1252,8 +1254,9 @@ fn step_axiom_inst(
         }
     }
     for ax in &idx.simple_axioms {
-        let (BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. }) =
-            &idx.all_decls[ax.decl_idx]
+        let (BoogieDecl::Axiom { expr, .. }
+        | BoogieDecl::Definition { expr, .. }
+        | BoogieDecl::GatedAxiom { expr, .. }) = &idx.all_decls[ax.decl_idx]
         else {
             continue;
         };

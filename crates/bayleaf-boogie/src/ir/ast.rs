@@ -213,12 +213,21 @@ impl AssertMeta {
     pub const READS_CHECK: &'static str = "reads check";
     /// The kind of a check of the `reads` clause that is not a fact after the check.
     pub const READS_CHECK_ONLY: &'static str = "reads check without a fact";
+    /// The kind of a check of a postcondition of the procedure.
+    pub const POSTCONDITION: &'static str = "postcondition violation";
     /// The kind of a check of a loop invariant.
     pub const INVARIANT: &'static str = "invariant violation";
 
     #[must_use]
     pub fn is_reads_check(&self) -> bool {
         self.kind == Self::READS_CHECK || self.kind == Self::READS_CHECK_ONLY
+    }
+
+    /// Whether this checks a postcondition of the procedure. A statement with an `ensures` clause of
+    /// its own has no related position.
+    #[must_use]
+    pub fn is_at_exit(&self) -> bool {
+        self.kind == Self::POSTCONDITION && self.related.is_some()
     }
 
     /// Boogie sees a type test or an implication here, not the condition.
@@ -259,6 +268,31 @@ pub struct InlineSite {
     pub heap_after: Option<BoogieExpr>,
 }
 
+/// A command that changes which definitions are visible. A definition that is hidden at each check
+/// of a verification condition is not in that condition.
+///
+/// The commands exist only in a declaration that contains a `hide` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevealCmd {
+    /// Starts a scope: the matching [`Self::Pop`] restores what is visible now.
+    Push,
+    Pop,
+    HideAll,
+    RevealAll,
+    /// Hides the definition of one function or constant.
+    Hide(String),
+    Reveal(String),
+    /// Starts the first of two branches of an expression, whose checks are not in a
+    /// [`BoogieCmd::If`].
+    Fork,
+    /// Ends the first branch and starts the second one.
+    Else,
+    /// Ends the second branch.
+    Join,
+    /// The branch does not come to its [`Self::Join`].
+    Stop,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoogieCmd {
     /// Only for `find-dead-code`.
@@ -267,6 +301,7 @@ pub enum BoogieCmd {
     Inline(Box<InlineSite>),
     Assert(AssertMeta, BoogieExpr),
     Assume(BoogieExpr),
+    Reveal(RevealCmd),
     Assign(Vec<(String, BoogieExpr)>),
     Havoc(Vec<String>),
     If {
@@ -327,6 +362,7 @@ impl BoogieCmd {
             | Self::Inline(_)
             | Self::Assert(..)
             | Self::Assume(_)
+            | Self::Reveal(_)
             | Self::Assign(_)
             | Self::Havoc(_)
             | Self::Return
@@ -418,6 +454,12 @@ pub enum BoogieDecl {
     },
     Axiom {
         expr: BoogieExpr,
+        uses: Vec<String>,
+    },
+    /// The definition of the function or constant `name`. A [`RevealCmd`] can hide it.
+    Definition {
+        expr: BoogieExpr,
+        name: String,
         uses: Vec<String>,
     },
     /// Axiom emitted only when both `gate` and at least one symbol in `uses` are reachable.

@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::Span;
+use bayleaf_resolve::visitor::{method_contains_hide, statements_contain_hide};
 use bayleaf_resolve::{
-    DatatypeHir, DefId, LocalId, NEXT_STMT_PROOF, ResolvedProgram, SpecClauseHir, SpecKind, Ty,
-    TypedAssignLhs, TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind,
-    TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+    DatatypeHir, DefId, LocalId, NEXT_STMT_PROOF, REVEAL_SCOPE_END, REVEAL_SCOPE_START,
+    ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs, TypedAssignRhs, TypedCalcLine,
+    TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt, TypedPattern, TypedStmt,
+    TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use bayleaf_syntax::{BinOp, ForDir, FunctionKind, MethodKind, QuantKind, UnOp};
 
@@ -27,9 +29,32 @@ struct DesugarCtx<'a> {
     greatest_preds: HashSet<DefId>,
     lemma_ensures: HashMap<DefId, LemmaEnsuresEntry>,
     next_temp_id: &'a mut u32,
+    /// Whether the statement is the last one of the body, or the last one of a statement that is.
+    /// `None` in a body without a `hide` statement.
+    ///
+    /// The blocks of a statement are scopes for `hide` and `reveal`. As in Dafny, those of the last
+    /// statement are not: what they show is also visible in the postconditions.
+    is_last: Option<bool>,
 }
 
 impl DesugarCtx<'_> {
+    /// Makes the statements after the first `start` ones a scope for `hide` and `reveal`.
+    fn add_reveal_scope(&self, stmts: &mut Vec<TypedStmt>, start: usize, span: Span) {
+        if self.is_last != Some(false) {
+            return;
+        }
+        let marker = |label: &str| TypedStmt {
+            kind: TypedStmtKind::Reveal {
+                targets: Vec::new(),
+                consts: Vec::new(),
+                labels: vec![label.to_owned()],
+            },
+            span,
+        };
+        stmts.insert(start, marker(REVEAL_SCOPE_START));
+        stmts.push(marker(REVEAL_SCOPE_END));
+    }
+
     fn fresh_local(&mut self, prefix: &str, ty: Ty, span: Span) -> VarDeclHir {
         let id = LocalId(*self.next_temp_id);
         *self.next_temp_id = self.next_temp_id.saturating_add(1);
@@ -128,6 +153,7 @@ pub(crate) fn desugar_program_with_id(prog: &mut ResolvedProgram, next_temp_id: 
         greatest_preds,
         lemma_ensures,
         next_temp_id,
+        is_last: None,
     };
 
     for dt in &mut prog.datatypes {
@@ -190,7 +216,9 @@ pub(crate) fn desugar_program_with_id(prog: &mut ResolvedProgram, next_temp_id: 
             desugar_expr(&mut ctx, body);
         }
         if let Some(stmts) = &mut f.by_method {
+            ctx.is_last = statements_contain_hide(stmts).then_some(true);
             desugar_stmt_list(&mut ctx, stmts);
+            ctx.is_last = None;
         }
     }
     for m in &mut prog.methods {
@@ -220,13 +248,18 @@ pub(crate) fn desugar_program_with_id(prog: &mut ResolvedProgram, next_temp_id: 
                 desugar_expr(&mut ctx, e);
             }
         }
+        let contains_hide = method_contains_hide(m);
         if let Some(body) = &mut m.body {
+            ctx.is_last = contains_hide.then_some(true);
             desugar_stmt_list(&mut ctx, body);
+            ctx.is_last = None;
         }
     }
     for cls in &mut prog.classes {
         if let Some(body) = &mut cls.iterator_body {
+            ctx.is_last = statements_contain_hide(body).then_some(true);
             desugar_stmt_list(&mut ctx, body);
+            ctx.is_last = None;
         }
     }
 }
@@ -465,6 +498,48 @@ fn pat_is_irrefutable(pat: &TypedPattern) -> bool {
     }
 }
 
+/// Which cases are blocks after Dafny divides a `match` statement: not the cases of a constructor,
+/// but those of an `if` statement, which it makes for the literals.
+fn cases_that_are_blocks(cases: &[TypedMatchCaseStmt]) -> Vec<bool> {
+    let has_ctor = |c: &TypedMatchCaseStmt| !head_ctors(&c.pattern).is_empty();
+    if !cases.iter().any(has_ctor) {
+        return vec![true; cases.len()];
+    }
+    let with_literal: Vec<_> = (cases.iter().filter(|c| has_literal(&c.pattern)))
+        .flat_map(|c| head_ctors(&c.pattern))
+        .collect();
+    let is_block = |c: &TypedMatchCaseStmt| {
+        let ctors = head_ctors(&c.pattern);
+        ctors.iter().any(|ctor| with_literal.contains(ctor))
+    };
+    cases.iter().map(is_block).collect()
+}
+
+/// The constructors that `pat` tests first. A tuple has only one, with the number 0.
+fn head_ctors(pat: &TypedPattern) -> Vec<usize> {
+    match pat {
+        TypedPattern::Ctor { ctor_idx, .. } => vec![*ctor_idx],
+        TypedPattern::Tuple { .. } => vec![0],
+        TypedPattern::Or { left, right, .. } => {
+            let mut ctors = head_ctors(left);
+            ctors.extend(head_ctors(right));
+            ctors
+        }
+        TypedPattern::Wildcard(..) | TypedPattern::Var(..) | TypedPattern::Lit(..) => Vec::new(),
+    }
+}
+
+fn has_literal(pat: &TypedPattern) -> bool {
+    match pat {
+        TypedPattern::Lit(..) => true,
+        TypedPattern::Ctor { args: parts, .. } | TypedPattern::Tuple { elems: parts, .. } => {
+            parts.iter().any(has_literal)
+        }
+        TypedPattern::Or { left, right, .. } => has_literal(left) || has_literal(right),
+        TypedPattern::Wildcard(..) | TypedPattern::Var(..) => false,
+    }
+}
+
 fn collect_covered_ctors(pat: &TypedPattern, dt_id: DefId, covered: &mut Vec<usize>) {
     match pat {
         TypedPattern::Ctor {
@@ -609,16 +684,56 @@ fn stmt_modifies_local(stmt: &TypedStmt, target: LocalId) -> bool {
 }
 
 fn desugar_stmt_list(ctx: &mut DesugarCtx<'_>, stmts: &mut [TypedStmt]) {
-    for s in stmts {
+    let is_last = ctx.is_last;
+    let mut rest = stmts;
+    while let [s, next @ ..] = rest {
+        // `new;` also ends a list of statements.
+        let ends_list = matches!(
+            next,
+            [] | [
+                TypedStmt {
+                    kind: TypedStmtKind::ConstructorDivider,
+                    ..
+                },
+                ..
+            ]
+        );
+        ctx.is_last = is_last.map(|is_last| is_last && ends_list);
         desugar_stmt(ctx, s);
+        rest = next;
     }
+    ctx.is_last = is_last;
+}
+
+/// For the statements of a block in the source.
+fn desugar_block(ctx: &mut DesugarCtx<'_>, stmts: &mut Vec<TypedStmt>, span: Span) {
+    desugar_stmt_list(ctx, stmts);
+    ctx.add_reveal_scope(stmts, 0, span);
+}
+
+/// Resolution also makes a block from one statement with several parts. The block then starts
+/// where its parts start.
+fn is_source_block(stmts: &[TypedStmt], span: Span) -> bool {
+    stmts.iter().all(|s| s.span.start != span.start)
 }
 
 #[allow(clippy::too_many_lines)]
 fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
     let sp = stmt.span;
     match &mut stmt.kind {
-        TypedStmtKind::Block(xs) => desugar_stmt_list(ctx, xs),
+        TypedStmtKind::Block(xs) => {
+            desugar_stmt_list(ctx, xs);
+            if let [head, ..] = xs.as_slice()
+                && let TypedStmtKind::Modify {
+                    is_block_start: true,
+                    ..
+                } = head.kind
+            {
+                ctx.add_reveal_scope(xs, 1, sp);
+            } else if is_source_block(xs, sp) {
+                ctx.add_reveal_scope(xs, 0, sp);
+            }
+        }
         TypedStmtKind::VarDecl { vars, init } => {
             for v in vars {
                 desugar_var_decl(ctx, v);
@@ -686,15 +801,25 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             if let Some(c) = cond {
                 desugar_expr(ctx, c);
             }
-            desugar_stmt_list(ctx, then_branch);
+            desugar_block(ctx, then_branch, sp);
             if let Some(el) = else_branch {
+                let is_block = matches!(el.kind, TypedStmtKind::Block(_));
                 desugar_stmt(ctx, el);
+                if !is_block && ctx.is_last == Some(false) {
+                    let span = el.span;
+                    let mut stmts = vec![std::mem::replace(
+                        &mut **el,
+                        assume_stmt(bool_lit(true, span), span),
+                    )];
+                    ctx.add_reveal_scope(&mut stmts, 0, span);
+                    el.kind = TypedStmtKind::Block(stmts);
+                }
             }
         }
         TypedStmtKind::IfCase { cases } => {
             for (g, b, _) in cases {
                 desugar_expr(ctx, g);
-                desugar_stmt_list(ctx, b);
+                desugar_block(ctx, b, sp);
             }
         }
         TypedStmtKind::While {
@@ -719,7 +844,12 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 desugar_expr(ctx, m);
             }
             if let Some(b) = body {
+                // The body of `while { case .. }` is one statement with the position of the loop.
+                let has_block = is_source_block(b, sp);
                 desugar_stmt_list(ctx, b);
+                if has_block {
+                    ctx.add_reveal_scope(b, 0, sp);
+                }
             }
         }
         TypedStmtKind::For {
@@ -749,7 +879,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 desugar_expr(ctx, m);
             }
             if let Some(b) = body {
-                desugar_stmt_list(ctx, b);
+                desugar_block(ctx, b, sp);
             }
 
             let var_ref = local_ref(var, var.span);
@@ -917,6 +1047,12 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 desugar_pattern(ctx, &mut c.pattern);
                 desugar_stmt_list(ctx, &mut c.body);
             }
+            if ctx.is_last == Some(false) {
+                let is_block = cases_that_are_blocks(cases);
+                for (c, _) in cases.iter_mut().zip(is_block).filter(|(_, block)| *block) {
+                    ctx.add_reveal_scope(&mut c.body, 0, c.span);
+                }
+            }
             if let [c] = cases.as_mut_slice() {
                 let uses_value = match &c.pattern {
                     TypedPattern::Wildcard(..) => false,
@@ -1043,14 +1179,18 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             if let Some(dk) = default_op_k {
                 desugar_expr(ctx, dk);
             }
+            let is_last = ctx.is_last;
             for l in lines.iter_mut() {
                 desugar_expr(ctx, &mut l.expr);
                 if let Some(lk) = &mut l.op_k {
                     desugar_expr(ctx, lk);
                 }
-                for h in &mut l.hints {
-                    desugar_stmt_list(ctx, h);
+                let hint_count = l.hints.len();
+                for (i, h) in l.hints.iter_mut().enumerate() {
+                    ctx.is_last = is_last.map(|is_last| is_last && i + 1 == hint_count);
+                    desugar_block(ctx, h, sp);
                 }
+                ctx.is_last = is_last;
             }
             let mut stmts = Vec::new();
             for idx in 0..lines.len().saturating_sub(1) {
@@ -1157,7 +1297,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 desugar_expr(ctx, e);
             }
             if let Some(b) = body {
-                desugar_stmt_list(ctx, b);
+                desugar_block(ctx, b, sp);
             }
 
             let effective_ensures = if ensures.is_empty() {
@@ -1249,7 +1389,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             for e in ensures {
                 desugar_expr(ctx, &mut e.expr);
             }
-            desugar_stmt_list(ctx, body);
+            desugar_block(ctx, body, sp);
         }
         TypedStmtKind::Reveal { .. }
         | TypedStmtKind::ConstructorDivider

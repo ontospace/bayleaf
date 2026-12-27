@@ -24,6 +24,7 @@ fn mk_plan(
         goal_formula,
         resource_limit: None,
         time_limit: None,
+        revealed: None,
     }
 }
 

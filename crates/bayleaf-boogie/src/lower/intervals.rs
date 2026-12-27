@@ -252,7 +252,7 @@ impl<'a> Graph<'a> {
                 self.blocks[cur].steps.push(Step::Cmd(cmd));
                 cur
             }
-            BoogieCmd::Capture(_) | BoogieCmd::Inline(_) => cur,
+            BoogieCmd::Capture(_) | BoogieCmd::Inline(_) | BoogieCmd::Reveal(_) => cur,
             BoogieCmd::Block(cmds) | BoogieCmd::Goal { parts: cmds, .. } => self.seq(cmds, cur),
             BoogieCmd::If {
                 cond,
@@ -1044,6 +1044,7 @@ impl Thresholds {
                 BoogieCmd::Label(_, inner) => self.cmds(std::slice::from_ref(inner), opaque),
                 BoogieCmd::Capture(_)
                 | BoogieCmd::Inline(_)
+                | BoogieCmd::Reveal(_)
                 | BoogieCmd::Havoc(_)
                 | BoogieCmd::Return
                 | BoogieCmd::Break(_)

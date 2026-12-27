@@ -770,6 +770,7 @@ fn collect_proc_asserts(cmds: &[BoogieCmd], out: &mut Vec<AssertMeta>) {
             BoogieCmd::Capture(_)
             | BoogieCmd::Inline(_)
             | BoogieCmd::Assume(_)
+            | BoogieCmd::Reveal(_)
             | BoogieCmd::Assign(_)
             | BoogieCmd::Havoc(_)
             | BoogieCmd::Return

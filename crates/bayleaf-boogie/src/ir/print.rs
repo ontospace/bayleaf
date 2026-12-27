@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
 
-use crate::ir::ast::{BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProgram, BoogieSort};
+use crate::ir::ast::{
+    BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProgram, BoogieSort, RevealCmd,
+};
 
 /// Format a [`BoogieProgram`] as Boogie 3.5.8 source text for `--bprint`.
 #[must_use]
@@ -48,6 +50,9 @@ pub fn format_boogie_program(prog: &BoogieProgram) -> String {
             }
             BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } => {
                 let _ = writeln!(out, "axiom {};", fmt_expr(expr));
+            }
+            BoogieDecl::Definition { expr, .. } => {
+                let _ = writeln!(out, "hideable axiom {};", fmt_expr(expr));
             }
         }
     }
@@ -244,6 +249,20 @@ fn fmt_cmd(out: &mut String, cmd: &BoogieCmd, indent: usize) {
         }
         BoogieCmd::Assume(expr) => {
             let _ = writeln!(out, "{pad}assume {};", fmt_expr(expr));
+        }
+        BoogieCmd::Reveal(cmd) => {
+            let _ = match cmd {
+                RevealCmd::Push => writeln!(out, "{pad}push;"),
+                RevealCmd::Pop => writeln!(out, "{pad}pop;"),
+                RevealCmd::HideAll => writeln!(out, "{pad}hide *;"),
+                RevealCmd::RevealAll => writeln!(out, "{pad}reveal *;"),
+                RevealCmd::Hide(name) => writeln!(out, "{pad}hide {name};"),
+                RevealCmd::Reveal(name) => writeln!(out, "{pad}reveal {name};"),
+                RevealCmd::Fork => writeln!(out, "{pad}// branch"),
+                RevealCmd::Else => writeln!(out, "{pad}// other branch"),
+                RevealCmd::Join => writeln!(out, "{pad}// end of the branches"),
+                RevealCmd::Stop => writeln!(out, "{pad}// end of this branch"),
+            };
         }
         BoogieCmd::Assign(pairs) => {
             let lhs: Vec<&str> = pairs.iter().map(|(l, _)| l.as_str()).collect();

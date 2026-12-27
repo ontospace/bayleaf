@@ -3,7 +3,7 @@ pub mod lower;
 
 pub use ir::ast::{
     AssertMeta, BBinOp, BUnOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieProgram,
-    BoogieSort,
+    BoogieSort, RevealCmd,
 };
 pub use ir::prelude::{build_core_theory, preprocess_prelude};
 pub use ir::print::format_boogie_program;

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use bayleaf_boogie::{AssertMeta, BBinOp, BoogieExpr, BoogieSort};
+use bayleaf_boogie::{AssertMeta, BBinOp, BoogieExpr, BoogieSort, RevealCmd};
 
 use crate::cfg::{BasicBlock, FlatCmd, Terminator};
 
@@ -11,6 +11,9 @@ pub enum DsaCmd {
     Assert(AssertMeta, BoogieExpr),
     /// A condition and the checks (`Assert` and `Assume`) that Dafny makes for it.
     Goal(BoogieExpr, Vec<Self>),
+    /// A check that is the literal `true`.
+    Holds(AssertMeta),
+    Reveal(RevealCmd),
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +27,8 @@ pub struct DsaIncomingEdge {
 pub struct DsaBlock {
     pub id: usize,
     pub incoming: Vec<DsaIncomingEdge>,
+    /// The next blocks. For a branch, the block of the condition comes before the other one.
+    pub outgoing: Vec<usize>,
     pub cmds: Vec<DsaCmd>,
 }
 
@@ -90,6 +95,13 @@ pub fn passify_cfg(
         .map(|id| DsaBlock {
             id,
             incoming: Vec::new(),
+            outgoing: match cfg[id].term {
+                Terminator::Jump(next) => vec![next],
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => vec![then_bb, else_bb],
+                Terminator::Exit => Vec::new(),
+            },
             cmds: Vec::new(),
         })
         .collect();
@@ -208,6 +220,9 @@ pub fn passify_cfg(
                             rhs_val,
                         )));
                     }
+                }
+                FlatCmd::Reveal(reveal) => {
+                    dsa_blocks[bb_id].cmds.push(DsaCmd::Reveal(reveal.clone()));
                 }
                 FlatCmd::Havoc(vars) => {
                     for v in vars {
@@ -473,6 +488,13 @@ mod tests {
             .map(|id| DsaBlock {
                 id,
                 incoming: Vec::new(),
+                outgoing: match cfg[id].term {
+                    Terminator::Jump(next) => vec![next],
+                    Terminator::Branch {
+                        then_bb, else_bb, ..
+                    } => vec![then_bb, else_bb],
+                    Terminator::Exit => Vec::new(),
+                },
                 cmds: Vec::new(),
             })
             .collect();
@@ -563,6 +585,9 @@ mod tests {
                                 rhs_val,
                             )));
                         }
+                    }
+                    FlatCmd::Reveal(reveal) => {
+                        dsa_blocks[bb_id].cmds.push(DsaCmd::Reveal(reveal.clone()));
                     }
                     FlatCmd::Havoc(vars) => {
                         for v in vars {
