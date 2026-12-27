@@ -56,6 +56,7 @@ impl VcSolveResult {
             resource_count: 0,
             error_detail: Some(error_detail),
             counterexample: None,
+            unsat_core: Vec::new(),
         }
     }
 
@@ -68,6 +69,7 @@ impl VcSolveResult {
             resource_count: eval.resource_count,
             error_detail: eval.error_detail,
             counterexample: eval.counterexample,
+            unsat_core: eval.unsat_core,
         }
     }
 
@@ -89,6 +91,7 @@ impl VcSolveResult {
             resource_count,
             error_detail: None,
             counterexample: None,
+            unsat_core: Vec::new(),
         }
     }
 }
@@ -543,6 +546,7 @@ pub fn store_structural_vc_unsat(
 pub fn can_use_ast_path(opts: &DafnyOptions) -> bool {
     explicit_external_z3(opts).is_none()
         && !opts.strict_fresh_solver
+        && !opts.needs_unsat_cores()
         && opts.solver_log.is_none()
         && opts.solver_options.is_empty()
         && opts.boogie_options.is_empty()

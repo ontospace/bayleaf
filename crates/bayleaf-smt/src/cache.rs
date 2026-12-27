@@ -83,7 +83,10 @@ impl UnsatCache {
     /// Construct a cache backed by an explicit directory (useful for isolated tests).
     #[must_use]
     pub fn with_dir(dir: PathBuf, z3_version: &str, opts: &DafnyOptions) -> Self {
-        let enabled = !opts.no_cache && !opts.strict_fresh_solver && opts.solver_log.is_none();
+        let enabled = !opts.no_cache
+            && !opts.strict_fresh_solver
+            && !opts.needs_unsat_cores()
+            && opts.solver_log.is_none();
         let mut prefix_key = String::new();
         prefix_key.push_str("bayleaf-vc-v3-");
         prefix_key.push_str(env!("CARGO_PKG_VERSION"));
@@ -546,6 +549,8 @@ mod tests {
             time_limit: None,
             revealed: None,
             resource_limit: None,
+            track_ids: Vec::new(),
+            visible_fn_dep_ids: Vec::new(),
         }
     }
 

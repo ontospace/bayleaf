@@ -25,6 +25,8 @@ fn mk_plan(
         resource_limit: None,
         time_limit: None,
         revealed: None,
+        track_ids: Vec::new(),
+        visible_fn_dep_ids: Vec::new(),
     }
 }
 

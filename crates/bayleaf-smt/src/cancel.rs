@@ -226,6 +226,9 @@ mod tests {
                 assertions: Vec::new(),
                 flag_names: vec!["bayleaf_fail_0".to_owned(); flag_count],
                 parts: bayleaf_vc::VcParts::default(),
+                track_ids: Vec::new(),
+                visible_fn_dep_ids: Vec::new(),
+                hidden_functions: Vec::new(),
             };
             let slots = [OnceLock::new()];
             cancel_during(|started| {

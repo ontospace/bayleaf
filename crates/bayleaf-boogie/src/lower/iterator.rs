@@ -642,6 +642,9 @@ fn in_iterator_proc(
             locals,
             body: spec.body,
             has_call: pb.ctx.has_call,
+            proof_deps: Vec::new(),
+            is_method_or_ctor: false,
+            body_start: cls.span,
         });
     }
     ctx.caller = None;

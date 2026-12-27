@@ -51,13 +51,13 @@ struct File {
 
 /// The source files of a report. Take them before the program is rewritten.
 #[derive(Default)]
-pub(super) struct CoverageReport {
+pub struct CoverageReport {
     files: Vec<File>,
 }
 
 impl CoverageReport {
     /// `shown` has the same files as `sources`, with the paths that are in the output.
-    pub(super) fn new(units: &[LoadedUnit], sources: &SourceMap, shown: &SourceMap) -> Self {
+    pub fn new(units: &[LoadedUnit], sources: &SourceMap, shown: &SourceMap) -> Self {
         let mut files = Vec::new();
         let (roots, included): (Vec<_>, Vec<_>) = units.iter().partition(|u| u.is_root);
         for unit in roots.into_iter().chain(included) {
@@ -115,12 +115,48 @@ impl CoverageReport {
         }
     }
 
+    /// Record coverage for a single source line identified by display path.
+    pub fn add_line_label(&mut self, display_path: &str, line: u32, covered: bool) {
+        let Some(file) = self.files.iter_mut().find(|f| f.shown == display_path) else {
+            return;
+        };
+        let new = if covered {
+            Label::Covered
+        } else {
+            Label::NotCovered
+        };
+        file.labels
+            .entry(line)
+            .and_modify(|old| {
+                if *old != new {
+                    *old = Label::Partial;
+                }
+            })
+            .or_insert(new);
+    }
+
     /// Write the report to a new directory in `directory`, which has the time as its name.
-    pub(super) fn write(&self, directory: &Path, stdout: &mut impl io::Write) -> io::Result<()> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let seconds = now.map_or(0, |d| d.as_secs());
-        let local = seconds.saturating_add_signed(local_offset().unwrap_or(0));
-        let session = directory.join(session_name(local));
+    pub fn write(&self, directory: &Path, stdout: &mut impl io::Write) -> io::Result<()> {
+        self.write_with_options(directory, TITLE, SUFFIX, false, stdout)
+    }
+
+    /// Write the report with a custom title, filename suffix, and optional timestamp directory.
+    pub fn write_with_options(
+        &self,
+        directory: &Path,
+        title: &str,
+        suffix: &str,
+        no_timestamp: bool,
+        stdout: &mut impl io::Write,
+    ) -> io::Result<()> {
+        let session = if no_timestamp {
+            directory.to_path_buf()
+        } else {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let seconds = now.map_or(0, |d| d.as_secs());
+            let local = seconds.saturating_add_signed(local_offset().unwrap_or(0));
+            directory.join(session_name(local))
+        };
         fs::create_dir_all(&session)?;
         if self.files.is_empty() {
             return writeln!(
@@ -142,11 +178,14 @@ impl CoverageReport {
                 vec![".."; depth].join("/")
             };
             fs::write(
-                target.join(format!("{name}{SUFFIX}")),
-                page(file, name, &root),
+                target.join(format!("{name}{suffix}")),
+                page(file, name, &root, title, suffix),
             )?;
         }
-        fs::write(session.join(format!("index{SUFFIX}")), self.index(&places))
+        fs::write(
+            session.join(format!("index{suffix}")),
+            self.index(&places, title, suffix),
+        )
     }
 
     /// The folder in the report and the name of each file. Files keep only the part of their path
@@ -175,7 +214,7 @@ impl CoverageReport {
             .collect()
     }
 
-    fn index(&self, places: &[(String, String)]) -> String {
+    fn index(&self, places: &[(String, String)], title: &str, suffix: &str) -> String {
         let mut body = Vec::new();
         for (file, (folder, name)) in self.files.iter().zip(places) {
             let path = PathBuf::from(folder).join(name);
@@ -187,7 +226,7 @@ impl CoverageReport {
                 })
             };
             body.push(row(
-                &format!("<a href = \"{path}{SUFFIX}\"class = \"el_package\">{path}</a>"),
+                &format!("<a href = \"{path}{suffix}\"class = \"el_package\">{path}</a>"),
                 "All modules",
                 &count((0, u32::MAX)).map(|n| n.to_string()),
             ));
@@ -216,13 +255,13 @@ impl CoverageReport {
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
     <link rel="stylesheet" href=".resources/coverage.css" type="text/css" />
-    <title>{TITLE}</title>
+    <title>{title}</title>
 </head>
 <body>
 <div class="menu" id="menu">
     
 </div>
-<h1>{TITLE}</h1>
+<h1>{title}</h1>
 <table class="coverage" cellspacing="0" id="coveragetable">
     <thead>
     {header}
@@ -264,7 +303,7 @@ fn row(file: &str, module: &str, counts: &[String; 3]) -> String {
 }
 
 /// The program text, with a mark at each line where the label changes.
-fn page(file: &File, name: &str, root: &str) -> String {
+fn page(file: &File, name: &str, root: &str, title: &str, suffix: &str) -> String {
     let mut code = String::from("<span class=\"na\" id=\"1:1\">");
     let mut last = "na";
     for (line, number) in file.text.split('\n').zip(1..) {
@@ -288,14 +327,14 @@ fn page(file: &File, name: &str, root: &str) -> String {
 <head>
     <meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/>
     <link rel="stylesheet" href="{root}/.resources/coverage.css" type="text/css"/>
-    <title>{name}, {TITLE}</title>
+    <title>{name}, {title}</title>
 </head>
 <body onload="window['PR_TAB_WIDTH']=4">
 <div class="menu" id="menu">
-    <a href="{root}/index{SUFFIX}">Index</a>
+    <a href="{root}/index{suffix}">Index</a>
     
 </div>
-<h1>{name}, {TITLE}</h1>
+<h1>{name}, {title}</h1>
 <h1 hidden>{uri}</h1>
 <pre class="source lang-java linenums">
 {code}</pre>

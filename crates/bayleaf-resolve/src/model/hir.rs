@@ -947,6 +947,14 @@ pub const REVEAL_SCOPE_END: &str = "$pop";
 /// The label of `reveal *`.
 pub const REVEAL_ALL: &str = "$all";
 
+/// Where an `assume` statement in HIR originated (for unsat-core warnings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AssumeOrigin {
+    User,
+    AssumedAssert,
+    Synthetic,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum TypedStmtKind {
@@ -1021,10 +1029,15 @@ pub enum TypedStmtKind {
         is_focus: bool,
         /// A step of a `calc`. Dafny reports all its parts at the statement.
         is_calc_step: bool,
+        /// `{:contradiction}`: suppresses vacuous-assertion warnings.
+        is_contradiction: bool,
+        /// The proof check emitted for an `assert ... by { ... }` statement.
+        from_by_block: bool,
     },
     Assume {
         expr: TypedExpr,
         assume_wf: bool,
+        origin: AssumeOrigin,
     },
     AssumeWf {
         expr: TypedExpr,

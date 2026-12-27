@@ -2416,6 +2416,8 @@ fn resolve_with_proof(
         is_split_here: false,
         is_focus: false,
         is_calc_step: false,
+        is_contradiction: false,
+        from_by_block: false,
     };
     let proof = TypedStmt {
         kind,
@@ -3346,6 +3348,7 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
                 kind: TypedStmtKind::Assume {
                     expr: re,
                     assume_wf: false,
+                    origin: crate::model::hir::AssumeOrigin::User,
                 },
                 span: *span,
             }
@@ -4966,6 +4969,7 @@ fn resolve_assert_stmt(
     warn_assert(ctx, attrs, expr, span);
     let is_split_here = attrs.iter().any(|a| a.name == "split_here");
     let is_focus = attrs.iter().any(|a| a.name == "focus");
+    let is_contradiction = attrs.iter().any(|a| a.name == "contradiction");
     let re = resolve_expr(ctx, scope, expr, Some(&Ty::Bool));
     let r_by = by_block.map(|b| resolve_block(ctx, scope, b));
     if let Some(l) = label {
@@ -4980,6 +4984,8 @@ fn resolve_assert_stmt(
             is_split_here,
             is_focus,
             is_calc_step: false,
+            is_contradiction,
+            from_by_block: false,
         },
         span,
     }
@@ -5790,10 +5796,13 @@ fn append_bind_check_stmts(
                 is_split_here: false,
                 is_focus: false,
                 is_calc_step: false,
+                is_contradiction: false,
+                from_by_block: false,
             },
             ExpectKind::Assume => TypedStmtKind::Assume {
                 expr: ok_expr,
                 assume_wf: false,
+                origin: crate::model::hir::AssumeOrigin::Synthetic,
             },
         };
         stmts.push(TypedStmt {

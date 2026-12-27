@@ -7993,7 +7993,9 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
         TypedStmtKind::AssumeWf { expr: e } => {
             wf_expr_assumed(ctx, e, env, current_fn, fuel, out);
         }
-        TypedStmtKind::Assume { expr: e, assume_wf } => {
+        TypedStmtKind::Assume {
+            expr: e, assume_wf, ..
+        } => {
             if *assume_wf {
                 wf_expr_assumed(ctx, e, env, current_fn, fuel, out);
             } else {

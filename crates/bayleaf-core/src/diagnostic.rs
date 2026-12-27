@@ -65,6 +65,11 @@ impl Diagnostic {
     }
 
     #[must_use]
+    pub fn info(span: Span, message: impl Into<String>) -> Self {
+        Self::new(Severity::Info, span, message.into())
+    }
+
+    #[must_use]
     pub fn with_related(mut self, span: Span, message: impl Into<String>) -> Self {
         self.related.push(RelatedLocation {
             span,

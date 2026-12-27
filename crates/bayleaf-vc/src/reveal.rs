@@ -43,6 +43,12 @@ impl RevealedState {
         !self.hides_others && self.exceptions.is_empty()
     }
 
+    /// Names explicitly hidden when this state hides a finite set of definitions.
+    #[must_use]
+    pub fn hidden_names(&self) -> Option<&BTreeSet<String>> {
+        (!self.hides_others).then_some(&self.exceptions)
+    }
+
     /// The definitions that are visible in one of the two states.
     ///
     /// As in Boogie, a state that hides only some definitions wins over a state that shows only
@@ -119,7 +125,7 @@ impl<'a> Graph<'a> {
         let mut current = Some(start);
         for cmd in cmds {
             let node = match cmd {
-                DsaCmd::Assume(_) => continue,
+                DsaCmd::Assume(_) | DsaCmd::TrackedAssume(..) => continue,
                 DsaCmd::Assert(meta, _) | DsaCmd::Holds(meta) => Node {
                     assertion: Some(meta.id),
                     ..Node::default()

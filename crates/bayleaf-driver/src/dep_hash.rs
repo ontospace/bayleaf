@@ -1079,6 +1079,8 @@ impl<'a> HashCtx<'a> {
                 is_split_here,
                 is_focus,
                 is_calc_step: _,
+                is_contradiction,
+                from_by_block,
             } => {
                 self.h.update_u8(12);
                 self.opt_str(label.as_deref());
@@ -1086,11 +1088,22 @@ impl<'a> HashCtx<'a> {
                 self.hash_opt_stmts(by_block.as_deref());
                 self.h.update_bool(*is_split_here);
                 self.h.update_bool(*is_focus);
+                self.h.update_bool(*is_contradiction);
+                self.h.update_bool(*from_by_block);
             }
-            TypedStmtKind::Assume { expr, assume_wf } => {
+            TypedStmtKind::Assume {
+                expr,
+                assume_wf,
+                origin,
+            } => {
                 self.h.update_u8(13);
                 self.hash_expr(expr);
                 self.h.update_bool(*assume_wf);
+                self.h.update_u8(match origin {
+                    bayleaf_resolve::AssumeOrigin::User => 0,
+                    bayleaf_resolve::AssumeOrigin::AssumedAssert => 1,
+                    bayleaf_resolve::AssumeOrigin::Synthetic => 2,
+                });
             }
             TypedStmtKind::AssumeWf { expr } => {
                 self.h.update_u8(14);

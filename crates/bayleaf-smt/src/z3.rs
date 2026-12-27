@@ -34,6 +34,7 @@ pub struct Z3EvalOutput {
     pub error_detail: Option<String>,
     pub counterexample: Option<String>,
     pub uncertain: bool,
+    pub unsat_core: Vec<String>,
 }
 
 /// Locate the Z3 executable using CLI override, environment variable, `PATH`, or Homebrew defaults.
@@ -163,6 +164,12 @@ impl Z3Worker {
             loaded: None,
         };
         let outcome = strategy::solve(&mut vc, checks.flag_names().len(), user);
+        let unsat_core =
+            if outcome.status == Z3Status::Unsat && smt2.contains(":produce-unsat-cores") {
+                vc.worker.query_unsat_core()
+            } else {
+                Vec::new()
+            };
         let resource_count = vc.worker.query_rlimit_count();
         let counterexample = (outcome.status == Z3Status::Sat && extract_counterexample)
             .then(|| vc.counterexample(&outcome))
@@ -178,6 +185,7 @@ impl Z3Worker {
             error_detail: outcome.detail,
             counterexample,
             uncertain: outcome.uncertain,
+            unsat_core,
         }
     }
 
@@ -201,6 +209,11 @@ impl Z3Worker {
             .map_or(0_u64, |stat_lines| {
                 parse_rlimit_count(&stat_lines.join(" "))
             })
+    }
+
+    fn query_unsat_core(&mut self) -> Vec<String> {
+        self.send_and_read("(get-unsat-core)\n", "__BAYLEAF_CORE__")
+            .map_or_else(Vec::new, |lines| parse_unsat_core(&lines.join(" ")))
     }
 
     fn reset(&mut self) -> bool {
@@ -531,6 +544,25 @@ fn parse_rlimit_count(stats: &str) -> u64 {
         .and_then(|(_, rest)| rest.split_whitespace().next())
         .and_then(|tok| tok.trim_end_matches(')').parse().ok())
         .unwrap_or(0)
+}
+
+fn parse_unsat_core(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("(error") {
+        return Vec::new();
+    }
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+    inner
+        .split_whitespace()
+        .map(|tok| {
+            let sym = tok.trim_matches('|');
+            sym.strip_prefix("__uc_").unwrap_or(sym).to_owned()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 pub(crate) fn format_counterexample(lines: &[String]) -> Option<String> {

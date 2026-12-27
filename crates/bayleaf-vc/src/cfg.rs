@@ -3,6 +3,7 @@ use bayleaf_boogie::{AssertMeta, BoogieCmd, BoogieExpr, RevealCmd};
 #[derive(Debug, Clone)]
 pub enum FlatCmd {
     Assume(BoogieExpr),
+    TrackedAssume(String, BoogieExpr),
     Assert(AssertMeta, BoogieExpr),
     /// A condition and the checks (`Assert` and `Assume`) that Dafny makes for it.
     Goal(BoogieExpr, Vec<Self>),
@@ -41,6 +42,7 @@ fn flat_parts(parts: &[BoogieCmd]) -> Vec<FlatCmd> {
     let flat = |cmd: &BoogieCmd| match cmd {
         BoogieCmd::Assert(meta, e) => Some(FlatCmd::Assert(meta.clone(), e.clone())),
         BoogieCmd::Assume(e) => Some(FlatCmd::Assume(e.clone())),
+        BoogieCmd::TrackedAssume(id, e) => Some(FlatCmd::TrackedAssume(id.clone(), e.clone())),
         _ => None,
     };
     parts.iter().filter_map(flat).collect()
@@ -237,6 +239,12 @@ impl CfgBuilder {
                     Some(cur)
                 }
             }
+            BoogieCmd::TrackedAssume(id, e) => {
+                self.blocks[cur]
+                    .cmds
+                    .push(FlatCmd::TrackedAssume(id.clone(), e.clone()));
+                Some(cur)
+            }
             BoogieCmd::Assign(pairs) => {
                 if !pairs.is_empty() {
                     self.blocks[cur].cmds.push(FlatCmd::Assign(pairs.clone()));
@@ -343,6 +351,7 @@ mod tests {
             is_path_split: false,
             is_focus: false,
             is_forced: false,
+            track_id: None,
         }
     }
 

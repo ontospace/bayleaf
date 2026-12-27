@@ -53,6 +53,12 @@ pub struct VerificationCondition {
     /// The flags in `smt2`: one for each check, except for an assertion with parts, which has one.
     pub flag_names: Vec<String>,
     pub parts: VcParts,
+    /// Unsat-core assumption IDs tracked in this VC (empty when unsat cores are off).
+    pub track_ids: Vec<String>,
+    /// Function-definition tracking IDs surviving pruning for this VC.
+    pub visible_fn_dep_ids: Vec<String>,
+    /// Definitions hidden by `hide` statements in this VC (for `--show-hints`).
+    pub hidden_functions: Vec<String>,
 }
 
 /// All checks of `plan`, the flags of its assertions, and their parts.
@@ -85,6 +91,7 @@ fn lower_proc_plans<'a>(
     trigger_index: &TriggerIndex<'a>,
     proc_decl: &BoogieProc,
     division: Division,
+    track_unsat_cores: bool,
 ) -> Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)> {
     let cfg = build_cfg(&proc_decl.body);
     let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
@@ -100,6 +107,24 @@ fn lower_proc_plans<'a>(
             plan.resource_limit = proc_decl.resource_limit;
             plan.time_limit = proc_decl.time_limit;
             let pruned = prune_decls_with_index(decls, trigger_index, &plan);
+            if track_unsat_cores {
+                let mut seen: HashSet<String> = plan.track_ids.iter().cloned().collect();
+                let mut seen_fn = HashSet::new();
+                for decl in &pruned.decls {
+                    if let BoogieDecl::Definition {
+                        track_id: Some(tid),
+                        ..
+                    } = decl
+                    {
+                        if seen_fn.insert(tid.as_str()) {
+                            plan.visible_fn_dep_ids.push(tid.clone());
+                        }
+                        if seen.insert(tid.clone()) {
+                            plan.track_ids.push(tid.clone());
+                        }
+                    }
+                }
+            }
             let vc_name = if idx == 0 {
                 proc_decl.name.clone()
             } else {
@@ -120,6 +145,13 @@ fn lower_proc_plans<'a>(
                 assertions,
                 flag_names,
                 parts,
+                track_ids: plan.track_ids.clone(),
+                visible_fn_dep_ids: plan.visible_fn_dep_ids.clone(),
+                hidden_functions: plan
+                    .revealed
+                    .as_ref()
+                    .and_then(crate::reveal::RevealedState::hidden_names)
+                    .map_or_default(|set| set.iter().cloned().collect()),
             };
             (vc, plan, pruned)
         })
@@ -134,17 +166,23 @@ fn lower_proc_to_vcs<'a>(
     opts: &DafnyOptions,
     division: Division,
 ) -> Vec<VerificationCondition> {
-    lower_proc_plans(&boogie.decls, trigger_index, proc_decl, division)
-        .into_iter()
-        .map(|(mut vc, plan, pruned)| {
-            vc.smt2 = emit_smt2_cached(&plan, &pruned, decl_cache, opts);
-            if let Some(parts) = &plan.parts {
-                let pruned = prune_decls_with_index(&boogie.decls, trigger_index, parts.plan());
-                vc.parts.smt2 = emit_smt2_cached(parts.plan(), &pruned, decl_cache, opts);
-            }
-            vc
-        })
-        .collect()
+    lower_proc_plans(
+        &boogie.decls,
+        trigger_index,
+        proc_decl,
+        division,
+        opts.needs_unsat_cores(),
+    )
+    .into_iter()
+    .map(|(mut vc, plan, pruned)| {
+        vc.smt2 = emit_smt2_cached(&plan, &pruned, decl_cache, opts);
+        if let Some(parts) = &plan.parts {
+            let pruned = prune_decls_with_index(&boogie.decls, trigger_index, parts.plan());
+            vc.parts.smt2 = emit_smt2_cached(parts.plan(), &pruned, decl_cache, opts);
+        }
+        vc
+    })
+    .collect()
 }
 
 /// Run `job` for every index below `count` on up to `workers` threads, returning results in index
@@ -620,7 +658,9 @@ pub fn prepare_vcs_for_session<'a>(
         if !has_memory() {
             return None;
         }
-        for (vc, plan, pruned) in lower_proc_plans(decls, &trigger_index, &proc_decl, division) {
+        for (vc, plan, pruned) in
+            lower_proc_plans(decls, &trigger_index, &proc_decl, division, false)
+        {
             vcs.push(vc);
             plans.push((plan, pruned));
         }
@@ -677,6 +717,7 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
     let division = division(opts);
     let retain_ast_plans = skip_proc_names.is_some();
     let allow_batching = !opts.strict_fresh_solver
+        && !opts.needs_unsat_cores()
         && opts.solver_log.is_none()
         && division == Division::Parts
         && (opts.no_cache || retain_ast_plans);
@@ -713,7 +754,13 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
 
     let trigger_index = TriggerIndex::build(&boogie.decls);
     let lowered = flat_map_procs(&procs, |proc_decl| {
-        lower_proc_plans(&boogie.decls, &trigger_index, proc_decl, division)
+        lower_proc_plans(
+            &boogie.decls,
+            &trigger_index,
+            proc_decl,
+            division,
+            opts.needs_unsat_cores(),
+        )
     });
     let mut vcs = Vec::with_capacity(lowered.len());
     let mut plans = Vec::with_capacity(lowered.len());
@@ -1039,6 +1086,7 @@ pub fn proc_has_split_or_focus(body: &[BoogieCmd]) -> bool {
         BoogieCmd::Capture(_)
         | BoogieCmd::Inline(_)
         | BoogieCmd::Assume(_)
+        | BoogieCmd::TrackedAssume(..)
         | BoogieCmd::Reveal(_)
         | BoogieCmd::Assign(_)
         | BoogieCmd::Havoc(_)
@@ -1177,6 +1225,7 @@ mod tests {
                         is_path_split: false,
                         is_focus: false,
                         is_forced: false,
+                        track_id: None,
                     },
                     BoogieExpr::bin(
                         bayleaf_boogie::BBinOp::Le,
@@ -1186,6 +1235,9 @@ mod tests {
                 ),
             ],
             has_call: false,
+            proof_deps: Vec::new(),
+            is_method_or_ctor: false,
+            body_start: Span::dummy(),
         });
         let vcs = generate_vcs(&bpl, &opts, &sm);
         assert_eq!(vcs.len(), 1);
@@ -1216,6 +1268,7 @@ mod tests {
                     is_path_split: false,
                     is_focus: focus,
                     is_forced: false,
+                    track_id: None,
                 },
                 BoogieExpr::bin(
                     bayleaf_boogie::BBinOp::Le,
@@ -1243,6 +1296,9 @@ mod tests {
                 make_assert(2, false, false),
             ],
             has_call: false,
+            proof_deps: Vec::new(),
+            is_method_or_ctor: false,
+            body_start: Span::dummy(),
         });
 
         let vcs_split = generate_vcs(&bpl, &opts, &sm);

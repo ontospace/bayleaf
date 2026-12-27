@@ -1366,6 +1366,7 @@ fn assume_induction_hypothesis(
         kind: TypedStmtKind::Assume {
             expr: quant,
             assume_wf: false,
+            origin: bayleaf_resolve::AssumeOrigin::Synthetic,
         },
         span: sp,
     }

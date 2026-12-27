@@ -29,6 +29,7 @@ use crate::ir::ast::{
     RevealCmd,
 };
 use crate::ir::prelude::{build_core_theory, preprocess_prelude};
+use crate::ir::proof_dep::{ProofDep, ProofDepKind};
 
 /// The tag of a type parameter or an abstract type, which can be equal to any other type.
 const UNKNOWN_TYPE: &str = "$UnknownType";
@@ -163,6 +164,12 @@ pub struct LowerCtx<'a> {
     /// Set only by [`translate_for_reachability`].
     pub reachability: Option<ReachabilityLowering>,
     pub has_extreme_predicates: bool,
+    /// Whether unsat-core proof dependency tracking is active for this lowering.
+    pub track_proof_deps: bool,
+    pub in_call_by_block: bool,
+    pub proof_deps: Vec<ProofDep>,
+    pub cur_proc_deps: Vec<String>,
+    next_proof_dep_id: usize,
     next_assert_id: usize,
     /// Numbers the names for the parts of conditions. A name can change the time of a proof, so the
     /// other names must not depend on the parts.
@@ -724,10 +731,47 @@ impl<'a> LowerCtx<'a> {
             induction_mode: opts.induction_mode,
             reachability: None,
             has_extreme_predicates,
+            track_proof_deps: opts.needs_unsat_cores(),
+            in_call_by_block: false,
+            proof_deps: Vec::new(),
+            cur_proc_deps: Vec::new(),
+            next_proof_dep_id: 0,
             next_assert_id: 0,
             next_part_id: 0,
             next_tmp_id: 0,
         }
+    }
+
+    /// Allocate a proof-dependency tracking ID (`idN`). Returns an empty string if tracking is off.
+    pub fn alloc_proof_dep(&mut self, span: Span, kind: ProofDepKind, add_to_proc: bool) -> String {
+        if !self.track_proof_deps {
+            return String::new();
+        }
+        let id = format!("id{}", self.next_proof_dep_id);
+        self.next_proof_dep_id += 1;
+        if add_to_proc {
+            self.cur_proc_deps.push(id.clone());
+        }
+        self.proof_deps.push(ProofDep {
+            id: id.clone(),
+            span,
+            kind,
+        });
+        id
+    }
+
+    /// Emit a tracked assumption when unsat-core tracking is enabled, otherwise a plain `Assume`.
+    pub fn tracked_assume(
+        &mut self,
+        span: Span,
+        kind: ProofDepKind,
+        expr: BoogieExpr,
+    ) -> BoogieCmd {
+        if !self.track_proof_deps {
+            return BoogieCmd::Assume(expr);
+        }
+        let id = self.alloc_proof_dep(span, kind, true);
+        BoogieCmd::TrackedAssume(id, expr)
     }
 
     pub fn alloc_assert(
@@ -771,6 +815,7 @@ impl<'a> LowerCtx<'a> {
             is_path_split: false,
             is_focus,
             is_forced: false,
+            track_id: None,
         }
     }
 
@@ -813,14 +858,76 @@ impl<'a> LowerCtx<'a> {
 
     /// Adds a procedure to verify. Dafny does not verify a declaration that a module inherits.
     pub fn push_proc(&mut self, mut proc: BoogieProc) {
+        let mut proc_deps = std::mem::take(&mut self.cur_proc_deps);
         if proc.span.is_copy() {
             return;
+        }
+        if self.track_proof_deps {
+            self.attach_default_assert_track_ids(&mut proc.body, &mut proc_deps);
+            proc.proof_deps = proc_deps;
         }
         proc.body
             .iter_mut()
             .for_each(crate::ir::ast::BoogieCmd::assume_inherited);
         self.can_call.finish_proc();
         self.procs.push(proc);
+    }
+
+    fn attach_default_assert_track_ids(
+        &mut self,
+        cmds: &mut [BoogieCmd],
+        proc_deps: &mut Vec<String>,
+    ) {
+        for cmd in cmds {
+            match cmd {
+                BoogieCmd::Assert(meta, _) if meta.track_id.is_none() => {
+                    let description = proof_obligation_success_desc(&meta.message);
+                    let is_definite_assignment = meta.kind == "definite-assignment"
+                        || meta
+                            .message
+                            .contains("subject to definite-assignment rules");
+                    let proved_outside_user_code =
+                        meta.span.is_copy() || meta.message.contains("override");
+                    let is_assert_stmt = meta.kind == "assertion violation"
+                        || meta.message.contains("assertion might not hold");
+                    let id = format!("id{}", self.next_proof_dep_id);
+                    self.next_proof_dep_id += 1;
+                    proc_deps.push(id.clone());
+                    self.proof_deps.push(ProofDep {
+                        id: id.clone(),
+                        span: meta.span,
+                        kind: ProofDepKind::ProofObligation {
+                            description,
+                            is_assert_stmt,
+                            is_assert_false: false,
+                            is_contradiction: false,
+                            proved_outside_user_code,
+                            is_definite_assignment,
+                            has_by_block: false,
+                        },
+                    });
+                    meta.track_id = Some(id);
+                }
+                BoogieCmd::Goal { parts, .. } => {
+                    self.attach_default_assert_track_ids(parts, proc_deps);
+                }
+                BoogieCmd::Block(body) | BoogieCmd::LoopScope { body, .. } => {
+                    self.attach_default_assert_track_ids(body, proc_deps);
+                }
+                BoogieCmd::If {
+                    then_cmds,
+                    else_cmds,
+                    ..
+                } => {
+                    self.attach_default_assert_track_ids(then_cmds, proc_deps);
+                    self.attach_default_assert_track_ids(else_cmds, proc_deps);
+                }
+                BoogieCmd::Label(_, inner) => {
+                    self.attach_default_assert_track_ids(std::slice::from_mut(inner), proc_deps);
+                }
+                _ => {}
+            }
+        }
     }
 
     #[must_use]
@@ -3860,7 +3967,28 @@ fn finish_translation(mut ctx: LowerCtx<'_>, opts: &DafnyOptions) -> BoogieProgr
         core_decl_count: ctx.core_decl_count,
         decls: ctx.decls,
         procs: ctx.procs,
+        proof_deps: ctx.proof_deps,
     }
+}
+
+fn proof_obligation_success_desc(msg: &str) -> String {
+    msg.strip_prefix("value does not satisfy the subset constraints of ")
+        .map_or_else(
+            || {
+                if msg.contains("assertion might not hold") {
+                    "assertion always holds".to_owned()
+                } else if msg.contains("postcondition") {
+                    "postcondition always holds".to_owned()
+                } else if msg.contains("precondition") {
+                    "precondition always holds".to_owned()
+                } else {
+                    msg.replace("might not", "always")
+                        .replace("could not", "always")
+                        .replace("does not satisfy", "always satisfies")
+                }
+            },
+            |rest| format!("value always satisfies the subset constraints of {rest}"),
+        )
 }
 
 pub(crate) fn canonical_ty_key(ty: &Ty) -> String {

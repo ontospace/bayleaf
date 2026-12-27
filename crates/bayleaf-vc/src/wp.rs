@@ -20,6 +20,10 @@ pub struct VcPlan {
     pub time_limit: Option<u64>,
     /// The definitions that the plan can use. `None` if it can use all.
     pub revealed: Option<RevealedState>,
+    /// Unsat-core assumption IDs referenced by this plan (empty when unsat cores are off).
+    pub track_ids: Vec<String>,
+    /// Function-definition tracking IDs visible in this plan after pruning.
+    pub visible_fn_dep_ids: Vec<String>,
 }
 
 /// How the assertions of a procedure are divided over plans.
@@ -113,11 +117,15 @@ impl PartsPlan {
     /// it, so it is made only now.
     pub fn plan(&self) -> &VcPlan {
         self.plan.get_or_init(|| {
-            let bool_defs =
-                definitions(&self.dsa, self.focus.as_ref(), true, &HashSet::new()).bool_defs;
+            let defs = definitions(&self.dsa, self.focus.as_ref(), true, &HashSet::new());
             VcPlan {
                 revealed: self.revealed.clone(),
-                ..plan_of_flags(&bool_defs, &self.dsa.vars, self.checks.clone())
+                ..plan_of_flags(
+                    &defs.bool_defs,
+                    &self.dsa.vars,
+                    self.checks.clone(),
+                    &defs.all_track_ids,
+                )
             }
         })
     }
@@ -136,6 +144,7 @@ struct Definitions {
     bool_defs: Vec<(String, BoogieExpr)>,
     goals: Vec<Goal>,
     has_open_check: bool,
+    all_track_ids: Vec<String>,
 }
 
 /// If `split_goals`, each check of a goal is an assertion.
@@ -149,6 +158,7 @@ fn definitions(
     let mut bool_defs: Vec<(String, BoogieExpr)> = Vec::new();
     let mut block_exit_reach: Vec<Option<String>> = vec![None; dsa.blocks.len()];
     let mut goals: Vec<Goal> = Vec::new();
+    let mut all_track_ids: Vec<String> = Vec::new();
     let mut step_counter = 0_usize;
     // Checks that hold by their form are in the logs, but they need no query of their own.
     let mut has_open_check = false;
@@ -190,8 +200,13 @@ fn definitions(
             cmd => std::slice::from_ref(cmd),
         });
         for cmd in cmds {
+            let mut tracked_assume_id: Option<&str> = None;
             let (checks, assumed) = match cmd {
                 DsaCmd::Assume(e) => (Vec::new(), e),
+                DsaCmd::TrackedAssume(id, e) => {
+                    tracked_assume_id = Some(id.as_str());
+                    (Vec::new(), e)
+                }
                 DsaCmd::Assert(meta, e) => (vec![meta.clone()], e),
                 DsaCmd::Goal(whole, parts) => {
                     let check = |part: &DsaCmd| match part {
@@ -221,13 +236,17 @@ fn definitions(
                 let is_reads_only = first.kind == AssertMeta::READS_CHECK_ONLY;
                 if !is_assumed {
                     let flag = format!("bayleaf_fail_{}", first.id);
-                    has_open_check |= *assumed != BoogieExpr::BoolLit(true);
+                    let negated = if let Some(tid) = &first.track_id {
+                        all_track_ids.push(tid.clone());
+                        has_open_check = true;
+                        BoogieExpr::implies(BoogieExpr::var(tid), BoogieExpr::not(assumed.clone()))
+                    } else {
+                        has_open_check |= *assumed != BoogieExpr::BoolLit(true);
+                        BoogieExpr::not(assumed.clone())
+                    };
                     bool_defs.push((
                         flag.clone(),
-                        BoogieExpr::and(
-                            BoogieExpr::var(&cur_reach),
-                            BoogieExpr::not(assumed.clone()),
-                        ),
+                        BoogieExpr::and(BoogieExpr::var(&cur_reach), negated),
                     ));
                     goals.push(Goal {
                         checks,
@@ -240,9 +259,16 @@ fn definitions(
             }
             let next_r = format!("step_{step_counter}");
             step_counter += 1;
+            let step_fact = tracked_assume_id.map_or_else(
+                || assumed.clone(),
+                |tid| {
+                    all_track_ids.push(tid.to_owned());
+                    BoogieExpr::implies(BoogieExpr::var(tid), assumed.clone())
+                },
+            );
             bool_defs.push((
                 next_r.clone(),
-                BoogieExpr::and(BoogieExpr::var(&cur_reach), assumed.clone()),
+                BoogieExpr::and(BoogieExpr::var(&cur_reach), step_fact),
             ));
             cur_reach = next_r;
         }
@@ -253,6 +279,7 @@ fn definitions(
         bool_defs,
         goals,
         has_open_check,
+        all_track_ids,
     }
 }
 
@@ -279,11 +306,13 @@ fn plans_of_part(
         Some(part) if division == Division::Assertions => first_blocks(dsa, part),
         _ => HashSet::new(),
     };
+    let split_goals = division == Division::Assertions || has_tracked_assert(dsa);
     let Definitions {
         bool_defs,
         goals,
         has_open_check,
-    } = definitions(dsa, focus, division == Division::Assertions, &kept);
+        all_track_ids,
+    } = definitions(dsa, focus, split_goals, &kept);
     if !has_open_check {
         return Vec::new();
     }
@@ -329,7 +358,7 @@ fn plans_of_part(
             plans.push(VcPlan {
                 parts,
                 revealed: revealed.clone(),
-                ..plan_of_flags(&bool_defs, &dsa.vars, first_checks)
+                ..plan_of_flags(&bool_defs, &dsa.vars, first_checks, &all_track_ids)
             });
         }
     }
@@ -341,13 +370,14 @@ fn plan_of_flags(
     bool_defs: &[(String, BoogieExpr)],
     vars: &[(String, BoogieSort)],
     assertions: Vec<(AssertMeta, String)>,
+    all_track_ids: &[String],
 ) -> VcPlan {
     let goal = assertions
         .iter()
         .map(|(_, flag)| BoogieExpr::var(flag))
         .reduce(BoogieExpr::or)
         .unwrap_or(BoogieExpr::BoolLit(false));
-    build_sliced_plan(bool_defs, vars, assertions, goal)
+    build_sliced_plan(bool_defs, vars, assertions, goal, all_track_ids)
 }
 
 /// The definitions that each part can use: those that are visible at one of its assertions.
@@ -389,11 +419,27 @@ fn revealed_in_parts(
         .collect()
 }
 
+fn has_tracked_assert(dsa: &DsaResult) -> bool {
+    dsa.blocks.iter().any(|b| {
+        b.cmds.iter().any(|c| match c {
+            DsaCmd::TrackedAssume(..) => true,
+            DsaCmd::Assert(meta, _) => meta.track_id.is_some(),
+            DsaCmd::Goal(_, parts) => parts.iter().any(|p| match p {
+                DsaCmd::TrackedAssume(..) => true,
+                DsaCmd::Assert(meta, _) => meta.track_id.is_some(),
+                _ => false,
+            }),
+            _ => false,
+        })
+    })
+}
+
 fn build_sliced_plan(
     all_bool_defs: &[(String, BoogieExpr)],
     all_dsa_vars: &[(String, BoogieSort)],
     assertions: Vec<(AssertMeta, String)>,
     goal_formula: BoogieExpr,
+    all_track_ids: &[String],
 ) -> VcPlan {
     let def_idx: HashMap<&str, usize> = all_bool_defs
         .iter()
@@ -430,6 +476,15 @@ fn build_sliced_plan(
         .filter(|(name, _)| referenced_vars.contains(name.as_str()))
         .cloned()
         .collect();
+    let mut track_ids = Vec::new();
+    if !all_track_ids.is_empty() {
+        let mut seen = HashSet::new();
+        for id in all_track_ids {
+            if referenced_vars.contains(id.as_str()) && seen.insert(id.as_str()) {
+                track_ids.push(id.clone());
+            }
+        }
+    }
 
     VcPlan {
         bool_defs,
@@ -440,6 +495,8 @@ fn build_sliced_plan(
         resource_limit: None,
         time_limit: None,
         revealed: None,
+        track_ids,
+        visible_fn_dep_ids: Vec::new(),
     }
 }
 

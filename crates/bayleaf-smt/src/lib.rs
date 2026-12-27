@@ -39,6 +39,7 @@ pub struct VcSolveResult {
     pub resource_count: u64,
     pub error_detail: Option<String>,
     pub counterexample: Option<String>,
+    pub unsat_core: Vec<String>,
 }
 
 #[cfg(test)]
@@ -77,9 +78,13 @@ mod tests {
                 is_path_split: false,
                 is_focus: false,
                 is_forced: false,
+                track_id: None,
             }],
             flag_names: vec!["bayleaf_fail_0".to_owned()],
             parts: bayleaf_vc::VcParts::default(),
+            track_ids: Vec::new(),
+            visible_fn_dep_ids: Vec::new(),
+            hidden_functions: Vec::new(),
         };
         let invalid_vc = VerificationCondition {
             name: "invalid".to_owned(),
@@ -104,9 +109,13 @@ mod tests {
                 is_path_split: false,
                 is_focus: false,
                 is_forced: false,
+                track_id: None,
             }],
             flag_names: vec!["bayleaf_fail_0".to_owned()],
             parts: bayleaf_vc::VcParts::default(),
+            track_ids: Vec::new(),
+            visible_fn_dep_ids: Vec::new(),
+            hidden_functions: Vec::new(),
         };
         let rep = solve_vcs_detailed(&[valid_vc, invalid_vc], &opts);
         assert_eq!(rep.verdict, SolverVerdict::Sat);

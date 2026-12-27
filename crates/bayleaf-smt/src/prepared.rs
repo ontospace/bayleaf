@@ -255,6 +255,7 @@ const fn unsat_result(vc_index: usize, duration_micros: u64, resource_count: u64
         resource_count,
         error_detail: None,
         counterexample: None,
+        unsat_core: Vec::new(),
     }
 }
 
@@ -271,6 +272,7 @@ fn finalize_solve_report(results: Vec<Option<VcSolveResult>>) -> SolveReport {
                 resource_count: 0,
                 error_detail: Some("missing VC result".to_owned()),
                 counterexample: None,
+                unsat_core: Vec::new(),
             })
         })
         .collect();
