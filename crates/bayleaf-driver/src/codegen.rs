@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -82,6 +82,7 @@ pub fn run_codegen(
         optimize_erasable_datatype_wrappers: opts.optimize_erasable_datatype_wrappers,
         unicode_char: opts.unicode_char,
         enforce_determinism: opts.enforce_determinism,
+        emit_uncompilable_code: opts.emit_uncompilable_code,
         general_traits: opts.general_traits,
         outline: Outline::new(&units),
     };
@@ -89,6 +90,7 @@ pub fn run_codegen(
         map: &program.sources,
         use_basename: opts.use_basename_for_filename,
         show_snippets: opts.show_snippets,
+        verbose: opts.verbose,
     };
     let generated = match compile_with_sources(&resolved, &cg_opts, Some(sources)) {
         Ok(g) => g,
@@ -105,9 +107,25 @@ pub fn run_codegen(
 
     match opts.command {
         Command::Translate => write_translated_files(opts, target, &generated, stdout),
-        Command::Build => build_artifact(opts, target, &generated, stdout),
+        Command::Build => {
+            if writes_target_files(opts, target) {
+                let exit = write_translated_files(opts, target, &generated, stdout);
+                // Python and JavaScript run the translated files.
+                if exit != ExitValue::Success || matches!(target, Target::Py | Target::Js) {
+                    return exit;
+                }
+            }
+            build_artifact(opts, target, &generated, stdout)
+        }
         Command::Run | Command::Test => {
-            execute_generated(target, &generated, &opts.program_args, stdout)
+            if writes_target_files(opts, target) {
+                let exit = write_translated_files(opts, target, &generated, stdout);
+                if exit != ExitValue::Success {
+                    return exit;
+                }
+            }
+            let mut stdout = ProgramOutput::new(stdout, opts.verbose);
+            execute_generated(target, &generated, &opts.program_args, &mut stdout)
         }
         _ => ExitValue::DafnyError,
     }
@@ -154,6 +172,17 @@ fn compute_stem(opts: &DafnyOptions, primary_basename: &str) -> String {
     }
 }
 
+/// If `run` or `build` leaves the translated files next to the program. Dafny always does it for
+/// some targets; here an option must ask for it, or ask for the list of the files.
+fn writes_target_files(opts: &DafnyOptions, target: Target) -> bool {
+    let is_kept = match target {
+        Target::Py | Target::Go | Target::Rs => true,
+        Target::Js => opts.command == Command::Build,
+        Target::Cs | Target::Java => false,
+    };
+    opts.spill_translation || (opts.verbose && is_kept)
+}
+
 /// Writes the files to the places where Dafny puts them. The name from `--output` loses its extension.
 fn write_translated_files(
     opts: &DafnyOptions,
@@ -169,13 +198,13 @@ fn write_translated_files(
         return ExitValue::CompileError;
     }
 
-    let (folder, stem) = output_base(opts);
+    let (output_folder, stem) = output_base(opts);
     let folder = match target {
-        Target::Cs | Target::Js => folder,
-        Target::Py => folder.join(format!("{stem}-py")),
-        Target::Java => folder.join(format!("{stem}-java")),
-        Target::Go => folder.join(format!("{stem}-go")).join("src"),
-        Target::Rs => folder.join(format!("{stem}-rust")).join("src"),
+        Target::Cs | Target::Js => output_folder.clone(),
+        Target::Py => output_folder.join(format!("{stem}-py")),
+        Target::Java => output_folder.join(format!("{stem}-java")),
+        Target::Go => output_folder.join(format!("{stem}-go")).join("src"),
+        Target::Rs => output_folder.join(format!("{stem}-rust")).join("src"),
     };
     let class_name: String = (stem.chars())
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
@@ -204,6 +233,15 @@ fn write_translated_files(
         if let Err(err) = write_file_creating_parents(&dest, &content) {
             let _ = writeln!(stdout, "Error writing '{}': {err}", dest.display());
             return ExitValue::CompileError;
+        }
+        if opts.verbose {
+            let what = if is_entry {
+                "Wrote textual form of target program to"
+            } else {
+                "Additional output written to"
+            };
+            let shown = dest.strip_prefix(&output_folder).unwrap_or(&dest);
+            let _ = writeln!(stdout, "{what} {}", shown.display());
         }
     }
     ExitValue::Success
@@ -340,7 +378,7 @@ fn execute_generated(
     target: Target,
     generated: &GeneratedCode,
     args: &[String],
-    stdout: &mut impl io::Write,
+    stdout: &mut ProgramOutput<'_, impl io::Write>,
 ) -> ExitValue {
     let work_dir = match write_temp_sources("run", generated, stdout) {
         Ok(dir) => dir,
@@ -381,7 +419,7 @@ fn execute_java(
     entry_src: &Path,
     generated: &GeneratedCode,
     args: &[String],
-    stdout: &mut impl io::Write,
+    stdout: &mut ProgramOutput<'_, impl io::Write>,
 ) -> ExitValue {
     let classes_dir = work_dir.join("classes");
     if let Err(err) = fs::create_dir_all(&classes_dir) {
@@ -480,7 +518,11 @@ fn ensure_go_mod(work_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn execute_go(work_dir: &Path, args: &[String], stdout: &mut impl io::Write) -> ExitValue {
+fn execute_go(
+    work_dir: &Path,
+    args: &[String],
+    stdout: &mut ProgramOutput<'_, impl io::Write>,
+) -> ExitValue {
     if let Err(msg) = ensure_go_mod(work_dir) {
         let _ = writeln!(stdout, "{msg}");
         return ExitValue::CompileError;
@@ -520,7 +562,7 @@ fn execute_csharp(
     work_dir: &Path,
     entry_src: &Path,
     args: &[String],
-    stdout: &mut impl io::Write,
+    stdout: &mut ProgramOutput<'_, impl io::Write>,
 ) -> ExitValue {
     let bin_dir = work_dir.join("bin");
     let dll_path = bin_dir.join("bayleaf_build.dll");
@@ -636,7 +678,35 @@ fn compile_csharp(work_dir: &Path, src: &Path, dest: &Path) -> Result<(), String
 }
 
 /// Run the compiled program. Dafny has one exit code for a program that fails.
-fn run_child(cmd: &mut ProcessCommand, stdout: &mut impl io::Write) -> ExitValue {
+/// The output of `run` and `test`, with the line that `--verbose` prints before the program starts.
+struct ProgramOutput<'a, W: io::Write> {
+    out: &'a mut W,
+    is_verbose: bool,
+}
+
+impl<'a, W: io::Write> ProgramOutput<'a, W> {
+    const fn new(out: &'a mut W, is_verbose: bool) -> Self {
+        Self { out, is_verbose }
+    }
+}
+
+impl<W: io::Write> io::Write for ProgramOutput<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.out.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+fn run_child(
+    cmd: &mut ProcessCommand,
+    stdout: &mut ProgramOutput<'_, impl io::Write>,
+) -> ExitValue {
+    if stdout.is_verbose {
+        let _ = stdout.write_all(b"Running...\n\n");
+    }
     match cmd.output() {
         Ok(out) => {
             let _ = stdout.write_all(&out.stdout);

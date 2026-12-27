@@ -49,7 +49,12 @@ pub fn write_diagnostic(
     opts: &DafnyOptions,
     stdout: &mut impl io::Write,
 ) {
-    let rendered = diag.render(sources, opts.use_basename_for_filename, opts.show_snippets);
+    let (use_basename, show_snippets) = (opts.use_basename_for_filename, opts.show_snippets);
+    let rendered = if opts.verbose {
+        diag.render_verbose(sources, use_basename, show_snippets)
+    } else {
+        diag.render(sources, use_basename, show_snippets)
+    };
     let _ = stdout.write_all(rendered.as_bytes());
 }
 

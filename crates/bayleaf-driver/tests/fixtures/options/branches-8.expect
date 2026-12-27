@@ -1,0 +1,5 @@
+resolve --type-system-refresh ms.dfy
+ms.dfy(25,8): Error: Could not resolve the type of the source of the match expression. Please provide additional typing annotations.
+ms.dfy(25,8): Error: Could not resolve the type of the source of the match expression. Please provide additional typing annotations.
+2 resolution/type errors detected in ms.dfy
+[exit 2]

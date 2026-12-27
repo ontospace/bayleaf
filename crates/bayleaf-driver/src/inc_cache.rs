@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bayleaf_core::{
     Command, DafnyOptions, ExitValue, FunctionSyntax, GeneralTraits, LogAssertionDetail,
     LogBinding, LogCounterexample, LogFormatKind, LogMemberOutcome, LogMemberResult, LogSpan,
-    QuantifierSyntax, Sha256, hash_hex,
+    Progress, QuantifierSyntax, Sha256, hash_hex,
 };
 use bayleaf_smt::resolve_cache_root;
 
@@ -26,6 +26,8 @@ pub fn can_use_program_cache(opts: &DafnyOptions, stdin_override: Option<&str>) 
         && opts.bprint.is_none()
         && !opts.stdin
         && stdin_override.is_none()
+        // Its lines have the times of this run.
+        && opts.progress != Progress::Batch
         && !opts.inputs.is_empty()
 }
 
@@ -36,6 +38,8 @@ pub fn can_use_member_cache(opts: &DafnyOptions) -> bool {
         && !opts.strict_fresh_solver
         && opts.solver_log.is_none()
         && !opts.isolate_assertions
+        // A cached result has no time.
+        && opts.progress != Progress::Batch
         && !opts
             .boogie_options
             .iter()
@@ -75,7 +79,7 @@ impl ProgramCache {
     #[must_use]
     pub fn program_key(opts: &DafnyOptions, z3_version: &str) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-prog-v30");
+        h.update_str("bayleaf-prog-v31");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
@@ -88,6 +92,8 @@ impl ProgramCache {
         hash_opt_path(&mut h, opts.project_file.as_deref());
         h.update_bool(opts.use_basename_for_filename);
         h.update_bool(opts.show_snippets);
+        h.update_bool(opts.verbose);
+        h.update_bool(opts.progress == Progress::Symbol);
         hash_str_slice(&mut h, &opts.filter_symbol);
         hash_str_slice(&mut h, &opts.filter_position);
         h.update_bool(opts.verify_included_files);

@@ -1,0 +1,7 @@
+resolve verbose/refine.dfy --verbose
+refine.dfy(2,46): Error: a method declaration (f) can only refine a method (ID: ref_method_refines_method)
+refine.dfy(2,67): Error: a method cannot be changed into a ghost method in a refining module: m (ID: ref_mismatched_method_non_ghost)
+refine.dfy(2,33): Error: a module (T) must refine another module (ID: ref_module_must_refine_module_2)
+refine.dfy(2,7): Error: not resolving module '_module' because there were errors in resolving its nested module 'Der'
+4 resolution/type errors detected in refine.dfy
+[exit 2]

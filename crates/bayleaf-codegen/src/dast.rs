@@ -26,6 +26,7 @@ pub struct SourceNames<'a> {
     pub map: &'a SourceMap,
     pub use_basename: bool,
     pub show_snippets: bool,
+    pub verbose: bool,
 }
 
 /// Target-neutral compiled representation of a resolved Dafny program (ghost items erased).
@@ -197,7 +198,11 @@ impl<'a> CompiledProgram<'a> {
         self.sources.map_or_else(
             || format!("(0,-1): Error: {}", error.message),
             |s| {
-                let text = error.render(s.map, s.use_basename, s.show_snippets);
+                let text = if s.verbose {
+                    error.render_verbose(s.map, s.use_basename, s.show_snippets)
+                } else {
+                    error.render(s.map, s.use_basename, s.show_snippets)
+                };
                 // Only a snippet has an empty line after it.
                 let lines = if s.show_snippets {
                     &text

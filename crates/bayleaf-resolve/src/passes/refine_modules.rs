@@ -271,6 +271,9 @@ fn merge_item(
     let (result, out) = merge_module(&item.decl, name, base, copy, ghost_functions);
     for (span, message) in out.errors {
         ctx.error(span, message);
+        if let (Some(id), Some(last)) = (out.error_ids.get(&span), ctx.diagnostics.last_mut()) {
+            last.id = Some(id);
+        }
     }
     (pending.type_replacements).extend(out.replacements.into_iter().map(|r| (child, r)));
     pending.added_assignments.extend(out.added_assignments);

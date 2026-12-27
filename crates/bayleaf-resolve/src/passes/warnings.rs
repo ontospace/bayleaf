@@ -746,16 +746,13 @@ impl HirVisitor for Finder<'_> {
             // Dafny looks at the triggers two times.
             (triggers.iter().flatten()).for_each(|e| self.visit_expr(e));
         }
-        if let TypedExprKind::Old { expr: value, .. } = &expr.kind {
-            let mut free = FreeVars::new(self.ctx);
-            free.has_statements = true;
-            free.visit_expr(value);
-            if !free.uses_heap {
-                self.found.linter.push(Diagnostic::warning(
-                    keyword(expr.span, "old"),
-                    "Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect",
-                ));
-            }
+        if let TypedExprKind::Old { expr: value, .. } = &expr.kind
+            && !reads_heap(self.ctx, value)
+        {
+            self.found.linter.push(Diagnostic::warning(
+                keyword(expr.span, "old"),
+                "Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect",
+            ));
         }
         if matches!(expr.kind, TypedExprKind::Quantifier { .. })
             && self.ctx.exists_implications.contains(&expr.span)
@@ -836,6 +833,15 @@ fn is_mutable_field(ctx: &ResolverCtx, receiver: &Ty, owner: Option<DefId>, name
     }
     let is_reference = |id: &DefId| ctx.class_decl(*id).is_some() || ctx.trait_decl(*id).is_some();
     owner.as_ref().is_some_and(is_reference) && ctx.program.traits.iter().any(|t| has(&t.fields))
+}
+
+/// Does the value of an expression in `old` depend on the heap?
+#[must_use]
+pub fn reads_heap(ctx: &ResolverCtx, value: &TypedExpr) -> bool {
+    let mut free = FreeVars::new(ctx);
+    free.has_statements = true;
+    free.visit_expr(value);
+    free.uses_heap
 }
 
 /// The variables of an expression in their order, and whether its value depends on the heap.

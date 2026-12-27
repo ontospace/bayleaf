@@ -4,6 +4,17 @@ use std::path::{Path, PathBuf};
 use crate::exit::ExitValue;
 use crate::options::{ProjectValue, ValueKind, is_dafny_option, option_kind};
 
+/// What `verify --progress` prints while it verifies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Progress {
+    #[default]
+    None,
+    /// A line before each declaration.
+    Symbol,
+    /// Also a line after each verification condition.
+    Batch,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Version,
@@ -123,6 +134,13 @@ pub struct DafnyOptions {
     pub extract_counterexample: bool,
     pub reads_clauses_on_methods: bool,
     pub enforce_determinism: bool,
+    /// Adds the identifier and the explanation of errors, and the files that the compiler writes.
+    pub verbose: bool,
+    pub progress: Progress,
+    /// Keeps the translated source files of `run` and `build`.
+    pub spill_translation: bool,
+    /// Writes the code for Rust also if the program has a construct that Rust does not support.
+    pub emit_uncompilable_code: bool,
     /// The names of the options on the command line. They win against a project file.
     pub given: BTreeSet<String>,
     pub track_print_effects: bool,
@@ -213,6 +231,10 @@ impl Default for DafnyOptions {
             extract_counterexample: false,
             reads_clauses_on_methods: false,
             enforce_determinism: false,
+            verbose: false,
+            progress: Progress::None,
+            spill_translation: false,
+            emit_uncompilable_code: false,
             given: BTreeSet::new(),
             track_print_effects: false,
             relax_definite_assignment: false,
@@ -490,9 +512,19 @@ impl DafnyOptions {
                     flag.skip_optional_value();
                 }
             }
+            "verbose" => opts.verbose = flag.boolean()?,
+            "spill-translation" => opts.spill_translation = flag.boolean()?,
+            "emit-uncompilable-code" => opts.emit_uncompilable_code = flag.boolean()?,
+            "progress" => {
+                let level = flag.value()?;
+                opts.progress = match level.to_ascii_lowercase().as_str() {
+                    "symbol" => Progress::Symbol,
+                    "batch" => Progress::Batch,
+                    _ => Progress::None,
+                };
+            }
             // Recognized informational / compatibility flags accepted without error.
-            "progress"
-            | "log-level"
+            "log-level"
             | "log-location"
             | "boogie-filter"
             | "rprint"

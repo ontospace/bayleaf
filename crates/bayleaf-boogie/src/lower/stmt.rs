@@ -1066,6 +1066,11 @@ fn check_trait_override_method_contracts<S: BuildHasher + Clone>(
             else_cmds: Vec::new(),
         });
     }
+
+    if !pre_cmds.iter().any(cmd_has_assert) {
+        let meta = ctx.alloc_assert(m.span, None, "trait override check", "override check");
+        pre_cmds.push(BoogieCmd::Assert(meta, BoogieExpr::BoolLit(true)));
+    }
 }
 
 fn check_trait_override_decreases<S: BuildHasher + Clone>(

@@ -65,6 +65,7 @@ pub fn run_measure_complexity(
                 &opts,
                 stdout,
                 None,
+                None,
             );
             // Dafny has no task for a member without assertions.
             members.extend(logs.into_iter().filter(|m| !m.assertions.is_empty()));
@@ -172,7 +173,7 @@ fn run_iterations_parallel(
                         opts.iterations
                     );
                     let (result, _, logs) = verify_boogie_collecting_logs(
-                        rewritten, boogie, 0, sources, &iter_opts, &mut buf, None,
+                        rewritten, boogie, 0, sources, &iter_opts, &mut buf, None, None,
                     );
                     let filtered = logs
                         .into_iter()

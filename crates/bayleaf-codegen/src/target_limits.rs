@@ -1,5 +1,6 @@
 //! The messages of Dafny's backends for the constructs that they do not support.
 
+use bayleaf_core::error_ids::error_detail;
 use bayleaf_core::{Diagnostic, Span};
 use bayleaf_resolve::types::{DefId, Ty};
 use bayleaf_syntax::BinOp;
@@ -13,15 +14,46 @@ use crate::dast::CompiledProgram;
 pub const MAX_RUST_BV_WIDTH: u32 = 128;
 
 const FEATURE: &str = "Feature not supported for this compilation target:";
+/// The identifier of an error that stops a backend of Dafny.
+const STOPS: &str = "f_unsupported_feature";
+const CONTINUES: &str = "c_unsupported_feature";
+const EMIT_HINT: &str =
+    ". To continue despite this issue, you can compile with the option --emit-uncompilable-code";
 
 /// The error of a backend of Dafny for an operation that it does not support.
 #[must_use]
 pub fn unsupported(cp: &CompiledProgram<'_>, at: Option<Span>, operation: &str) -> String {
     let message = format!("Unsupported Invalid Operation: {operation}");
+    render_error(cp, at, message, STOPS)
+}
+
+fn render_error(
+    cp: &CompiledProgram<'_>,
+    at: Option<Span>,
+    message: String,
+    id: &'static str,
+) -> String {
+    let is_verbose = cp.sources.is_some_and(|sources| sources.verbose);
     match at {
-        Some(at) => cp.render(&Diagnostic::error(at, message)),
+        Some(at) => cp.render(&Diagnostic::error(at, message).with_id(id)),
+        None if is_verbose => {
+            let text = format!("(0,-1): Error: {message} (ID: {id})\n{}", error_detail(id));
+            text.trim_end().to_owned()
+        }
         None => format!("(0,-1): Error: {message}"),
     }
+}
+
+/// The error for a feature after which the backend of Dafny continues.
+#[must_use]
+pub fn reported_feature_error(cp: &CompiledProgram<'_>, at: Option<Span>, name: &str) -> String {
+    render_error(cp, at, format!("{FEATURE} {name}"), CONTINUES)
+}
+
+/// If Dafny ignores this error with `--emit-uncompilable-code`.
+#[must_use]
+pub fn is_recoverable(error: &str) -> bool {
+    error.contains("Unsupported Invalid Operation: ") || error.contains(EMIT_HINT)
 }
 
 /// The error of a backend of Dafny for a language feature that it does not support.
@@ -32,16 +64,8 @@ pub fn feature_error(
     at: Option<Span>,
     name: &str,
 ) -> String {
-    let hint = if target == Target::Rs {
-        ". To continue despite this issue, you can compile with the option --emit-uncompilable-code"
-    } else {
-        ""
-    };
-    let message = format!("{FEATURE} {name}{hint}");
-    match at {
-        Some(at) => cp.render(&Diagnostic::error(at, message)),
-        None => format!("(0,-1): Error: {message}"),
-    }
+    let hint = if target == Target::Rs { EMIT_HINT } else { "" };
+    render_error(cp, at, format!("{FEATURE} {name}{hint}"), STOPS)
 }
 
 /// The error of Dafny's Rust backend for the cast of a value of a type parameter to its bound.

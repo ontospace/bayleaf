@@ -33,6 +33,8 @@ pub struct TypeReplacement {
 #[derive(Debug, Default)]
 pub struct MergeResult {
     pub errors: Vec<(Span, String)>,
+    /// Dafny's identifiers of the errors whose message is not enough to find it.
+    pub error_ids: HashMap<Span, &'static str>,
     pub replacements: Vec<TypeReplacement>,
     /// The assignments that a refining method adds to an inherited body.
     pub added_assignments: Vec<Span>,
@@ -416,12 +418,12 @@ impl Merger<'_> {
                 let message = format!("a module export ({}) must refine another export", name.name);
                 self.error(name.span, message);
             }
+            (own, base) if is_abstract_type(base) => self.replace_abstract_type(own, base, name),
             (TopDecl::Module(_) | TopDecl::Import(_), _)
             | (_, TopDecl::Module(_) | TopDecl::Import(_)) => {
                 let message = format!("a module ({}) must refine another module", name.name);
                 self.error(name.span, message);
             }
-            (own, base) if is_abstract_type(base) => self.replace_abstract_type(own, base, name),
             (own, _) if is_abstract_type(own) => self.error(
                 name.span,
                 format!(
@@ -496,7 +498,10 @@ impl Merger<'_> {
             TopDecl::Module(_) | TopDecl::Import(_) | TopDecl::Export(_)
         ) {
             let message = format!("a module ({}) must refine another module", name.name);
-            return self.error(name.span, message);
+            self.error(name.span, message);
+            let id = "ref_module_must_refine_module_2";
+            self.out.error_ids.insert(name.span, id);
+            return;
         }
         let kind = what_kind(own);
         self.out.replacements.push(TypeReplacement {

@@ -3691,12 +3691,16 @@ fn emit_const_type_constraint(
         return;
     }
     if let Some(tc) = ctx.is_constraint(lowered, ty) {
-        let meta = ctx.alloc_assert(
-            expr.span,
-            None,
-            format!("constant initializer must satisfy type '{ty}'"),
-            AssertMeta::TYPE_CHECK,
-        );
+        let msg = match ty {
+            Ty::Newtype { .. } => {
+                format!("result of operation might violate newtype constraint for '{ty}'")
+            }
+            Ty::Subset { .. } => {
+                format!("value does not satisfy the subset constraints of '{ty}'")
+            }
+            _ => format!("constant initializer must satisfy type '{ty}'"),
+        };
+        let meta = ctx.alloc_assert(expr.span, None, msg, AssertMeta::TYPE_CHECK);
         cmds.push(BoogieCmd::Assert(meta, tc));
     }
 }

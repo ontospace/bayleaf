@@ -3345,6 +3345,60 @@ pub(crate) fn build_destruct_bindings(
     }
 }
 
+fn unknown_match_source(what: &str) -> String {
+    format!(
+        "Could not resolve the type of the source of the match {what}. Please provide additional \
+         typing annotations."
+    )
+}
+
+/// Is the type of the source of a `match` known? If not, Dafny does not look at the cases, but with
+/// the refreshed type system it does, see [`report_unknown_source`].
+pub fn has_match_source_type(
+    ctx: &mut ResolverCtx,
+    scope: &LocalScope,
+    source: &TypedExpr,
+    what: &str,
+    span: Span,
+) -> bool {
+    let Ty::Proxy(id) = ctx.unifier.resolve(&source.ty) else {
+        return true;
+    };
+    // An integer literal without another use has the type `int`.
+    if ctx.unifier.is_numeric_proxy(id) {
+        if !ctx.type_system_refresh {
+            let _ = ctx.unifier.unify(&source.ty, &Ty::Int);
+        }
+        return true;
+    }
+    let is_local = matches!(source.kind, TypedExprKind::Local(id, _)
+        if scope.unannotated_locals.contains(&id));
+    if !is_local || ctx.included_files.contains(&span.file.source()) {
+        return true;
+    }
+    if !ctx.type_system_refresh {
+        ctx.error(span, unknown_match_source(what));
+    }
+    false
+}
+
+/// With the refreshed type system, each name in a pattern needs the type of the source.
+pub fn report_unknown_source(
+    ctx: &mut ResolverCtx,
+    pattern: &Pattern,
+    resolved: &TypedPattern,
+    source: Span,
+) {
+    match pattern {
+        // The name of a constant does not need it.
+        Pattern::Ident(_) if matches!(resolved, TypedPattern::Lit(_)) => {}
+        Pattern::Ident(_) | Pattern::Ctor { .. } | Pattern::Tuple { .. } => {
+            ctx.error(source, unknown_match_source("expression"));
+        }
+        _ => {}
+    }
+}
+
 fn resolve_match_expr(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -3354,27 +3408,26 @@ fn resolve_match_expr(
     span: Span,
 ) -> TypedExpr {
     let r_scrut = resolve_expr(ctx, scope, scrutinee, None);
-    let scrut_ty = ctx.unifier.resolve(&r_scrut.ty);
-    if !ctx.type_system_refresh
-        && matches!(scrut_ty, Ty::Proxy(_))
-        && matches!(
-            r_scrut.kind,
-            TypedExprKind::Local(id, _) if scope.unannotated_locals.contains(&id)
-        )
-        && !ctx.included_files.contains(&span.file.source())
-    {
-        ctx.error(
-            r_scrut.span,
-            "the type of the match expression scrutinee is underspecified",
-        );
-    }
+    let mut has_type = has_match_source_type(ctx, scope, &r_scrut, "expression", span);
+    let cases = if has_type || ctx.type_system_refresh {
+        cases
+    } else {
+        &[]
+    };
     let mut r_cases = Vec::with_capacity(cases.len());
     let mut result_ty = expected.cloned();
     let (errors, mut pattern_errors) = (ctx.diagnostics.len(), Vec::new());
     for case in cases {
         scope.push_frame();
         let before = ctx.diagnostics.len();
-        let pat = resolve_pattern(ctx, scope, &case.pattern, &scrut_ty);
+        let cur_scrut_ty = ctx.unifier.resolve(&r_scrut.ty);
+        let pat = resolve_pattern(ctx, scope, &case.pattern, &cur_scrut_ty);
+        if !has_type && !matches!(ctx.unifier.resolve(&r_scrut.ty), Ty::Proxy(_)) {
+            has_type = true;
+        }
+        if !has_type {
+            report_unknown_source(ctx, &case.pattern, &pat, r_scrut.span);
+        }
         keep_pattern_types(ctx, &r_scrut, &pat);
         let after = ctx.diagnostics.len();
         pattern_errors.append(&mut ctx.pattern_errors);
@@ -8565,12 +8618,24 @@ struct CompSpec<'a> {
     span: Span,
 }
 
+pub(crate) fn note_trigger_attrs(
+    ctx: &mut ResolverCtx,
+    attrs: &[bayleaf_syntax::Attribute],
+    span: Span,
+) {
+    if !attrs.is_empty() {
+        let attrs = super::triggers::TriggerAttrs::new(attrs);
+        ctx.trigger_attrs.insert(span, attrs);
+    }
+}
+
 fn resolve_comprehension(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     spec: CompSpec<'_>,
     expected: Option<&Ty>,
 ) -> TypedExpr {
+    note_trigger_attrs(ctx, spec.attrs, spec.span);
     let in_start = ctx.deferred_in_bounds.len();
     scope.push_frame();
     let (r_binders, dom_preds) =
@@ -8665,6 +8730,7 @@ fn resolve_quantifier(
     scope: &mut LocalScope,
     spec: QuantSpec<'_>,
 ) -> TypedExpr {
+    note_trigger_attrs(ctx, spec.attrs, spec.span);
     let in_start = ctx.deferred_in_bounds.len();
     scope.push_frame();
     let (r_binders, dom_preds) =

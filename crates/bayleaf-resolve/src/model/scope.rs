@@ -203,6 +203,41 @@ pub struct OperandCheck {
     pub span: Span,
 }
 
+/// The attributes of a quantifier that change the search for its triggers.
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct TriggerAttrs {
+    /// Dafny looks for no trigger: there is one, or `{:autotriggers false}`.
+    pub(crate) has_own: bool,
+    pub(crate) allows_loops: bool,
+    pub(crate) no_rewrite: bool,
+    pub(crate) no_warning: bool,
+    pub(crate) no_split: bool,
+}
+
+impl TriggerAttrs {
+    #[must_use]
+    pub fn new(attrs: &[bayleaf_syntax::Attribute]) -> Self {
+        let has = |name: &str| attrs.iter().any(|attr| attr.name == name);
+        let is_off = |name: &str| {
+            attrs.iter().any(|attr| {
+                attr.name == name
+                    && matches!(
+                        attr.args.as_slice(),
+                        [bayleaf_syntax::Expr::BoolLit(false, _)]
+                    )
+            })
+        };
+        Self {
+            has_own: has("trigger") || is_off("autotriggers"),
+            allows_loops: has("matchingloop"),
+            no_rewrite: is_off("matchinglooprewrite"),
+            no_warning: has("nowarn") || has("auto_generated"),
+            no_split: is_off("split"),
+        }
+    }
+}
+
 /// Shared resolution state across all compilation units.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ResolverCtx {
@@ -273,6 +308,8 @@ pub struct ResolverCtx {
     pub enforce_determinism: bool,
     /// With `--warn-missing-constructor-parentheses`, the patterns that need parentheses, as text.
     pub bare_patterns: Option<HashMap<Span, String>>,
+    /// The attributes of quantifiers and comprehensions that change the search for triggers.
+    pub trigger_attrs: HashMap<Span, TriggerAttrs>,
     pub included_files: HashSet<FileId>,
     /// All written types. A type that is resolved again is here again.
     pub written_types: Vec<WrittenType>,
@@ -379,6 +416,7 @@ impl ResolverCtx {
             exists_implications: HashSet::new(),
             enforce_determinism: false,
             bare_patterns: None,
+            trigger_attrs: HashMap::new(),
             included_files: HashSet::new(),
             written_types: Vec::new(),
             line_starts: HashMap::new(),

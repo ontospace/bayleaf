@@ -9,12 +9,13 @@ mod format;
 mod inc_cache;
 mod inputs;
 mod pipeline;
+mod progress;
 mod report_order;
 mod task_names;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,8 +27,9 @@ use bayleaf_boogie::{
 use bayleaf_core::config::CliError;
 use bayleaf_core::{
     Command, DafnyOptions, Diagnostic, ExitValue, LogAssertionDetail, LogCounterexample,
-    LogMemberOutcome, LogMemberResult, LogSpan, SourceMap, Span, format_resolve_success_summary,
-    format_verify_summary, format_verify_summary_full, hash_hex, parse_cli_args,
+    LogMemberOutcome, LogMemberResult, LogSpan, Progress, SourceMap, Span,
+    format_resolve_success_summary, format_verify_summary, format_verify_summary_full, hash_hex,
+    parse_cli_args,
 };
 use bayleaf_smt::{
     PreparedSolveStats, VcSolveResult, Z3Status, active_z3_version, can_use_ast_path,
@@ -49,6 +51,7 @@ use pipeline::{
     load_and_parse, resolve_loaded, write_diagnostic, write_file_creating_parents,
     write_log_formats,
 };
+use progress::{ProgressPlan, ProgressWriter};
 
 const DAFNY_COMPAT_VERSION: &str = "4.11.1+97b3bc0";
 const WARNINGS_FAILED_MSG: &[u8] =
@@ -282,6 +285,14 @@ fn run_resolve_or_verify(
     let rewritten = bayleaf_rewrite::rewrite_program_owned(resolved, opts);
     let rewrite_us = elapsed_us(t_rewrite);
 
+    let progress = (opts.progress != Progress::None).then(|| {
+        ProgressPlan::new(
+            &rewritten.program,
+            &program.loaded.units,
+            &program.sources,
+            opts,
+        )
+    });
     let mut verify_diag_buf: Vec<u8> = Vec::new();
     let (exit, summary, log_members) = verify_collecting_logs(
         &rewritten,
@@ -289,6 +300,7 @@ fn run_resolve_or_verify(
         opts,
         &mut verify_diag_buf,
         prof.then_some((t_total, load_parse_us, resolve_us, rewrite_us)),
+        progress.as_ref(),
     );
     let exit = if opts.log_format_error.is_some() {
         ExitValue::VerificationError
@@ -382,7 +394,7 @@ pub(crate) fn verify_rewritten_program(
     stdout: &mut impl io::Write,
 ) -> ExitValue {
     let (exit, summary, log_members) =
-        verify_collecting_logs(rewritten, sources, opts, stdout, None);
+        verify_collecting_logs(rewritten, sources, opts, stdout, None, None);
     let _ = stdout.write_all(summary.as_bytes());
     if let Err(log_exit) = write_log_formats(opts, &log_members, stdout) {
         return log_exit;
@@ -398,16 +410,17 @@ fn verify_collecting_logs(
     opts: &DafnyOptions,
     diag_out: &mut impl io::Write,
     prof_hdr: Option<(Instant, u128, u128, u128)>,
+    progress: Option<&ProgressPlan>,
 ) -> (ExitValue, String, Vec<LogMemberResult>) {
     let t_boogie = Instant::now();
     let boogie = translate_to_boogie(rewritten, opts);
     let boogie_us = prof_hdr.map_or(0, |_| t_boogie.elapsed().as_micros());
     verify_boogie_collecting_logs(
-        rewritten, &boogie, boogie_us, sources, opts, diag_out, prof_hdr,
+        rewritten, &boogie, boogie_us, sources, opts, diag_out, prof_hdr, progress,
     )
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) fn verify_boogie_collecting_logs(
     rewritten: &bayleaf_rewrite::RewrittenProgram,
     boogie: &bayleaf_boogie::BoogieProgram,
@@ -416,6 +429,7 @@ pub(crate) fn verify_boogie_collecting_logs(
     opts: &DafnyOptions,
     diag_out: &mut impl io::Write,
     prof_hdr: Option<(Instant, u128, u128, u128)>,
+    progress: Option<&ProgressPlan>,
 ) -> (ExitValue, String, Vec<LogMemberResult>) {
     if let Some(bprint_path) = &opts.bprint
         && let Err(err) = write_file_creating_parents(bprint_path, &format_boogie_program(boogie))
@@ -549,6 +563,7 @@ pub(crate) fn verify_boogie_collecting_logs(
         })
     };
 
+    let mut diag_out = ProgressWriter::new(diag_out, progress);
     let mut dirty_by_proc: HashMap<&str, Vec<usize>> = HashMap::new();
     for (vc_idx, vc) in vcs.iter().enumerate() {
         dirty_by_proc
@@ -559,6 +574,7 @@ pub(crate) fn verify_boogie_collecting_logs(
 
     for proc_decl in report_order::in_text_order(&boogie.procs, &rewritten.program, sources) {
         let member_name = task_names::dafny_member_name(&rewritten.program, &proc_decl.name);
+        diag_out.start_member(&member_name);
         if let Some(&cached_rlim) = tier2_hits.get(&proc_decl.name) {
             verified_count += 1;
             log_members.push(build_cached_log_member(
@@ -636,12 +652,12 @@ pub(crate) fn verify_boogie_collecting_logs(
                         }
                         let modules = &rewritten.program.refining_modules;
                         let diag = diag.with_refining_module(modules);
-                        write_diagnostic(&diag, sources, opts, diag_out);
+                        write_diagnostic(&diag, sources, opts, &mut diag_out);
                     }
                     if vc_errors == 0 {
                         vc_errors = 1;
                         let diag = Diagnostic::error(vc.span, "verification failed");
-                        write_diagnostic(&diag, sources, opts, diag_out);
+                        write_diagnostic(&diag, sources, opts, &mut diag_out);
                     }
                     error_count += vc_errors;
                     if opts.extract_counterexample
@@ -658,13 +674,23 @@ pub(crate) fn verify_boogie_collecting_logs(
                         "Verification of '{}' timed out after {secs} seconds. (the limit can be increased using --verification-time-limit)",
                         vc.member_name
                     );
-                    write_diagnostic(&Diagnostic::error(vc.span, msg), sources, opts, diag_out);
+                    write_diagnostic(
+                        &Diagnostic::error(vc.span, msg),
+                        sources,
+                        opts,
+                        &mut diag_out,
+                    );
                     LogMemberOutcome::TimedOut
                 }
                 Z3Status::OutOfResource => {
                     out_of_resource_count += 1;
                     let msg = format!("Verification out of resource ({})", vc.member_name);
-                    write_diagnostic(&Diagnostic::error(vc.span, msg), sources, opts, diag_out);
+                    write_diagnostic(
+                        &Diagnostic::error(vc.span, msg),
+                        sources,
+                        opts,
+                        &mut diag_out,
+                    );
                     LogMemberOutcome::OutOfResource
                 }
                 Z3Status::Unknown => {
@@ -673,7 +699,12 @@ pub(crate) fn verify_boogie_collecting_logs(
                         .error_detail
                         .clone()
                         .unwrap_or_else(|| "Verification inconclusive".to_owned());
-                    write_diagnostic(&Diagnostic::error(vc.span, msg), sources, opts, diag_out);
+                    write_diagnostic(
+                        &Diagnostic::error(vc.span, msg),
+                        sources,
+                        opts,
+                        &mut diag_out,
+                    );
                     LogMemberOutcome::Inconclusive
                 }
             };
@@ -713,6 +744,8 @@ pub(crate) fn verify_boogie_collecting_logs(
             });
         }
     }
+
+    diag_out.finish(opts.progress, &log_members, opts.isolate_assertions);
 
     let summary = format_verify_summary_full(
         verified_count,

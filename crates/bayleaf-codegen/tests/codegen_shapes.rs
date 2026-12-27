@@ -38,6 +38,7 @@ fn options(target: Target, stem: &str) -> CodegenOptions {
         optimize_erasable_datatype_wrappers: true,
         unicode_char: true,
         enforce_determinism: true,
+        emit_uncompilable_code: false,
         general_traits: GeneralTraits::Legacy,
         outline: Outline::default(),
     }

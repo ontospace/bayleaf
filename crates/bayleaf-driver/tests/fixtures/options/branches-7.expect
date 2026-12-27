@@ -1,0 +1,5 @@
+resolve ms.dfy
+ms.dfy(20,2): Error: Could not resolve the type of the source of the match statement. Please provide additional typing annotations.
+ms.dfy(25,2): Error: Could not resolve the type of the source of the match statement. Please provide additional typing annotations.
+2 resolution/type errors detected in ms.dfy
+[exit 2]

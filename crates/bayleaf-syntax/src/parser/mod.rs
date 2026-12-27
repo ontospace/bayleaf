@@ -279,7 +279,21 @@ impl<'a> Parser<'a> {
                 ident.span,
                 "cannot declare identifier beginning with underscore",
             );
+            if allow_wildcard {
+                self.identify_last("p_no_leading_underscore");
+            }
         }
+    }
+
+    /// The name of a parameter. Dafny's grammar gives its errors another identifier than those of
+    /// other declarations.
+    pub(crate) fn parse_formal_name(&mut self) -> Ident {
+        let count = self.diagnostics.len();
+        let ident = self.parse_declared_ident();
+        if self.diagnostics.len() > count && ident.name.starts_with('_') {
+            self.identify_last("p_no_leading_underscore");
+        }
+        ident
     }
 
     fn try_parse_ident(&mut self) -> Option<Ident> {

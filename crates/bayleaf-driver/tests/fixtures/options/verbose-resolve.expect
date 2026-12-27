@@ -1,0 +1,9 @@
+resolve verbose/resolve.dfy --verbose
+resolve.dfy(1,44): Warning: constructors no longer need 'this' to be listed in modifies clauses (ID: g_deprecated_this_in_constructor_modifies_clause)
+resolve.dfy(15,2): Warning: assume statement has no {:axiom} annotation (ID: r_assume_statement_without_axiom)
+resolve.dfy(5,27): Error: a loop in a by block is not allowed to use 'modifies' clauses (ID: r_loop_may_not_use_modifies)
+resolve.dfy(6,29): Error: a loop in a by block is not allowed to use 'modifies' clauses (ID: r_loop_in_proof_may_not_use_modifies)
+resolve.dfy(12,8): Error: a call to a ghost function is allowed only in specification contexts (consider declaring the function without the 'ghost' keyword) (ID: r_ghost_call_only_in_specification_function_4)
+resolve.dfy(14,8): Error: ghost variables such as g are allowed only in specification contexts. g was inferred to be ghost based on its declaration or initialization. (ID: r_ghost_var_only_in_specifications)
+4 resolution/type errors detected in resolve.dfy
+[exit 2]

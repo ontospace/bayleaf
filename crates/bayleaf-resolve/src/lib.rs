@@ -123,7 +123,13 @@ pub fn resolve_units(
         Vec::new()
     };
     let matches = passes::redundant_branches::find_redundant_branches(&ctx);
+    let triggers = if opts.manual_triggers {
+        Vec::new()
+    } else {
+        passes::triggers::find_missing_triggers(&ctx)
+    };
     let late = passes::shadow::LateWarnings {
+        triggers,
         matches,
         precedence: passes::precedence::find_precedence_warnings(&ctx, units),
         phases,

@@ -1,0 +1,79 @@
+resolve verbose/parse.dfy --verbose
+parse.dfy(1,7): Error: cannot declare identifier beginning with underscore (ID: p_no_leading_underscore_2)
+User-declared identifiers may not begin with an underscore;
+such identifiers are reserved for internal use.
+In match statements and expressions, an identifier
+that is a single underscore is used as a wild-card match.
+parse.dfy(1,10): Error: cannot declare identifier beginning with underscore (ID: p_no_leading_underscore)
+User-declared identifiers may not begin with an underscore;
+such identifiers are reserved for internal use.
+In match statements and expressions, an identifier
+that is a single underscore is used as a wild-card match.
+parse.dfy(1,25): Error: cannot declare identifier beginning with underscore (ID: p_no_leading_underscore)
+User-declared identifiers may not begin with an underscore;
+such identifiers are reserved for internal use.
+In match statements and expressions, an identifier
+that is a single underscore is used as a wild-card match.
+parse.dfy(1,44): Error: cannot declare identifier beginning with underscore (ID: p_no_leading_underscore)
+User-declared identifiers may not begin with an underscore;
+such identifiers are reserved for internal use.
+In match statements and expressions, an identifier
+that is a single underscore is used as a wild-card match.
+parse.dfy(2,53): Error: Ambiguous use of ==> and <==. Use parentheses to disambiguate. (ID: p_ambiguous_implies_2)
+The `==>` and `<==` operators have the same precedence but do not associate with each other.
+You must use parentheses to show how they are grouped. Write `p ==> q <== r` as either
+`(p ==> q) <== r` or `p ==> (q <== r)`.
+In contrast, `p ==> q ==> r` is `p ==> (q ==> r)` and
+`p <== q <== r` is `(p <== q) <== r`.
+See [this section](../DafnyRef/DafnyRef#sec-implication-and-reverse-implication) for more information.
+parse.dfy(2,75): Error: Ambiguous use of ==> and <==. Use parentheses to disambiguate. (ID: p_ambiguous_implies)
+The `==>` and `<==` operators have the same precedence but do not associate with each other.
+You must use parentheses to show how they are grouped. Write `p ==> q <== r` as either
+`(p ==> q) <== r` or `p ==> (q <== r)`.
+In contrast, `p ==> q ==> r` is `p ==> (q ==> r)` and
+`p <== q <== r` is `(p <== q) <== r`.
+See [this section](../DafnyRef/DafnyRef#sec-implication-and-reverse-implication) for more information.
+parse.dfy(3,25): Error: seq type expects only one type argument (ID: p_seq_display_has_one_type_argument)
+The built-in `seq` (sequence) type takes one type parameter, which in some situations is inferred.
+That type parameter is the type of the sequence elements.
+parse.dfy(3,70): Error: invalid real literal (no whitespace allowed after leading dot) (ID: p_bad_decimal_number_format)
+This error can only result from an internal bug in the Dafny parser.
+The parser recognizes a legitimate Dafny decimal number 
+and then passes that string to a library routine to create a BigDecimal. 
+Given the parser logic, that parsing should never fail.
+parse.dfy(4,9): Error: sorry, arrays of that many dimensions (99999999999) are not supported (ID: p_array_dimension_too_large)
+A multi-dimensional array type name is the characters 'array' followed by
+a positive integer literal. However, dafny only supports numbers of 
+dimensions up to the largest signed 32-bit integer (2147483647).
+In practice (as of v3.9.1) dimensions of more than a few can take 
+overly long to resolve ([Issue #3180](https://github.com/dafny-lang/dafny/issues/3180)).
+parse.dfy(5,9): Error: sorry, bitvectors that wide (99999999999) are not supported (ID: p_bitvector_too_large)
+A bitvector type name is the characters 'bv' followed by a non-negative
+integer literal. However, dafny only supports widths up to the largest
+signed 32-bit integer (2147483647).
+parse.dfy(7,0): Error: the phrase 'function method' is not allowed when using --function-syntax:4; to declare a compiled function, use just 'function' (ID: p_deprecating_function_method)
+From Dafny 4 on, the phrases `function method` and `predicate method` are no
+longer accepted. Use `function` for compiled, non-ghost functions and
+`ghost function` for non-compiled, ghost functions, and similarly for predicates.
+See [the documentation here](https://dafny.org/latest/DafnyRef/DafnyRef#sec-function-syntax).
+parse.dfy(8,0): Error: the phrase 'predicate method' is not allowed when using --function-syntax:4; to declare a compiled predicate, use just 'predicate' (ID: p_deprecating_predicate_method)
+From Dafny 4 on, the phrases `function method` and `predicate method` are no
+longer accepted. Use `function` for compiled, non-ghost functions and
+`ghost function` for non-compiled, ghost functions, and similarly for predicates.
+See [the documentation here](https://dafny.org/latest/DafnyRef/DafnyRef#sec-function-syntax).
+parse.dfy(9,6): Error: Duplicate declaration modifier: ghost (ID: p_duplicate_modifier)
+No Dafny modifier, such as [`abstract`, `static`, `ghost`](https://dafny.org/latest/DafnyRef/DafnyRef#sec-declaration-modifiers) may be repeated
+Such repetition would be superfluous even if allowed.
+parse.dfy(10,17): Error: invalid Ident (ID: p_generic_syntax_error)
+This "invalid something" message where the something is typically
+the name of an internal parser non-terminal means that the text being parsed
+is a badly malformed instance of whatever parser entity was being parsed.
+This is an automatically generated message by the CoCo parser generator
+for a situation in which no specific recovery or a
+more informative error message has been implemented.
+The only advice we can give is to carefully scrutinize the location of the
+error to see what might be wrong with the text. If you think this is a
+common or confusing enough occurrence to warrant special error handling,
+please suggest the improvement, with this sample code, to the Dafny team.
+14 parse errors detected in parse.dfy
+[exit 2]

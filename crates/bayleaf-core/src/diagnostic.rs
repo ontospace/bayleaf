@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use crate::error_ids::{error_detail, error_id};
 use crate::span::{SourceMap, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,8 @@ pub struct Diagnostic {
     pub span: Span,
     pub message: String,
     pub related: Vec<RelatedLocation>,
+    /// Dafny's identifier, if the message does not say which one it is.
+    pub id: Option<&'static str>,
 }
 
 impl Diagnostic {
@@ -41,7 +44,14 @@ impl Diagnostic {
             span,
             message,
             related: Vec::new(),
+            id: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_id(mut self, id: &'static str) -> Self {
+        self.id = Some(id);
+        self
     }
 
     #[must_use]
@@ -107,6 +117,27 @@ impl Diagnostic {
         }
         out
     }
+
+    /// As [`Self::render`], with the identifier and the explanation that Dafny's `--verbose` adds.
+    #[must_use]
+    pub fn render_verbose(
+        &self,
+        sources: &SourceMap,
+        use_basename: bool,
+        show_snippets: bool,
+    ) -> String {
+        const MARK: &str = "\u{0}\n";
+        let id = (self.id).or_else(|| error_id(&self.message, sources, self.span));
+        let Some(id) = id else {
+            return self.render(sources, use_basename, show_snippets);
+        };
+        let mut marked = self.clone();
+        marked.message.push('\u{0}');
+        let explanation = format!(" (ID: {id})\n{}", error_detail(id));
+        marked
+            .render(sources, use_basename, show_snippets)
+            .replacen(MARK, &explanation, 1)
+    }
 }
 
 fn render_location(
@@ -147,7 +178,11 @@ fn render_location(
         .unwrap_or(1)
         .max(1)
     } else {
-        1
+        line_str
+            .encode_utf16()
+            .count()
+            .saturating_sub(caret_offset)
+            .max(1)
     };
     let _ = writeln!(out, "{gutter_pad} |");
     let _ = writeln!(out, "{line_num_str} | {line_str}");
