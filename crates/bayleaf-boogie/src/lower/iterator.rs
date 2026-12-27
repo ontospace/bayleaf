@@ -485,6 +485,7 @@ pub fn lower_iterator(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
         ensures: user_ensures(members.move_next, false),
         is_included: ctor.is_included,
         resource_limit: ctor.resource_limit,
+        isolate_assertions: ctor.isolate_assertions,
         time_limit: ctor.time_limit,
         body: cls.iterator_body.clone(),
         ..members.move_next.clone()
@@ -634,6 +635,7 @@ fn in_iterator_proc(
             file_id: method.file_id,
             is_included: method.is_included,
             resource_limit: method.resource_limit,
+            isolate_assertions: method.isolate_assertions,
             time_limit: method.time_limit,
             span: cls.span,
             params,

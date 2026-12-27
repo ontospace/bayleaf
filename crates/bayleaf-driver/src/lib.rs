@@ -453,6 +453,7 @@ pub(crate) fn verify_boogie_collecting_logs(
             .iter()
             .filter(|proc_decl| {
                 proc_matches_filters(proc_decl, opts, sources)
+                    && !proc_decl.isolate_assertions
                     && !proc_has_split_or_focus(&proc_decl.body)
             })
             .collect();

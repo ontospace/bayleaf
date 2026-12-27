@@ -474,6 +474,17 @@ fn check_incompatible_attrs(ctx: &mut ResolverCtx, attrs: &[Attribute]) {
     }
 }
 
+/// Dafny forwards only a zero-argument isolation attribute to Boogie.
+fn isolates_assertions(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.args.is_empty()
+            && matches!(
+                a.name.as_str(),
+                "isolate_assertions" | "IsolateAssertions" | "vcs_split_on_every_assert"
+            )
+    })
+}
+
 fn extract_resource_limit(attrs: &[Attribute], opts: &DafnyOptions) -> Option<u64> {
     if let Some(attr) = attrs.iter().find(|a| a.name == "resource_limit")
         && let Some(Expr::IntLit(raw, _)) = attr.args.first()
@@ -889,6 +900,7 @@ fn build_iterator_valid_fn(
         scc_id: None,
         fuel: None,
         resource_limit: None,
+        isolate_assertions: false,
         time_limit: None,
         auto_reveal_depth: None,
         type_params: Vec::new(),
@@ -942,6 +954,7 @@ fn build_iterator_ctor_method(
         induction_disabled: false,
         induction_vars: Vec::new(),
         resource_limit: None,
+        isolate_assertions: false,
         time_limit: None,
         auto_reveal_depth: None,
         type_params: Vec::new(),
@@ -997,6 +1010,7 @@ fn build_iterator_move_next_method(
         induction_disabled: false,
         induction_vars: Vec::new(),
         resource_limit: None,
+        isolate_assertions: false,
         time_limit: None,
         auto_reveal_depth: None,
         type_params: Vec::new(),
@@ -1093,6 +1107,7 @@ fn register_iterator(
         verify_disabled: attr_bool(&it.attrs, "verify") == Some(false),
         is_included,
         resource_limit: extract_resource_limit(&it.attrs, opts),
+        isolate_assertions: isolates_assertions(&it.attrs),
         time_limit: extract_time_limit(&it.attrs, opts),
         ..build_iterator_ctor_method(
             ctor_id,
@@ -3037,6 +3052,7 @@ fn register_function(
     let is_concurrent = has_attr(&f.attrs, "concurrent");
     let verify_disabled = attr_bool(&f.attrs, "verify") == Some(false);
     let resource_limit = extract_resource_limit(&f.attrs, opts);
+    let isolate_assertions = isolates_assertions(&f.attrs);
     let time_limit = extract_time_limit(&f.attrs, opts);
     let auto_reveal_depth = extract_auto_reveal_depth(&f.attrs);
 
@@ -3059,6 +3075,7 @@ fn register_function(
         scc_id: None,
         fuel,
         resource_limit,
+        isolate_assertions,
         time_limit,
         auto_reveal_depth,
         type_params: tp_hirs,
@@ -3188,6 +3205,7 @@ fn register_method(
     let is_ghost = is_lemma || m.is_ghost;
     let is_test = has_attr(&m.attrs, "test");
     let resource_limit = extract_resource_limit(&m.attrs, opts);
+    let isolate_assertions = isolates_assertions(&m.attrs);
     let time_limit = extract_time_limit(&m.attrs, opts);
     let auto_reveal_depth = extract_auto_reveal_depth(&m.attrs);
 
@@ -3211,6 +3229,7 @@ fn register_method(
         induction_disabled,
         induction_vars: Vec::new(),
         resource_limit,
+        isolate_assertions,
         time_limit,
         auto_reveal_depth,
         type_params: tp_hirs,

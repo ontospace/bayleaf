@@ -479,6 +479,8 @@ pub struct BoogieProc {
     pub file_id: FileId,
     pub is_included: bool,
     pub resource_limit: Option<u64>,
+    /// `{:isolate_assertions}`: each assertion is a verification condition of its own.
+    pub isolate_assertions: bool,
     pub time_limit: Option<u64>,
     pub span: Span,
     pub params: Vec<(String, BoogieSort)>,

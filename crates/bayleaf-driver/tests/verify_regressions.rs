@@ -4617,3 +4617,36 @@ fn fp_codegen_emits_valid_math_and_bit_helpers_across_targets() {
         }
     }
 }
+
+#[test]
+fn isolate_assertions_attribute_splits_only_without_arguments() {
+    let iso_src = r"
+method {:isolate_assertions} M(x: int) {
+  assert x == 0;
+  assert true;
+}
+";
+    let (exit, out) = verify_src(&["--no-cache"], iso_src);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(out.contains("1 verified, 1 error"), "out={out}");
+
+    let vcs_src = r"
+method {:vcs_split_on_every_assert} M(x: int) {
+  assert x == 0;
+  assert true;
+}
+";
+    let (exit, out) = verify_src(&["--no-cache"], vcs_src);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(out.contains("1 verified, 1 error"), "out={out}");
+
+    let arg_src = r"
+method {:isolate_assertions false} M(x: int) {
+  assert x == 0;
+  assert true;
+}
+";
+    let (exit, out) = verify_src(&["--no-cache"], arg_src);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(out.contains("0 verified, 1 error"), "out={out}");
+}
