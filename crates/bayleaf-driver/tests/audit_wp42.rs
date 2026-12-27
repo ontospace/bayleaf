@@ -118,6 +118,7 @@ case "$url" in *$FAIL*) exit 22 ;; esac
 body='new prelude'
 case "$url" in
     *releases/tags/nightly) body='{"name":"Dafny nightly-2026-12-26-97b3bc0","assets":[{"name":"dafny-nightly-2026-12-26-97b3bc0-x64-ubuntu-22.04.zip","browser_download_url":"https://example.invalid/dafny.zip"}]}' ;;
+    *commits/97b3bc0) body='{"sha":"97b3bc0315ce2957385358b50802e84be851c444"}' ;;
     *Source/Directory.Build.props) body='<Project><PropertyGroup><VersionPrefix>4.11.1</VersionPrefix></PropertyGroup></Project>' ;;
     *releases/tags/v4.12.0) body='{}' ;;
 esac
