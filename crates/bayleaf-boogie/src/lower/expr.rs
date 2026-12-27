@@ -7154,6 +7154,9 @@ pub enum WfItem {
     /// Obligations guarded by a single condition (emitted as `if (cond) { ... }` to avoid
     /// duplicating the guard across every leaf obligation).
     Guarded(BoogieExpr, Vec<Self>),
+    /// Obligations checked inside `if (*) { ...; assume false; }` so their facts do not leak
+    /// to sibling checks (used for per-quantifier reads checks matching Dafny's `b$reqreads#i`).
+    Isolated(Vec<Self>),
     Reveal(RevealCmd),
 }
 
@@ -7183,6 +7186,13 @@ impl WfItem {
                 for item in inner {
                     item.push_mapped(f, out);
                 }
+            }
+            Self::Isolated(items) => {
+                let mut inner = Vec::with_capacity(items.len());
+                for item in items {
+                    item.push_mapped(f, &mut inner);
+                }
+                out.push(Self::Isolated(inner));
             }
         }
     }
@@ -7253,6 +7263,13 @@ impl WfItem {
                     inner,
                 ));
             }
+            Self::Isolated(items) => {
+                let mut inner = Vec::with_capacity(items.len());
+                for item in items {
+                    item.push_with_let(binds, &mut inner);
+                }
+                out.push(Self::Isolated(inner));
+            }
         }
     }
 
@@ -7265,7 +7282,7 @@ impl WfItem {
             | Self::Assume(g)
             | Self::TypeFact(g) => out.push(Self::Assume(g)),
             Self::Reveal(cmd) => out.push(Self::Reveal(cmd)),
-            Self::Reads(..) | Self::ReadsOnly(..) => {}
+            Self::Reads(..) | Self::ReadsOnly(..) | Self::Isolated(_) => {}
             Self::Guarded(cond, items) => {
                 let mut inner = Vec::new();
                 for item in items {
@@ -7296,7 +7313,7 @@ impl WfItem {
 fn item_has_reveal(item: &WfItem) -> bool {
     match item {
         WfItem::Reveal(_) => true,
-        WfItem::Guarded(_, inner) => inner.iter().any(item_has_reveal),
+        WfItem::Guarded(_, inner) | WfItem::Isolated(inner) => inner.iter().any(item_has_reveal),
         _ => false,
     }
 }
@@ -7304,7 +7321,9 @@ fn item_has_reveal(item: &WfItem) -> bool {
 fn item_has_reads_check(item: &WfItem) -> bool {
     match item {
         WfItem::Reads(..) | WfItem::ReadsOnly(..) => true,
-        WfItem::Guarded(_, inner) => inner.iter().any(item_has_reads_check),
+        WfItem::Guarded(_, inner) | WfItem::Isolated(inner) => {
+            inner.iter().any(item_has_reads_check)
+        }
         _ => false,
     }
 }
@@ -7316,6 +7335,16 @@ pub(super) fn postpone_reads_checks(items: &mut Vec<WfItem>, postponed: &mut Vec
     for item in std::mem::take(items) {
         match item {
             WfItem::Reads(..) | WfItem::ReadsOnly(..) => postponed.push(item),
+            WfItem::Isolated(mut inner) => {
+                let mut inner_reads = Vec::new();
+                postpone_reads_checks(&mut inner, &mut inner_reads);
+                if !inner_reads.is_empty() {
+                    postponed.push(WfItem::Isolated(inner_reads));
+                }
+                if !inner.is_empty() {
+                    others.push(WfItem::Isolated(inner));
+                }
+            }
             WfItem::Guarded(cond, mut inner) => {
                 let mut inner_reads = Vec::new();
                 postpone_reads_checks(&mut inner, &mut inner_reads);
@@ -7340,7 +7369,7 @@ pub(super) fn forget_reads_checks(items: &mut [WfItem]) {
             WfItem::Reads(sp, msg, goal) => {
                 *item = WfItem::ReadsOnly(*sp, std::mem::take(msg), goal.clone());
             }
-            WfItem::Guarded(_, inner) => forget_reads_checks(inner),
+            WfItem::Guarded(_, inner) | WfItem::Isolated(inner) => forget_reads_checks(inner),
             _ => {}
         }
     }
@@ -7425,6 +7454,20 @@ pub fn emit_wf_cmds(
                 out.push(crate::ir::ast::BoogieCmd::Assume(g));
             }
             WfItem::Reveal(cmd) => out.push(crate::ir::ast::BoogieCmd::Reveal(cmd)),
+            WfItem::Isolated(inner) => {
+                let mut then_cmds = Vec::new();
+                emit_wf_cmds(ctx, inner, &mut then_cmds);
+                if !then_cmds.is_empty() {
+                    then_cmds.push(crate::ir::ast::BoogieCmd::Assume(BoogieExpr::BoolLit(
+                        false,
+                    )));
+                    out.push(crate::ir::ast::BoogieCmd::If {
+                        cond: None,
+                        then_cmds,
+                        else_cmds: Vec::new(),
+                    });
+                }
+            }
             WfItem::Guarded(cond, inner) => {
                 let single_leaf = inner
                     .iter()
@@ -7489,7 +7532,9 @@ fn assume_in_reads_checks(items: &mut [WfItem], known: &BoogieExpr) {
                 let goal = std::mem::replace(check, BoogieExpr::BoolLit(true));
                 *check = BoogieExpr::implies(known.clone(), goal);
             }
-            WfItem::Guarded(_, inner) => assume_in_reads_checks(inner, known),
+            WfItem::Guarded(_, inner) | WfItem::Isolated(inner) => {
+                assume_in_reads_checks(inner, known);
+            }
             _ => {}
         }
     }
@@ -7931,6 +7976,15 @@ fn assume_non_precond(item: WfItem, label_guard: Option<&BoogieExpr>, out: &mut 
                 None => cond,
             };
             out.push(WfItem::Assume(guarded));
+        }
+        WfItem::Isolated(inner) => {
+            let mut mapped = Vec::new();
+            for sub in inner {
+                assume_non_precond(sub, label_guard, &mut mapped);
+            }
+            if !mapped.is_empty() {
+                out.push(WfItem::Isolated(mapped));
+            }
         }
         WfItem::Guarded(cond, inner) => {
             let mut mapped = Vec::new();

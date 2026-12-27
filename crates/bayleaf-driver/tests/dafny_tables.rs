@@ -6186,9 +6186,21 @@ fn checks_behind_guards_and_dead_code() {
                 2,
                 "function q3(): int requires exists f: int ~> int :: f.requires(10) && f(10) == 100 && f.requires(11) && f(11) == 200 { 3 }",
             ),
-            // TODO(bayleaf): duplicate `requires exists f: int ~> int :: f.requires(10) && f(10) == 100`
-            // emits alpha-equivalent `forall wq_i` reads checks, so assuming the first masks the second
-            // (pre-existing on origin/main; Dafny uses separate havoc'd witnesses and `b$reqreads` flags).
+            (
+                4,
+                2,
+                "function q4(): int requires exists f: int ~> int :: f.requires(10) && f(10) == 100 requires exists f: int ~> int :: f.requires(10) && f(10) == 100 { 3 }",
+            ),
+            (
+                4,
+                2,
+                "function q4f(): int requires forall f: int ~> int :: f.requires(10) && f(10) == 100 requires forall f: int ~> int :: f.requires(10) && f(10) == 100 { 3 }",
+            ),
+            (
+                4,
+                1,
+                "function r1(f: int ~> int): int requires f.requires(10) && f(10) == 100 requires f.requires(10) && f(10) == 100 { 3 }",
+            ),
             (4, 1, "function q5(o: R): int requires o.i == o { 3 }"),
             (
                 0,

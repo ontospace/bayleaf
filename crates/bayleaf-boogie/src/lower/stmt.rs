@@ -1545,7 +1545,18 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     for req in &f.requires {
         let mut req_obs = Vec::new();
         wf_precondition(ctx, &req.expr, &env, None, &mut req_obs);
-        postpone_reads_checks(&mut req_obs, &mut reads_checks);
+        let mut req_reads = Vec::new();
+        postpone_reads_checks(&mut req_obs, &mut req_reads);
+        if !req_reads.is_empty() {
+            let has_quant = crate::lower::expr::expr_any(&req.expr, &mut |e| {
+                matches!(e.kind, TypedExprKind::Quantifier { .. })
+            });
+            if has_quant {
+                reads_checks.push(WfItem::Isolated(req_reads));
+            } else {
+                reads_checks.extend(req_reads);
+            }
+        }
         emit_wf_cmds(ctx, req_obs, &mut body);
         let req_expr = lower_expr(ctx, &req.expr, &env, None);
         if let Some(lbl) = &req.label {
@@ -3696,7 +3707,7 @@ fn assume_wf_item(item: &WfItem) -> Option<BoogieCmd> {
         | WfItem::Assume(fact)
         | WfItem::TypeFact(fact) => Some(BoogieCmd::Assume(fact.clone())),
         WfItem::Reveal(cmd) => Some(BoogieCmd::Reveal(cmd.clone())),
-        WfItem::Reads(..) | WfItem::ReadsOnly(..) => None,
+        WfItem::Reads(..) | WfItem::ReadsOnly(..) | WfItem::Isolated(_) => None,
         WfItem::Guarded(cond, inner) => {
             let then_cmds: Vec<_> = inner.iter().filter_map(assume_wf_item).collect();
             (!then_cmds.is_empty()).then(|| BoogieCmd::If {
