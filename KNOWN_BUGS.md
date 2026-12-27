@@ -2,21 +2,21 @@
 
 `bayleaf` now tracks the latest upstream Dafny nightly pinned in [`.dafny-version`](.dafny-version) (currently `nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`).
 
-The entries below were originally reproduced against Dafny `4.11.0` (with Boogie `3.5.5`) and have not yet been re-run on `nightly-2026-12-26-97b3bc0`. bayleaf gives the same result as Dafny 4.11.0 unless an entry says otherwise.
+The entries below were originally reproduced against Dafny `4.11.0` (with Boogie `3.5.5`). Four entries were spot-checked on `nightly-2026-12-26-97b3bc0` (`4.11.1+97b3bc0`, Boogie `3.5.8`) on 2026-12-27; the rest have not yet been re-run on nightly. bayleaf gives the same result as Dafny 4.11.0 unless an entry says otherwise.
 
 The column "Dafny main" is for [dafny-lang/dafny](https://github.com/dafny-lang/dafny) at commit `542d4f9cc`. No entry was run with that version. "fixed" comes from a fix commit, "still there (source, not run)" from the source code, and "not run, no fix found" means that the history shows no fix.
 
 | Bug | Kind | bayleaf | Dafny main |
 | --- | --- | --- | --- |
-| [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | still there (source, not run) |
-| [Recursive call inside `seq(n, i => F(i))`](#recursive-call-inside-seqn-i--fi) | unsound | different: rejects | not run, no fix found |
-| [Postcondition of an iterator whose body has no assertion](#postcondition-of-an-iterator-whose-body-has-no-assertion) | unsound | same: accepts | still there (source, not run) |
+| [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | still reproduces on nightly `4.11.1+97b3bc0` (2026-12-27) |
+| [Recursive call inside `seq(n, i => F(i))`](#recursive-call-inside-seqn-i--fi) | unsound | different: rejects | fixed on nightly `4.11.1+97b3bc0` (2026-12-27: 1 error) |
+| [Postcondition of an iterator whose body has no assertion](#postcondition-of-an-iterator-whose-body-has-no-assertion) | unsound | same: accepts | still reproduces on nightly `4.11.1+97b3bc0` (2026-12-27) |
 | [Precondition of a two-state call at a label](#precondition-of-a-two-state-call-at-a-label) | unsound | different: rejects at `assert false` | still there (source, not run) |
 | [Body of a refining iterator](#body-of-a-refining-iterator) | unsound | `verify` same; `run` different: runs the program | not run, no fix found |
 | [Call of a method with `requires false` and an empty result type](#call-of-a-method-with-requires-false-and-an-empty-result-type) | unsound | different: rejects | not run, no fix found |
 | [Display with only `null` elements for a non-null class type](#display-with-only-null-elements-for-a-non-null-class-type) | unsound | same: accepts | still there (source, not run) |
 | [`null` for a function value with a non-null parameter type](#null-for-a-function-value-with-a-non-null-parameter-type) | unsound | same: accepts | not run, no fix found |
-| [`assigned(x)` for an assigned local or in-parameter](#assignedx-for-an-assigned-local-or-in-parameter) | crash | different: verifies | fixed (commit 77265816, issue 6063) |
+| [`assigned(x)` for an assigned local or in-parameter](#assignedx-for-an-assigned-local-or-in-parameter) | crash | different: verifies | fixed on nightly `4.11.1+97b3bc0` (2026-12-27: 0 errors) |
 | [Loop without `decreases` whose guard mixes types](#loop-without-decreases-whose-guard-mixes-types) | crash | different: verifies | not run, no fix found; an internal error probably no longer crashes (d88f65c4) |
 | [Quantifier over `field`](#quantifier-over-field) | crash | different: reports a solver error | not run, no fix found; an internal error probably no longer crashes (d88f65c4) |
 | [`match` statement in an iterator](#match-statement-in-an-iterator) | crash | different: accepts | still there (source, not run) |
