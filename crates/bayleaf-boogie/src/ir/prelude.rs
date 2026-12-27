@@ -2206,40 +2206,40 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
         expr: good_ms(BoogieExpr::app("MultiSet#Empty", Vec::new())),
         uses: good_uses.clone(),
     });
-    let vseq_g = BoogieExpr::var("s");
-    let from_seq_g = BoogieExpr::app("MultiSet#FromSeq", vec![vseq_g]);
+    let sequence_arg = BoogieExpr::var("s");
+    let from_sequence = BoogieExpr::app("MultiSet#FromSeq", vec![sequence_arg]);
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![("s".to_owned(), BoogieSort::Seq)],
-            vec![vec![from_seq_g.clone()]],
+            vec![vec![from_sequence.clone()]],
             None,
-            good_ms(from_seq_g),
+            good_ms(from_sequence),
         ),
         uses: vec!["$IsGoodMultiSet".to_owned(), "MultiSet#FromSeq".to_owned()],
     });
-    let vset_g = BoogieExpr::var("s");
-    let from_set_g = BoogieExpr::app("MultiSet#FromSet", vec![vset_g]);
+    let finite_set_arg = BoogieExpr::var("s");
+    let from_finite_set = BoogieExpr::app("MultiSet#FromSet", vec![finite_set_arg]);
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![("s".to_owned(), BoogieSort::Set)],
-            vec![vec![from_set_g.clone()]],
+            vec![vec![from_finite_set.clone()]],
             None,
-            good_ms(from_set_g),
+            good_ms(from_finite_set),
         ),
         uses: vec!["$IsGoodMultiSet".to_owned(), "MultiSet#FromSet".to_owned()],
     });
-    let vm_g = BoogieExpr::var("m");
-    let vx_g = BoogieExpr::var("x");
-    let uone_g = BoogieExpr::app("MultiSet#UnionOne", vec![vm_g.clone(), vx_g]);
+    let ms_arg = BoogieExpr::var("m");
+    let elem_arg = BoogieExpr::var("x");
+    let uone_good = BoogieExpr::app("MultiSet#UnionOne", vec![ms_arg.clone(), elem_arg]);
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![
                 ("m".to_owned(), BoogieSort::MultiSet),
                 ("x".to_owned(), BoogieSort::Box),
             ],
-            vec![vec![uone_g.clone()]],
+            vec![vec![uone_good.clone()]],
             None,
-            BoogieExpr::implies(good_ms(vm_g), good_ms(uone_g)),
+            BoogieExpr::implies(good_ms(ms_arg), good_ms(uone_good)),
         ),
         uses: good_uses.clone(),
     });
@@ -2248,20 +2248,20 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
         "MultiSet#Intersection",
         "MultiSet#Difference",
     ] {
-        let va_g = BoogieExpr::var("a");
-        let vb_g = BoogieExpr::var("b");
-        let res_g = BoogieExpr::app(op_name, vec![va_g.clone(), vb_g.clone()]);
+        let lhs_ms = BoogieExpr::var("a");
+        let rhs_ms = BoogieExpr::var("b");
+        let res_good = BoogieExpr::app(op_name, vec![lhs_ms.clone(), rhs_ms.clone()]);
         decls.push(BoogieDecl::Axiom {
             expr: BoogieExpr::forall(
                 vec![
                     ("a".to_owned(), BoogieSort::MultiSet),
                     ("b".to_owned(), BoogieSort::MultiSet),
                 ],
-                vec![vec![res_g.clone()]],
+                vec![vec![res_good.clone()]],
                 None,
                 BoogieExpr::implies(
-                    BoogieExpr::and(good_ms(va_g), good_ms(vb_g)),
-                    good_ms(res_g),
+                    BoogieExpr::and(good_ms(lhs_ms), good_ms(rhs_ms)),
+                    good_ms(res_good),
                 ),
             ),
             uses: good_uses.clone(),

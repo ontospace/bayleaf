@@ -4619,6 +4619,7 @@ fn fp_codegen_emits_valid_math_and_bit_helpers_across_targets() {
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)]
 fn isolate_assertions_attribute_splits_only_without_arguments() {
     let iso_src = r"
 method {:isolate_assertions} M(x: int) {

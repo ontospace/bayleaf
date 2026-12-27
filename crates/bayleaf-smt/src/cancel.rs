@@ -219,6 +219,7 @@ mod tests {
                 kind: "assertion",
                 span: Span::dummy(),
                 time_limit: None,
+                isolated: false,
                 smt2: format!("(set-option :timeout {limit_ms})\n{}", pigeonhole_smt2(14)),
                 uses_shared: false,
                 smt2_delta: String::new(),
