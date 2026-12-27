@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-27
+
+- Bumped `z3` from `0.25.0` to `0.25.2` to resolve `RUSTSEC-2026-0725`, and propagated `CancelToken` across `z3::with_z3_config`'s spawned context thread in `bayleaf-smt` (#52).
+- Stubbed `*commits/97b3bc0)` in `audit_wp42.rs` so the upstream sync test stays green after `refs/tags/nightly` rotates (#52).
+- Matched pinned Dafny nightly `4.11.1+97b3bc0` for null-only collection displays and `Ap(F, null)` by gating legacy `is_null_display`, `joins_null_display`, and `accept_null` behavior on `!type_system_refresh` (#53).
+- Closed all remaining logger/isolation/non-null parity diffs against pinned nightly: `ProofDependencyWarnings.dfy` (`32 verified, 0 errors`, exact 18/18 warnings including `(354,23)` and bounded unsat-core minimization), `FunctionHidingRefactoring.dfy` (`12 verified, 0 errors`, 11/11 hints), `ByProofRefactoring.dfy` (`14 verified, 0 errors`, 7/7 hints), and aligned non-null diagnostic wording to `because it could not be proved to be non-null` (#55).
+- Added RAII `Drop` guards for `codegen.rs` temp work directories and all remaining `temp_dir()` test files, hardened `scripts/sync_upstream_dafny.sh` staging cleanup under macOS bash 3.2 `set -e`, and swept dead-PID `$TMPDIR` leftovers (#56).
+- Updated `KNOWN_BUGS.md` to track only open upstream Dafny nightly bugs verified against `dafny-lang/dafny` `origin/master` (`2f03ebe9`), Boogie `3.5.8`, and existing GitHub issues (removed 6 fixed entries across #51 and #54; linked 8 open upstream issues; verified 18 unfiled bugs).
+
 ## [0.6.0] - 2026-12-27
 
 - Synced upstream Dafny nightly to `nightly-2026-12-26-97b3bc0` (`4.11.1+97b3bc0`, Boogie `3.5.8`) and enabled `--type-system-refresh`, `--general-newtypes`, and `--general-traits=datatype` by default.
