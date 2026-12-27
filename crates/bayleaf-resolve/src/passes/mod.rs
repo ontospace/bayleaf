@@ -16,4 +16,5 @@ pub mod refine_modules;
 pub mod refine_stmts;
 pub mod shadow;
 pub mod stmt_resolve;
+pub mod triggers;
 pub mod warnings;

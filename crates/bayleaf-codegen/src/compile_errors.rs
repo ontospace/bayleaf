@@ -25,11 +25,14 @@ use crate::dast::{
 };
 use crate::forall_order::forall_assignment;
 use crate::outline::{Member, MemberKind, ModuleOutline, Outline, Place, TypeKind, TypeOutline};
-use crate::target_limits::{feature_error, find_symbol, index_bracket, type_word, unsupported};
+use crate::target_limits::{
+    feature_error, find_symbol, index_bracket, is_recoverable, reported_feature_error, type_word,
+    unsupported,
+};
 use crate::{CodegenOptions, Target};
 
 const ABORTED: &str = "Translation was aborted because errors were found";
-const RUST_NEEDS_DETERMINISM: &str = "(0,-1): Error: Unsupported Invalid Operation: The Rust compiler requires `--enforce-determinism`";
+const RUST_NEEDS_DETERMINISM: &str = "The Rust compiler requires `--enforce-determinism`";
 
 /// How the error of a backend takes part in the order of errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +83,9 @@ pub fn finish(
     }
     let outline = &*opts.outline.emitted_by(target);
     refusals.extend(outline_refusals(cp, outline, target));
+    if target == Target::Rs && opts.emit_uncompilable_code {
+        refusals.retain(|refusal| !is_recoverable(&refusal.message));
+    }
     let order = |r: &Refusal| (outline.place(r.at), EMIT, r.at.start);
     // The sort is stable: errors at one location keep the order of the generator.
     refusals.sort_by_key(order);
@@ -117,7 +123,7 @@ pub fn finish(
         && !opts.enforce_determinism
         && (generated.is_ok() || !messages.is_empty())
     {
-        messages.push(RUST_NEEDS_DETERMINISM.to_owned());
+        messages.push(unsupported(cp, None, RUST_NEEDS_DETERMINISM));
     } else if !messages.is_empty() {
         messages.push(ABORTED.to_owned());
     }
@@ -222,7 +228,7 @@ fn size_limits(cp: &CompiledProgram<'_>) -> Vec<String> {
     let mut sizes = Sizes::default();
     sizes.program(cp);
     let mut errors = Vec::new();
-    let error = |at, what: &str| feature_error(cp, Target::Cs, at, what);
+    let error = |at, what: &str| reported_feature_error(cp, at, what);
     if let Some((_, at)) = sizes.widest_tuple.filter(|(size, _)| *size > MAX_TUPLE) {
         errors.push(error(Some(at), "Tuples with more than 20 arguments"));
     }

@@ -42,6 +42,8 @@
 - The variance of type parameters, and the number of type arguments of types, functions, methods, constructors and datatype values are checked as in Dafny. Before, for example, `D<int, int>` was accepted for a type `D<T>`.
 - Constructors can have type parameters, and a constructor of a generic class can use its precondition with the type arguments of the class.
 - A statement with a ghost guard is a ghost statement, so an empty `if` with a ghost condition is accepted. Ghost witnesses, ghost components of tuples, and `x :| P` with a ghost `P` or a field as target give the errors of Dafny. Errors about ghost members have the text and the position of Dafny.
+- `--verbose` adds the identifier and the explanation of each error, and lists the translated files. `--progress Symbol|Batch` shows each declaration and each part of its proof.
+- `--spill-translation` keeps the translated files of `run` and `build`. `--emit-uncompilable-code` translates programs that the Rust backend does not support.
 
 ## [0.5.0] - 2026-12-23
 

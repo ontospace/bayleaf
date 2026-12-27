@@ -87,6 +87,8 @@ pub struct CodegenOptions {
     pub unicode_char: bool,
     /// Dafny's Rust backend rejects each program without this option.
     pub enforce_determinism: bool,
+    /// Accepts constructs that the Rust backend of Dafny does not support.
+    pub emit_uncompilable_code: bool,
     pub general_traits: GeneralTraits,
     /// The declarations in Dafny's order. Without it, the generator does not report the errors that
     /// Dafny finds in declarations.

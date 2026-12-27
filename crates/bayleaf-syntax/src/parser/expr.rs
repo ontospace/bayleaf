@@ -226,6 +226,7 @@ impl Parser<'_> {
             if self.at(&TokenKind::Explies) {
                 let sp = self.advance().span;
                 self.report_ambiguous_implies(sp);
+                self.identify_last("p_ambiguous_implies_2");
             } else if !self.eat(&TokenKind::Implies) {
                 break;
             }

@@ -1,0 +1,41 @@
+verify progress/modules.dfy --progress Symbol --allow-warnings --cores 1
+modules.dfy(17,28): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+modules.dfy(19,24): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless lemma together with the {:axiom} attribute instead
+modules.dfy(17,28): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
+modules.dfy(24,7): Related location: refining module
+modules.dfy(19,24): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless lemma together with the {:axiom} attribute instead
+modules.dfy(24,7): Related location: refining module
+Verified 0/29 symbols. Waiting for Y to verify.
+Verified 1/29 symbols. Waiting for A.Z to verify.
+Verified 2/29 symbols. Waiting for A.k to verify.
+Verified 3/29 symbols. Waiting for A.S to verify.
+Verified 4/29 symbols. Waiting for A.N to verify.
+Verified 5/29 symbols. Waiting for A.M to verify.
+Verified 6/29 symbols. Waiting for #A.D.D2 to verify.
+Verified 7/29 symbols. Waiting for A.D.G to verify.
+Verified 8/29 symbols. Waiting for A.D.H to verify.
+modules.dfy(10,83): Error: assertion might not hold
+Verified 9/29 symbols. Waiting for A.C._ctor to verify.
+Verified 10/29 symbols. Waiting for A.C.Q to verify.
+Verified 11/29 symbols. Waiting for A.C.h to verify.
+modules.dfy(11,75): Error: possible division by zero
+Verified 12/29 symbols. Waiting for A.T1.P to verify.
+Verified 13/29 symbols. Waiting for A.T1.R to verify.
+Verified 14/29 symbols. Waiting for A.T1.P2 to verify.
+Verified 15/29 symbols. Waiting for A.E.P to verify.
+Verified 16/29 symbols. Waiting for A.E.R to verify.
+Verified 17/29 symbols. Waiting for A.L to verify.
+Verified 18/29 symbols. Waiting for A.GL to verify.
+Verified 19/29 symbols. Waiting for A.It to verify.
+Verified 20/29 symbols. Waiting for A.It.MoveNext to verify.
+Verified 21/29 symbols. Waiting for A.It.Valid to verify.
+Verified 22/29 symbols. Waiting for A.It._ctor to verify.
+Verified 23/29 symbols. Waiting for A.NoBody to verify.
+Verified 24/29 symbols. Waiting for A.NoBodyF to verify.
+Verified 25/29 symbols. Waiting for A.LV to verify.
+Verified 26/29 symbols. Waiting for A.BM to verify.
+Verified 27/29 symbols. Waiting for A.In.W to verify.
+modules.dfy(21,27): Error: assertion might not hold
+Verified 28/29 symbols. Waiting for Bb.Extra to verify.
+Dafny program verifier finished with 7 verified, 3 errors
+[exit 4]

@@ -665,6 +665,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                         whole.0 == binders.len() && whole.1 == looping.1
                     };
                     let mut groups: Vec<(String, Vec<TypedExpr>)> = Vec::new();
+                    let mut any_rewritten = false;
                     for mut part_body in split_bodies {
                         let mut part_binders = binders.clone();
                         let mut part_triggers = Vec::new();
@@ -679,6 +680,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                         );
                         // A part with a rewritten trigger has its own variable.
                         let is_rewritten = part_binders.len() != binders.len();
+                        any_rewritten |= is_rewritten;
                         let key = triggers_key(&part_triggers, &part_binders);
                         let part = TypedExpr {
                             kind: TypedExprKind::Quantifier {
@@ -704,19 +706,26 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                             None => groups.push((key, vec![part])),
                         }
                     }
-                    let join = |l, r| bool_binary(join_op, l, r, expr.span);
-                    let parts = groups.into_iter().filter_map(|(_, mut parts)| {
-                        let is_joined = parts.len() > 1;
-                        for part in &mut parts {
-                            if let TypedExprKind::Quantifier { no_split, .. } = &mut part.kind {
-                                *no_split = is_joined;
+                    let keep_unsplit_exists = *kind == QuantKind::Exists
+                        && stays_whole
+                        && !any_rewritten
+                        && groups.len() == 1
+                        && groups[0].0.is_empty();
+                    if !keep_unsplit_exists {
+                        let join = |l, r| bool_binary(join_op, l, r, expr.span);
+                        let parts = groups.into_iter().filter_map(|(_, mut parts)| {
+                            let is_joined = parts.len() > 1;
+                            for part in &mut parts {
+                                if let TypedExprKind::Quantifier { no_split, .. } = &mut part.kind {
+                                    *no_split = is_joined;
+                                }
                             }
+                            parts.into_iter().reduce(join)
+                        });
+                        if let Some(joined) = parts.reduce(join) {
+                            *expr = joined;
+                            return;
                         }
-                        parts.into_iter().reduce(join)
-                    });
-                    if let Some(joined) = parts.reduce(join) {
-                        *expr = joined;
-                        return;
                     }
                 }
             }

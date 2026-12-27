@@ -24,10 +24,11 @@ use crate::passes::decl_resolve::{
 };
 use crate::passes::expr_resolve::check_index_type;
 use crate::passes::expr_resolve::{
-    conjoin_binder_ranges, fill_default_arg_slots, infer_omitted_type_args, is_assignable_subtype,
-    is_assignable_subtype_opts, join_types, makes_collection, resolve_bound_vars,
-    resolve_bound_vars_with_domains, resolve_expr, resolve_failed_ty, resolve_frame,
-    resolve_new_expr, resolve_pattern, try_extract_module_path, without_number_constraints,
+    conjoin_binder_ranges, fill_default_arg_slots, has_match_source_type, infer_omitted_type_args,
+    is_assignable_subtype, is_assignable_subtype_opts, join_types, makes_collection,
+    report_unknown_source, resolve_bound_vars, resolve_bound_vars_with_domains, resolve_expr,
+    resolve_failed_ty, resolve_frame, resolve_new_expr, resolve_pattern, try_extract_module_path,
+    without_number_constraints,
 };
 use crate::passes::local_types::{
     check_method_results, declare_open_var, deep_base_type, inferred_type, is_display_with_type,
@@ -3024,6 +3025,7 @@ fn resolve_spec_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
             span,
         } => resolve_calc_stmt(ctx, scope, op.as_deref(), op_k.as_ref(), lines, *span),
         Stmt::Forall {
+            attrs,
             binders,
             range,
             ensures,
@@ -3033,6 +3035,7 @@ fn resolve_spec_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
         } => resolve_forall_stmt(
             ctx,
             scope,
+            attrs,
             binders,
             range.as_ref(),
             ensures,
@@ -4907,28 +4910,27 @@ fn resolve_match_stmt(
     span: Span,
 ) -> TypedStmt {
     let r_scrut = resolve_expr(ctx, scope, scrutinee, None);
-    let scrut_ty = ctx.unifier.resolve(&r_scrut.ty);
-    if !ctx.type_system_refresh
-        && matches!(scrut_ty, Ty::Proxy(_))
-        && matches!(
-            r_scrut.kind,
-            TypedExprKind::Local(id, _) if scope.unannotated_locals.contains(&id)
-        )
-        && !ctx.included_files.contains(&span.file.source())
-    {
-        ctx.error(
-            r_scrut.span,
-            "the type of the match statement scrutinee is underspecified",
-        );
-    }
+    let mut has_type = has_match_source_type(ctx, scope, &r_scrut, "statement", span);
+    let cases = if has_type || ctx.type_system_refresh {
+        cases
+    } else {
+        &[]
+    };
     let mut r_cases = Vec::with_capacity(cases.len());
     let (errors, mut pattern_errors) = (ctx.diagnostics.len(), Vec::new());
     for c in cases {
         scope.push_frame();
         let before = ctx.diagnostics.len();
-        let pat = resolve_pattern(ctx, scope, &c.pattern, &scrut_ty);
+        let cur_scrut_ty = ctx.unifier.resolve(&r_scrut.ty);
+        let pat = resolve_pattern(ctx, scope, &c.pattern, &cur_scrut_ty);
         let after = ctx.diagnostics.len();
         pattern_errors.append(&mut ctx.pattern_errors);
+        if !has_type && !matches!(ctx.unifier.resolve(&r_scrut.ty), Ty::Proxy(_)) {
+            has_type = true;
+        }
+        if !has_type {
+            report_unknown_source(ctx, &c.pattern, &pat, r_scrut.span);
+        }
         let body = resolve_stmts(ctx, scope, &c.body);
         if after > before {
             ctx.drop_case_errors(after);
@@ -5104,15 +5106,18 @@ fn resolve_calc_stmt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_forall_stmt(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
+    attrs: &[Attribute],
     binders: &[BoundVar],
     range: Option<&Expr>,
     ensures: &[(Vec<Attribute>, Expr)],
     body: Option<&BlockStmt>,
     span: Span,
 ) -> TypedStmt {
+    crate::passes::expr_resolve::note_trigger_attrs(ctx, attrs, span);
     scope.push_frame();
     let (r_binders, dom_preds) =
         resolve_bound_vars_with_domains(ctx, scope, "local-variable", binders);

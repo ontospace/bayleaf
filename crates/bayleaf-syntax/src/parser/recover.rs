@@ -44,6 +44,13 @@ impl Parser<'_> {
         self.diagnostics.push(Diagnostic::error(span, msg));
     }
 
+    /// Gives an identifier to the last diagnostic, if its message is not enough to find it.
+    pub(crate) fn identify_last(&mut self, id: &'static str) {
+        if let Some(last) = self.diagnostics.last_mut() {
+            last.id = Some(id);
+        }
+    }
+
     pub(crate) fn warn(&mut self, span: Span, msg: impl Into<String>) {
         self.diagnostics.push(Diagnostic::warning(span, msg));
     }

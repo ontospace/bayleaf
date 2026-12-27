@@ -40,7 +40,8 @@ pub fn skip_dependent_modules(ctx: &mut ResolverCtx, pending: &PendingUnits, uni
     let module_of = |diagnostic: &Diagnostic| {
         let module = pending.module_spans.module_at(diagnostic.span);
         // The second declaration of a module is an error of the module around it.
-        let is_redeclared = diagnostic.message.starts_with("to redeclare and refine ")
+        let is_redeclared = (diagnostic.message.starts_with("to redeclare and refine ")
+            || diagnostic.message.starts_with("a module ("))
             && (declarations.names.get(&module)).is_some_and(|n| n.span == diagnostic.span);
         let outer = modules[module].parent.filter(|_| is_redeclared);
         outer.unwrap_or(module)

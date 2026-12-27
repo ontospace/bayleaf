@@ -219,3 +219,13 @@ fn a_disjunctive_pattern_has_no_variables() {
 fn a_comparison_with_null_needs_a_non_null_type() {
     check("null");
 }
+
+#[test]
+fn ext_1_verbose() {
+    check("verbose");
+}
+
+#[test]
+fn ext_1_progress() {
+    check("progress");
+}

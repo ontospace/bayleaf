@@ -1083,7 +1083,9 @@ pub fn proc_matches_filters(
     true
 }
 
-fn matches_filter_position(
+/// If the lines of a declaration agree with a value of `--filter-position`.
+#[must_use]
+pub fn matches_filter_position(
     fp: &str,
     file: &bayleaf_core::SourceFile,
     start_line: u32,

@@ -1,0 +1,4 @@
+translate rs verbose/ordinal.dfy --verbose --enforce-determinism
+Dafny program verifier finished with 0 verified, 0 errors
+ordinal.dfy(1,23): Error: Unsupported Invalid Operation: <i>Type name for ORDINAL (Microsoft.Dafny.BigOrdinalType)</i> (ID: f_unsupported_feature)
+[exit 3]

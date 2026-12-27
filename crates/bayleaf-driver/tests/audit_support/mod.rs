@@ -30,7 +30,14 @@ pub fn required_flags(target: &str) -> &'static [&'static str] {
 pub const NOT_VERIFIED: &str = "\nDafny program verifier did not attempt verification\n";
 
 pub fn run_target(target: &str, flags: &[&str], src: &str) -> (ExitValue, String) {
-    let mut args = vec!["run", "--no-verify", "--allow-warnings", "--target", target];
+    let mut args = vec![
+        "run",
+        "--no-verify",
+        "--allow-warnings",
+        "--manual-triggers",
+        "--target",
+        target,
+    ];
     args.extend(required_flags(target));
     args.extend(flags);
     args.push("--stdin");

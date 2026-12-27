@@ -662,7 +662,8 @@ impl Parser<'_> {
             )
     }
 
-    /// `x: T, y: U :| Expression`
+    /// `x: T, y: U :| Expression`. The span of the last variable includes the `:|`, where Dafny puts
+    /// the guard.
     pub(crate) fn parse_binding_guard(&mut self, allow_lambda: bool) -> (Vec<BoundVar>, Expr) {
         let mut vars = vec![self.parse_ident_type_optional()];
         while self.eat(&TokenKind::Comma) {
@@ -670,6 +671,10 @@ impl Parser<'_> {
         }
         self.parse_attributes();
         self.expect(&TokenKind::ColonBar);
+        let op_span = self.prev_span();
+        if let Some(last) = vars.last_mut() {
+            last.span = last.span.merge(op_span);
+        }
         (vars, self.parse_expr_with(true, allow_lambda))
     }
 

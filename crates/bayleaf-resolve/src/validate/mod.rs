@@ -143,7 +143,13 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     let ghost = ghost::validate_ghost_and_frames(ctx, pending, &meta, opts, &mut ghost_errors);
     let proof_errors = locality::validate_locality(ctx, pending, &meta);
     ghost_errors.retain(|(span, msg)| !proof_errors.replaces(*span, msg));
-    ghost_errors.extend(proof_errors.diags);
+    for (span, msg) in proof_errors.diags {
+        let pos = ghost_errors
+            .iter()
+            .position(|(other, _)| other.file == span.file && other.start > span.start)
+            .unwrap_or(ghost_errors.len());
+        ghost_errors.insert(pos, (span, msg));
+    }
     ctx.program.by_method_calls = meta.by_method_calls.take();
     let graph = call_graph::CallGraph::new(&ctx.program, &ctx.typed_locals);
     let mut reported_cycles = HashSet::new();

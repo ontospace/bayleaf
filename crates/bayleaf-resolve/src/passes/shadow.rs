@@ -92,6 +92,7 @@ impl ErrorPhases {
 
 /// The warnings that Dafny gives after it resolved a whole module.
 pub struct LateWarnings {
+    pub triggers: Vec<Diagnostic>,
     /// About the cases that no value reaches.
     pub matches: RedundantBranches,
     /// About unusual indentation.
@@ -223,6 +224,7 @@ pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWa
         warnings.into_iter().map(move |warning| (phase, warning))
     };
     let rewriters = in_phase(Phase::Matches, late.matches.warnings)
+        .chain(in_phase(Phase::Triggers, late.triggers))
         .chain(in_phase(Phase::Induction, late.induction))
         .chain(in_phase(Phase::Constructors, late.constructors))
         .chain(in_phase(Phase::Linter, late.linter));
@@ -349,6 +351,7 @@ enum Phase {
     OnlyMembers,
     Linter,
     Matches,
+    Triggers,
     Induction,
     Constructors,
     Precedence,

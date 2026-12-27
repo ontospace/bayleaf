@@ -1,0 +1,9 @@
+resolve --allow-warnings lt.dfy
+lt.dfy(2,43): Warning: this branch is redundant
+lt.dfy(2,89): Warning: this branch is redundant
+lt.dfy(3,24): Warning: this branch is redundant
+lt.dfy(3,50): Warning: this branch is redundant
+lt.dfy(4,23): Warning: this branch is redundant
+lt.dfy(4,47): Warning: this branch is redundant
+Dafny program verifier did not attempt verification
+[exit 0]

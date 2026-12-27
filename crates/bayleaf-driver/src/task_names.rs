@@ -9,6 +9,23 @@ pub fn dafny_member_name(program: &ResolvedProgram, proc_name: &str) -> String {
     let name = proc_name
         .rsplit_once("$$")
         .map_or(proc_name, |(_, name)| name);
+    for dt in &program.datatypes {
+        if let Some(ctor_name) = name
+            .strip_prefix(&dt.boogie_name)
+            .and_then(|rest| rest.strip_prefix('.'))
+            && dt
+                .ctors
+                .iter()
+                .any(|c| c.name == ctor_name && c.params.iter().any(|p| p.default.is_some()))
+        {
+            let module = if dt.module_path.is_empty() {
+                "_module."
+            } else {
+                ""
+            };
+            return format!("#{module}{}.{ctor_name}", dafny_name(&dt.boogie_name));
+        }
+    }
     let is_extreme = |kind| matches!(kind, MethodKind::LeastLemma | MethodKind::GreatestLemma);
     let is_prefix_lemma =
         (program.methods.iter()).any(|m| is_extreme(m.kind) && m.boogie_name == name);
@@ -19,6 +36,16 @@ pub fn dafny_member_name(program: &ResolvedProgram, proc_name: &str) -> String {
         .strip_suffix("_by_method")
         .filter(|of| is_by_method(of)))
     .unwrap_or(name);
+    let mut full_name = dafny_name(name);
+    if is_prefix_lemma {
+        full_name.push('#');
+    }
+    full_name
+}
+
+/// The full name of the declaration that has the name `boogie_name` in the Boogie program.
+pub fn dafny_name(boogie_name: &str) -> String {
+    let name = boogie_name;
     let name = name
         .strip_prefix("Subset#")
         .or_else(|| name.strip_prefix("Newtype#"))
@@ -30,9 +57,6 @@ pub fn dafny_member_name(program: &ResolvedProgram, proc_name: &str) -> String {
             full_name.push('.');
         }
         full_name.push_str(if part == "constructor" { "_ctor" } else { part });
-    }
-    if is_prefix_lemma {
-        full_name.push('#');
     }
     full_name
 }

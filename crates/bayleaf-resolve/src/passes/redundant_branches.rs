@@ -271,15 +271,53 @@ fn nodes(ctx: &ResolverCtx, head: &Head, parts: &[TypedPattern]) -> Vec<Shape> {
     rows.map(|args| Shape::Node(head.clone(), args)).collect()
 }
 
+/// The digits of an integer literal in base 10, without `_` and zeros at the start.
+fn integer(text: &str) -> String {
+    let text = text.replace('_', "");
+    let Some(hex) = text.strip_prefix("0x") else {
+        let digits = text.trim_start_matches('0');
+        return if digits.is_empty() { "0" } else { digits }.to_owned();
+    };
+    // The decimal digits, with the last one first.
+    let mut digits: Vec<u32> = vec![0];
+    for digit in hex.chars().filter_map(|c| c.to_digit(16)) {
+        let mut carry = digit;
+        for d in &mut digits {
+            let value = *d * 16 + carry;
+            *d = value % 10;
+            carry = value / 10;
+        }
+        while carry > 0 {
+            digits.push(carry % 10);
+            carry /= 10;
+        }
+    }
+    let digits = digits.iter().rev();
+    digits.filter_map(|&d| char::from_digit(d, 10)).collect()
+}
+
+/// A real literal without `_` and zeros that have no effect.
+fn real(text: &str) -> String {
+    let text = text.replace('_', "");
+    if text.contains(['e', 'E']) {
+        return text;
+    }
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    format!("{}.{}", integer(whole), fraction.trim_end_matches('0'))
+}
+
 /// A text that is the same for equal literals.
 fn literal(ctx: &ResolverCtx, e: &TypedExpr) -> String {
+    // Dafny compares characters and strings as they are in the source, so `'a'` and `'\U{61}'` are
+    // not equal. The length shows whether one of them has an escape sequence.
+    let width = |e: &TypedExpr| e.span.end - e.span.start;
     match &e.kind {
         TypedExprKind::BoolLit(b) => format!("bool {b}"),
         TypedExprKind::Null => "null".to_owned(),
-        TypedExprKind::IntLit(text) => format!("int {text}"),
-        TypedExprKind::RealLit(text) => format!("real {text}"),
-        TypedExprKind::CharLit(text, unit) => format!("char {unit:?} {text}"),
-        TypedExprKind::StringLit(text, units) => format!("string {units:?} {text}"),
+        TypedExprKind::IntLit(text) => format!("int {}", integer(text)),
+        TypedExprKind::RealLit(text) => format!("real {}", real(text)),
+        TypedExprKind::CharLit(text, unit) => format!("char {} {unit:?} {text}", width(e)),
+        TypedExprKind::StringLit(text, units) => format!("string {} {units:?} {text}", width(e)),
         TypedExprKind::ConstRef(id, ..) => {
             let constant = ctx.program.find_const(*id);
             let value = constant.and_then(|c| c.init.as_ref());
@@ -288,7 +326,10 @@ fn literal(ctx: &ResolverCtx, e: &TypedExpr) -> String {
         TypedExprKind::Unary {
             op: UnOp::Neg,
             expr,
-        } => format!("-{}", literal(ctx, expr)),
+        } => match literal(ctx, expr) {
+            zero if matches!(zero.as_str(), "int 0" | "real 0.") => zero,
+            other => format!("-{other}"),
+        },
         // Other patterns are different from all literals.
         _ => format!("at {:?}", e.span),
     }

@@ -66,7 +66,7 @@ pub fn run_format(
             "All files are correctly formatted".to_owned()
         };
         let _ = writeln!(stdout, "{summary}");
-    } else if !run.failed.is_empty() {
+    } else if !run.failed.is_empty() || opts.verbose {
         let _ = writeln!(stdout, "{}", run.summary(count));
     }
     run.exit
@@ -143,6 +143,9 @@ impl FormatRun<'_> {
         };
         let mut result = text.to_owned();
         if tokens.iter().all(|token| token.kind == TokenKind::Eof) {
+            if opts.verbose {
+                eprintln!("{} was empty.", file_name(path));
+            }
             self.empty.push(shown);
         } else {
             result = format_dafny_source(text);
@@ -152,7 +155,7 @@ impl FormatRun<'_> {
                     if self.exit != ExitValue::DafnyError {
                         self.exit = ExitValue::FormatError;
                     }
-                    if !opts.format_print {
+                    if !opts.format_print || opts.verbose {
                         let _ = writeln!(stdout, "The file {shown} needs to be formatted");
                     }
                 } else if !opts.format_print

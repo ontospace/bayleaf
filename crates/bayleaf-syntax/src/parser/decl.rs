@@ -1270,7 +1270,7 @@ impl Parser<'_> {
             new: false,
             older: false,
         });
-        let name = self.parse_declared_ident();
+        let name = self.parse_formal_name();
         self.expect(&TokenKind::Colon);
         let ty = self.parse_type();
         self.expect(&TokenKind::RParen);
@@ -1575,7 +1575,7 @@ impl Parser<'_> {
         let attrs = self.parse_attributes();
         let mods = self.parse_formal_modifiers(ctx);
         ghosts.extend(mods.ghost_span);
-        let name = self.parse_declared_ident();
+        let name = self.parse_formal_name();
         self.expect(&TokenKind::Colon);
         let ty = self.parse_type();
         let default = if self.at(&TokenKind::ColonEq) {

@@ -1,0 +1,358 @@
+p_elephant_has_one_lhs	':-' can have at most one left-hand side
+p_elephant_has_one_rhs	':-' must have exactly one right-hand side
+r_decreases_forbidden_on_ghost_loops	'decreases *' is not allowed on ghost loops
+p_no_decreases_for_extreme_predicates	'decreases' clauses are meaningless for least and greatest predicates, so they are not allowed
+p_ghost_in_decreases_to	'ghost' components are not allowed in `§ to` expressions.
+p_no_modifies_on_refining_loops	'modifies' clauses are not allowed on refining loops
+rw_print_attribute_takes_no_arguments	:print attribute does not take any arguments
+rw_print_attribute_forbidden_on_functions	:print attribute is not allowed on functions
+rw_print_attribute_forbidden_on_ghost_methods	:print attribute is not allowed on ghost methods
+r_member_only_has_no_before_after	@VerifyOnly on members does not support arguments
+p_no_wild_expression	A '*' expression is not allowed here
+p_no_wild_frame_expression	A '*' frame expression is not permitted here
+p_no_decreases_expressions_with_star	A 'decreases' clause that contains '*' is not allowed to contain any other expressions
+p_reads_star_must_be_alone	A 'reads' clause that contains '*' is not allowed to contain any other expressions
+p_must_be_multiset	A forming expression must be a multiset
+c_abstract_type_cannot_be_compiled	Abstract type ('§') cannot be compiled; perhaps make it a type synonym or use :extern.
+c_abstract_type_cannot_be_compiled_extern	Abstract type ('§') with unrecognized extern attribute § cannot be compiled.  Expected {:extern compile_type_hint}, e.g., 'struct'.
+p_ambiguous_and_or	Ambiguous use of && and ||. Use parentheses to disambiguate.
+p_ambiguous_bitop	Ambiguous use of &, |, ^. Use parentheses to disambiguate.
+p_ambiguous_implies	Ambiguous use of ==> and <==. Use parentheses to disambiguate.
+p_initializing_display_only_for_1D_arrays	An initializing element display is allowed only for 1-dimensional arrays
+rw_old_argument_not_on_heap	Argument to 'old' does not dereference the mutable heap, so this use of 'old' has no effect
+r_assert_only_assumes_others	Assertion with {:only} temporarily transforms other assertions into assumptions
+p_extra_attributes	Attribute not expected here
+p_no_side_effects_in_expressions	Calls with side-effects such as constructors are not allowed in expressions.
+c_Go_infeasible_conversion	Cannot convert from § to §
+rw_warn_constructor_parentheses	Constructor name '§' should be followed by parentheses
+c_could_not_find_stipulated_main_method	Could not find the method named by the -Main option: §
+p_duplicate_modifier	Duplicate declaration modifier: §
+p_to_or_downto	Expected 'to' or 'downto'
+c_unsupported_feature	Feature not supported for this compilation target: §
+g_fuel_must_increase	Fuel can only increase within a given scope.
+c_function_has_no_body	Function § has no body so it cannot be compiled
+c_test_function_must_be_compilable	Function § must be compiled to use the {:test} attribute
+rw_no_wrapper	Internal: no wrapper for §
+p_no_patterns_and_such_that	LHS of assign-such-that expression must be variables, not general patterns
+p_no_patterns_in_let_such_that	LHS of let-such-that expression must be variables, not general patterns
+r_member_only_assumes_other	Members with @VerifyOnly temporarily disable the verification of other members in the entire file
+c_method_has_no_body	Method § has no body so it cannot be compiled
+c_invalid_synthesize_method	Method § is annotated with :synthesize but is not static, has a body, or does not return anything
+rw_test_method_has_too_many_returns	Methods with the :test attribute can have at most one return value
+rw_test_methods_may_not_have_inputs	Methods with the :test attribute may not have input arguments
+rw_test_methods_may_not_have_type_parameters	Methods with the :test attribute may not have type parameters
+c_more_than_one_default_Main_method	More than one method is declared as '§'. First declaration appeared at §.
+c_more_than_one_explicit_main_method	More than one method is marked {:main}. First declaration appeared at §.
+rw_unreachable_by_test	No :test code calls §
+c_possibly_unsatisfied_postconditions	Post-conditions on function § might §
+c_stubbing_fields_not_recommended	Stubbing fields is not recommended (field § of object § inside method §)
+r_failure_methods_deprecated	Support for member '§' in type '§' (used indirectly via a :- statement) being a method is deprecated;§
+c_method_may_not_be_main_method	The method '§' is not permitted as a main method (§).
+rw_clause_cannot_be_compiled	The § clause at this location cannot be compiled to be tested at runtime because it references ghost state.
+p_superfluous_export	There is no point to an export declaration at the top level
+c_Main_method_not_permitted	This method 'Main' is not permitted as a main method (§).
+c_method_not_permitted_as_main	This method marked {:main} is not permitted as a main method (§).
+p_needs_referrers	To use array index locations, you need --referrers
+p_needs_referrers	To use field location expressions, you need --referrers
+f_unsupported_feature	Unsupported Invalid Operation: §
+c_Go_unsupported_field	Unsupported field § in extern trait
+rw_warn_negated_assertion	You have written an assert statement with a negated condition, but the lack of whitespace between 'assert' and '!' §
+p_internal_exception	[internal error] Parser exception: §⏎§
+g_U_unicode_chars_are_disallowed	\U escape sequences are not permitted when Unicode chars are disabled
+g_unicode_escape_is_too_large	\U{X..X} escape sequence must be less than 0x110000
+g_unicode_escape_must_have_six_digits	\U{X..X} escape sequence must have at most six hex digits
+g_unicode_escape_may_not_be_surrogate	\U{X..X} escape sequence must not be a surrogate
+g_no_old_unicode_char	\u escape sequences are not permitted when Unicode chars are enabled
+p_no_by_method_in_twostate	a 'by method' implementation is not allowed on a twostate §
+p_no_by_method_in_extreme_predicate	a 'by method' implementation is not allowed on an extreme predicate
+r_decreases_to_only_in_specification	a `decreases to` expression is allowed only in specification and ghost contexts
+p_calc_dangling_operator	a calculation cannot end with an operator
+r_ghost_call_only_in_specification_function_3	a call to a ghost § is allowed only in specification contexts (consider declaring the § with '§ method')
+r_ghost_call_only_in_specification_function_4	a call to a ghost § is allowed only in specification contexts (consider declaring the § without the 'ghost' keyword)
+r_ghost_call_only_in_specification	a call to a § is allowed only in specification contexts
+p_invalid_notequal_chaining	a chain cannot have more than one != operator
+ref_mismatched_function_compile	a compiled function cannot be changed into a ghost function in a refining module: §
+ref_const_must_refine_const	a const declaration (§) in a refining class (§) must replace a const in the refinement base
+p_const_is_missing_type_or_init	a const declaration must have a type or a RHS value
+p_bad_const_initialize_op	a const field should be initialized using ':=', not '='
+ref_mismatched_module_static	a const in a refining module cannot be changed from static to non-static or vice versa: §
+ref_no_refining_const_initializer	a const re-declaration (§) can give an initializing expression only if the const in the refinement base does not
+ref_mismatched_const_ghost	a const re-declaration (§) is not allowed to remove 'ghost' from the const declaration
+ref_refinement_must_add_const_ghost	a const re-declaration (§) must be to add 'ghost' to the const declaration§
+ref_mismatched_field_name	a field declaration (§) in a refining class (§) must repeat the syntactically same type as the field has in the refinement base
+ref_field_must_refine_field	a field declaration (§) in a refining class (§) must replace a field in the refinement base
+ref_refinement_field_must_add_ghost	a field re-declaration (§) must be to add 'ghost' to the field declaration
+p_forall_with_ensures_must_have_body	a forall statement with an ensures clause must have a body
+p_deprecated_forall_with_no_bound_variables	a forall statement with no bound variables is deprecated; use an 'assert by' statement instead
+c_forall_statement_has_no_body	a forall statement without a body cannot be compiled
+p_formal_ktype_only_in_least_and_greatest_predicates	a formal [ ] declaration is only allowed for least and greatest predicates
+ref_mismatched_function_static	a function in a refining module cannot be changed from static to non-static or vice versa: §
+rw_function_by_method_may_not_call_printing_method	a function-by-method is not allowed to call a method with print effects
+rw_no_print_in_function_by_method	a function-by-method is not allowed to use print statements
+ref_no_refinement_function_with_body	a ghost function can be changed into a compiled function in a refining module only if the function has not yet been given a body: §
+r_ghost_loop_must_terminate	a ghost loop must be terminating; make the end-expression specific or add a 'decreases' clause
+ref_mismatched_method_ghost	a ghost method cannot be changed into a non-ghost method in a refining module: §
+p_no_equal_for_initializing	a local variable should be initialized using ':=', ':-', or ':|', not '='
+r_loop_in_proof_may_not_use_modifies	a loop in § is not allowed to use 'modifies' clauses
+c_loop_has_no_body	a loop without a body cannot be compiled
+p_map_comprehension_must_have_term_expression	a map comprehension with more than one bound variable must have a term expression of the form 'Expr := Expr'
+ref_mismatched_method_non_ghost	a method cannot be changed into a ghost method in a refining module: §
+ref_method_refines_method	a method declaration (§) can only refine a method
+ref_mismatched_method_static	a method in a refining module cannot be changed from static to non-static or vice versa: §
+p_method_missing_name	a method must be given a name (expecting identifier)
+r_modify_forbidden_in_proof	a modify statement is not allowed in §
+ref_base_module_must_be_abstract_or_alias	a module (§) can only be refined by an alias module or a module facade
+ref_module_must_refine_module_2	a module (§) can only be replaced by a refinement of the original module
+ref_base_module_must_be_facade	a module (§) can only refine a module facade
+ref_module_must_refine_module	a module (§) must refine another module
+ref_export_must_refine_export	a module export (§) must refine another export
+p_no_init_for_var_field	a mutable field may not have an initializer
+p_var_decl_must_have_type	a mutable field must be declared with a type
+r_unsupported_type_test	a non-trivial type test is allowed only for reference types (tried to test if '§' is a '§')
+ref_refined_formal_may_not_have_default	a refining formal parameter ('§') in a refinement module is not allowed to give a default-value expression
+ref_no_new_iterator_preconditions	a refining iterator is not allowed to add preconditions
+ref_no_new_iterator_yield_preconditions	a refining iterator is not allowed to add yield preconditions
+ref_no_new_iterator_decreases	a refining iterator is not allowed to extend the decreases clause
+ref_no_new_iterator_modifies	a refining iterator is not allowed to extend the modifies clause
+ref_no_new_iterator_reads	a refining iterator is not allowed to extend the reads clause
+ref_mismatched_loop_decreases	a refining loop can provide a decreases clause only if the loop being refined was declared with 'decreases *'
+ref_no_new_method_precondition	a refining method is not allowed to add preconditions
+ref_no_new_method_modifies	a refining method is not allowed to extend the modifies clause
+ref_no_new_method_reads	a refining method is not allowed to extend the reads clause
+ref_refinement_no_new_preconditions	a refining § is not allowed to add preconditions
+ref_refinement_no_new_reads	a refining § is not allowed to extend the reads clause
+ref_mismatched_refinement_body	a refining § is not allowed to extend/change the body
+p_set_comprehension_needs_term_expression	a set comprehension with more than one bound variable must have a term expression
+ref_mismatched_while_statement_guard	a skeleton while statement with a guard can only replace a while statement with a non-deterministic guard
+ref_base_type_cannot_be_refined	a type (§) in a refining module may not replace an already defined type (even with the same value)
+r_never_succeeding_type_cast	a type cast to a reference type (§) must be from a compatible type (got §); this cast could never succeed
+ref_refinement_type_must_match_base	a type synonym (§) is not allowed to replace a § from the refined module (§), even if it denotes the same type
+r_never_succeeding_type_test	a type test to '§' must be from a compatible type (got '§')
+p_no_equal_in_let_initialization	a variable in a let expression should be initialized using ':=', ':-', or ':|', not '='
+ref_mismatched_type_with_members	a § (§) cannot declare members, so it cannot refine an abstract type with members
+ref_mismatched_refinement_kind	a § declaration (§) can only refine a §
+ref_declaration_must_refine	a § declaration (§) in a refinement module can only refine a § declaration or replace an abstract type declaration
+r_only_in_specification	a § is allowed only in specification contexts
+p_old_ghost_syntax	a § is always ghost and is declared with '§'
+p_migration_syntax	a § must be declared as either 'ghost §' or '§ method' when using --function-syntax:migration3to4
+r_ghost_parameters_only_in_specification	a § with ghost parameters can be used as a value only in specification contexts
+p_twostate_and_extreme_are_always_ghost	a § § is supported only as ghost, not as a compiled §
+r_out_parameter_must_be_ghost_field	actual out-parameter§ is required to be a ghost field§
+r_out_parameter_must_be_ghost	actual out-parameter§ is required to be a ghost variable§
+r_no_ORDINAL_as_type_parameter	an ORDINAL type is not allowed to be used as a type argument
+r_bad_astemious_nested_match	an abstemious function is allowed to codatatype-match only on its parameters
+r_bad_astemious_destructor	an abstemious function is allowed to invoke a codatatype destructor only on its parameters
+r_bad_astemious_codatatype_equality	an abstemious function is not allowed to check codatatype equality
+ref_mismatched_abstractness	an abstract type declaration (§) in a refining module cannot replace a more specific type declaration in the refinement base
+r_type_test_not_runtime_checkable	an expression of type '§' is not run-time checkable to be a '§'
+ref_iterator_must_refine_iterator	an iterator declaration (§) in a refining module cannot replace a different kind of declaration in the refinement base
+p_literal_string_required	argument to :options attribute must be a literal string
+p_no_ghost_arrow_type_arguments	arrow-type arguments may not be declared as 'ghost'
+ref_mismatched_assert	assert template does not match inherited statement
+c_assign_such_that_forbidden	assign-such-that statement forbidden by the --enforce-determinism option
+ref_invalid_assignment_rhs	assignment RHS in refinement method is not allowed to affect previously defined state
+r_assignment_forbidden_in_context	assignment to § is not allowed in this context, because §
+r_assume_statement_without_axiom	assume statement has no {:axiom} annotation
+ref_mismatched_assume	assume template does not match inherited statement
+r_assumption_var_must_be_in_method	assumption variable can only be declared in a method
+r_assumption_var_must_be_ghost	assumption variable must be ghost
+r_assumption_var_must_be_bool	assumption variable must be of type 'bool'
+p_deprecated_attribute	attribute :§ is deprecated
+r_newtype_base_undetermined	base type of newtype § is not fully determined; add an explicit type for bound variable '§'
+r_subset_type_base_undetermined	base type of subset type § is not fully determined; add an explicit type for bound variable '§'
+r_empty_cyclic_datatype	because of cyclic dependencies among constructor argument types, no instances of datatype '§' can be constructed
+c_binding_if_forbidden	binding if statement forbidden by the --enforce-determinism option
+p_no_parenthesized_binding	binding not allowed in parenthesized expression
+p_binding_in_decreases_to	bindings are not allowed in `§ to` expressions.
+p_invalid_disjoint_chaining	can only chain disjoint (!!) with itself
+ref_default_export_unchangeable	can't change if a module export is default (§)
+r_no_assign_to_var_in_ghost	cannot assign to § in a ghost context
+p_no_leading_underscore_2	cannot declare identifier beginning with underscore
+ref_misplaced_assignment	cannot have assignment statement
+ref_misplaced_call	cannot have call statement
+c_case_based_if_forbidden	case-based if statement forbidden by the --enforce-determinism option
+c_case_based_loop_forbidden	case-based loop forbidden by the --enforce-determinism option
+p_invalid_equal_chaining	chaining not allowed from the previous operator
+c_no_assignments_to_seven_d_arrays	compiler currently does not support assignments to more-than-6-dimensional arrays in forall statements
+p_constructor_not_in_class	constructors are allowed only in classes
+p_constructors_have_no_out_parameters	constructors cannot have out-parameters
+g_deprecated_this_in_constructor_modifies_clause	constructors no longer need 'this' to be listed in modifies clauses
+ref_refining_notation_does_not_refine	declaration '§' indicates refining (notation `...`), but does not refine anything
+ref_no_new_method_decreases	decreases clause on refining method not supported, unless the refined method was specified with 'decreases *'
+ref_no_new_decreases	decreases clause on refining § not supported
+p_deprecated_semicolon	deprecated style: a semi-colon is not needed here
+p_no_empty_type_parameter_list	empty type parameter lists are not permitted
+r_expect_statement_is_not_ghost	expect statement is not allowed in this context (because this is a ghost method or because the statement is guarded by a specification-only expression)
+ref_mismatched_expect	expect template does not match inherited statement
+p_decreases_without_to	expected 'to'
+p_const_decl_missing_identifier	expected an identifier after 'const' and any attributes
+p_assert_needs_by_or_semicolon	expected either 'by' or a semicolon following the assert expression
+p_bad_module_decl	expected either a '{' or a 'refines' keyword here, found §
+p_missing_type_characteristic	extra comma or missing type characteristic: should be one of == or 0 or 00 or !new
+p_top_level_field	fields are not allowed to be declared at the module level; instead, wrap the field in a 'class' declaration
+r_unknown_bounds_for_forall	forall statements in non-ghost contexts must be compilable, but Dafny's heuristics can't figure out how to produce or compile a bounded set of values for '§'
+p_no_ghost_formal	formal cannot be declared 'ghost' in this context
+p_no_nameonly_on_output_formals	formal cannot be declared 'nameonly' in this context
+p_no_new_on_output_formals	formal cannot be declared 'new' in this context
+p_no_older_on_output_formals	formal cannot be declared 'older' in this context
+r_fresh_expressions_only_in_ghost_context	fresh expressions are allowed only in specification and ghost contexts
+r_ghost_constructors_only_in_ghost_context	ghost constructor is allowed only in specification contexts
+r_ghost_var_only_in_specifications	ghost variables such as § are allowed only in specification contexts. § was inferred to be ghost based on its declaration or initialization.
+r_ghost_break	ghost-context § statement is not allowed to § out of non-ghost §
+ref_mismatched_if_statement	if-statement template does not match inherited statement
+p_illegal_type_characteristic	illegal type characteristic: '§' should be one of == or 0 or 00 or !new
+p_imap_needs_two_type_parameters	imap type expects two type arguments
+r_ghost_destructor_update_not_compilable	in a compiled context, update of § cannot be applied to a datatype value of a ghost variant (ghost constructor §)
+p_bad_datatype_refinement	in refining a datatype, the '...' replaces the '=' token and everything up to a left brace starting the declaration of the body; only members of the body may be changed in a datatype refinement
+p_misplaced_ellipsis_in_newtype	in refining a newtype, the '...' replaces the '=' token and everything up to the left brace starting the declaration of the newtype body (if any); a newtype refinement may not change the base type of the newtype
+r_no_calls_in_proof	in §, calls are allowed only to lemmas
+p_bad_decimal_number_format	incorrectly formatted number
+rw_invalid_induction_attribute	invalid :induction attribute argument; expected §; ignoring attribute
+p_datatype_formal_is_not_id	invalid formal-parameter name in datatype constructor
+p_invalid_name_after_dot	invalid name after a '.'
+p_bad_decimal_number_format	invalid real literal (no whitespace allowed after leading dot)
+p_bad_decimal_number_format	invalid real literal (no whitespace allowed before trailing dot)
+p_bang_not_a_relational_op	invalid relational operator
+p_invalid_relational_op	invalid relational operator (perhaps you intended "!!" with no intervening whitespace?)
+p_invalid_colon	invalid statement beginning here (is a 'label' keyword missing? or a 'const' or 'var' keyword?)
+p_iset_only_one_type_parameter	iset type expects only one type argument
+c_iterator_has_no_body	iterator § has no body
+p_should_be_yields_instead_of_returns	iterators don't have a 'returns' clause; did you mean 'yields'?
+rw_induction_arguments_lemma_mismatch	lemma parameters given as :induction arguments must be given in the same order as in the lemma; ignoring attribute
+r_literal_too_large_for_bitvector	literal (§) is too large for the bitvector type §
+p_map_needs_two_type_parameters	map type expects two type arguments
+r_match_not_compilable	match expression is not compilable, because it depends on a ghost constructor
+p_missing_semicolon	missing semicolon at end of statement
+c_bodyless_modify_statement_forbidden	modify statement without a body forbidden by the --enforce-determinism option
+ref_mismatched_modify_statement	modify template does not match inherited statement
+ref_mismatched_statement_body	modify template must have a body if the inherited modify statement does
+p_module_level_const_always_static	module-level const declarations are always non-instance, so the 'static' keyword is not allowed here
+p_module_level_function_always_static	module-level functions are always non-instance, so the 'static' keyword is not allowed here
+p_module_level_method_always_static	module-level methods are always non-instance, so the 'static' keyword is not allowed here
+p_multiset_only_one_type_parameter	multiset type expects only one type argument
+ref_invalid_new_assignments	new assignments in a refinement method can only assign to state that the module defines (which never includes array elements)
+p_extraneous_comma_in_export	no comma is allowed between provides and reveals and extends clauses in an export declaration
+c_nondeterminism_forbidden	nondeterministic assignment forbidden by the --enforce-determinism option
+c_nondeterministic_if_forbidden	nondeterministic if statement forbidden by the --enforce-determinism option
+c_non_deterministic_loop_forbidden	nondeterministic loop forbidden by the --enforce-determinism option
+rw_override_must_preserve_printing	not allowed to override a non-printing method with a possibly printing method ('§')
+r_old_expressions_only_in_ghost_context	old expressions are allowed only in specification and ghost contexts
+r_only_ghost_calls	only ghost methods can be called from this context
+p_deprecated_opaque_as_identifier	opaque is deprecated as an identifier. It will soon become a reserved word. Use a different name.
+p_no_defaults_for_out_parameters	out-parameters cannot have default-value expressions
+p_deprecated_forall_statement_with_parentheses_around_bound_variables	parentheses around the forall-statement bound variables are deprecated and not needed
+r_prefix_equalities_only_in_ghost_context	prefix equalities are allowed only in specification and ghost contexts
+r_print_statement_is_not_ghost	print statement is not allowed in this context (because this is a ghost method or because the statement is guarded by a specification-only expression)
+r_rank_expressions_only_in_ghost_context	rank comparisons are allowed only in specification and ghost contexts
+ref_invalid_field_assignment	refinement method cannot assign to a field defined in parent module ('§')
+ref_invalid_variable_assignment	refinement method cannot assign to variable defined in parent module ('§')
+p_seq_display_has_one_type_argument	seq type expects only one type argument
+p_set_only_one_type_parameter	set type expects only one type argument
+r_shared_destructors_have_different_types	shared destructors must agree on whether or not they are ghost, but '§' is § in constructor '§' and § in constructor '§'
+r_shared_destructors_have_different_types	shared destructors must have the same type, but '§' has type '§' in constructor '§' and type '§' in constructor '§'
+c_constructorless_class_forbidden	since fields are initialized arbitrarily, constructor-less classes are forbidden by the --enforce-determinism option
+c_iterators_are_not_deterministic	since yield parameters are initialized arbitrarily, iterators are forbidden by the --enforce-determinism option
+ref_mismatched_skeleton	skeleton statement does not match old statement
+ref_misplaced_skeleton	skeleton statement may not be used here; it does not have a matching statement in what is being replaced
+p_bitvector_too_large	sorry, § (§) are not supported
+p_array_dimension_too_large	sorry, §array§ (§) are not supported
+p_deprecated_statement_refinement	the ... refinement feature in statements is deprecated
+p_calc_operator_must_be_transitive	the main operator of a calculation must be transitive
+p_deprecated_modify_statement_with_block	the modify statement with a block statement is deprecated
+ref_mismatched_function_return_name	the name of function return value '§'(§) differs from the name of corresponding function return value in the module it refines (§)
+p_deprecated_colemma	the old keyword 'colemma' has been renamed to the keyword phrase 'greatest lemma'
+p_deprecated_copredicate	the old keyword 'copredicate' has been renamed to the keyword phrase 'greatest predicate'
+p_deprecated_inductive_lemma	the old keyword phrase 'inductive lemma' has been renamed to 'least lemma'
+p_deprecated_inductive_predicate	the old keyword phrase 'inductive predicate' has been renamed to 'least predicate'
+p_deprecating_function_method	the phrase 'function method' is not allowed when using --function-syntax:4; to declare a compiled §, use just '§'
+p_deprecating_predicate_method	the phrase 'predicate method' is not allowed when using --function-syntax:4; to declare a compiled §, use just '§'
+r_exists_quantifier_warning	the quantifier has the form 'exists x :: A ==> B', which most often is a typo for 'exists x :: A && B'; §
+r_assignment_to_ghost_constructor_only_in_ghost	the result of a ghost constructor can only be assigned to a ghost variable
+ref_mismatched_function_return_type	the result type of function '§' (§) differs from the result type of the corresponding function in the module it refines (§)
+ref_no_changed_const_type	the type of a const declaration (§) in a refining class (§) must be syntactically the same as for the const being refined
+r_bound_variable_type_undetermined	the type of the bound variable '§' could not be determined
+r_trivial_map_null_inclusion_test	the type of the other operand is a map to a non-null type, so the inclusion test of 'null' will always return '§'
+r_trivial_null_test	the type of the other operand is a non-null type, so this comparison with 'null' will always return '§'§
+r_trivial_null_inclusion_test	the type of the other operand is a § of non-null elements, so the §inclusion test of 'null' will always return '§'
+r_var_type_undetermined	the type of this § is underspecified
+ref_mismatched_parameter_type	the type of § '§' is different from the type of the same § in the corresponding § in the module it refines ('§' instead of '§')
+r_abstemious_needs_conconstructor	the value returned by an abstemious function must come from invoking a co-constructor
+p_misplaced_least_or_greatest	the § token is the identifier for the export set, not an adjective for an extreme predicate
+ref_mismatched_kind_name	there is a difference in name of § § ('§' versus '§') of § § compared to corresponding § in the module it refines
+p_no_ghost_function_method	there is no such thing as a 'ghost function method'
+p_no_ghost_predicate_method	there is no such thing as a 'ghost predicate method'
+c_assign_such_that_is_too_complex	this assign-such-that statement is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable '§'
+c_let_such_that_is_too_complex	this let-such-that expression is too advanced for the current compiler; Dafny's heuristics cannot find any bound for variable '§'
+p_operator_does_not_chain	this operator cannot be part of a chain
+p_invalid_calc_op_combination	this operator cannot continue this calculation
+p_invalid_operator_in_chain	this operator cannot continue this chain
+p_invalid_ascending_chaining	this operator chain cannot continue with a descending operator
+p_invalid_descending_chaining	this operator chain cannot continue with an ascending operator
+rw_timelimit_multiplier	timeLimitMultiplier annotation overrides §
+rw_must_be_print_to_call_printing_method	to call a method with print effects, the enclosing § must be marked with {:print}
+ref_refining_notation_needed	to redeclare and refine declaration '§' from module '§', you must use the refining (`...`) notation
+p_no_by_method_for_ghost_function	to use a 'by method' implementation with a §, declare '§' using '§', not '§ method'
+rw_print_attribute_required_to_print	to use a print statement, the enclosing § must be marked with {:print}
+p_invalid_char_literal	too many characters in character literal
+ref_mismatched_type_parameter_bound	type bound for type parameter '§' of § '§' is different from the corresponding type bound of the §
+p_extraneous_k	type of _k can only be specified for least and greatest lemmas
+r_bound_variable_may_not_be_ORDINAL	type of bound variable '§' ('§') is not allowed to use type ORDINAL
+r_bound_variable_undetermined	type of bound variable '§' could not be determined; please specify the type explicitly
+r_type_parameter_undetermined	type of type parameter could not be determined; please specify the type explicitly
+r_function_type_parameter_undetermined	type parameter '§' (inferred to be '§') in the function call to '§' could not be determined§
+r_type_parameter_not_determined	type parameter '§' (inferred to be '§') to the § '§' could not be determined
+r_function_type_parameter_may_not_be_ORDINAL	type parameter '§' (passed in as '§') to function call '§' is not allowed to use ORDINAL
+r_type_parameter_may_not_be_ORDINAL	type parameter '§' (passed in as '§') to the § '§' is not allowed to use ORDINAL
+ref_mismatched_type_parameter_not_reference	type parameter '§' is not allowed to change the no-reference-type requirement
+ref_mismatched_type_parameter_nonempty	type parameter '§' is not allowed to change the requirement of being nonempty
+ref_mismatched_type_parameter_auto_init	type parameter '§' is not allowed to change the requirement of supporting auto-initialization
+ref_mismatched_type_parameter_equality	type parameter '§' is not allowed to change the requirement of supporting equality
+ref_mismatched_type_parameter_variance	type parameter '§' is not allowed to change variance (here, from '§' to '§')
+ref_mismatched_type_bounds_count	type parameter '§' of § '§' is declared with a different number of type bounds than in the corresponding §
+ref_mismatched_type_parameter_name	type parameters are not allowed to be renamed from the names given in the § in the module being refined (expected '§', found '§')
+ref_mismatched_type_characteristics_nonempty	type parameter§ (§) passed to § § must be nonempty (got §)§
+ref_mismatched_type_characteristics_noreferences	type parameter§ (§) passed to § § must contain no references (got §)§
+ref_mismatched_type_characteristics_autoinit	type parameter§ (§) passed to § § must support auto-initialization (got §)§
+ref_mismatched_type_characteristics_equality	type parameter§ (§) passed to § § must support equality (got §)§
+p_type_parameter_variance_forbidden	type-parameter variance is not allowed to be specified in this context
+r_no_unary_minus_in_case_patterns	unary minus (-§, type §) not allowed in case pattern
+r_unchanged_expressions_only_in_ghost_context	unchanged expressions are allowed only in specification and ghost contexts
+p_unexpected_type_characteristic	unexpected type characteristic: '§' should be one of == or 0 or 00 or !new
+rw_unusual_indentation_end	unusual indentation in § (which ends at §); do you perhaps need parentheses?
+rw_unusual_indentation_start	unusual indentation in § (which starts at §); do you perhaps need parentheses?
+p_nameonly_must_have_parameter_name	use of the 'nameonly' modifier must be accompanied with a parameter name
+ref_mismatched_while_body	while template must have a body if the inherited while statement does
+ref_mismatched_while_statement	while-statement template does not match inherited statement
+ref_misplaced_yield	yield statements are not allowed in skeletons
+r_assert_only_before_after	{:only} only accepts "before" or "after" as an optional argument
+r_used_only_in_specification	§ '§' can be used only in specification contexts
+ref_mismatched_type_parameters_count	§ '§' is declared with a different number of type parameters (§ instead of §) than the corresponding § in the module it refines
+ref_mismatched_kind_count	§ '§' is declared with a different number of § (§ instead of §) than the corresponding § in the module it refines
+ref_mismatched_kind_non_ghost	§ '§' of § § cannot be changed, compared to the corresponding § in the module it refines, from ghost to non-ghost
+ref_mismatched_kind_non_new	§ '§' of § § cannot be changed, compared to the corresponding § in the module it refines, from new to non-new
+ref_mismatched_kind_ghost	§ '§' of § § cannot be changed, compared to the corresponding § in the module it refines, from non-ghost to ghost
+ref_mismatched_kind_new	§ '§' of § § cannot be changed, compared to the corresponding § in the module it refines, from non-new to new
+ref_mismatched_kind_older	§ '§' of § § cannot be changed, compared to the corresponding § in the module it refines, from non-older to older
+ref_mismatched_kind_non_older	§ '§' of § § cannot be changed, compared to the corresponding § in the module it refines, from older to non-older
+r_no_assign_ghost_to_var	§ cannot be assigned a value that depends on a ghost
+p_abstract_not_allowed	§ cannot be declared 'abstract'
+p_ghost_forbidden	§ cannot be declared 'ghost'
+p_ghost_forbidden_default_3	§ cannot be declared 'ghost' (it is 'ghost' by default when using --function-syntax:3)
+p_ghost_forbidden_default	§ cannot be declared 'ghost' (it is 'ghost' by default)
+p_no_opaque	§ cannot be declared 'opaque'
+p_abstract_not_allowed	§ cannot be declared 'replaceable'
+p_no_static	§ cannot be declared 'static'
+p_general_traits_full	§ extending traits is not fully supported (specifically, compilation of such types is not supported); §
+p_general_traits_datatype	§ extending traits is not yet enabled by default; use --general-traits=datatype to enable it
+p_no_ghost_for_by_method	§ has a ghost function body and a non-ghost method body; § declaration does not use the 'ghost' keyword.
+r_unknown_bounds	§ in non-ghost contexts must be compilable, but Dafny's heuristics can't figure out how to produce or compile a bounded set of values for '§'
+ref_refinement_import_must_match_opened_base	§ in § cannot be imported with "opened" because it does not match the corresponding import in the refinement base §.
+ref_refinement_import_must_match_non_opened_base	§ in § must be imported with "opened"  to match the corresponding import in its refinement base §.
+r_no_heap_update_in_proof	§ is not allowed to make heap updates
+r_no_aggregate_heap_update_in_proof	§ is not allowed to perform an aggregate heap update
+r_new_forbidden_in_proof	§ is not allowed to use 'new'
+p_predicate_return_type_must_be_bool	§ return type should be bool, got §
+ref_invalid_break_in_skeleton	§ statement in skeleton is not allowed to break outside the skeleton fragment
+r_produce_statement_not_allowed_in_ghost	§ statement is not allowed in this context (because it is guarded by a specification-only expression)
+p_no_return_type_for_predicate	§s do not have an explicitly declared return type; it is always bool. Unless you want to name the result: ': (result: bool)'
+rw_induction_arguments_quantifier_mismatch	§s given as :induction arguments must be given in the same order as in the §; ignoring attribute
