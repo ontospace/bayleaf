@@ -104,6 +104,13 @@ pub struct DafnyOptions {
     pub methods_to_test: Option<String>,
     pub filter_position: Vec<String>,
     pub isolate_assertions: bool,
+    pub warn_contradictory_assumptions: bool,
+    pub warn_redundant_assumptions: bool,
+    pub analyze_proofs: bool,
+    pub suggest_proof_refactoring: bool,
+    pub show_hints: bool,
+    pub verification_coverage_report: Option<PathBuf>,
+    pub no_timestamp_for_coverage_report: bool,
     pub log_format: Vec<LogFormatSpec>,
     /// The message of Dafny for the first wrong value of `--log-format`.
     pub log_format_error: Option<String>,
@@ -205,6 +212,13 @@ impl Default for DafnyOptions {
             methods_to_test: None,
             filter_position: Vec::new(),
             isolate_assertions: false,
+            warn_contradictory_assumptions: false,
+            warn_redundant_assumptions: false,
+            analyze_proofs: false,
+            suggest_proof_refactoring: false,
+            show_hints: false,
+            verification_coverage_report: None,
+            no_timestamp_for_coverage_report: false,
             log_format: Vec::new(),
             log_format_error: None,
             solver_path: None,
@@ -317,6 +331,16 @@ impl DafnyOptions {
         Ok(())
     }
 
+    /// Whether any enabled option requires Z3 unsat-core proof dependency tracking.
+    #[must_use]
+    pub const fn needs_unsat_cores(&self) -> bool {
+        self.warn_contradictory_assumptions
+            || self.warn_redundant_assumptions
+            || self.analyze_proofs
+            || self.suggest_proof_refactoring
+            || self.verification_coverage_report.is_some()
+    }
+
     /// Sets the option `name`. Returns `false` if there is no such option.
     #[allow(clippy::too_many_lines)]
     fn apply_flag(&mut self, name: &str, flag: &mut Flag<'_>) -> Result<bool, CliError> {
@@ -339,14 +363,29 @@ impl DafnyOptions {
             "legacy-module-names" => opts.legacy_module_names = flag.boolean()?,
             "find-project" => opts.find_project = flag.boolean()?,
             "include-runtime" => opts.include_runtime = Some(flag.boolean()?),
-            "dont-verify-dependencies"
-            | "fast-smt"
-            | "warn-contradictory-assumptions"
-            | "warn-redundant-assumptions"
-            | "show-hints"
-            | "analyze-proofs"
-            | "suggest-proof-refactoring" => {
+            "dont-verify-dependencies" | "fast-smt" => {
                 flag.boolean()?;
+            }
+            "warn-contradictory-assumptions" => {
+                opts.warn_contradictory_assumptions = flag.boolean()?;
+            }
+            "warn-redundant-assumptions" => {
+                opts.warn_redundant_assumptions = flag.boolean()?;
+            }
+            "show-hints" => {
+                opts.show_hints = flag.boolean()?;
+            }
+            "analyze-proofs" => {
+                opts.analyze_proofs = flag.boolean()?;
+            }
+            "suggest-proof-refactoring" => {
+                opts.suggest_proof_refactoring = flag.boolean()?;
+            }
+            "verification-coverage-report" => {
+                opts.verification_coverage_report = Some(flag.path()?);
+            }
+            "no-timestamp-for-coverage-report" => {
+                opts.no_timestamp_for_coverage_report = flag.boolean()?;
             }
             "optimize-erasable-datatype-wrapper" | "optimize-erasable-datatype-wrappers" => {
                 opts.optimize_erasable_datatype_wrappers = flag.boolean()?;

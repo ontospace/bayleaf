@@ -3608,6 +3608,9 @@ fn emit_witness_wf_proc(
         locals: Vec::new(),
         body: cmds,
         has_call: ctx.has_call,
+        proof_deps: Vec::new(),
+        is_method_or_ctor: false,
+        body_start: span,
     });
 }
 
@@ -3761,6 +3764,9 @@ fn emit_const_wf_proc(
             locals: Vec::new(),
             body: cmds,
             has_call: ctx.has_call,
+            proof_deps: Vec::new(),
+            is_method_or_ctor: false,
+            body_start: c.span,
         });
     }
 }
@@ -3979,6 +3985,7 @@ fn emit_const(ctx: &mut LowerCtx<'_>, c: &bayleaf_resolve::ConstHir) {
                     expr,
                     name: c_name,
                     uses,
+                    track_id: None,
                 }
             });
         }
@@ -4967,10 +4974,20 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             } else {
                 BoogieExpr::forall(def_qvars.clone(), vec![vec![def_lhs]], None, def_body)
             };
+            let fn_track_id = ctx.track_proof_deps.then(|| {
+                ctx.alloc_proof_dep(
+                    f.span,
+                    crate::ir::proof_dep::ProofDepKind::FunctionDefinition {
+                        name: f.name.clone(),
+                    },
+                    false,
+                )
+            });
             ctx.decls.push(BoogieDecl::Definition {
                 expr: def_axiom,
                 name: f.boogie_name.clone(),
                 uses: uses.clone(),
+                track_id: fn_track_id.clone(),
             });
 
             // Literal unrolling axiom for recursive functions (matches Dafny's `{ F($LS($ly), Lit(...)) }`)
@@ -5028,6 +5045,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                         ),
                         name: f.boogie_name.clone(),
                         uses,
+                        track_id: fn_track_id,
                     });
                 }
             } else if !f.is_recursive
@@ -5058,6 +5076,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     ),
                     name: f.boogie_name.clone(),
                     uses,
+                    track_id: fn_track_id,
                 });
             }
         }

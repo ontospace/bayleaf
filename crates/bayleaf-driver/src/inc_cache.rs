@@ -28,6 +28,7 @@ pub fn can_use_program_cache(opts: &DafnyOptions, stdin_override: Option<&str>) 
         && stdin_override.is_none()
         // Its lines have the times of this run.
         && opts.progress != Progress::Batch
+        && opts.verification_coverage_report.is_none()
         && !opts.inputs.is_empty()
 }
 
@@ -36,6 +37,7 @@ pub fn can_use_program_cache(opts: &DafnyOptions, stdin_override: Option<&str>) 
 pub fn can_use_member_cache(opts: &DafnyOptions) -> bool {
     !opts.no_cache
         && !opts.strict_fresh_solver
+        && !opts.needs_unsat_cores()
         && opts.solver_log.is_none()
         && !opts.isolate_assertions
         // A cached result has no time.
@@ -79,7 +81,7 @@ impl ProgramCache {
     #[must_use]
     pub fn program_key(opts: &DafnyOptions, z3_version: &str) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-prog-v32");
+        h.update_str("bayleaf-prog-v33");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
@@ -98,6 +100,13 @@ impl ProgramCache {
         hash_str_slice(&mut h, &opts.filter_position);
         h.update_bool(opts.verify_included_files);
         h.update_bool(opts.isolate_assertions);
+        h.update_bool(opts.warn_contradictory_assumptions);
+        h.update_bool(opts.warn_redundant_assumptions);
+        h.update_bool(opts.analyze_proofs);
+        h.update_bool(opts.suggest_proof_refactoring);
+        h.update_bool(opts.show_hints);
+        hash_opt_path(&mut h, opts.verification_coverage_report.as_deref());
+        h.update_bool(opts.no_timestamp_for_coverage_report);
         if opts.standard_libraries {
             h.update_bool(matches!(
                 opts.translate_target.as_deref(),

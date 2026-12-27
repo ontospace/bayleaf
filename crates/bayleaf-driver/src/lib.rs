@@ -2,6 +2,7 @@ mod audit;
 mod audit_nodes;
 mod codegen;
 mod complexity;
+mod coverage;
 mod dead_code;
 mod dep_hash;
 mod experimental;
@@ -10,6 +11,7 @@ mod inc_cache;
 mod inputs;
 mod pipeline;
 mod progress;
+mod proof_dependencies;
 mod report_order;
 mod task_names;
 
@@ -294,13 +296,16 @@ fn run_resolve_or_verify(
         )
     });
     let mut verify_diag_buf: Vec<u8> = Vec::new();
-    let (exit, summary, log_members) = verify_collecting_logs(
+    let mut has_dep_warnings = false;
+    let (exit, summary, log_members) = verify_collecting_logs_with_deps(
         &rewritten,
         &program.sources,
         opts,
         &mut verify_diag_buf,
         prof.then_some((t_total, load_parse_us, resolve_us, rewrite_us)),
         progress.as_ref(),
+        Some(&program.loaded.units),
+        &mut has_dep_warnings,
     );
     let exit = if opts.log_format_error.is_some() {
         ExitValue::VerificationError
@@ -313,13 +318,15 @@ fn run_resolve_or_verify(
     if let Err(log_exit) = write_log_formats(opts, &log_members, stdout) {
         return log_exit;
     }
-    let final_exit = if exit == ExitValue::Success && has_warnings && !opts.allow_warnings {
-        let _ = stdout.write_all(WARNINGS_FAILED_MSG);
-        summary_stdout.extend_from_slice(WARNINGS_FAILED_MSG);
-        ExitValue::DafnyError
-    } else {
-        exit
-    };
+    let final_exit =
+        if exit == ExitValue::Success && (has_warnings || has_dep_warnings) && !opts.allow_warnings
+        {
+            let _ = stdout.write_all(WARNINGS_FAILED_MSG);
+            summary_stdout.extend_from_slice(WARNINGS_FAILED_MSG);
+            ExitValue::DafnyError
+        } else {
+            exit
+        };
     if let Some((ref cache, ref key)) = prog_cache_ctx
         && log_members.iter().all(|m| {
             matches!(
@@ -403,7 +410,6 @@ pub(crate) fn verify_rewritten_program(
 }
 
 /// Verify, writing diagnostics to `diag_out`; returns the exit value, summary text, and log rows.
-#[allow(clippy::too_many_lines)]
 fn verify_collecting_logs(
     rewritten: &bayleaf_rewrite::RewrittenProgram,
     sources: &SourceMap,
@@ -412,11 +418,44 @@ fn verify_collecting_logs(
     prof_hdr: Option<(Instant, u128, u128, u128)>,
     progress: Option<&ProgressPlan>,
 ) -> (ExitValue, String, Vec<LogMemberResult>) {
+    let mut ignored = false;
+    verify_collecting_logs_with_deps(
+        rewritten,
+        sources,
+        opts,
+        diag_out,
+        prof_hdr,
+        progress,
+        None,
+        &mut ignored,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn verify_collecting_logs_with_deps(
+    rewritten: &bayleaf_rewrite::RewrittenProgram,
+    sources: &SourceMap,
+    opts: &DafnyOptions,
+    diag_out: &mut impl io::Write,
+    prof_hdr: Option<(Instant, u128, u128, u128)>,
+    progress: Option<&ProgressPlan>,
+    units: Option<&[bayleaf_syntax::LoadedUnit]>,
+    has_dep_warnings: &mut bool,
+) -> (ExitValue, String, Vec<LogMemberResult>) {
     let t_boogie = Instant::now();
     let boogie = translate_to_boogie(rewritten, opts);
     let boogie_us = prof_hdr.map_or(0, |_| t_boogie.elapsed().as_micros());
-    verify_boogie_collecting_logs(
-        rewritten, &boogie, boogie_us, sources, opts, diag_out, prof_hdr, progress,
+    verify_boogie_collecting_logs_with_deps(
+        rewritten,
+        &boogie,
+        boogie_us,
+        sources,
+        opts,
+        diag_out,
+        prof_hdr,
+        progress,
+        units,
+        has_dep_warnings,
     )
 }
 
@@ -430,6 +469,34 @@ pub(crate) fn verify_boogie_collecting_logs(
     diag_out: &mut impl io::Write,
     prof_hdr: Option<(Instant, u128, u128, u128)>,
     progress: Option<&ProgressPlan>,
+) -> (ExitValue, String, Vec<LogMemberResult>) {
+    let mut ignored = false;
+    verify_boogie_collecting_logs_with_deps(
+        rewritten,
+        boogie,
+        boogie_us,
+        sources,
+        opts,
+        diag_out,
+        prof_hdr,
+        progress,
+        None,
+        &mut ignored,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn verify_boogie_collecting_logs_with_deps(
+    rewritten: &bayleaf_rewrite::RewrittenProgram,
+    boogie: &bayleaf_boogie::BoogieProgram,
+    boogie_us: u128,
+    sources: &SourceMap,
+    opts: &DafnyOptions,
+    diag_out: &mut impl io::Write,
+    prof_hdr: Option<(Instant, u128, u128, u128)>,
+    progress: Option<&ProgressPlan>,
+    units: Option<&[bayleaf_syntax::LoadedUnit]>,
+    has_dep_warnings: &mut bool,
 ) -> (ExitValue, String, Vec<LogMemberResult>) {
     if let Some(bprint_path) = &opts.bprint
         && let Err(err) = write_file_creating_parents(bprint_path, &format_boogie_program(boogie))
@@ -746,6 +813,24 @@ pub(crate) fn verify_boogie_collecting_logs(
         }
     }
 
+    let mut dep_warned = false;
+    if opts.needs_unsat_cores() || opts.show_hints {
+        let mut cov_warn = Vec::new();
+        dep_warned = proof_dependencies::report_proof_dependencies(
+            &rewritten.program,
+            boogie,
+            &vcs,
+            &report.results,
+            units,
+            sources,
+            opts,
+            &mut |diag| write_diagnostic(diag, sources, opts, &mut diag_out),
+            &mut cov_warn,
+        );
+        let _ = diag_out.write_all(&cov_warn);
+    }
+    *has_dep_warnings = dep_warned;
+
     diag_out.finish(opts.progress, &log_members, opts.isolate_assertions);
 
     let summary = format_verify_summary_full(
@@ -804,6 +889,7 @@ fn collect_proc_asserts(cmds: &[BoogieCmd], out: &mut Vec<AssertMeta>) {
             BoogieCmd::Capture(_)
             | BoogieCmd::Inline(_)
             | BoogieCmd::Assume(_)
+            | BoogieCmd::TrackedAssume(..)
             | BoogieCmd::Reveal(_)
             | BoogieCmd::Assign(_)
             | BoogieCmd::Havoc(_)

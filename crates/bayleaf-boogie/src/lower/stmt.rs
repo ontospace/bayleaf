@@ -16,6 +16,7 @@ use crate::ir::ast::{
     AssertMeta, BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort, CALL_PRECONDITION,
     CapturedState, Check, InlineSite, RevealCmd, TRACKER_PREFIX,
 };
+use crate::ir::proof_dep::ProofDepKind;
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
     WfItem, array_dim_length_fn, array_index_field, close_wf_items, emit_wf_cmds,
@@ -34,6 +35,29 @@ use crate::lower::reads::{ReadsFrame, check_callee_frame};
 mod iterator;
 
 pub use iterator::lower_iterator;
+
+fn expr_full_span(expr: &TypedExpr) -> Span {
+    let merge = |a: Span, b: Span| {
+        if a.file == b.file {
+            Span::new(a.file, a.start.min(b.start), a.end.max(b.end))
+        } else {
+            a
+        }
+    };
+    match &expr.kind {
+        TypedExprKind::Binary { left, right, .. } => {
+            merge(expr_full_span(left), expr_full_span(right))
+        }
+        TypedExprKind::Unary { expr: inner, .. }
+        | TypedExprKind::Cast { expr: inner, .. }
+        | TypedExprKind::IsType { expr: inner, .. } => merge(expr.span, expr_full_span(inner)),
+        TypedExprKind::FieldRead { receiver, .. }
+        | TypedExprKind::DatatypeDestructor { receiver, .. }
+        | TypedExprKind::TupleIndex { receiver, .. }
+        | TypedExprKind::Index { receiver, .. } => merge(expr_full_span(receiver), expr.span),
+        _ => expr.span,
+    }
+}
 
 fn quantifier_fuel(ctx: &LowerCtx<'_>, fuel: Option<&BoogieExpr>) -> Option<BoogieExpr> {
     if ctx.def_rec_scc.is_none() && fuel.is_some() {
@@ -1713,7 +1737,13 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                             cond: result.when_reached(part.cond.clone()),
                             ..part.clone()
                         };
-                        part.emit(ctx, &error, &mut parts, |meta| meta.is_forced = true);
+                        let ens_tid = ctx
+                            .track_proof_deps
+                            .then(|| ctx.alloc_proof_dep(ens.span, ProofDepKind::Ensures, true));
+                        part.emit(ctx, &error, &mut parts, |meta| {
+                            meta.is_forced = true;
+                            meta.track_id.clone_from(&ens_tid);
+                        });
                     }
                 }
                 push_goal(ctx, goal.whole, parts, &mut body);
@@ -1760,6 +1790,9 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             locals,
             body,
             has_call: ctx.has_call,
+            proof_deps: Vec::new(),
+            is_method_or_ctor: false,
+            body_start: f.span,
         });
     }
     ctx.cur_this = None;
@@ -2710,6 +2743,7 @@ impl ProcBuilder<'_, '_> {
     }
 
     /// Checks the postconditions at a `return`, or at the end of the body with `is_end`.
+    #[allow(clippy::too_many_lines)]
     fn emit_postconditions(&mut self, return_span: Span, is_end: bool, out: &mut Vec<BoogieCmd>) {
         // Each return point has this check, so the trackers stay.
         let fields = self.ctx.ctor_defass_fields.clone();
@@ -2776,7 +2810,22 @@ impl ProcBuilder<'_, '_> {
                     message: "a postcondition could not be proved on this return path",
                     kind: "postcondition violation",
                 };
-                goal.emit(self.ctx, &error, out, |_| {});
+                let ens_span = if self.ctx.track_proof_deps {
+                    self.method
+                        .ensures
+                        .iter()
+                        .find(|e| e.span.start <= ens_span.start && ens_span.end <= e.span.end)
+                        .map_or(ens_span, |e| expr_full_span(&e.expr))
+                } else {
+                    ens_span
+                };
+                let ens_tid = self.ctx.track_proof_deps.then(|| {
+                    self.ctx
+                        .alloc_proof_dep(ens_span, ProofDepKind::Ensures, true)
+                });
+                goal.emit(self.ctx, &error, out, |meta| {
+                    meta.track_id.clone_from(&ens_tid);
+                });
             }
             for cmd in out.iter_mut().skip(start) {
                 cmd.force_checks();
@@ -3278,7 +3327,16 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             }
             req_expr = BoogieExpr::implies(BoogieExpr::var(rev_var), req_expr);
         }
-        pre_cmds.push(BoogieCmd::Assume(req_expr));
+        if wf_cmds.is_some() {
+            let req_span = if ctx.track_proof_deps {
+                expr_full_span(&req.expr)
+            } else {
+                req.expr.span
+            };
+            pre_cmds.push(ctx.tracked_assume(req_span, ProofDepKind::Requires, req_expr));
+        } else {
+            pre_cmds.push(BoogieCmd::Assume(req_expr));
+        }
     }
     if uses_heap && ctx.opts.reads_clauses_on_methods {
         ctx.cur_reads_star_star = m.reads_star_star;
@@ -3582,6 +3640,9 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             locals: pb.locals,
             body: pre_cmds,
             has_call: pb.ctx.has_call,
+            proof_deps: Vec::new(),
+            is_method_or_ctor: true,
+            body_start: m.body_start.unwrap_or(m.span),
         });
     } else if pre_cmds.iter().any(cmd_has_assert) {
         let has_call = pb.ctx.has_call;
@@ -3619,6 +3680,9 @@ fn method_wf_proc(
         locals: locals.to_vec(),
         body,
         has_call,
+        proof_deps: Vec::new(),
+        is_method_or_ctor: false,
+        body_start: m.body_start.unwrap_or(m.span),
     }
 }
 
@@ -6439,6 +6503,7 @@ struct MethodCallSite<'a> {
     args: &'a [TypedExpr],
     outs: &'a [TypedAssignLhs],
     span: Span,
+    has_by_block: bool,
 }
 
 struct SavedCallState {
@@ -6742,6 +6807,9 @@ pub fn emit_ctor_defaults_wf(
             locals: Vec::new(),
             body,
             has_call: ctx.has_call,
+            proof_deps: Vec::new(),
+            is_method_or_ctor: false,
+            body_start: ctor.span,
         });
     }
     ctx.has_call = false;
@@ -7018,6 +7086,7 @@ fn assert_call_requires(
     c_env: &HashMap<LocalId, BoogieExpr>,
     call_k_callee_expr: Option<&(TypedExpr, BoogieExpr)>,
     sp: Span,
+    has_by_block: bool,
     out: &mut Vec<BoogieCmd>,
 ) {
     for req in &callee.requires {
@@ -7041,7 +7110,23 @@ fn assert_call_requires(
             },
         };
         let goal = split_goal(ctx, &req.expr, cond);
-        goal.emit(ctx, &error, out, |meta| meta.is_forced = is_forced);
+        let req_count = callee.requires.len();
+        let req_tid = ctx.track_proof_deps.then(|| {
+            ctx.alloc_proof_dep(
+                sp,
+                ProofDepKind::CallRequires {
+                    call_span: sp,
+                    requires_span: req.span,
+                    req_count,
+                    has_by_block,
+                },
+                true,
+            )
+        });
+        goal.emit(ctx, &error, out, |meta| {
+            meta.is_forced = is_forced;
+            meta.track_id.clone_from(&req_tid);
+        });
     }
 }
 
@@ -7094,7 +7179,15 @@ fn bind_method_call_inputs(
         let synth_k_id = LocalId(9_600_000 + callee.id.0);
         c_env.insert(synth_k_id, k_bv.clone());
     }
-    assert_call_requires(pb.ctx, callee, &c_env, call_k_callee_expr, site.span, out);
+    assert_call_requires(
+        pb.ctx,
+        callee,
+        &c_env,
+        call_k_callee_expr,
+        site.span,
+        site.has_by_block,
+        out,
+    );
     let saved = SavedCallState {
         this: prev_this,
         this_sort: prev_this_sort,
@@ -7482,12 +7575,15 @@ fn lower_method_call_stmt(
         } else {
             ens.expr.clone()
         };
-        out.push(BoogieCmd::Assume(lower_expr(
-            pb.ctx,
-            &eff_ens,
-            &c_env,
-            Some(fuel.clone()),
-        )));
+        let lowered_ens = lower_expr(pb.ctx, &eff_ens, &c_env, Some(fuel.clone()));
+        out.push(pb.ctx.tracked_assume(
+            site.span,
+            ProofDepKind::CallEnsures {
+                call_span: site.span,
+                ensures_span: ens.span,
+            },
+            lowered_ens,
+        ));
     }
     let callee_old = prev_old_opt.map(|prev| std::mem::replace(&mut pb.ctx.old_heap, prev));
     if let Some(prev_old) = twostate_label_prev_old {
@@ -7638,6 +7734,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                 kind: TypedStmtKind::Assume {
                     expr: expr.clone(),
                     assume_wf: false,
+                    origin: bayleaf_resolve::AssumeOrigin::Synthetic,
                 },
                 span: sp,
             };
@@ -7657,6 +7754,8 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             is_split_here,
             is_focus,
             is_calc_step,
+            is_contradiction,
+            from_by_block,
             ..
         } => {
             lower_stmt_assert(
@@ -7666,12 +7765,18 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                 *is_split_here,
                 *is_focus,
                 *is_calc_step,
+                *is_contradiction,
+                *from_by_block,
                 sp,
                 fuel.as_ref(),
                 out,
             );
         }
-        TypedStmtKind::Assume { expr, assume_wf } => {
+        TypedStmtKind::Assume {
+            expr,
+            assume_wf,
+            origin,
+        } => {
             let is_synth_induction = matches!(
                 &expr.kind,
                 bayleaf_resolve::TypedExprKind::Quantifier { binders, .. }
@@ -7695,7 +7800,36 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             };
             let le = lower_expr(pb.ctx, expr, &pb.env, eff_fuel);
             pb.ctx.in_ghost_wf = prev_ghost;
-            out.push(BoogieCmd::Assume(le));
+            let cmd = match origin {
+                bayleaf_resolve::AssumeOrigin::User => {
+                    let sp = if pb.ctx.track_proof_deps {
+                        expr_full_span(expr)
+                    } else {
+                        expr.span
+                    };
+                    pb.ctx.tracked_assume(
+                        sp,
+                        ProofDepKind::Assumption {
+                            description: "assume statement".to_owned(),
+                            warn_when_unused: true,
+                            is_assume_true: matches!(
+                                expr.kind,
+                                bayleaf_resolve::TypedExprKind::BoolLit(true)
+                            ),
+                        },
+                        le,
+                    )
+                }
+                bayleaf_resolve::AssumeOrigin::AssumedAssert => pb.ctx.tracked_assume(
+                    sp,
+                    ProofDepKind::AssumedProofObligation {
+                        description: "assertion always holds".to_owned(),
+                    },
+                    le,
+                ),
+                bayleaf_resolve::AssumeOrigin::Synthetic => BoogieCmd::Assume(le),
+            };
+            out.push(cmd);
         }
         TypedStmtKind::AssumeWf { expr } => {
             let prev_ghost = pb.ctx.in_ghost_wf;
@@ -7757,7 +7891,11 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
 fn lower_stmt_assert(
     pb: &mut ProcBuilder<'_, '_>,
     expr: &TypedExpr,
@@ -7765,6 +7903,8 @@ fn lower_stmt_assert(
     is_split_here: bool,
     is_focus: bool,
     is_calc_step: bool,
+    is_contradiction: bool,
+    from_by_block: bool,
     sp: Span,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
@@ -7820,14 +7960,46 @@ fn lower_stmt_assert(
         message: "assertion might not hold",
         kind: "assertion violation",
     };
+    let is_split = goal.is_split;
+    let is_assert_false = matches!(expr.kind, bayleaf_resolve::TypedExprKind::BoolLit(false));
+    let is_assert_true = matches!(expr.kind, bayleaf_resolve::TypedExprKind::BoolLit(true));
+    let assert_tid = pb.ctx.track_proof_deps.then(|| {
+        pb.ctx.alloc_proof_dep(
+            sp,
+            ProofDepKind::ProofObligation {
+                description: "assertion always holds".to_owned(),
+                is_assert_stmt: true,
+                is_assert_false,
+                is_contradiction,
+                proved_outside_user_code: false,
+                is_definite_assignment: false,
+                has_by_block: by_block.is_some() || from_by_block,
+            },
+            true,
+        )
+    });
     goal.emit(pb.ctx, &error, out, |meta| {
         meta.related = refined;
         meta.related_message = refined.map(|_| "refined proposition".to_owned());
         meta.is_split_here = is_split_here;
         meta.is_focus = is_focus;
+        meta.track_id.clone_from(&assert_tid);
     });
-    if has_inlined_parts {
-        out.push(BoogieCmd::Assume(fact));
+    if has_inlined_parts || (pb.ctx.track_proof_deps && is_split) {
+        if pb.ctx.track_proof_deps && is_split {
+            let assume_span = expr_full_span(expr);
+            out.push(pb.ctx.tracked_assume(
+                assume_span,
+                ProofDepKind::Assumption {
+                    description: "assert statement".to_owned(),
+                    warn_when_unused: true,
+                    is_assume_true: is_assert_true,
+                },
+                fact,
+            ));
+        } else {
+            out.push(BoogieCmd::Assume(fact));
+        }
     }
     emit_tautology_assert_seeds(pb, expr, fuel, out);
     if matches!(
@@ -8942,7 +9114,10 @@ fn lower_with_proof(
         lower_stmt(pb, s, &mut checked);
     }
     let mut cmds = Vec::new();
+    let prev_by = pb.ctx.in_call_by_block;
+    pb.ctx.in_call_by_block = true;
     lower_stmt(pb, stmt, &mut cmds);
+    pb.ctx.in_call_by_block = prev_by;
     let mut own_checks = cmds.clone();
     replace_checks(&mut own_checks, &|meta| match meta.kind {
         "postcondition violation" => Check::Remove,
@@ -9148,6 +9323,7 @@ fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             prefix_k,
             args,
             outs,
+            by_block,
             ..
         } => {
             let site = MethodCallSite {
@@ -9160,6 +9336,7 @@ fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                 args,
                 outs,
                 span: pb.ctx.call_token(sp),
+                has_by_block: by_block.is_some() || pb.ctx.in_call_by_block,
             };
             lower_method_call_stmt(pb, &site, out);
         }
@@ -10061,7 +10238,10 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     for inv in invariants {
         let high = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
         let low = lower_expr(pb.ctx, &inv.expr, &pb.env, one_step_fuel.clone());
-        head.push(BoogieCmd::Assume(high.clone()));
+        head.push(
+            pb.ctx
+                .tracked_assume(inv.expr.span, ProofDepKind::Invariant, high.clone()),
+        );
         if low != high {
             head.push(BoogieCmd::Assume(low));
         }

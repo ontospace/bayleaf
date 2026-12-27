@@ -285,6 +285,9 @@ fn write_header_options_inner(
     } else {
         BASE_Z3_OPTIONS
     });
+    if !for_batch && opts.needs_unsat_cores() && !plan.track_ids.is_empty() {
+        out.push_str("(set-option :produce-unsat-cores true)\n");
+    }
     if opts.disable_nonlinear_arithmetic {
         out.push_str("(set-option :smt.arith.nl false)\n");
     }
@@ -358,6 +361,21 @@ fn write_header_options_inner(
 }
 
 fn write_plan_tail(out: &mut String, plan: &VcPlan) {
+    write_plan_tail_with_declared(out, plan, &HashSet::new());
+}
+
+fn write_plan_tail_with_declared(
+    out: &mut String,
+    plan: &VcPlan,
+    already_declared: &HashSet<&str>,
+) {
+    for tid in &plan.track_ids {
+        if !already_declared.contains(tid.as_str()) {
+            out.push_str("(declare-const ");
+            write_smt_sym(out, tid);
+            out.push_str(" Bool)\n");
+        }
+    }
     for (vname, vsort) in &plan.dsa_vars {
         out.push_str("(declare-const ");
         write_smt_sym(out, vname);
@@ -379,7 +397,15 @@ fn write_plan_tail(out: &mut String, plan: &VcPlan) {
     }
     out.push_str("(assert ");
     write_smt_expr(out, &plan.goal_formula);
-    out.push_str(")\n(check-sat)\n");
+    out.push_str(")\n");
+    for tid in &plan.track_ids {
+        out.push_str("(assert (! ");
+        write_smt_sym(out, tid);
+        out.push_str(" :named __uc_");
+        write_smt_sym(out, tid);
+        out.push_str("))\n");
+    }
+    out.push_str("(check-sat)\n");
 }
 
 /// Emit every non-axiom declaration in dependency order: sorts, constants and their `distinct`
@@ -710,8 +736,36 @@ pub fn emit_smt2_cached(
         .zip(&pruned.decls)
         .map(|(&idx, &decl)| (decl, cache.get(idx)))
         .collect();
-    write_decls(&mut out, &decls);
-    write_plan_tail(&mut out, plan);
+    if opts.needs_unsat_cores() && !plan.track_ids.is_empty() {
+        let mut declared_tids: HashSet<&str> = HashSet::new();
+        write_tickle_bool(&mut out, decls.iter().map(|(decl, _)| *decl));
+        write_decls_before_axioms(&mut out, &decls, std::iter::empty());
+        for (decl, rendered) in &decls {
+            if let BoogieDecl::Definition {
+                expr,
+                track_id: Some(tid),
+                ..
+            } = decl
+            {
+                if declared_tids.insert(tid.as_str()) {
+                    out.push_str("(declare-const ");
+                    write_smt_sym(&mut out, tid);
+                    out.push_str(" Bool)\n");
+                }
+                out.push_str("(assert (=> ");
+                write_smt_sym(&mut out, tid);
+                out.push(' ');
+                write_smt_expr(&mut out, expr);
+                out.push_str("))\n");
+            } else if is_axiom(decl) {
+                out.push_str(rendered);
+            }
+        }
+        write_plan_tail_with_declared(&mut out, plan, &declared_tids);
+    } else {
+        write_decls(&mut out, &decls);
+        write_plan_tail(&mut out, plan);
+    }
     insert_map_theories(&mut out, start);
     out
 }
@@ -1398,6 +1452,8 @@ mod tests {
             resource_limit: None,
             time_limit: None,
             revealed: None,
+            track_ids: Vec::new(),
+            visible_fn_dep_ids: Vec::new(),
         };
         let plan1 = VcPlan {
             dsa_vars: vec![("x__0".to_owned(), BoogieSort::Int)],
@@ -1411,6 +1467,8 @@ mod tests {
             resource_limit: None,
             time_limit: None,
             revealed: None,
+            track_ids: Vec::new(),
+            visible_fn_dep_ids: Vec::new(),
         };
         let pruned0 = PrunedDecls {
             decls: vec![&decls[0]],
@@ -1458,6 +1516,8 @@ mod tests {
             resource_limit: None,
             time_limit: None,
             revealed: None,
+            track_ids: Vec::new(),
+            visible_fn_dep_ids: Vec::new(),
         };
         let plan1 = VcPlan {
             dsa_vars: Vec::new(),
@@ -1468,6 +1528,8 @@ mod tests {
             resource_limit: None,
             time_limit: None,
             revealed: None,
+            track_ids: Vec::new(),
+            visible_fn_dep_ids: Vec::new(),
         };
         let pruned0 = PrunedDecls {
             decls: vec![&decls[0]],

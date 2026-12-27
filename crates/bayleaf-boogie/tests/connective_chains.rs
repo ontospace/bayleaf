@@ -20,6 +20,7 @@ fn lower(src: &str) -> String {
         core_decl_count: 0,
         decls,
         procs: bpl.procs,
+        proof_deps: Vec::new(),
     })
 }
 

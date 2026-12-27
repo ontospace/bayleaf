@@ -140,6 +140,7 @@ impl Prober<'_> {
             is_path_split: false,
             is_focus: false,
             is_forced: false,
+            track_id: None,
         };
         out.push(BoogieCmd::If {
             cond: None,
@@ -299,7 +300,7 @@ impl Prober<'_> {
                 }
                 Some(cur)
             }
-            BoogieCmd::Assume(cond) => {
+            BoogieCmd::Assume(cond) | BoogieCmd::TrackedAssume(_, cond) => {
                 self.blocks[cur].is_cut |= matches!(cond, BoogieExpr::BoolLit(false));
                 out.push(cmd.clone());
                 Some(cur)
@@ -598,6 +599,7 @@ impl Renaming<'_> {
         match cmd {
             BoogieCmd::Assert(meta, e) => BoogieCmd::Assert(meta.clone(), self.expr(e)),
             BoogieCmd::Assume(e) => BoogieCmd::Assume(self.expr(e)),
+            BoogieCmd::TrackedAssume(id, e) => BoogieCmd::TrackedAssume(id.clone(), self.expr(e)),
             BoogieCmd::Goal { whole, parts } => BoogieCmd::Goal {
                 whole: self.expr(whole),
                 parts: parts.iter().map(|part| self.cmd(part, exit)).collect(),

@@ -250,6 +250,9 @@ fn fmt_cmd(out: &mut String, cmd: &BoogieCmd, indent: usize) {
         BoogieCmd::Assume(expr) => {
             let _ = writeln!(out, "{pad}assume {};", fmt_expr(expr));
         }
+        BoogieCmd::TrackedAssume(id, expr) => {
+            let _ = writeln!(out, "{pad}assume {{:id \"{id}\"}} {};", fmt_expr(expr));
+        }
         BoogieCmd::Reveal(cmd) => {
             let _ = match cmd {
                 RevealCmd::Push => writeln!(out, "{pad}push;"),

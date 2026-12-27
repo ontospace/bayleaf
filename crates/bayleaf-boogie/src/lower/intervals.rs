@@ -247,6 +247,7 @@ impl<'a> Graph<'a> {
         match cmd {
             BoogieCmd::Assert(..)
             | BoogieCmd::Assume(_)
+            | BoogieCmd::TrackedAssume(..)
             | BoogieCmd::Assign(_)
             | BoogieCmd::Havoc(_) => {
                 self.blocks[cur].steps.push(Step::Cmd(cmd));
@@ -1009,7 +1010,9 @@ impl Thresholds {
     fn cmds(&mut self, cmds: &[BoogieCmd], opaque: bool) {
         for cmd in cmds {
             match cmd {
-                BoogieCmd::Assert(_, e) | BoogieCmd::Assume(e) => self.expr(e, opaque),
+                BoogieCmd::Assert(_, e) | BoogieCmd::Assume(e) | BoogieCmd::TrackedAssume(_, e) => {
+                    self.expr(e, opaque);
+                }
                 BoogieCmd::Assign(pairs) => pairs.iter().for_each(|(_, e)| self.expr(e, opaque)),
                 BoogieCmd::If {
                     cond,

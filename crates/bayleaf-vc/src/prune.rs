@@ -491,6 +491,8 @@ mod tests {
             time_limit: None,
             revealed: None,
             resource_limit: None,
+            track_ids: Vec::new(),
+            visible_fn_dep_ids: Vec::new(),
         }
     }
 

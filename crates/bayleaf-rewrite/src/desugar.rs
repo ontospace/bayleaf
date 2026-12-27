@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet};
 use bayleaf_core::Span;
 use bayleaf_resolve::visitor::{method_contains_hide, statements_contain_hide};
 use bayleaf_resolve::{
-    DatatypeHir, DefId, LocalId, NEXT_STMT_PROOF, REVEAL_SCOPE_END, REVEAL_SCOPE_START,
-    ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs, TypedAssignRhs, TypedCalcLine,
-    TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt, TypedPattern, TypedStmt,
-    TypedStmtKind, TypedVarInit, VarDeclHir,
+    AssumeOrigin, DatatypeHir, DefId, LocalId, NEXT_STMT_PROOF, REVEAL_SCOPE_END,
+    REVEAL_SCOPE_START, ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs,
+    TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt,
+    TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use bayleaf_syntax::{BinOp, ForDir, FunctionKind, MethodKind, QuantKind, UnOp};
 
@@ -79,6 +79,8 @@ fn assert_stmt(expr: TypedExpr, span: Span) -> TypedStmt {
             is_split_here: false,
             is_focus: false,
             is_calc_step: false,
+            is_contradiction: false,
+            from_by_block: false,
         },
         span,
     }
@@ -89,6 +91,7 @@ fn assume_stmt(expr: TypedExpr, span: Span) -> TypedStmt {
         kind: TypedStmtKind::Assume {
             expr,
             assume_wf: false,
+            origin: AssumeOrigin::Synthetic,
         },
         span,
     }
@@ -1128,6 +1131,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             label,
             expr: inner,
             by_block,
+            is_contradiction,
             ..
         } => {
             desugar_expr(ctx, inner);
@@ -1145,10 +1149,19 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         is_split_here: false,
                         is_focus: false,
                         is_calc_step: false,
+                        is_contradiction: *is_contradiction,
+                        from_by_block: true,
                     },
                     span: sp,
                 });
-                let mut proved = assume_stmt(inner.clone(), sp);
+                let mut proved = TypedStmt {
+                    kind: TypedStmtKind::Assume {
+                        expr: inner.clone(),
+                        assume_wf: false,
+                        origin: AssumeOrigin::AssumedAssert,
+                    },
+                    span: sp,
+                };
                 if label.is_some() {
                     proved.kind = TypedStmtKind::Assert {
                         label: label.clone(),
@@ -1157,6 +1170,8 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         is_split_here: false,
                         is_focus: false,
                         is_calc_step: false,
+                        is_contradiction: *is_contradiction,
+                        from_by_block: true,
                     };
                 }
                 *stmt = TypedStmt {
@@ -1202,6 +1217,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         kind: TypedStmtKind::Assume {
                             expr: lines[idx].expr.clone(),
                             assume_wf: true,
+                            origin: AssumeOrigin::Synthetic,
                         },
                         span: lines[idx].expr.span,
                     });
@@ -1211,6 +1227,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         kind: TypedStmtKind::Assume {
                             expr: lines[idx + 1].expr.clone(),
                             assume_wf: true,
+                            origin: AssumeOrigin::Synthetic,
                         },
                         span: lines[idx + 1].expr.span,
                     });

@@ -540,6 +540,7 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
             ),
             name: prefix_name.clone(),
             uses: uses.clone(),
+            track_id: None,
         });
 
         let m_var = BoogieExpr::var("$m");
@@ -580,6 +581,7 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
             ),
             name: prefix_name.clone(),
             uses: uses.clone(),
+            track_id: None,
         });
     }
 

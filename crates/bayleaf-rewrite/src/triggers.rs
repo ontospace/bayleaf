@@ -3370,6 +3370,8 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             is_split_here,
             is_focus,
             is_calc_step: _,
+            is_contradiction: _,
+            from_by_block: _,
         } => {
             let _ = write!(out, "assert({label:?},{is_split_here},{is_focus},");
             write_expr_key(out, expr, binders);
@@ -3380,7 +3382,9 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             }
             out.push(')');
         }
-        TypedStmtKind::Assume { expr, assume_wf } => {
+        TypedStmtKind::Assume {
+            expr, assume_wf, ..
+        } => {
             let _ = write!(out, "assume({assume_wf},");
             write_expr_key(out, expr, binders);
             out.push(')');

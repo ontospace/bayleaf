@@ -106,6 +106,7 @@ fn with_z3_context_models<R: Send + Sync>(models: bool, f: impl FnOnce() -> R + 
 struct ParsedSmt2<'a> {
     options: Vec<(&'a str, &'a str)>,
     body: Cow<'a, str>,
+    assumptions: Vec<&'a str>,
     timeout_ms: u64,
     rlimit: u64,
 }
@@ -139,7 +140,7 @@ fn record_option<'a>(
     }
     if !matches!(
         key,
-        "print-success" | "produce-models" | "type_check" | "model.v2"
+        "print-success" | "produce-models" | "produce-unsat-cores" | "type_check" | "model.v2"
     ) && !is_global_default(key, val)
     {
         options.push((key, val));
@@ -169,20 +170,25 @@ fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
     let tail = smt2.get(body_start..).unwrap_or("");
     let trimmed_tail = tail.trim_end();
     let borrowed_body = trimmed_tail.strip_suffix("(check-sat)").unwrap_or(tail);
-    if !borrowed_body.contains("(set-option :") && !borrowed_body.contains("(check-sat)") {
+    if !borrowed_body.contains("(set-option :")
+        && !borrowed_body.contains("(check-sat)")
+        && !borrowed_body.contains(":named ")
+    {
         return ParsedSmt2 {
             options,
             body: Cow::Borrowed(borrowed_body),
+            assumptions: Vec::new(),
             timeout_ms,
             rlimit,
         };
     }
 
-    // Fallback when set-option or check-sat directives appear mid-stream.
+    // Fallback when set-option, check-sat, or named unsat-core assumption directives appear.
     options.clear();
     timeout_ms = 0;
     rlimit = 0;
     let mut body = String::with_capacity(smt2.len());
+    let mut assumptions = Vec::new();
     for line in smt2.lines() {
         let trimmed = line.trim();
         if let Some((key, val)) = parse_option_line(trimmed) {
@@ -192,6 +198,10 @@ fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
         if trimmed == "(check-sat)" {
             continue;
         }
+        if let Some(id) = parse_named_assumption_line(trimmed) {
+            assumptions.push(id);
+            continue;
+        }
         body.push_str(line);
         body.push('\n');
     }
@@ -199,9 +209,18 @@ fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
     ParsedSmt2 {
         options,
         body: Cow::Owned(body),
+        assumptions,
         timeout_ms,
         rlimit,
     }
+}
+
+fn parse_named_assumption_line(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("(assert (! ")?;
+    let (id, tail) = rest.split_once(" :named ")?;
+    let named = tail.strip_suffix("))")?;
+    let stripped = named.strip_prefix("__uc_").unwrap_or(named);
+    (id == stripped && !id.is_empty()).then_some(id)
 }
 
 /// Set both limits each time, because a solver keeps the parameters of its previous check.
@@ -512,6 +531,9 @@ impl InProcZ3Worker {
         extract_counterexample: bool,
     ) -> Z3EvalOutput {
         let parsed = split_smt2_for_inproc(smt2);
+        if !parsed.assumptions.is_empty() {
+            return eval_with_unsat_core(&parsed, checks, extract_counterexample);
+        }
         let user = UserLimits {
             timeout_ms: parsed.timeout_ms,
             rlimit: parsed.rlimit,
@@ -537,6 +559,112 @@ impl InProcZ3Worker {
             error_detail: outcome.detail,
             counterexample,
             uncertain: outcome.uncertain,
+            unsat_core: Vec::new(),
+        }
+    }
+}
+
+fn eval_with_unsat_core(
+    parsed: &ParsedSmt2<'_>,
+    checks: &Checks<'_>,
+    extract_counterexample: bool,
+) -> Z3EvalOutput {
+    let solver = Solver::new();
+    let mut params = build_solver_params(&parsed.options);
+    params.set_bool("unsat_core", true);
+    let limits = QueryLimits {
+        rlimit: if parsed.rlimit > 0 {
+            u32::try_from(parsed.rlimit).unwrap_or(u32::MAX)
+        } else {
+            u32::try_from(WHOLE_RLIMIT).unwrap_or(u32::MAX)
+        },
+        timeout_ms: (parsed.timeout_ms > 0)
+            .then(|| u32::try_from(parsed.timeout_ms).unwrap_or(u32::MAX)),
+    };
+    set_limits(&mut params, limits);
+    if let Err(err) = solver.set_params(&params) {
+        return Z3EvalOutput {
+            status: Z3Status::Unknown,
+            failing_flags: Vec::new(),
+            resource_count: 0,
+            error_detail: Some(format!("z3 param error: {err}")),
+            counterexample: None,
+            uncertain: false,
+            unsat_core: Vec::new(),
+        };
+    }
+    if let Err(err) = solver.load_smtlib2(parsed.body.as_bytes()) {
+        return Z3EvalOutput {
+            status: Z3Status::Unknown,
+            failing_flags: Vec::new(),
+            resource_count: 0,
+            error_detail: Some(format!("(error \"{err}\")")),
+            counterexample: None,
+            uncertain: false,
+            unsat_core: Vec::new(),
+        };
+    }
+    let assumptions: Vec<Bool> = parsed
+        .assumptions
+        .iter()
+        .map(|id| Bool::new_const(*id))
+        .collect();
+    let sat = if is_cancelled() {
+        SatResult::Unknown
+    } else {
+        solver.check_assumptions(&assumptions)
+    };
+    let resource_count = read_rlimit_count(&solver);
+    match sat {
+        SatResult::Unsat => {
+            let unsat_core = solver
+                .get_unsat_core()
+                .into_iter()
+                .map(|b| b.to_string().trim_matches('|').to_owned())
+                .collect();
+            Z3EvalOutput {
+                status: Z3Status::Unsat,
+                failing_flags: Vec::new(),
+                resource_count,
+                error_detail: None,
+                counterexample: None,
+                uncertain: false,
+                unsat_core,
+            }
+        }
+        SatResult::Sat => {
+            let failing_raw = eval_model_failing_flags(&solver, checks.flag_names());
+            let counterexample = extract_counterexample
+                .then(|| extract_model_counterexample(&solver))
+                .flatten();
+            Z3EvalOutput {
+                status: Z3Status::Sat,
+                failing_flags: checks.positions(&failing_raw),
+                resource_count,
+                error_detail: None,
+                counterexample,
+                uncertain: false,
+                unsat_core: Vec::new(),
+            }
+        }
+        SatResult::Unknown => {
+            let reason = solver.get_reason_unknown().unwrap_or_default();
+            let status = match Answer::from_unknown_reason(&reason) {
+                Answer::Cut if reason.contains("resource") || reason.contains("rlimit") => {
+                    Z3Status::OutOfResource
+                }
+                Answer::Cut => Z3Status::TimedOut,
+                _ => Z3Status::Unknown,
+            };
+            Z3EvalOutput {
+                status,
+                failing_flags: Vec::new(),
+                resource_count,
+                error_detail: (!reason.is_empty()).then_some(reason),
+                counterexample: None,
+                uncertain: true,
+                unsat_core: Vec::new(),
+            }
         }
     }
 }

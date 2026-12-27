@@ -8,6 +8,7 @@ use crate::cfg::{BasicBlock, FlatCmd, Terminator};
 #[derive(Debug, Clone)]
 pub enum DsaCmd {
     Assume(BoogieExpr),
+    TrackedAssume(String, BoogieExpr),
     Assert(AssertMeta, BoogieExpr),
     /// A condition and the checks (`Assert` and `Assume`) that Dafny makes for it.
     Goal(BoogieExpr, Vec<Self>),
@@ -169,9 +170,15 @@ pub fn passify_cfg(
                         .cmds
                         .push(DsaCmd::Assume(subst_vars(e, &cur_map)));
                 }
+                FlatCmd::TrackedAssume(id, e) => {
+                    dsa_blocks[bb_id]
+                        .cmds
+                        .push(DsaCmd::TrackedAssume(id.clone(), subst_vars(e, &cur_map)));
+                }
                 FlatCmd::Assert(meta, e) => {
                     let check = subst_vars(e, &cur_map);
-                    let is_known = follows_from_literals(&check, &known_true);
+                    let is_known =
+                        meta.track_id.is_none() && follows_from_literals(&check, &known_true);
                     let cmds = &mut dsa_blocks[bb_id].cmds;
                     let assertion = DsaCmd::Assert(meta.clone(), check);
                     if is_known {
@@ -184,18 +191,28 @@ pub fn passify_cfg(
                 FlatCmd::Goal(whole, parts) => {
                     let whole = subst_vars(whole, &cur_map);
                     let mut parts = passify_parts(parts, &cur_map);
+                    let has_tracked = parts.iter().any(|part| match part {
+                        DsaCmd::Assert(meta, _) => meta.track_id.is_some(),
+                        _ => false,
+                    });
                     let is_open = |part: &DsaCmd| match part {
-                        DsaCmd::Assert(_, check) => !follows_from_literals(check, &known_true),
+                        DsaCmd::Assert(meta, check) => {
+                            meta.track_id.is_some() || !follows_from_literals(check, &known_true)
+                        }
                         _ => false,
                     };
-                    let is_known =
-                        follows_from_literals(&whole, &known_true) || !parts.iter().any(is_open);
+                    let is_known = !has_tracked
+                        && (follows_from_literals(&whole, &known_true)
+                            || !parts.iter().any(is_open));
                     let cmds = &mut dsa_blocks[bb_id].cmds;
                     if is_known {
                         left_out.push((bb_id, cmds.len(), DsaCmd::Goal(whole, parts)));
                     } else {
                         has_check = true;
-                        parts.retain(|part| matches!(part, DsaCmd::Assume(_)) || is_open(part));
+                        parts.retain(|part| {
+                            matches!(part, DsaCmd::Assume(_) | DsaCmd::TrackedAssume(..))
+                                || is_open(part)
+                        });
                         cmds.push(DsaCmd::Goal(whole, parts));
                     }
                 }
@@ -260,6 +277,10 @@ fn passify_parts(parts: &[FlatCmd], incarnations: &HashMap<String, String>) -> V
     let passify = |part: &FlatCmd| match part {
         FlatCmd::Assert(meta, e) => Some(DsaCmd::Assert(meta.clone(), subst_vars(e, incarnations))),
         FlatCmd::Assume(e) => Some(DsaCmd::Assume(subst_vars(e, incarnations))),
+        FlatCmd::TrackedAssume(id, e) => Some(DsaCmd::TrackedAssume(
+            id.clone(),
+            subst_vars(e, incarnations),
+        )),
         _ => None,
     };
     parts.iter().filter_map(passify).collect()
@@ -555,6 +576,11 @@ mod tests {
                         dsa_blocks[bb_id]
                             .cmds
                             .push(DsaCmd::Assume(subst_vars(e, &cur_map)));
+                    }
+                    FlatCmd::TrackedAssume(id, e) => {
+                        dsa_blocks[bb_id]
+                            .cmds
+                            .push(DsaCmd::TrackedAssume(id.clone(), subst_vars(e, &cur_map)));
                     }
                     FlatCmd::Assert(meta, e) => {
                         dsa_blocks[bb_id]

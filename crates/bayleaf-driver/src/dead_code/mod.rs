@@ -30,7 +30,6 @@
 //! another block, and Dafny prints the states of both. This module then prints one state less.
 
 mod checks;
-mod coverage;
 mod order;
 mod patterns;
 mod probe;
@@ -55,11 +54,11 @@ use bayleaf_syntax::{
 };
 use bayleaf_vc::{Division, VerificationCondition, generate_vcs_for_procs};
 
+use crate::coverage::CoverageReport;
 use crate::pipeline::{
     read_stdin_if_requested, validate_options, write_diagnostic, write_file_creating_parents,
 };
 use checks::{Finding, inline_limit};
-use coverage::CoverageReport;
 use order::member_order;
 use probe::{Block, CALL_CHECK_IDS, InlineBodies, ProbedProc, add_probes};
 use rewrite::{ENTRY, INLINE, Tokens, has_attr};

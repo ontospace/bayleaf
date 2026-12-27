@@ -204,6 +204,8 @@ pub struct AssertMeta {
     pub is_focus: bool,
     /// Whether the check stays when the code comes from a refined module.
     pub is_forced: bool,
+    /// Proof-dependency tracking ID when unsat-core analysis is enabled.
+    pub track_id: Option<String>,
 }
 
 impl AssertMeta {
@@ -301,6 +303,8 @@ pub enum BoogieCmd {
     Inline(Box<InlineSite>),
     Assert(AssertMeta, BoogieExpr),
     Assume(BoogieExpr),
+    /// An assumption tracked by an unsat-core label: lowered as `id ==> expr`.
+    TrackedAssume(String, BoogieExpr),
     Reveal(RevealCmd),
     Assign(Vec<(String, BoogieExpr)>),
     Havoc(Vec<String>),
@@ -362,6 +366,7 @@ impl BoogieCmd {
             | Self::Inline(_)
             | Self::Assert(..)
             | Self::Assume(_)
+            | Self::TrackedAssume(..)
             | Self::Reveal(_)
             | Self::Assign(_)
             | Self::Havoc(_)
@@ -461,6 +466,7 @@ pub enum BoogieDecl {
         expr: BoogieExpr,
         name: String,
         uses: Vec<String>,
+        track_id: Option<String>,
     },
     /// Axiom emitted only when both `gate` and at least one symbol in `uses` are reachable.
     GatedAxiom {
@@ -471,6 +477,7 @@ pub enum BoogieDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct BoogieProc {
     pub name: String,
     pub verbose_name: String,
@@ -490,6 +497,12 @@ pub struct BoogieProc {
     /// for a literal of type `nat`. Boogie counts such a procedure as verified also if it has no
     /// other assertion.
     pub has_call: bool,
+    /// Potential proof dependencies declared in this procedure (empty when unsat cores are off).
+    pub proof_deps: Vec<String>,
+    /// Whether this procedure verifies a method or constructor body.
+    pub is_method_or_ctor: bool,
+    /// Start span of the method/constructor body for function-hiding hints.
+    pub body_start: Span,
 }
 
 /// The start of the name of each variable that says if a Dafny variable has a value.
@@ -532,4 +545,5 @@ pub struct BoogieProgram {
     pub core_decl_count: usize,
     pub decls: Vec<BoogieDecl>,
     pub procs: Vec<BoogieProc>,
+    pub proof_deps: Vec<crate::ir::proof_dep::ProofDep>,
 }
