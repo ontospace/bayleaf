@@ -36,6 +36,17 @@ mod iterator;
 
 pub use iterator::lower_iterator;
 
+fn requires_dep_span(expr: &TypedExpr) -> Span {
+    match &expr.kind {
+        TypedExprKind::Binary {
+            op: BinOp::Implies,
+            right,
+            ..
+        } => requires_dep_span(right),
+        _ => expr_full_span(expr),
+    }
+}
+
 fn expr_full_span(expr: &TypedExpr) -> Span {
     let merge = |a: Span, b: Span| {
         if a.file == b.file {
@@ -1778,6 +1789,11 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         );
         ctx.can_call.self_call = None;
         own_contract.push(start..body.len());
+        // Dafny checks bodyless function postconditions inside `if (*) { ... assume false; }`,
+        // so Boogie always counts a `(well-formedness)` task when `ensures` is non-empty.
+        if !f.ensures.is_empty() {
+            ctx.has_call = true;
+        }
     }
     ctx.caller = None;
     ctx.contains_hide = false;
@@ -3340,7 +3356,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         }
         if wf_cmds.is_some() {
             let req_span = if ctx.track_proof_deps {
-                expr_full_span(&req.expr)
+                requires_dep_span(&req.expr)
             } else {
                 req.expr.span
             };

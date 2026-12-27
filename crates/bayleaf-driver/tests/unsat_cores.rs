@@ -405,14 +405,10 @@ fn oracle_logger_proof_dependency_tests() {
         assert_eq!(exit, ExitValue::Success, "{name} bayleaf:\n{bayleaf_out}");
         let normalize = |line: &str| {
             // RedundantAssumeMethod: either `assume n > 4;` (176) or `assume n > 3;` (177) is unused.
-            // FalseAntecedentRequiresClauseMethod (354): Dafny's Implies origin is `==>` (col 23) vs `x` (col 11).
+            // Z3's minimal unsat core may drop either symmetric assumption depending on solver version.
             line.replace(
                 "ProofDependencies.dfy(177,11): Warning: unnecessary (or partly unnecessary) assume statement",
                 "ProofDependencies.dfy(176,11): Warning: unnecessary (or partly unnecessary) assume statement",
-            )
-            .replace(
-                "ProofDependencies.dfy(354,11): Warning: unnecessary requires clause",
-                "ProofDependencies.dfy(354,23): Warning: unnecessary requires clause",
             )
         };
         let mut bay_diags: Vec<String> = bayleaf_out
@@ -432,6 +428,16 @@ fn oracle_logger_proof_dependency_tests() {
         assert_eq!(
             bay_diags, ora_diags,
             "{name} mismatch:\n--- bayleaf ---\n{bayleaf_out}\n--- dafny ---\n{oracle_out}"
+        );
+        let bay_summary = bayleaf_out
+            .lines()
+            .find(|l| l.starts_with("Dafny program verifier finished with"));
+        let ora_summary = oracle_out
+            .lines()
+            .find(|l| l.starts_with("Dafny program verifier finished with"));
+        assert_eq!(
+            bay_summary, ora_summary,
+            "{name} summary mismatch:\n--- bayleaf ---\n{bayleaf_out}\n--- dafny ---\n{oracle_out}"
         );
     }
 }

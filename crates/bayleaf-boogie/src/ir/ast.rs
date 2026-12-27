@@ -232,6 +232,15 @@ impl AssertMeta {
         self.kind == Self::POSTCONDITION && self.related.is_some()
     }
 
+    /// Whether this checks a definite-assignment tracker.
+    #[must_use]
+    pub fn is_definite_assignment(&self) -> bool {
+        self.kind == "definite-assignment"
+            || self
+                .message
+                .contains("subject to definite-assignment rules")
+    }
+
     /// Boogie sees a type test or an implication here, not the condition.
     #[must_use]
     pub fn has_opaque_condition(&self) -> bool {
