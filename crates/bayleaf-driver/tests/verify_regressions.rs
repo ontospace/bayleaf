@@ -4665,3 +4665,70 @@ fn multiset_good_multiplicity_and_soundness() {
     let unsound = "lemma UnsoundMultiSet(m: multiset<int>) ensures false { }";
     assert_verify_err(&["--no-cache"], unsound, "multiset soundness");
 }
+
+#[test]
+fn auto_induction_on_sets_bools_and_explicit_multi_vars() {
+    let auto_src = r"
+type Tag
+ghost function Pick(s: set<int>): int
+  requires s != {}
+  ensures Pick(s) in s
+{
+  var x :| x in s; x
+}
+ghost function SumSet(s: set<int>, doubled: bool): int
+  decreases s, doubled
+{
+  if s == {} then 0
+  else if doubled then 2 * SumSet(s, false)
+  else var x := Pick(s); (if x >= 0 then x else 0) + SumSet(s - {x}, false)
+}
+lemma SumSetTagged(t: Tag, s: set<int>, doubled: bool)
+  ensures SumSet(s, doubled) >= 0
+{
+}
+";
+    assert_verify_ok(&["--no-cache"], auto_src, "set+bool auto induction");
+
+    let explicit_src = r"
+ghost function Pick(s: set<int>): int
+  requires s != {}
+  ensures Pick(s) in s
+{
+  var x :| x in s; x
+}
+ghost function SumSet(s: set<int>, doubled: bool): int
+  decreases s, doubled
+{
+  if s == {} then 0
+  else if doubled then 2 * SumSet(s, false)
+  else var x := Pick(s); (if x >= 0 then x else 0) + SumSet(s - {x}, false)
+}
+lemma {:induction s, doubled} SumSetExplicit(s: set<int>, doubled: bool)
+  ensures SumSet(s, doubled) >= 0
+{
+}
+";
+    assert_verify_ok(&["--no-cache"], explicit_src, "explicit {:induction s, b}");
+
+    let unsound_src = r"
+ghost function Pick(s: set<int>): int
+  requires s != {}
+  ensures Pick(s) in s
+{
+  var x :| x in s; x
+}
+ghost function SumSet(s: set<int>, doubled: bool): int
+  decreases s, doubled
+{
+  if s == {} then 0
+  else if doubled then 2 * SumSet(s, false)
+  else var x := Pick(s); (if x >= 0 then x else 0) + SumSet(s - {x}, false)
+}
+lemma {:induction s, doubled} BadLemma(s: set<int>, doubled: bool)
+  ensures SumSet(s, doubled) < 0 && false
+{
+}
+";
+    assert_verify_err(&["--no-cache"], unsound_src, "set+bool induction soundness");
+}
