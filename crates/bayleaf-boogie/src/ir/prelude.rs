@@ -3678,33 +3678,56 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         uses: from_arr_uses.clone(),
     });
     let seq_idx_arr = BoogieExpr::app("Seq#Index", vec![from_arr.clone(), vi.clone()]);
+    let element = |index: BoogieExpr| {
+        let field = BoogieExpr::app("IndexField", vec![index]);
+        BoogieExpr::app("read", vec![h.clone(), va.clone(), field])
+    };
+    // Both triggers are necessary: the relation between the array and the sequence is used in both
+    // directions.
     d.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![
                 ("h".to_owned(), BoogieSort::Heap),
                 ("a".to_owned(), BoogieSort::Ref),
-                ("i".to_owned(), BoogieSort::Int),
             ],
-            vec![vec![seq_idx_arr.clone()]],
+            vec![vec![from_arr.clone()]],
             None,
-            BoogieExpr::implies(
-                BoogieExpr::and(
-                    BoogieExpr::app("$IsGoodHeap", vec![h.clone()]),
+            BoogieExpr::forall(
+                vec![("i".to_owned(), BoogieSort::Int)],
+                vec![vec![element(vi.clone())], vec![seq_idx_arr.clone()]],
+                None,
+                BoogieExpr::implies(
                     BoogieExpr::and(
                         BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), vi.clone()),
-                        BoogieExpr::bin(BBinOp::Lt, vi.clone(), arr_len.clone()),
+                        BoogieExpr::bin(BBinOp::Lt, vi.clone(), seq_len(from_arr.clone())),
                     ),
+                    BoogieExpr::eq(seq_idx_arr, element(vi.clone())),
+                ),
+            ),
+        ),
+        uses: from_arr_uses.clone(),
+    });
+    let (n0, n1) = (bvar("n0"), bvar("n1"));
+    let take = |n: &BoogieExpr| bapp("Seq#Take", vec![from_arr.clone(), n.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("a".to_owned(), BoogieSort::Ref),
+                ("n0".to_owned(), BoogieSort::Int),
+                ("n1".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![take(&n0), take(&n1)]],
+            None,
+            BoogieExpr::implies(
+                band3(
+                    BoogieExpr::eq(badd(n0.clone(), BoogieExpr::int(1)), n1.clone()),
+                    ble(BoogieExpr::int(0), n0.clone()),
+                    ble(n1.clone(), arr_len.clone()),
                 ),
                 BoogieExpr::eq(
-                    seq_idx_arr,
-                    BoogieExpr::app(
-                        "read",
-                        vec![
-                            h.clone(),
-                            va.clone(),
-                            BoogieExpr::app("IndexField", vec![vi.clone()]),
-                        ],
-                    ),
+                    take(&n1),
+                    bapp("Seq#Build", vec![take(&n0), element(n0.clone())]),
                 ),
             ),
         ),

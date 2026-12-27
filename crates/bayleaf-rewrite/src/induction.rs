@@ -1343,6 +1343,7 @@ fn assume_induction_hypothesis(
             no_split: false,
             allow_matching_loop: false,
             no_matching_loop_rewrite: false,
+            no_auto_triggers: false,
         },
         ty: Ty::Bool,
         span: sp,

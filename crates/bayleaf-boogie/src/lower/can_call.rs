@@ -394,6 +394,7 @@ impl CanCallSymbols {
         if let BoogieExpr::App(name, args) = expr
             && (self.symbols.contains_key(name) || name.starts_with("Apply#"))
             && !is_constraint_name(name)
+            && !is_precondition_name(name)
             && args.iter().all(is_trigger_term)
             && !inner
                 .iter()
@@ -606,6 +607,12 @@ fn push_new(out: &mut Vec<BoogieExpr>, part: BoogieExpr) {
 /// The name of the constraint of a subset type or newtype, as `define_constraint` makes it.
 fn is_constraint_name(name: &str) -> bool {
     name.strip_suffix(".pred").is_some()
+}
+
+/// The name of the precondition of a function. The solver replaces it by its body, so it cannot be
+/// a trigger.
+fn is_precondition_name(name: &str) -> bool {
+    name.strip_suffix("#pre").is_some()
 }
 
 /// Triggers cannot have logical or arithmetic operators.

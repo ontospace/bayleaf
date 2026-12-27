@@ -2276,6 +2276,7 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
             no_split,
             allow_matching_loop,
             no_matching_loop_rewrite,
+            no_auto_triggers,
         } => TypedExprKind::Quantifier {
             kind: *kind,
             binders: binders.clone(),
@@ -2287,6 +2288,7 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
             no_split: *no_split,
             allow_matching_loop: *allow_matching_loop,
             no_matching_loop_rewrite: *no_matching_loop_rewrite,
+            no_auto_triggers: *no_auto_triggers,
         },
         // The other kinds have no subexpressions or cannot occur in a compilable constraint.
         other => other.clone(),

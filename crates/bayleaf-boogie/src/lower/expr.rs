@@ -7129,6 +7129,13 @@ fn strip_trigger_wrappers(mut expr: BoogieExpr) -> BoogieExpr {
                     break;
                 }
             }
+            // `x in m` of a multiset is `0 < m[x]`; only the multiplicity can be a trigger.
+            BoogieExpr::Binary(BBinOp::Lt, zero, multiplicity)
+                if matches!(&*zero, BoogieExpr::IntLit(n) if n == "0")
+                    && matches!(*multiplicity, BoogieExpr::Select(..)) =>
+            {
+                expr = *multiplicity;
+            }
             _ => break,
         }
     }

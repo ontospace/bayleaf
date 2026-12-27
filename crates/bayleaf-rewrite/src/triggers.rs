@@ -13,6 +13,7 @@ use bayleaf_syntax::{BinOp, QuantKind, UnOp};
 struct QuantTriggerFlags {
     allow_matching_loop: bool,
     no_matching_loop_rewrite: bool,
+    no_auto_triggers: bool,
 }
 
 struct TriggerCtx<'a> {
@@ -596,6 +597,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
             no_split,
             allow_matching_loop,
             no_matching_loop_rewrite,
+            no_auto_triggers,
         } => {
             for b in binders.iter_mut() {
                 rewrite_var_decl(b, ctx);
@@ -623,6 +625,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
             let flags = QuantTriggerFlags {
                 allow_matching_loop: *allow_matching_loop,
                 no_matching_loop_rewrite: *no_matching_loop_rewrite,
+                no_auto_triggers: *no_auto_triggers,
             };
 
             // Split quantified conjunctions (`forall`) and disjunctions (`exists`) when `{:split false}` is absent.
@@ -689,6 +692,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                                 no_split: *no_split,
                                 allow_matching_loop: *allow_matching_loop,
                                 no_matching_loop_rewrite: *no_matching_loop_rewrite,
+                                no_auto_triggers: *no_auto_triggers,
                             },
                             ty: Ty::Bool,
                             span: expr.span,
@@ -852,7 +856,11 @@ fn finalize_quantifier_triggers(
     let is_synth_induction = binders
         .iter()
         .any(|b| b.is_ghost && (b.name.starts_with("$ind_") || b.name.starts_with("_ind_")));
-    if (ctx.manual_triggers && !is_synth_induction) || !triggers.is_empty() || binders.is_empty() {
+    if (ctx.manual_triggers && !is_synth_induction)
+        || flags.no_auto_triggers
+        || !triggers.is_empty()
+        || binders.is_empty()
+    {
         return;
     }
     let mut bound: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
@@ -3889,10 +3897,11 @@ fn write_expr_key(out: &mut String, expr: &TypedExpr, binders: &mut Vec<LocalId>
             no_split,
             allow_matching_loop,
             no_matching_loop_rewrite,
+            no_auto_triggers,
         } => {
             let _ = write!(
                 out,
-                "q({kind:?},{has_induction},{induction_disabled},{no_split},{allow_matching_loop},{no_matching_loop_rewrite},["
+                "q({kind:?},{has_induction},{induction_disabled},{no_split},{allow_matching_loop},{no_matching_loop_rewrite},{no_auto_triggers},["
             );
             let saved = binders.len();
             for (i, b) in q_binders.iter().enumerate() {

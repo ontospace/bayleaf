@@ -4574,74 +4574,97 @@ fn emit_function_frame_axiom(
         BoogieExpr::app("$IsHeapAnchor", vec![h0.clone()]),
         BoogieExpr::app("$HeapSucc", vec![h0.clone(), h1.clone()]),
     ];
+    // Only the arguments of a function with `reads *` must be allocated.
+    let where_clause = |ctx: &LowerCtx<'_>, arg: &BoogieExpr, ty: &Ty, heap: &BoogieExpr| {
+        let allocated = f
+            .reads_star
+            .then(|| ctx.alloc_constraint(arg, ty, heap))
+            .flatten();
+        ctx.type_constraint(arg, ty).into_iter().chain(allocated)
+    };
 
     if let Some(tp) = &f.this_param {
         let pname = format!("v_{}", tp.id.0);
         let pv = BoogieExpr::var(&pname);
         qvars.push((pname, ctx.sort_of_ty(&tp.ty)));
         env.insert(tp.id, pv.clone());
-        f0_args.push(pv.clone());
-        f1_args.push(pv.clone());
-        cc0_args.push(pv.clone());
-        cc1_args.push(pv.clone());
+        for args in [&mut f0_args, &mut f1_args, &mut cc0_args, &mut cc1_args] {
+            args.push(pv.clone());
+        }
         if ctx.is_ref_ty(&tp.ty) {
             guards.push(BoogieExpr::neq(pv.clone(), BoogieExpr::var("null")));
         }
-        if let Some(tc) = ctx.type_constraint(&pv, &tp.ty) {
-            guards.push(tc);
-        }
-        if let Some(ac) = ctx.alloc_constraint(&pv, &tp.ty, &h0) {
-            guards.push(ac);
-        }
+        guards.extend(where_clause(ctx, &pv, &tp.ty, &h0));
     }
+    let (mut typed_h0, mut typed_h1) = (Vec::new(), Vec::new());
     for p in &f.params {
         let pname = format!("v_{}", p.id.0);
         let pv = BoogieExpr::var(&pname);
         qvars.push((pname, ctx.sort_of_ty(&p.ty)));
         env.insert(p.id, pv.clone());
-        f0_args.push(pv.clone());
-        f1_args.push(pv.clone());
-        cc0_args.push(pv.clone());
-        cc1_args.push(pv.clone());
-        if let Some(tc) = ctx.type_constraint(&pv, &p.ty) {
-            guards.push(tc);
+        for args in [&mut f0_args, &mut f1_args, &mut cc0_args, &mut cc1_args] {
+            args.push(pv.clone());
         }
-        if let Some(ac) = ctx.alloc_constraint(&pv, &p.ty, &h0) {
-            guards.push(ac);
-        }
+        typed_h0.extend(where_clause(ctx, &pv, &p.ty, &h0));
+        typed_h1.extend(where_clause(ctx, &pv, &p.ty, &h1));
+    }
+    let can_call_name = format!("{}#canCall", f.boogie_name);
+    let cc_h0 = BoogieExpr::app(&can_call_name, cc0_args);
+    let cc_h1 = BoogieExpr::app(&can_call_name, cc1_args);
+    if !typed_h0.is_empty() {
+        guards.push(BoogieExpr::or(
+            BoogieExpr::or(cc_h0.clone(), conjunction(typed_h0)),
+            BoogieExpr::or(cc_h1.clone(), conjunction(typed_h1)),
+        ));
     }
 
     let o = BoogieExpr::var("$o");
-    let mut o_guard = BoogieExpr::and(
-        BoogieExpr::neq(o.clone(), BoogieExpr::var("null")),
-        read_alloc(h0.clone(), o.clone()),
-    );
-    if !f.reads_star {
+    let field = BoogieExpr::var("$f");
+    let mut in_frame = BoogieExpr::neq(o.clone(), BoogieExpr::var("null"));
+    if f.reads_star {
+        in_frame = BoogieExpr::and(in_frame, read_alloc(h0.clone(), o.clone()));
+    } else {
         let prev_this = ctx.cur_this.clone();
         if let Some(tp) = &f.this_param {
             ctx.cur_this = Some(BoogieExpr::var(format!("v_{}", tp.id.0)));
         }
         let ly_ref = f.is_recursive.then_some(&ly_var);
-        let in_reads_h0 =
-            super::stmt::obj_in_frame_expr(ctx, &o, &f.reads, &env, h0.clone(), ly_ref);
+        let is_read = f.reads.iter().map(|read| {
+            let frame_field = super::stmt::frame_field(ctx, f.enclosing_datatype, read);
+            let is_object = super::stmt::obj_in_frame_expr(
+                ctx,
+                &o,
+                std::slice::from_ref(read),
+                &env,
+                h0.clone(),
+                ly_ref,
+            );
+            match frame_field {
+                Some(name) => BoogieExpr::and(
+                    is_object,
+                    BoogieExpr::eq(field.clone(), BoogieExpr::var(name)),
+                ),
+                None => is_object,
+            }
+        });
+        let is_read = is_read.reduce(BoogieExpr::or);
         ctx.cur_this = prev_this;
-        o_guard = BoogieExpr::and(o_guard, in_reads_h0);
+        in_frame = BoogieExpr::and(in_frame, is_read.unwrap_or(BoogieExpr::BoolLit(false)));
     }
-    let h0_o = BoogieExpr::Select(Box::new(h0.clone()), Box::new(o.clone()));
-    let h1_o = BoogieExpr::Select(Box::new(h1.clone()), Box::new(o));
-    let frame_cond = BoogieExpr::forall(
-        vec![("$o".to_owned(), BoogieSort::Ref)],
-        vec![vec![h0_o.clone()], vec![h1_o.clone()]],
+    let value =
+        |heap: &BoogieExpr| BoogieExpr::app("read", vec![heap.clone(), o.clone(), field.clone()]);
+    guards.push(BoogieExpr::forall(
+        vec![
+            ("$o".to_owned(), BoogieSort::Ref),
+            ("$f".to_owned(), BoogieSort::Field),
+        ],
+        Vec::new(),
         None,
-        BoogieExpr::implies(o_guard, BoogieExpr::eq(h0_o, h1_o)),
-    );
-    guards.push(frame_cond);
+        BoogieExpr::implies(in_frame, BoogieExpr::eq(value(&h0), value(&h1))),
+    ));
 
     let f_h0 = BoogieExpr::app(&f.boogie_name, f0_args);
     let f_h1 = BoogieExpr::app(&f.boogie_name, f1_args);
-    let can_call_name = format!("{}#canCall", f.boogie_name);
-    let cc_h0 = BoogieExpr::app(&can_call_name, cc0_args);
-    let cc_h1 = BoogieExpr::app(&can_call_name, cc1_args);
     let guard_conj = conjunction(guards);
 
     ctx.decls.push(BoogieDecl::Axiom {

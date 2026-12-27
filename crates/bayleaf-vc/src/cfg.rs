@@ -76,9 +76,12 @@ impl CfgBuilder {
     }
 
     fn lower_seq(&mut self, cmds: &[BoogieCmd], mut cur: Option<usize>) -> Option<usize> {
-        for cmd in cmds {
+        // Dafny also sends the checks after `assume false` to the solver, and counts them.
+        let mut is_dead = false;
+        for (index, cmd) in cmds.iter().enumerate() {
             if matches!(cmd, BoogieCmd::ContinueTarget) {
-                cur = self.lower_continue_target(cur);
+                cur = self.lower_continue_target(cur.filter(|_| !is_dead));
+                is_dead = false;
                 continue;
             }
             let Some(bb) = cur else {
@@ -89,8 +92,31 @@ impl CfgBuilder {
                 continue;
             };
             cur = self.lower_cmd(cmd, bb);
+            if cur.is_none()
+                && matches!(cmd, BoogieCmd::Assume(_))
+                && cmds.iter().skip(index + 1).any(Self::contains_assert)
+            {
+                cur = Some(bb);
+                is_dead = true;
+            }
         }
-        cur
+        cur.filter(|_| !is_dead)
+    }
+
+    fn contains_assert(cmd: &BoogieCmd) -> bool {
+        match cmd {
+            BoogieCmd::Assert(..) | BoogieCmd::Goal { .. } => true,
+            BoogieCmd::Block(cmds) | BoogieCmd::LoopScope { body: cmds, .. } => {
+                cmds.iter().any(Self::contains_assert)
+            }
+            BoogieCmd::If {
+                then_cmds,
+                else_cmds,
+                ..
+            } => then_cmds.iter().chain(else_cmds).any(Self::contains_assert),
+            BoogieCmd::Label(_, inner) => Self::contains_assert(inner),
+            _ => false,
+        }
     }
 
     fn contains_continue_target(cmd: &BoogieCmd) -> bool {
