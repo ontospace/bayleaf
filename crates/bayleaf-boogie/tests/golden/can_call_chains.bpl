@@ -576,7 +576,7 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   assume ((v_83 == null) || Unbox_Bool(read($Heap, v_83, alloc)));
   if (!((v_83 == null))) {
     assume ((v_83 == null) || Unbox_Bool(read($Heap, v_83, alloc)));
-    assert {:msg "value of expression (of type 'Cell?') is not known to be an instance of type 'Cell', because it might be null"} ((v_83 != null) && (dtype(v_83) == 0));
+    assert {:msg "value of expression (of type 'Cell?') is not known to be an instance of type 'Cell', because it could not be proved to be non-null"} ((v_83 != null) && (dtype(v_83) == 0));
     assert {:msg "insufficient reads clause to invoke function"} true;
   }
   assume (!((v_83 == null)) ==> _module.__default.ReadsCell#canCall($Heap, v_83));

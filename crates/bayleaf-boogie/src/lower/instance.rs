@@ -76,9 +76,9 @@ impl LowerCtx<'_> {
         let reason = if is_nullable(src) && without_null(src) == *dst {
             match dst {
                 Ty::Class { args, .. } | Ty::Trait { args, .. } if args.is_empty() => {
-                    ", because it might be null"
+                    ", because it could not be proved to be non-null"
                 }
-                Ty::Object { .. } => ", because it might be null",
+                Ty::Object { .. } => ", because it could not be proved to be non-null",
                 _ => " (possible cause: it may be null)",
             }
         } else {

@@ -405,7 +405,7 @@ method S6(o: object, c: K) { if o == c { var k: K := o; } }
             ),
             (
                 25,
-                "value of expression (of type 'object?') is not known to be an instance of type 'object', because it might be null",
+                "value of expression (of type 'object?') is not known to be an instance of type 'object', because it could not be proved to be non-null",
             ),
             (
                 28,
@@ -1366,7 +1366,7 @@ fn check_forms(ty: &str, bad: &str, extra: &str, ill_typed: &[&str], text: &str)
 
 #[test]
 fn each_form_checks_a_class() {
-    let text = "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null";
+    let text = "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null";
     // Under legacy `--type-system-refresh=false`, Dafny does not check `[g] + [null]`.
     check_forms("C", "null", "", &["concat"], text);
 }
@@ -1443,26 +1443,26 @@ method N6(x: int) { var a := new nat[2](i => x); }
     let expected = [
         (
             3,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (
             4,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (5, "value does not satisfy the subset constraints of 'nat'"),
         (6, "value does not satisfy the subset constraints of 'nat'"),
         (7, "value does not satisfy the subset constraints of 'nat'"),
         (
             8,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (
             9,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (
             10,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (11, "value does not satisfy the subset constraints of 'nat'"),
         (
@@ -1471,7 +1471,7 @@ method N6(x: int) { var a := new nat[2](i => x); }
         ),
         (
             15,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (17, "value does not satisfy the subset constraints of 'nat'"),
         (18, "value does not satisfy the subset constraints of 'nat'"),
@@ -1675,11 +1675,11 @@ method L(a: seq<K?>) returns (r: seq<K>) { r := a; }
         ),
         (
             9,
-            "value of expression (of type 'T0?') is not known to be an instance of type 'T0', because it might be null",
+            "value of expression (of type 'T0?') is not known to be an instance of type 'T0', because it could not be proved to be non-null",
         ),
         (
             10,
-            "value of expression (of type 'object?') is not known to be an instance of type 'object', because it might be null",
+            "value of expression (of type 'object?') is not known to be an instance of type 'object', because it could not be proved to be non-null",
         ),
         (
             11,
@@ -1761,7 +1761,7 @@ method K() { var a := new C[] [null]; }
         ),
         (
             12,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
     ];
     check(&["--type-system-refresh"], src, &expected);
@@ -1796,7 +1796,7 @@ method Good2(x: int) returns (r: nat) { if x < 0 { return -x; } return x; }
         (5, "value does not satisfy the subset constraints of 'nat'"),
         (
             6,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (7, "value does not satisfy the subset constraints of 'Even'"),
         (
@@ -1805,13 +1805,13 @@ method Good2(x: int) returns (r: nat) { if x < 0 { return -x; } return x; }
         ),
         (
             9,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (10, "value does not satisfy the subset constraints of 'nat'"),
         (11, "value does not satisfy the subset constraints of 'nat'"),
         (
             12,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (13, "value does not satisfy the subset constraints of 'nat'"),
         (
@@ -1820,7 +1820,7 @@ method Good2(x: int) returns (r: nat) { if x < 0 { return -x; } return x; }
         ),
         (
             15,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
     ];
     check(&[], src, &expected);
@@ -2151,11 +2151,11 @@ method C2(c: C?) { var s := new C[] [null]; }
         ),
         (
             23,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (
             24,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
     ];
     check(&[], src, &expected);
@@ -2575,7 +2575,7 @@ method D8(x: int, g: nat -> int) requires x < 0 { var b := KF(x, g); assert fals
         (27, "value does not satisfy the subset constraints of 'Pos'"),
         (
             30,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (
             33,
@@ -2583,7 +2583,7 @@ method D8(x: int, g: nat -> int) requires x < 0 { var b := KF(x, g); assert fals
         ),
         (
             34,
-            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it might be null",
+            "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
         (37, "assertion might not hold"),
         (38, "assertion might not hold"),

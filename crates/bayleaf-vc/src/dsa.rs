@@ -140,14 +140,21 @@ pub fn passify_cfg(
                     }
                     let join_inc = next_incarnation(&mut versions, key);
                     declared_vars.push((join_inc.clone(), sort.clone()));
+                    let mut all_true = true;
                     let incs = std::iter::once(first_inc).chain(rest.iter().map(|m| m.get(key)));
                     for (eqs, inc) in edge_eqs.iter_mut().zip(incs) {
                         if let Some(p_inc) = inc {
+                            all_true &= known_true.contains(p_inc);
                             eqs.push(BoogieExpr::eq(
                                 BoogieExpr::var(&join_inc),
                                 BoogieExpr::var(p_inc),
                             ));
+                        } else {
+                            all_true = false;
                         }
+                    }
+                    if all_true {
+                        known_true.insert(join_inc.clone());
                     }
                     Rc::make_mut(&mut merged).insert(key.clone(), join_inc);
                 }
@@ -177,8 +184,8 @@ pub fn passify_cfg(
                 }
                 FlatCmd::Assert(meta, e) => {
                     let check = subst_vars(e, &cur_map);
-                    let is_known =
-                        meta.track_id.is_none() && follows_from_literals(&check, &known_true);
+                    let needs_tracking = meta.track_id.is_some() && !meta.is_definite_assignment();
+                    let is_known = !needs_tracking && follows_from_literals(&check, &known_true);
                     let cmds = &mut dsa_blocks[bb_id].cmds;
                     let assertion = DsaCmd::Assert(meta.clone(), check);
                     if is_known {
@@ -191,13 +198,16 @@ pub fn passify_cfg(
                 FlatCmd::Goal(whole, parts) => {
                     let whole = subst_vars(whole, &cur_map);
                     let mut parts = passify_parts(parts, &cur_map);
+                    let needs_tracking = |meta: &AssertMeta| {
+                        meta.track_id.is_some() && !meta.is_definite_assignment()
+                    };
                     let has_tracked = parts.iter().any(|part| match part {
-                        DsaCmd::Assert(meta, _) => meta.track_id.is_some(),
+                        DsaCmd::Assert(meta, _) => needs_tracking(meta),
                         _ => false,
                     });
                     let is_open = |part: &DsaCmd| match part {
                         DsaCmd::Assert(meta, check) => {
-                            meta.track_id.is_some() || !follows_from_literals(check, &known_true)
+                            needs_tracking(meta) || !follows_from_literals(check, &known_true)
                         }
                         _ => false,
                     };

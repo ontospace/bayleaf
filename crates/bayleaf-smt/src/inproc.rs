@@ -567,6 +567,33 @@ impl InProcZ3Worker {
     }
 }
 
+fn minimize_unsat_core(solver: &Solver, initial: Vec<Bool>) -> Vec<Bool> {
+    if initial.len() <= 1 || initial.len() > 64 {
+        return initial;
+    }
+    let mut active = vec![true; initial.len()];
+    let mut subset = Vec::with_capacity(initial.len());
+    for i in 0..initial.len() {
+        if is_cancelled() {
+            break;
+        }
+        subset.clear();
+        for (j, ast) in initial.iter().enumerate() {
+            if j != i && active[j] {
+                subset.push(ast.clone());
+            }
+        }
+        if solver.check_assumptions(&subset) == SatResult::Unsat {
+            active[i] = false;
+        }
+    }
+    initial
+        .into_iter()
+        .zip(active)
+        .filter_map(|(ast, keep)| keep.then_some(ast))
+        .collect()
+}
+
 fn eval_with_unsat_core(
     parsed: &ParsedSmt2<'_>,
     checks: &Checks<'_>,
@@ -620,8 +647,7 @@ fn eval_with_unsat_core(
     let resource_count = read_rlimit_count(&solver);
     match sat {
         SatResult::Unsat => {
-            let unsat_core = solver
-                .get_unsat_core()
+            let unsat_core = minimize_unsat_core(&solver, solver.get_unsat_core())
                 .into_iter()
                 .map(|b| b.to_string().trim_matches('|').to_owned())
                 .collect();

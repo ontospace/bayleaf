@@ -882,10 +882,7 @@ impl<'a> LowerCtx<'a> {
             match cmd {
                 BoogieCmd::Assert(meta, _) if meta.track_id.is_none() => {
                     let description = proof_obligation_success_desc(&meta.message);
-                    let is_definite_assignment = meta.kind == "definite-assignment"
-                        || meta
-                            .message
-                            .contains("subject to definite-assignment rules");
+                    let is_definite_assignment = meta.is_definite_assignment();
                     let proved_outside_user_code =
                         meta.span.is_copy() || meta.message.contains("override");
                     let is_assert_stmt = meta.kind == "assertion violation"
