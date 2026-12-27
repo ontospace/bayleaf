@@ -1217,6 +1217,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         no_split: false,
                         allow_matching_loop: false,
                         no_matching_loop_rewrite: false,
+                        no_auto_triggers: false,
                     },
                     ty: Ty::Bool,
                     span: ens.span,

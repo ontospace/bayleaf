@@ -773,6 +773,8 @@ pub enum TypedExprKind {
         no_split: bool,
         allow_matching_loop: bool,
         no_matching_loop_rewrite: bool,
+        /// `{:autotriggers false}`: the solver chooses the triggers.
+        no_auto_triggers: bool,
     },
     Lambda {
         params: Vec<VarDeclHir>,

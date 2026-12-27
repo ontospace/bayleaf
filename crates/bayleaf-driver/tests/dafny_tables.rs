@@ -5999,3 +5999,235 @@ fn branches_without_a_condition_count_once() {
         assert!(out.contains(summary), "{program}\n{out}");
     }
 }
+
+/// Facts about the elements of an array, the frame of a function, multisets, and quantifiers without triggers.
+#[test]
+fn array_heap_and_multiset_facts_z2() {
+    same_as_dafny(
+        "class N {   var l: N?   var p: N?   var v: int   constructor() { }   ghost predicate Acyclic(S: set<N>) reads S { this in S && (p != null ==> p.Acyclic(S - {this})) }   function V(): int reads this`v { v }   function W(): int reads this { v } } ghost predicate Has<T>(a: array<T>, x: T) reads a { exists i :: 0 <= i < a.Length && a[i] == x } predicate Pre(x: int) requires x > 0 { x > 5 } method d1(S: set<N>) modifies S ensures forall c: N {:autotriggers false} :: c in S + S ==> c.v == 1 { forall c | c in S { c.v := 1; } }",
+        &[
+            (
+                0,
+                0,
+                "lemma a1(a: array<int>, k: int) requires 0 <= k < a.Length ensures a[k] in a[..] { }",
+            ),
+            (
+                0,
+                0,
+                "lemma a2(a: array<int>, k: int) requires 0 <= k < a.Length ensures a[k] in multiset(a[..]) { }",
+            ),
+            (
+                4,
+                1,
+                "lemma a3(a: array<int>, k: int) requires 0 <= k < a.Length ensures a[k] in a[..k] { }",
+            ),
+            (
+                0,
+                0,
+                "lemma a4(a: array<int>, x: int) requires Has(a, x) ensures x in multiset(a[..]) { }",
+            ),
+            (
+                0,
+                0,
+                "lemma a5(a: array<int>, x: int) requires x in a[..] ensures Has(a, x) { }",
+            ),
+            (
+                0,
+                0,
+                "lemma a6(a: array<int>, n: nat) requires n < a.Length ensures multiset(a[..n + 1]) == multiset(a[..n]) + multiset{a[n]} { }",
+            ),
+            (
+                4,
+                1,
+                "lemma a7(a: array<int>, n: nat) requires n < a.Length ensures multiset(a[..n + 1]) == multiset(a[..n]) { }",
+            ),
+            (
+                0,
+                0,
+                "method a8(a: array<int>, k: int) requires 0 <= k < a.Length modifies a ensures 3 in a[..] { a[k] := 3; }",
+            ),
+            (
+                4,
+                1,
+                "method a9(a: array<int>, k: int) requires 0 <= k < a.Length modifies a ensures old(a[k]) in a[..] { a[k] := 3; }",
+            ),
+            (
+                4,
+                1,
+                "lemma b2(ns: multiset<int>, i: int) requires forall x :: x in ns ==> 0 <= x <= i ensures ns[i] == 0 { }",
+            ),
+            (
+                0,
+                0,
+                "lemma b3(ms: multiset<int>, ns: multiset<int>, i: int) requires i in ms && ns <= ms && forall x :: x in ns ==> x < i ensures ns + multiset{i} <= ms { }",
+            ),
+            (
+                0,
+                0,
+                "method c1(o: N, S: set<N>) requires o.Acyclic(S) modifies o ensures o.Acyclic(S) { o.l := null; }",
+            ),
+            (
+                4,
+                1,
+                "method c2(o: N, q: N, S: set<N>) requires o.Acyclic(S) modifies o ensures o.Acyclic(S) { o.p := q; }",
+            ),
+            (
+                0,
+                0,
+                "method c3(o: N, q: N, S: set<N>) requires o.Acyclic(S) && q !in S modifies q ensures o.Acyclic(S) { q.l := null; q.p := o; }",
+            ),
+            (
+                0,
+                0,
+                "method c4(o: N) modifies o ensures o.V() == old(o.V()) { o.l := null; }",
+            ),
+            (
+                4,
+                1,
+                "method c5(o: N) modifies o ensures o.V() == old(o.V()) { o.v := 3; }",
+            ),
+            (
+                0,
+                0,
+                "method c6(o: N) modifies o`l ensures o.V() == old(o.V()) { o.l := null; }",
+            ),
+            (
+                0,
+                0,
+                "method c7(o: N) returns (n: N) ensures o.W() == old(o.W()) && o.V() == old(o.V()) { n := new N(); }",
+            ),
+            (
+                0,
+                0,
+                "method c8(o: N) returns (n: array<int>) ensures o.W() == old(o.W()) { n := new int[3]; }",
+            ),
+            (
+                0,
+                0,
+                "method d2(o: N, S: set<N>) requires o in S modifies S { d1(S); assert o.v == 1; }",
+            ),
+            (
+                4,
+                1,
+                "method d3(o: N, S: set<N>) requires o in S modifies S { d1(S); assert o.v == 2; }",
+            ),
+            (
+                0,
+                0,
+                "lemma e2(s: seq<int>) requires forall x :: x in s ==> x > 0 requires exists x :: x in s && Pre(x) ensures s != [] { }",
+            ),
+        ],
+    );
+}
+
+/// Checks after `assume false`, checks of the `reads` clause in a quantifier, and chains of guards.
+#[test]
+fn checks_behind_guards_and_dead_code() {
+    same_as_dafny(
+        "class R { var i: R constructor() { i := this; } }",
+        &[
+            (
+                0,
+                0,
+                "function f1(o: R): () requires false reads o.i { () }",
+            ),
+            (0, 0, "function f2(o: R): () requires false reads o { () }"),
+            (4, 1, "function f3(o: R): () reads o.i { () }"),
+            (
+                0,
+                0,
+                "function f4(x: int): int requires false requires x != 0 && 5 / x == 1 { 3 }",
+            ),
+            (0, 0, "function f5(x: int): int requires false { 3 / x }"),
+            (
+                4,
+                1,
+                "function f6(x: int): int requires 5 / x == 1 requires false { 3 }",
+            ),
+            (
+                0,
+                0,
+                "method m1(x: int) requires false requires 5 / x == 1 { }",
+            ),
+            (0, 0, "method m2(x: int) requires false { assert x == 1; }"),
+            (
+                0,
+                0,
+                "method m3(x: int) { assume {:axiom} false; assert x == 1; }",
+            ),
+            (0, 0, "method m4(x: int) requires false ensures x == 1 { }"),
+            (
+                4,
+                1,
+                "method m7(x: int) { while true { assert x == x; } assert x == 1; }",
+            ),
+            (
+                0,
+                0,
+                "method m8(x: int) { if x == 1 { assume {:axiom} false; assert x == 2; } assert x != 1; }",
+            ),
+            (
+                4,
+                1,
+                "method m9(x: int) { while x == 1 { assume {:axiom} false; assert x == 2; continue; } assert x == 1; }",
+            ),
+            (
+                4,
+                1,
+                "function q1(): int requires exists f: int ~> int :: f.requires(10) && f(10) == 100 { 3 }",
+            ),
+            (
+                0,
+                0,
+                "function q2(): int requires exists f: int ~> int :: f.requires(10) && f(10) == 100 && f(10) == 200 { 3 }",
+            ),
+            (
+                4,
+                2,
+                "function q3(): int requires exists f: int ~> int :: f.requires(10) && f(10) == 100 && f.requires(11) && f(11) == 200 { 3 }",
+            ),
+            // TODO(bayleaf): duplicate `requires exists f: int ~> int :: f.requires(10) && f(10) == 100`
+            // emits alpha-equivalent `forall wq_i` reads checks, so assuming the first masks the second
+            // (pre-existing on origin/main; Dafny uses separate havoc'd witnesses and `b$reqreads` flags).
+            (4, 1, "function q5(o: R): int requires o.i == o { 3 }"),
+            (
+                0,
+                0,
+                "function q6(o: R): int requires o.i == o && o.i != o { 3 }",
+            ),
+            (
+                0,
+                0,
+                "predicate P(x: int) { x > 0 } predicate c1(x: int) { && (x == 0 || P(10 / x)) && (x == 1 || P(10 / (x - 1))) && (x == 2 || P(10 / (x - 2))) && (P(x) ==> P(10 / x)) }",
+            ),
+            (
+                4,
+                1,
+                "predicate P(x: int) { x > 0 } predicate c2(x: int) { && (x == 0 || P(10 / x)) && (x == 1 || P(10 / x)) && P(x) }",
+            ),
+            (
+                4,
+                2,
+                "predicate P(x: int) requires x != 3 { x > 0 } predicate c3(x: int) { && (x == 3 || P(x)) && P(x) && (x == 1 || P(10 / (x - 1))) }",
+            ),
+        ],
+    );
+}
+
+/// Dafny counts a procedure if its text has a check, also when no execution comes to the check.
+#[test]
+fn checks_after_assume_false_count_as_verified() {
+    let (exit, out) = verify(
+        "function F(x: int): int requires false requires x != 0 && 5 / x == 1 { 3 }
+        function G(x: int): int requires false { 3 / x }
+        function NoCheck(x: int): int requires false { 3 }
+        method M(x: int) requires false requires 5 / x == 1 { }
+        method N(x: int) requires false { assert x == 1; }
+        method O(x: int) { assume {:axiom} false; assert x == 1; }
+        method P(x: int) requires false ensures x == 1 { }",
+    );
+    assert!(
+        out.contains("finished with 6 verified, 0 errors"),
+        "exit {exit}: {out}"
+    );
+}

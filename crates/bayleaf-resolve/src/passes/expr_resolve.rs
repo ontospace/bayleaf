@@ -2663,6 +2663,7 @@ fn wrap_if_guard_vars(
             no_split: false,
             allow_matching_loop: false,
             no_matching_loop_rewrite: false,
+            no_auto_triggers: false,
         },
         ty: Ty::Bool,
         span: cond_span,
@@ -8480,6 +8481,7 @@ fn resolve_quantifier(
     let no_split = attr_is("split", true);
     let allow_matching_loop = attr_is("matchingloop", false);
     let no_matching_loop_rewrite = attr_is("matchinglooprewrite", true);
+    let no_auto_triggers = attr_is("autotriggers", true);
 
     TypedExpr {
         kind: TypedExprKind::Quantifier {
@@ -8493,6 +8495,7 @@ fn resolve_quantifier(
             no_split,
             allow_matching_loop,
             no_matching_loop_rewrite,
+            no_auto_triggers,
         },
         ty: Ty::Bool,
         span: spec.span,

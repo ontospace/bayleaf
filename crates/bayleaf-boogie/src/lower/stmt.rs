@@ -3147,6 +3147,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         {
             cmds.push(allocate.clone());
             cmds.push(assume_heap_pred("$IsGoodHeap", &ctx.cur_heap));
+            cmds.push(assume_heap_pred("$IsHeapAnchor", &ctx.cur_heap));
         }
     }
     check_trait_override_modifies(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
@@ -3812,6 +3813,8 @@ fn mark_allocated(ctx: &LowerCtx<'_>, obj: &BoogieExpr, out: &mut Vec<BoogieCmd>
         allocated,
     ));
     out.push(assume_heap_pred("$IsGoodHeap", &ctx.cur_heap));
+    // The frame axioms of functions apply only from such a heap to a later one.
+    out.push(assume_heap_pred("$IsHeapAnchor", &ctx.cur_heap));
 }
 
 /// Fills `arr` with `value`, an expression over the bound index `$i` in `0..len`.
@@ -3946,7 +3949,6 @@ fn lower_rhs_with_alloc(
             } else {
                 mark_allocated(pb.ctx, &nw_e, out);
                 iterator::record_new_object(pb, &nw_e, out);
-                out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
             }
             nw_e
         }
@@ -7465,11 +7467,7 @@ fn lower_opaque_stmt(
     if uses_heap && stmts_mutate_heap(pb.ctx.bodyless_loops, body) {
         let heap = pb.ctx.cur_heap.clone();
         let pre_h_e = BoogieExpr::var(pb.bind_local("opaque_h", BoogieSort::Heap, heap, out));
-        out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
-        out.push(BoogieCmd::Assume(BoogieExpr::and(
-            BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
-            BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
-        )));
+        havoc_heap(pb.ctx, &pre_h_e, out);
         assume_current_frame_preservation(pb, &pre_h_e, out);
     }
     for (vname, vty) in assume_vars {
@@ -8638,11 +8636,7 @@ fn lower_aggregate_assign_forall(
         ),
     ));
     pb.ctx.cur_heap = saved_heap;
-    out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
-    out.push(BoogieCmd::Assume(BoogieExpr::and(
-        BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
-        BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
-    )));
+    havoc_heap(pb.ctx, &pre_h_e, out);
 
     let post_read = BoogieExpr::app(
         "read",

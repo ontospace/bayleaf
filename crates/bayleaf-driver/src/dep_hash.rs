@@ -790,6 +790,7 @@ impl<'a> HashCtx<'a> {
                 no_split,
                 allow_matching_loop,
                 no_matching_loop_rewrite,
+                no_auto_triggers,
             } => {
                 self.h.update_u8(42);
                 self.h.update_str(&format!("{kind:?}"));
@@ -802,6 +803,7 @@ impl<'a> HashCtx<'a> {
                 self.h.update_bool(*no_split);
                 self.h.update_bool(*allow_matching_loop);
                 self.h.update_bool(*no_matching_loop_rewrite);
+                self.h.update_bool(*no_auto_triggers);
             }
             TypedExprKind::Lambda {
                 params,

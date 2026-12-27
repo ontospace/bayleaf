@@ -279,6 +279,7 @@ lemma CalcCheck(a: int, b: int, c: int, P: bool, Q: bool, R: bool)
                 no_split: false,
                 allow_matching_loop: false,
                 no_matching_loop_rewrite: false,
+                no_auto_triggers: false,
             },
             ty: Ty::Bool,
             span: sp,
