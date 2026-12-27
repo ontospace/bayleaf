@@ -9,7 +9,7 @@ use bayleaf_syntax::{
 
 use crate::model::datatypes::reference_traits;
 use crate::model::hir::{
-    FieldHir, NEXT_STMT_PROOF, ResolvedProgram, SpecClauseHir, SpecKind, SubsetTypeHir,
+    FieldHir, NEXT_STMT_PROOF, REVEAL_ALL, ResolvedProgram, SpecClauseHir, SpecKind, SubsetTypeHir,
     TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr,
     TypedExprKind, TypedMatchCaseStmt, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness,
     VarDeclHir,
@@ -4928,7 +4928,9 @@ fn resolve_hide_or_reveal_stmt(
     };
     for t in targets {
         if matches!(t, Expr::Wildcard(_)) {
-            if !is_reveal {
+            if is_reveal {
+                labels.push(REVEAL_ALL.to_owned());
+            } else {
                 hide_all = true;
             }
             continue;
@@ -7147,6 +7149,7 @@ fn reveal_expr_span(expr: &Expr) -> bayleaf_core::Span {
     match expr {
         Expr::Ident(id) => id.span,
         Expr::Member { member, .. } => member.span,
+        Expr::Call { callee, .. } | Expr::Apply { callee, .. } => reveal_expr_span(callee),
         _ => bayleaf_core::Span::dummy(),
     }
 }

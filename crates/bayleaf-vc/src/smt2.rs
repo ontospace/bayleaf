@@ -258,7 +258,9 @@ fn render_single_decl(decl: &BoogieDecl) -> String {
             write_smt_expr(&mut out, b);
             out.push_str(")\n");
         }
-        BoogieDecl::Axiom { expr, .. } | BoogieDecl::GatedAxiom { expr, .. } => {
+        BoogieDecl::Axiom { expr, .. }
+        | BoogieDecl::Definition { expr, .. }
+        | BoogieDecl::GatedAxiom { expr, .. } => {
             out.push_str("(assert ");
             write_smt_expr(&mut out, expr);
             out.push_str(")\n");
@@ -461,7 +463,7 @@ fn write_decls_before_axioms<'d, T: AsRef<str>>(
 const fn is_axiom(decl: &BoogieDecl) -> bool {
     matches!(
         decl,
-        BoogieDecl::Axiom { .. } | BoogieDecl::GatedAxiom { .. }
+        BoogieDecl::Axiom { .. } | BoogieDecl::Definition { .. } | BoogieDecl::GatedAxiom { .. }
     )
 }
 
@@ -1395,6 +1397,7 @@ mod tests {
             ),
             resource_limit: None,
             time_limit: None,
+            revealed: None,
         };
         let plan1 = VcPlan {
             dsa_vars: vec![("x__0".to_owned(), BoogieSort::Int)],
@@ -1407,6 +1410,7 @@ mod tests {
             goal_formula: BoogieExpr::var("bayleaf_fail_0"),
             resource_limit: None,
             time_limit: None,
+            revealed: None,
         };
         let pruned0 = PrunedDecls {
             decls: vec![&decls[0]],
@@ -1453,6 +1457,7 @@ mod tests {
             goal_formula: BoogieExpr::BoolLit(true),
             resource_limit: None,
             time_limit: None,
+            revealed: None,
         };
         let plan1 = VcPlan {
             dsa_vars: Vec::new(),
@@ -1462,6 +1467,7 @@ mod tests {
             goal_formula: BoogieExpr::BoolLit(true),
             resource_limit: None,
             time_limit: None,
+            revealed: None,
         };
         let pruned0 = PrunedDecls {
             decls: vec![&decls[0]],

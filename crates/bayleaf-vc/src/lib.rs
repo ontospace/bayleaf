@@ -1,6 +1,8 @@
 pub mod cfg;
 pub mod dsa;
+pub mod focus;
 pub mod prune;
+pub mod reveal;
 pub mod smt2;
 pub mod wp;
 
@@ -21,7 +23,7 @@ use crate::smt2::{
     emit_smt2_cached, emit_vc_delta_smt2,
 };
 use crate::wp::generate_vc_plans;
-pub use crate::wp::{VcPlan, plan_has_exists};
+pub use crate::wp::{Division, VcPlan, plan_has_exists};
 
 /// The assertions of a condition that stand for more than one check of Dafny. They are asked for
 /// alone only when the assertion has no proof.
@@ -81,11 +83,11 @@ fn lower_proc_plans<'a>(
     decls: &'a [BoogieDecl],
     trigger_index: &TriggerIndex<'a>,
     proc_decl: &BoogieProc,
-    split_every_assert: bool,
+    division: Division,
 ) -> Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)> {
     let cfg = build_cfg(&proc_decl.body);
     let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
-    generate_vc_plans(&Arc::new(dsa), split_every_assert)
+    generate_vc_plans(&Arc::new(dsa), division)
         .into_iter()
         .enumerate()
         .map(|(idx, mut plan)| {
@@ -123,9 +125,9 @@ fn lower_proc_to_vcs<'a>(
     decl_cache: &DeclSmtCache<'a>,
     proc_decl: &BoogieProc,
     opts: &DafnyOptions,
-    split_every_assert: bool,
+    division: Division,
 ) -> Vec<VerificationCondition> {
-    lower_proc_plans(&boogie.decls, trigger_index, proc_decl, split_every_assert)
+    lower_proc_plans(&boogie.decls, trigger_index, proc_decl, division)
         .into_iter()
         .map(|(mut vc, plan, pruned)| {
             vc.smt2 = emit_smt2_cached(&plan, &pruned, decl_cache, opts);
@@ -195,12 +197,17 @@ fn flat_map_procs<T: Send>(
         .collect()
 }
 
-fn split_every_assert(opts: &DafnyOptions) -> bool {
-    opts.isolate_assertions
+fn division(opts: &DafnyOptions) -> Division {
+    let splits_all = opts.isolate_assertions
         || opts
             .boogie_options
             .iter()
-            .any(|b| b == "/vcsSplitOnEveryAssert" || b == "-vcsSplitOnEveryAssert")
+            .any(|b| b == "/vcsSplitOnEveryAssert" || b == "-vcsSplitOnEveryAssert");
+    if splits_all {
+        Division::Assertions
+    } else {
+        Division::Parts
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -589,7 +596,7 @@ pub fn prepare_vcs_for_session<'a>(
     member_prefixes: &[&str],
     has_memory: &dyn Fn() -> bool,
 ) -> Option<PreparedVerification<'a>> {
-    let split_every_assert = split_every_assert(opts);
+    let division = division(opts);
     let mut procs = std::mem::take(&mut boogie.procs);
     // The session asks one question for each condition, so it needs a flag for each check.
     for cmd in procs.iter_mut().flat_map(|p| &mut p.body) {
@@ -606,9 +613,7 @@ pub fn prepare_vcs_for_session<'a>(
         if !has_memory() {
             return None;
         }
-        for (vc, plan, pruned) in
-            lower_proc_plans(decls, &trigger_index, &proc_decl, split_every_assert)
-        {
+        for (vc, plan, pruned) in lower_proc_plans(decls, &trigger_index, &proc_decl, division) {
             vcs.push(vc);
             plans.push((plan, pruned));
         }
@@ -662,11 +667,11 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
     skip_eager_smt2: bool,
     skip_proc_names: Option<&HashSet<String, S>>,
 ) -> PreparedVerification<'a> {
-    let split_every_assert = split_every_assert(opts);
+    let division = division(opts);
     let retain_ast_plans = skip_proc_names.is_some();
     let allow_batching = !opts.strict_fresh_solver
         && opts.solver_log.is_none()
-        && !split_every_assert
+        && division == Division::Parts
         && (opts.no_cache || retain_ast_plans);
 
     let procs: Vec<&BoogieProc> = boogie
@@ -701,7 +706,7 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
 
     let trigger_index = TriggerIndex::build(&boogie.decls);
     let lowered = flat_map_procs(&procs, |proc_decl| {
-        lower_proc_plans(&boogie.decls, &trigger_index, proc_decl, split_every_assert)
+        lower_proc_plans(&boogie.decls, &trigger_index, proc_decl, division)
     });
     let mut vcs = Vec::with_capacity(lowered.len());
     let mut plans = Vec::with_capacity(lowered.len());
@@ -772,8 +777,14 @@ fn batch_plans<'a>(
         .collect();
     let mut groups: BTreeMap<(Option<u64>, Option<u64>, u8), Vec<usize>> = BTreeMap::new();
     let mut batch_groups: Vec<Vec<usize>> = Vec::new();
-    for (idx, vc) in vcs.iter().enumerate() {
-        if vc.member_name.starts_with("Vacuity_") || has_exists[idx] {
+    for (idx, (plan, _)) in plans.iter().enumerate() {
+        let vc = &vcs[idx];
+        if vc.member_name.starts_with("Vacuity_")
+            || has_exists[idx]
+            // The conditions of a batch share their declarations, also a definition that is
+            // hidden in one of them.
+            || plan.revealed.is_some()
+        {
             batch_groups.push(vec![idx]);
             continue;
         }
@@ -946,7 +957,7 @@ pub fn generate_vcs(
     opts: &DafnyOptions,
     sources: &SourceMap,
 ) -> Vec<VerificationCondition> {
-    let split_every_assert = split_every_assert(opts);
+    let division = division(opts);
     let procs: Vec<&BoogieProc> = boogie
         .procs
         .iter()
@@ -964,30 +975,30 @@ pub fn generate_vcs(
             &decl_cache,
             proc_decl,
             opts,
-            split_every_assert,
+            division,
         )
     })
 }
 
-/// Generate isolated per-assertion SMT-LIB2 verification conditions for a single Boogie procedure.
+/// Generate one SMT-LIB2 verification condition for each assertion of a single Boogie procedure, to
+/// find the assertions that fail.
 #[must_use]
 pub fn generate_isolated_vcs_for_proc(
     program: &BoogieProgram,
     proc_name: &str,
     opts: &DafnyOptions,
 ) -> Vec<VerificationCondition> {
-    let vcs = generate_vcs_for_procs(program, &[proc_name], opts, true);
+    let vcs = generate_vcs_for_procs(program, &[proc_name], opts, Division::AssertionsOfParts);
     vcs.into_iter().flatten().collect()
 }
 
-/// The conditions of each procedure in `names`, with one condition for each assertion if
-/// `split_every_assert`.
+/// The conditions of each procedure in `names`.
 #[must_use]
 pub fn generate_vcs_for_procs(
     program: &BoogieProgram,
     names: &[&str],
     opts: &DafnyOptions,
-    split_every_assert: bool,
+    division: Division,
 ) -> Vec<Vec<VerificationCondition>> {
     let trigger_index = TriggerIndex::build(&program.decls);
     let decl_cache = DeclSmtCache::new(&program.decls);
@@ -996,7 +1007,7 @@ pub fn generate_vcs_for_procs(
     let lower = |name: &&str| {
         by_name.get(name).map_or_else(Vec::new, |proc| {
             let (index, cache) = (&trigger_index, &decl_cache);
-            lower_proc_to_vcs(program, index, cache, proc, opts, split_every_assert)
+            lower_proc_to_vcs(program, index, cache, proc, opts, division)
         })
     };
     names.iter().map(lower).collect()
@@ -1020,6 +1031,7 @@ pub fn proc_has_split_or_focus(body: &[BoogieCmd]) -> bool {
         BoogieCmd::Capture(_)
         | BoogieCmd::Inline(_)
         | BoogieCmd::Assume(_)
+        | BoogieCmd::Reveal(_)
         | BoogieCmd::Assign(_)
         | BoogieCmd::Havoc(_)
         | BoogieCmd::Return
@@ -1227,8 +1239,9 @@ mod tests {
         bpl.procs[0].body = vec![make_assert(0, false, false), make_assert(1, false, true)];
         let vcs_focus = generate_vcs(&bpl, &opts, &sm);
         assert_eq!(vcs_focus.len(), 1);
-        assert_eq!(vcs_focus[0].assertions.len(), 1);
-        assert_eq!(vcs_focus[0].assertions[0].id, 1);
+        assert_eq!(vcs_focus[0].assertions.len(), 2);
+        assert_eq!(vcs_focus[0].assertions[0].id, 0);
+        assert_eq!(vcs_focus[0].assertions[1].id, 1);
 
         opts.boogie_options = vec!["/vcsSplitOnEveryAssert".to_owned()];
         bpl.procs[0].body = vec![make_assert(0, false, false), make_assert(1, false, false)];

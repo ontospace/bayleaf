@@ -935,6 +935,13 @@ pub struct TypedCalcLine {
 /// The label of an assertion whose proof is for the next statement: `x := e by { ... }`.
 pub const NEXT_STMT_PROOF: &str = "$next";
 
+/// The label of a `reveal` statement that is not in the source: the next statements are in a scope
+/// of their own for `hide` and `reveal`, up to [`REVEAL_SCOPE_END`].
+pub const REVEAL_SCOPE_START: &str = "$push";
+pub const REVEAL_SCOPE_END: &str = "$pop";
+/// The label of `reveal *`.
+pub const REVEAL_ALL: &str = "$all";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum TypedStmtKind {

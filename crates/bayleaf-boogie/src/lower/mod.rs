@@ -18,13 +18,15 @@ use std::rc::Rc;
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_resolve::datatypes::{DatatypeRules, DefaultValue, DefaultValues, has_default};
 use bayleaf_resolve::{
-    ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, SubsetTypeHir,
-    TraitHir, Ty, TypeParamHir, TypedExpr, TypedExprKind,
+    ClassHir, DatatypeHir, DefId, FunctionHir, LocalId, MethodHir, NewtypeHir, REVEAL_ALL,
+    REVEAL_SCOPE_END, REVEAL_SCOPE_START, SubsetTypeHir, TraitHir, Ty, TypeParamHir, TypedExpr,
+    TypedExprKind, TypedStmtKind,
 };
 use bayleaf_rewrite::RewrittenProgram;
 
 use crate::ir::ast::{
     AssertMeta, BBinOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieProgram, BoogieSort,
+    RevealCmd,
 };
 use crate::ir::prelude::{build_core_theory, preprocess_prelude};
 
@@ -65,8 +67,6 @@ pub struct LowerCtx<'a> {
     pub traits_by_id: HashMap<DefId, &'a TraitHir>,
     pub heap_funcs: HashSet<DefId>,
     pub heap_methods: HashSet<DefId>,
-    pub hidden_defs: HashSet<DefId>,
-    pub has_hide_all: bool,
     pub auto_reveal_opacity: bool,
     pub consts_by_id: HashMap<DefId, &'a bayleaf_resolve::ConstHir>,
     pub bodyless_loops: &'a HashMap<Span, bayleaf_resolve::LoopFrame>,
@@ -631,8 +631,6 @@ impl<'a> LowerCtx<'a> {
             traits_by_id,
             heap_funcs: HashSet::new(),
             heap_methods: HashSet::new(),
-            hidden_defs: HashSet::new(),
-            has_hide_all: false,
             auto_reveal_opacity: opts.default_function_opacity.as_deref()
                 == Some("AutoRevealDependencies"),
             consts_by_id: prog.program.consts.iter().map(|c| (c.id, c)).collect(),
@@ -1235,15 +1233,51 @@ impl<'a> LowerCtx<'a> {
 
     #[must_use]
     pub fn fn_is_reveal_guarded(&self, f: &FunctionHir) -> bool {
-        f.is_opaque
-            || self.has_hide_all
-            || self.hidden_defs.contains(&f.id)
-            || (self.auto_reveal_opacity && f.body.is_some() && !f.is_axiom)
+        f.is_opaque || (self.auto_reveal_opacity && f.body.is_some() && !f.is_axiom)
     }
 
     #[must_use]
     pub fn const_is_reveal_guarded(&self, c: &bayleaf_resolve::ConstHir) -> bool {
-        c.is_opaque || self.has_hide_all || self.hidden_defs.contains(&c.id)
+        c.is_opaque
+    }
+
+    /// The commands for a `hide` or `reveal` statement, or for a marker of a scope. Without a `hide`
+    /// statement in the declaration there are none: every definition is visible.
+    pub(super) fn reveal_cmds(&self, stmt: &TypedStmtKind) -> Vec<RevealCmd> {
+        if !self.contains_hide {
+            return Vec::new();
+        }
+        let named = |targets: &[DefId], cmd: fn(String) -> RevealCmd| {
+            targets
+                .iter()
+                .filter_map(|id| {
+                    let function = self.functions_by_id.get(id).map(|f| f.boogie_name.clone());
+                    function.or_else(|| Some(const_boogie_name(self.consts_by_id.get(id)?)))
+                })
+                .map(cmd)
+                .collect::<Vec<_>>()
+        };
+        match stmt {
+            TypedStmtKind::Hide { targets, hide_all } => {
+                let mut cmds = named(targets, RevealCmd::Hide);
+                if *hide_all {
+                    cmds.insert(0, RevealCmd::HideAll);
+                }
+                cmds
+            }
+            TypedStmtKind::Reveal {
+                targets, labels, ..
+            } => {
+                let markers = labels.iter().filter_map(|label| match label.as_str() {
+                    REVEAL_SCOPE_START => Some(RevealCmd::Push),
+                    REVEAL_SCOPE_END => Some(RevealCmd::Pop),
+                    REVEAL_ALL => Some(RevealCmd::RevealAll),
+                    _ => None,
+                });
+                markers.chain(named(targets, RevealCmd::Reveal)).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// The Boolean constant that `reveal` assumes for `target`. An opaque const that has parameters

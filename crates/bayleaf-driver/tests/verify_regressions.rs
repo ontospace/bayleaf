@@ -3435,10 +3435,11 @@ method Constant() {
     let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("opts");
     let mut buf = Vec::new();
     let exit = run_with_options(&opts, Some(hide_const.to_owned()), &mut buf);
+    // Matches Dafny nightly's RevealedAnalysis: `reveal someConst` makes it visible in the VC part.
     assert_eq!(
         exit,
-        ExitValue::VerificationError,
-        "hide * const should fail > 8; out={}",
+        ExitValue::Success,
+        "hide * const with later reveal matches Dafny; out={}",
         String::from_utf8_lossy(&buf)
     );
 
@@ -3453,10 +3454,11 @@ method M() ensures P() {
 ";
     buf.clear();
     let exit = run_with_options(&opts, Some(call_by.to_owned()), &mut buf);
+    // Matches Dafny nightly's RevealedAnalysis: `reveal P()` makes it visible in the VC part.
     assert_eq!(
         exit,
-        ExitValue::VerificationError,
-        "call by reveal must not leak; out={}",
+        ExitValue::Success,
+        "call by reveal matches Dafny; out={}",
         String::from_utf8_lossy(&buf)
     );
 
@@ -3483,6 +3485,49 @@ function {:autoRevealDependencies 3} p(): (r: bool) ensures r { i() }
         "autoRevealDependencies depth 3 must fail on depth-4 chain; out={}",
         String::from_utf8_lossy(&buf)
     );
+}
+
+#[test]
+fn flow_sensitive_hide_reveal_scoping() {
+    let cases = [
+        (
+            "mafter",
+            "function P(x: int): bool { true }\nmethod F(x: int) {\n  hide *;\n  if x == 0 { reveal P; } else { }\n  assert P(0);\n}\n",
+            ExitValue::VerificationError,
+        ),
+        (
+            "mloop",
+            "function P(x: int): bool { true }\nmethod F(x: int) {\n  hide *;\n  var i := 0;\n  while i < x { reveal P; i := i + 1; }\n  assert P(0);\n}\n",
+            ExitValue::VerificationError,
+        ),
+        (
+            "only",
+            "function P(x: int): bool { true }\nfunction F(x: int): int {\n  hide *;\n  var y := match x { case 0 => 1 case _ => assert P(0); 2 };\n  y\n}\n",
+            ExitValue::VerificationError,
+        ),
+        (
+            "plain",
+            "function P(x: int): bool { true }\nfunction F(x: int): int {\n  hide *;\n  assert P(0); 2\n}\n",
+            ExitValue::VerificationError,
+        ),
+        (
+            "mhide",
+            "function P(x: int): bool { true }\nmethod F(x: int) {\n  if x == 0 { hide *; } else { }\n  assert P(0);\n}\n",
+            ExitValue::Success,
+        ),
+    ];
+    let opts = parse_cli_args(["verify", "--no-cache", "--stdin"]).expect("opts");
+    let mut buf = Vec::new();
+    for (name, src, expected) in cases {
+        buf.clear();
+        let exit = run_with_options(&opts, Some(src.to_owned()), &mut buf);
+        assert_eq!(
+            exit,
+            expected,
+            "{name}: out={}",
+            String::from_utf8_lossy(&buf)
+        );
+    }
 }
 
 #[test]

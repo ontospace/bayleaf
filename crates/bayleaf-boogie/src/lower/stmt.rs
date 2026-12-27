@@ -4,6 +4,7 @@ use std::hash::BuildHasher;
 use std::rc::Rc;
 
 use bayleaf_core::Span;
+use bayleaf_resolve::visitor::{function_contains_hide, method_contains_hide};
 use bayleaf_resolve::{
     ClassHir, DefId, FunctionHir, LocalId, MethodHir, NEXT_STMT_PROOF, SpecClauseHir, SpecKind, Ty,
     TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind,
@@ -13,13 +14,13 @@ use bayleaf_syntax::BinOp;
 
 use crate::ir::ast::{
     AssertMeta, BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort, CALL_PRECONDITION,
-    CapturedState, Check, InlineSite, TRACKER_PREFIX,
+    CapturedState, Check, InlineSite, RevealCmd, TRACKER_PREFIX,
 };
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
-    WfItem, array_dim_length_fn, array_index_field, close_wf_items, contains_hide, emit_wf_cmds,
-    expr_contains_hide, forget_reads_checks, lower_assert_expr, lower_expr, lower_fact_expr,
-    lower_frame_expr, obj_in_lowered_frames, postpone_reads_checks, wf_expr,
+    WfItem, array_dim_length_fn, array_index_field, close_wf_items, emit_wf_cmds,
+    forget_reads_checks, lower_assert_expr, lower_expr, lower_fact_expr, lower_frame_expr,
+    mark_branch, obj_in_lowered_frames, postpone_reads_checks, wf_expr,
     wf_expr_with_callee_decreases, wf_precondition,
 };
 use crate::lower::goals::{Goal, GoalError, GoalPart, body_results, push_goal, split_goal};
@@ -1469,7 +1470,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         }
     }
     let frame = (!f.reads_star).then_some(f.reads.as_slice());
-    ctx.contains_hide = f.body.as_ref().is_some_and(expr_contains_hide);
+    ctx.contains_hide = function_contains_hide(f);
     ctx.caller = CallerMeasure::new(
         ctx,
         (f.id, f.scc_id),
@@ -1510,9 +1511,6 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             f.auto_reveal_depth.unwrap_or(1),
             &mut body,
         );
-    } else {
-        let proc_hidden = HashSet::new();
-        emit_hide_entry_assumptions(ctx, &proc_hidden, false, &mut body);
     }
     check_default_values(ctx, default_values(&f.params), &env, None, &mut body);
     check_trait_override_function_requires(ctx, f, &env, &mut body);
@@ -2302,6 +2300,9 @@ struct ProcBuilder<'a, 'b> {
     ctor_consts: Vec<CtorConst>,
     k_param_ref: Option<(LocalId, String, TypedExpr)>,
     loop_labels: Vec<String>,
+    /// The number of open scopes for `hide` and `reveal`, here and at each label.
+    reveal_scopes: usize,
+    label_scopes: HashMap<String, usize>,
     /// The frame of the innermost loop around this point that has a `modifies` clause.
     loop_modifies: Option<LoopModifies>,
     /// The proof for the checks of the next statement.
@@ -2311,6 +2312,29 @@ struct ProcBuilder<'a, 'b> {
 }
 
 impl ProcBuilder<'_, '_> {
+    fn emit_reveal_cmds(&mut self, stmt: &TypedStmtKind, out: &mut Vec<BoogieCmd>) {
+        for cmd in self.ctx.reveal_cmds(stmt) {
+            match cmd {
+                RevealCmd::Push => self.reveal_scopes += 1,
+                RevealCmd::Pop => self.reveal_scopes = self.reveal_scopes.saturating_sub(1),
+                _ => {}
+            }
+            out.push(BoogieCmd::Reveal(cmd));
+        }
+    }
+
+    /// For a jump out of the scopes for `hide` and `reveal` that are inside the first `target` ones.
+    fn leave_reveal_scopes(&self, target: usize, out: &mut Vec<BoogieCmd>) {
+        for _ in target..self.reveal_scopes {
+            out.push(BoogieCmd::Reveal(RevealCmd::Pop));
+        }
+    }
+
+    fn leave_scopes_to_label(&self, label: Option<&str>, out: &mut Vec<BoogieCmd>) {
+        let target = label.and_then(|label| self.label_scopes.get(label));
+        self.leave_reveal_scopes(target.copied().unwrap_or(self.reveal_scopes), out);
+    }
+
     fn register_local(&mut self, id: LocalId, ty: &Ty) -> String {
         self.local_tys.entry(id).or_insert_with(|| ty.clone());
         if let Some(BoogieExpr::Var(existing)) = self.env.get(&id) {
@@ -2538,6 +2562,7 @@ impl ProcBuilder<'_, '_> {
             );
             out.push(BoogieCmd::Assert(meta, BoogieExpr::var(dvar)));
         }
+        self.leave_reveal_scopes(0, out);
         self.assume_ctor_consts(out);
         let ensures_items = self.ensures_list.clone();
         for (goal, ind_quant) in ensures_items {
@@ -2917,7 +2942,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     } else {
         None
     };
-    ctx.contains_hide = m.body.as_deref().is_some_and(contains_hide);
+    ctx.contains_hide = method_contains_hide(m);
     // Dafny copies the clause of a function to its by-method body, with the inferred frame.
     let by_method_frame = (ctx.functions_by_id.get(&m.id))
         .filter(|f| !f.reads_star)
@@ -3052,15 +3077,6 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             m.auto_reveal_depth.unwrap_or(1),
             &mut pre_cmds,
         );
-    } else {
-        let mut proc_hidden = HashSet::new();
-        let mut proc_hide_all = false;
-        if let Some(b) = &m.body {
-            for s in b {
-                collect_proc_hides_stmt(s, &mut proc_hidden, &mut proc_hide_all);
-            }
-        }
-        emit_hide_entry_assumptions(ctx, &proc_hidden, proc_hide_all, &mut pre_cmds);
     }
     // As in Dafny, a method with a body has a separate procedure for the checks of its
     // specification. The procedure of the body assumes only the `requires` clauses.
@@ -3321,6 +3337,8 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         ctor_consts,
         k_param_ref,
         loop_labels: Vec::new(),
+        reveal_scopes: 0,
+        label_scopes: HashMap::new(),
         loop_modifies: None,
         next_proof: None,
         iterator: None,
@@ -3442,6 +3460,7 @@ fn assume_wf_item(item: &WfItem) -> Option<BoogieCmd> {
         | WfItem::Goal(Goal { whole: fact, .. }, ..)
         | WfItem::Assume(fact)
         | WfItem::TypeFact(fact) => Some(BoogieCmd::Assume(fact.clone())),
+        WfItem::Reveal(cmd) => Some(BoogieCmd::Reveal(cmd.clone())),
         WfItem::Reads(..) | WfItem::ReadsOnly(..) => None,
         WfItem::Guarded(cond, inner) => {
             let then_cmds: Vec<_> = inner.iter().filter_map(assume_wf_item).collect();
@@ -4786,6 +4805,7 @@ fn emit_quantified_such_that_wf(
     let fuel = default_fuel();
     let mut pred_obs = Vec::new();
     wf_expr(pb.ctx, pred, q_env, Some(&fuel), &mut pred_obs);
+    mark_branch(&mut pred_obs, 0);
     let mut checks = Vec::new();
     close_wf_items(pred_obs, qvars, type_guard, &mut checks);
     emit_wf_cmds(pb.ctx, checks, out);
@@ -6149,58 +6169,6 @@ fn collect_direct_fn_callees_stmt(stmt: &TypedStmt, out: &mut HashSet<DefId>) {
     }
 }
 
-fn collect_proc_hides_stmt(stmt: &TypedStmt, out: &mut HashSet<DefId>, hide_all: &mut bool) {
-    match &stmt.kind {
-        TypedStmtKind::Hide {
-            targets,
-            hide_all: ha,
-        } => {
-            if *ha {
-                *hide_all = true;
-            }
-            for tid in targets {
-                out.insert(*tid);
-            }
-        }
-        TypedStmtKind::Block(ss) => {
-            for s in ss {
-                collect_proc_hides_stmt(s, out, hide_all);
-            }
-        }
-        TypedStmtKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            for s in then_branch {
-                collect_proc_hides_stmt(s, out, hide_all);
-            }
-            if let Some(eb) = else_branch {
-                collect_proc_hides_stmt(eb, out, hide_all);
-            }
-        }
-        TypedStmtKind::While { body: Some(b), .. }
-        | TypedStmtKind::For { body: Some(b), .. }
-        | TypedStmtKind::Forall { body: Some(b), .. }
-        | TypedStmtKind::Opaque { body: b, .. } => {
-            for s in b {
-                collect_proc_hides_stmt(s, out, hide_all);
-            }
-        }
-        TypedStmtKind::Match { cases, .. } => {
-            for c in cases {
-                for s in &c.body {
-                    collect_proc_hides_stmt(s, out, hide_all);
-                }
-            }
-        }
-        TypedStmtKind::Label { stmt: inner, .. } => {
-            collect_proc_hides_stmt(inner, out, hide_all);
-        }
-        _ => {}
-    }
-}
-
 fn emit_auto_reveal_assumptions(
     ctx: &LowerCtx<'_>,
     seeds: &HashSet<DefId>,
@@ -6265,33 +6233,6 @@ fn emit_auto_reveal_assumptions(
             out.push(BoogieCmd::Assume(BoogieExpr::var(format!(
                 "reveal_{}",
                 f.boogie_name
-            ))));
-        }
-    }
-}
-
-fn emit_hide_entry_assumptions(
-    ctx: &LowerCtx<'_>,
-    proc_hidden: &HashSet<DefId>,
-    proc_hide_all: bool,
-    out: &mut Vec<BoogieCmd>,
-) {
-    if proc_hide_all || (ctx.hidden_defs.is_empty() && !ctx.has_hide_all) {
-        return;
-    }
-    for f in &ctx.prog.program.functions {
-        if !f.is_opaque && ctx.fn_is_reveal_guarded(f) && !proc_hidden.contains(&f.id) {
-            out.push(BoogieCmd::Assume(BoogieExpr::var(format!(
-                "reveal_{}",
-                f.boogie_name
-            ))));
-        }
-    }
-    for c in &ctx.prog.program.consts {
-        if !c.is_opaque && ctx.const_is_reveal_guarded(c) && !proc_hidden.contains(&c.id) {
-            out.push(BoogieCmd::Assume(BoogieExpr::var(format!(
-                "reveal_{}",
-                crate::lower::const_boogie_name(c)
             ))));
         }
     }
@@ -6585,8 +6526,6 @@ pub fn emit_ctor_defaults_wf(
             collect_direct_fn_callees_expr(value, &mut seeds);
         }
         emit_auto_reveal_assumptions(ctx, &seeds, None, 1, &mut body);
-    } else {
-        emit_hide_entry_assumptions(ctx, &HashSet::new(), false, &mut body);
     }
     let values = (ctor.params.iter()).filter_map(|p| Some((p.default.as_deref()?, &p.ty)));
     check_default_values(ctx, values, &env, None, &mut body);
@@ -6874,7 +6813,7 @@ fn lower_call_requires(
     requires: &TypedExpr,
     env: &HashMap<LocalId, BoogieExpr>,
 ) -> BoogieExpr {
-    let is_hidden = callee.body.as_deref().is_some_and(contains_hide);
+    let is_hidden = method_contains_hide(callee);
     let of_caller = std::mem::replace(&mut ctx.contains_hide, is_hidden);
     let check = lower_assert_expr(ctx, requires, env, Some(default_fuel()));
     ctx.contains_hide = of_caller;
@@ -7594,6 +7533,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             consts,
             labels,
         } => {
+            pb.emit_reveal_cmds(&stmt.kind, out);
             for flag in targets.iter().filter_map(|t| pb.ctx.reveal_flag(*t)) {
                 out.push(BoogieCmd::Assume(BoogieExpr::var(flag)));
             }
@@ -7604,7 +7544,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                     out.push(BoogieCmd::Assume(def));
                 }
             }
-            for lbl in labels {
+            for lbl in labels.iter().filter(|lbl| !lbl.starts_with('$')) {
                 let rev_var = format!("$reveal_lbl_{lbl}");
                 if !pb.locals.iter().any(|(n, _)| n == &rev_var) {
                     pb.locals.push((rev_var.clone(), BoogieSort::Bool));
@@ -7612,6 +7552,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                 out.push(BoogieCmd::Assume(BoogieExpr::var(rev_var)));
             }
         }
+        TypedStmtKind::Hide { .. } => pb.emit_reveal_cmds(&stmt.kind, out),
         _ => {}
     }
 }
@@ -7800,18 +7741,14 @@ fn lower_stmt_jump_or_label(
             out.push(BoogieCmd::Return);
         }
         TypedStmtKind::Break { label, count } => {
-            out.push(BoogieCmd::Break(resolve_loop_target(
-                pb,
-                label.as_ref(),
-                *count,
-            )));
+            let target = resolve_loop_target(pb, label.as_ref(), *count);
+            pb.leave_scopes_to_label(target.as_deref(), out);
+            out.push(BoogieCmd::Break(target));
         }
         TypedStmtKind::Continue { label, count } => {
-            out.push(BoogieCmd::Continue(resolve_loop_target(
-                pb,
-                label.as_ref(),
-                *count,
-            )));
+            let target = resolve_loop_target(pb, label.as_ref(), *count);
+            pb.leave_scopes_to_label(target.as_deref(), out);
+            out.push(BoogieCmd::Continue(target));
         }
         TypedStmtKind::Label { label, stmt: inner } => {
             if method_uses_heap(pb.ctx, pb.method.id) {
@@ -7823,6 +7760,7 @@ fn lower_stmt_jump_or_label(
                 )]));
                 pb.ctx.label_heaps.insert(label.clone(), lh);
             }
+            pb.label_scopes.insert(label.clone(), pb.reveal_scopes);
             let (before, labeled) = split_for_loop(inner);
             if let TypedStmtKind::While {
                 cond,
@@ -9643,6 +9581,8 @@ fn lower_while_iter_branch(
         stmts = stmts.split_last().map_or(stmts, |(_, rest)| rest);
     }
     pb.loop_labels.push(eff_label.to_owned());
+    pb.label_scopes
+        .insert(eff_label.to_owned(), pb.reveal_scopes);
     for s in stmts {
         lower_stmt(pb, s, &mut iter_cmds);
     }

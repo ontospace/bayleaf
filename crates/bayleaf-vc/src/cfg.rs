@@ -1,4 +1,4 @@
-use bayleaf_boogie::{AssertMeta, BoogieCmd, BoogieExpr};
+use bayleaf_boogie::{AssertMeta, BoogieCmd, BoogieExpr, RevealCmd};
 
 #[derive(Debug, Clone)]
 pub enum FlatCmd {
@@ -8,6 +8,7 @@ pub enum FlatCmd {
     Goal(BoogieExpr, Vec<Self>),
     Assign(Vec<(String, BoogieExpr)>),
     Havoc(Vec<String>),
+    Reveal(RevealCmd),
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +215,7 @@ impl CfgBuilder {
         (tail.is_some() || broke).then_some(break_bb)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn lower_cmd(&mut self, cmd: &BoogieCmd, cur: usize) -> Option<usize> {
         match cmd {
             BoogieCmd::Assert(meta, e) => {
@@ -245,6 +247,10 @@ impl CfgBuilder {
                 if !vars.is_empty() {
                     self.blocks[cur].cmds.push(FlatCmd::Havoc(vars.clone()));
                 }
+                Some(cur)
+            }
+            BoogieCmd::Reveal(reveal) => {
+                self.blocks[cur].cmds.push(FlatCmd::Reveal(reveal.clone()));
                 Some(cur)
             }
             BoogieCmd::Capture(_) | BoogieCmd::Inline(_) => Some(cur),

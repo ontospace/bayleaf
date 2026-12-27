@@ -53,7 +53,7 @@ use bayleaf_smt::{
 use bayleaf_syntax::{
     Attribute, ExportDecl, LoadedUnit, MethodKind, ModuleDecl, TopDecl, load_program_with_includes,
 };
-use bayleaf_vc::{VerificationCondition, generate_vcs_for_procs};
+use bayleaf_vc::{Division, VerificationCondition, generate_vcs_for_procs};
 
 use crate::pipeline::{
     read_stdin_if_requested, validate_options, write_diagnostic, write_file_creating_parents,
@@ -500,7 +500,12 @@ fn solve(
 ) -> Vec<Vec<bool>> {
     let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
     let failing = if can_use_ast_path(opts) {
-        let vcs = without_own_limits(generate_vcs_for_procs(boogie, &names, opts, false));
+        let vcs = without_own_limits(generate_vcs_for_procs(
+            boogie,
+            &names,
+            opts,
+            Division::Parts,
+        ));
         parallel_map_with(
             opts,
             vcs.len(),
@@ -517,7 +522,8 @@ fn solve(
     solved
         .map(|((name, failing), (_, blocks))| {
             let failing = failing.unwrap_or_else(|| {
-                let vcs = generate_vcs_for_procs(boogie, &[name], opts, true);
+                let vcs =
+                    generate_vcs_for_procs(boogie, &[name], opts, Division::AssertionsOfParts);
                 failing_probes_one_by_one(&without_own_limits(vcs).concat(), opts)
             });
             reachable_blocks(blocks, &failing)

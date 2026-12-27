@@ -10,7 +10,7 @@ use bayleaf_resolve::{
 use bayleaf_syntax::{ArrowKind, BinOp, CompKind, FunctionKind, QuantKind, UnOp};
 
 use super::reads::holds_by_form;
-use crate::ir::ast::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
+use crate::ir::ast::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort, RevealCmd};
 use crate::lower::goals::{Goal, precondition_parts, push_goal, split_goal};
 use crate::lower::loop_measure::{MeasureStep, measure_at_most, measure_decreases};
 use crate::lower::reads::ReadsFrame;
@@ -4038,44 +4038,6 @@ pub(crate) fn expr_any(expr: &TypedExpr, pred: &mut impl FnMut(&TypedExpr) -> bo
     }
 }
 
-/// One of the statements, or a statement in them, is a `hide` statement.
-pub(super) fn contains_hide(stmts: &[TypedStmt]) -> bool {
-    stmts
-        .iter()
-        .any(|stmt| has_hide_statement(stmt) || stmt_any_expr(stmt, &mut |e| is_expr_with_hide(e)))
-}
-
-pub(super) fn expr_contains_hide(expr: &TypedExpr) -> bool {
-    expr_any(expr, &mut |e| is_expr_with_hide(e))
-}
-
-fn is_expr_with_hide(expr: &TypedExpr) -> bool {
-    matches!(&expr.kind, TypedExprKind::StmtExpr { stmt, .. } if has_hide_statement(stmt))
-}
-
-fn has_hide_statement(stmt: &TypedStmt) -> bool {
-    let any = |stmts: &[TypedStmt]| stmts.iter().any(has_hide_statement);
-    match &stmt.kind {
-        TypedStmtKind::Hide { .. } => true,
-        TypedStmtKind::Block(body) | TypedStmtKind::Opaque { body, .. } => any(body),
-        TypedStmtKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => any(then_branch) || else_branch.as_deref().is_some_and(has_hide_statement),
-        TypedStmtKind::IfCase { cases } => cases.iter().any(|(_, body, _)| any(body)),
-        TypedStmtKind::Match { cases, .. } => cases.iter().any(|c| any(&c.body)),
-        TypedStmtKind::While { body, .. }
-        | TypedStmtKind::For { body, .. }
-        | TypedStmtKind::Forall { body, .. }
-        | TypedStmtKind::Assert { by_block: body, .. }
-        | TypedStmtKind::MethodCall { by_block: body, .. } => body.as_deref().is_some_and(any),
-        TypedStmtKind::Calc { lines, .. } => lines.iter().any(|l| l.hints.iter().any(|h| any(h))),
-        TypedStmtKind::Label { stmt, .. } => has_hide_statement(stmt),
-        _ => false,
-    }
-}
-
 fn stmt_any_expr(stmt: &TypedStmt, pred: &mut impl FnMut(&TypedExpr) -> bool) -> bool {
     match &stmt.kind {
         TypedStmtKind::Block(ss) | TypedStmtKind::Opaque { body: ss, .. } => {
@@ -5967,6 +5929,7 @@ fn wf_lambda<S: BuildHasher + Clone>(
     );
     ctx.cur_reads_frames = prev_frames;
     let tg = type_guards.into_iter().reduce(BoogieExpr::and);
+    mark_isolated(&mut inner_obs, 0);
     close_wf_items(inner_obs, &qvars, tg.as_ref(), out);
 }
 
@@ -7190,6 +7153,7 @@ pub enum WfItem {
     /// Obligations guarded by a single condition (emitted as `if (cond) { ... }` to avoid
     /// duplicating the guard across every leaf obligation).
     Guarded(BoogieExpr, Vec<Self>),
+    Reveal(RevealCmd),
 }
 
 impl WfItem {
@@ -7209,6 +7173,7 @@ impl WfItem {
             Self::ReadsOnly(sp, msg, g) => out.push(Self::ReadsOnly(sp, msg, f(g))),
             Self::TypeFact(g) => out.push(Self::TypeFact(f(g))),
             Self::Assume(g) => out.push(Self::Assume(f(g))),
+            Self::Reveal(cmd) => out.push(Self::Reveal(cmd)),
             Self::Guarded(cond, items) => {
                 let mut inner = Vec::with_capacity(items.len());
                 for item in items {
@@ -7276,6 +7241,7 @@ impl WfItem {
             Self::Assume(g) => {
                 out.push(Self::Assume(BoogieExpr::Let(binds.to_vec(), Box::new(g))));
             }
+            Self::Reveal(cmd) => out.push(Self::Reveal(cmd)),
             Self::Guarded(cond, items) => {
                 let mut inner = Vec::with_capacity(items.len());
                 for item in items {
@@ -7297,6 +7263,7 @@ impl WfItem {
             | Self::Goal(Goal { whole: g, .. }, ..)
             | Self::Assume(g)
             | Self::TypeFact(g) => out.push(Self::Assume(g)),
+            Self::Reveal(cmd) => out.push(Self::Reveal(cmd)),
             Self::Reads(..) | Self::ReadsOnly(..) => {}
             Self::Guarded(cond, items) => {
                 let mut inner = Vec::new();
@@ -7322,6 +7289,14 @@ impl WfItem {
             }
             _ => {}
         }
+    }
+}
+
+fn item_has_reveal(item: &WfItem) -> bool {
+    match item {
+        WfItem::Reveal(_) => true,
+        WfItem::Guarded(_, inner) => inner.iter().any(item_has_reveal),
+        _ => false,
     }
 }
 
@@ -7367,6 +7342,36 @@ pub(super) fn forget_reads_checks(items: &mut [WfItem]) {
             WfItem::Guarded(_, inner) => forget_reads_checks(inner),
             _ => {}
         }
+    }
+}
+
+/// Marks the items from `start` as a branch, and those from `other` as the other branch. Only
+/// `hide` and `reveal` need to know the branches; the conditions of the items have the rest.
+fn mark_branches(out: &mut Vec<WfItem>, start: usize, other: usize) {
+    if out.iter().skip(start).any(item_has_reveal) {
+        out.insert(other, WfItem::Reveal(RevealCmd::Else));
+        out.insert(start, WfItem::Reveal(RevealCmd::Fork));
+        out.push(WfItem::Reveal(RevealCmd::Join));
+    }
+}
+
+/// Marks the items from `start` as a branch, without items in the other one.
+pub(super) fn mark_branch(out: &mut Vec<WfItem>, start: usize) {
+    mark_branches(out, start, out.len());
+}
+
+/// Marks the items from `start` as a branch that has no way to the items after it.
+fn mark_isolated(out: &mut Vec<WfItem>, start: usize) {
+    if out.iter().skip(start).any(item_has_reveal) {
+        out.push(WfItem::Reveal(RevealCmd::Stop));
+        mark_branch(out, start);
+    }
+}
+
+/// Marks each of the parts that start at `starts` as one of several branches.
+fn mark_cases(out: &mut Vec<WfItem>, starts: &[usize]) {
+    for pair in starts.windows(2).rev() {
+        mark_branches(out, pair[0], pair[1]);
     }
 }
 
@@ -7418,13 +7423,16 @@ pub fn emit_wf_cmds(
             WfItem::Assume(g) | WfItem::TypeFact(g) => {
                 out.push(crate::ir::ast::BoogieCmd::Assume(g));
             }
+            WfItem::Reveal(cmd) => out.push(crate::ir::ast::BoogieCmd::Reveal(cmd)),
             WfItem::Guarded(cond, inner) => {
                 let single_leaf = inner
                     .iter()
                     .filter(|i| !matches!(i, WfItem::Assume(_) | WfItem::TypeFact(_)))
                     .count()
                     <= 1
-                    && !inner.iter().any(|i| matches!(i, WfItem::Guarded(..)));
+                    && !inner
+                        .iter()
+                        .any(|i| matches!(i, WfItem::Guarded(..)) || item_has_reveal(i));
                 if single_leaf {
                     let mut flattened = Vec::with_capacity(inner.len());
                     for sub in inner {
@@ -7616,6 +7624,7 @@ fn fold_isolated_wf_items(items: Vec<WfItem>, out: &mut Vec<WfItem>) {
                 });
             }
             WfItem::TypeFact(f) => out.push(WfItem::TypeFact(f)),
+            WfItem::Reveal(cmd) => out.push(WfItem::Reveal(cmd)),
             check => match &guard {
                 Some(p) => {
                     if let Some(WfItem::Guarded(prev_cond, prev_items)) = out.last_mut()
@@ -7645,6 +7654,7 @@ fn wf_var_decl_such_that<S: BuildHasher + Clone>(
     let (qvars, type_guard) = wf_bind_vars(ctx, vars, "wst_st", &mut q_env);
     let mut pred_obs = Vec::new();
     wf_expr_inner(ctx, pred, &q_env, current_fn, fuel, &mut pred_obs);
+    mark_branch(&mut pred_obs, 0);
     close_wf_items(pred_obs, &qvars, type_guard.as_ref(), out);
     if !has_assume {
         let lp = lower_expr(ctx, pred, &q_env, None);
@@ -7887,7 +7897,9 @@ fn wf_stmts_in_expr<S: BuildHasher + Clone>(
         let mut items = Vec::new();
         wf_stmt_in_expr(ctx, stmt, env, current_fn, fuel, &mut items);
         checked.extend(items.iter().cloned());
+        let start = out.len();
         fold_isolated_wf_items(checked, out);
+        mark_isolated(out, start);
         // As for a statement outside an expression, the precondition of a call stays unknown.
         let label_guard = match &stmt.kind {
             TypedStmtKind::Assert {
@@ -7906,6 +7918,7 @@ fn assume_non_precond(item: WfItem, label_guard: Option<&BoogieExpr>, out: &mut 
         WfItem::Assert(_, msg, _) | WfItem::Forced(_, msg, _) if msg == CALL_PRECONDITION_ERROR => {
         }
         WfItem::Reads(..) | WfItem::ReadsOnly(..) => {}
+        WfItem::Reveal(cmd) => out.push(WfItem::Reveal(cmd)),
         WfItem::Assert(_, _, cond)
         | WfItem::Forced(_, _, cond)
         | WfItem::AssertType(_, _, cond)
@@ -8067,16 +8080,20 @@ fn wf_calc_or_match_in_expr<S: BuildHasher + Clone>(
             if ctx.mentions_reference(&scrutinee.ty, 0) && !ctx.has_checked_type(scrutinee) {
                 wf_element_type(ctx, scrutinee, &scrutinee.ty, env, out);
             }
+            let mut starts = Vec::with_capacity(cases.len());
             for c in cases {
+                starts.push(out.len());
                 let mut c_env = env.clone();
                 wf_bind_pat_locals(ctx, &c.pattern, &mut c_env, out);
                 wf_stmts_in_expr(ctx, &c.body, &mut c_env, current_fn, fuel, out);
             }
+            mark_cases(out, &starts);
         }
         _ => {}
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn wf_stmt_ctrl_in_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     stmt: &TypedStmt,
@@ -8096,6 +8113,7 @@ fn wf_stmt_ctrl_in_expr<S: BuildHasher + Clone>(
                 wf_expr_inner(ctx, c, env, current_fn, fuel, out);
                 lower_expr(ctx, c, env, fuel.cloned())
             });
+            let start = out.len();
             wf_branch_stmts_in_expr(
                 ctx,
                 then_branch,
@@ -8105,6 +8123,19 @@ fn wf_stmt_ctrl_in_expr<S: BuildHasher + Clone>(
                 cond_expr.as_ref(),
                 out,
             );
+            let ends = then_branch.last().is_some_and(|last| {
+                matches!(&last.kind, TypedStmtKind::Assume { expr, .. }
+                    if matches!(expr.kind, TypedExprKind::BoolLit(false)))
+            });
+            if ends
+                && out
+                    .iter()
+                    .skip(start)
+                    .any(|item| matches!(item, WfItem::Reveal(_)))
+            {
+                out.push(WfItem::Reveal(RevealCmd::Stop));
+            }
+            let other = out.len();
             if let Some(eb) = else_branch {
                 let not_cond = cond_expr.map(BoogieExpr::not);
                 wf_branch_stmts_in_expr(
@@ -8117,6 +8148,7 @@ fn wf_stmt_ctrl_in_expr<S: BuildHasher + Clone>(
                     out,
                 );
             }
+            mark_branches(out, start, other);
         }
         TypedStmtKind::MethodCall {
             method,
@@ -8146,6 +8178,7 @@ fn wf_stmt_ctrl_in_expr<S: BuildHasher + Clone>(
             consts,
             labels,
         } => {
+            out.extend(ctx.reveal_cmds(&stmt.kind).into_iter().map(WfItem::Reveal));
             for flag in targets.iter().filter_map(|t| ctx.reveal_flag(*t)) {
                 out.push(WfItem::Assume(BoogieExpr::var(flag)));
             }
@@ -8155,21 +8188,27 @@ fn wf_stmt_ctrl_in_expr<S: BuildHasher + Clone>(
                     out.push(WfItem::Assume(def));
                 }
             }
-            for lbl in labels {
+            for lbl in labels.iter().filter(|lbl| !lbl.starts_with('$')) {
                 out.push(WfItem::Assume(BoogieExpr::var(format!(
                     "$reveal_lbl_{lbl}"
                 ))));
             }
         }
+        TypedStmtKind::Hide { .. } => {
+            out.extend(ctx.reveal_cmds(&stmt.kind).into_iter().map(WfItem::Reveal));
+        }
         TypedStmtKind::Calc { .. } | TypedStmtKind::Match { .. } => {
             wf_calc_or_match_in_expr(ctx, stmt, env, current_fn, fuel, out);
         }
         TypedStmtKind::IfCase { cases } => {
+            let mut starts = Vec::with_capacity(cases.len());
             for (guard, body, _) in cases {
+                starts.push(out.len());
                 wf_expr_inner(ctx, guard, env, current_fn, fuel, out);
                 let g_boogie = lower_expr(ctx, guard, env, fuel.cloned());
                 wf_branch_stmts_in_expr(ctx, body, env, current_fn, fuel, Some(&g_boogie), out);
             }
+            mark_cases(out, &starts);
         }
         TypedStmtKind::Return { values }
         | TypedStmtKind::Print(values)
@@ -8285,7 +8324,9 @@ fn wf_connective<S: BuildHasher + Clone>(
     if op == BinOp::Or {
         lowered.expr = BoogieExpr::not(lowered.expr);
     }
+    let start = out.len();
     wf_expr_guarded(ctx, second, env, current_fn, fuel, Some(&lowered.expr), out);
+    mark_branch(out, start);
     if op == BinOp::Or
         && let BoogieExpr::Unary(BUnOp::Not, inner) = lowered.expr
     {
@@ -8530,6 +8571,7 @@ fn wf_quantifier_expr<S: BuildHasher + Clone>(
         wf_expr_inner(ctx, r, &q_env, current_fn, fuel, &mut inner_obs);
     }
     let range_guard = range.map(|r| lower_expr(ctx, r, &q_env, None));
+    let start = inner_obs.len();
     wf_expr_guarded(
         ctx,
         body,
@@ -8547,6 +8589,8 @@ fn wf_quantifier_expr<S: BuildHasher + Clone>(
         };
         assume_in_reads_checks(&mut inner_obs, &known);
     }
+    mark_branch(&mut inner_obs, start);
+    mark_branch(&mut inner_obs, 0);
     close_wf_items(inner_obs, &qvars, tg.as_ref(), out);
 }
 
@@ -8616,6 +8660,7 @@ fn wf_let_such_that<S: BuildHasher + Clone>(
     let lp = lower_expr(ctx, pred, &q_env, None);
     // In a function, the reads checks come after the body, where the predicate is known.
     assume_in_reads_checks(&mut pred_obs, &lp);
+    mark_branch(&mut pred_obs, 0);
     close_wf_items(pred_obs, &qvars, type_guard.as_ref(), out);
     let exists_body = match type_guard {
         Some(t) => BoogieExpr::and(t, lp),
@@ -10106,6 +10151,7 @@ fn wf_set_comprehension<S: BuildHasher + Clone>(
     }
     let range_guard = range.map(|r| lower_expr(ctx, r, &q_env, None));
     for e in [term, map_val].into_iter().flatten() {
+        let start = inner_obs.len();
         wf_expr_guarded(
             ctx,
             e,
@@ -10115,7 +10161,9 @@ fn wf_set_comprehension<S: BuildHasher + Clone>(
             range_guard.as_ref(),
             &mut inner_obs,
         );
+        mark_branch(&mut inner_obs, start);
     }
+    mark_branch(&mut inner_obs, 0);
     close_wf_items(inner_obs, &qvars, tg.as_ref(), out);
     if matches!(kind, CompKind::Map | CompKind::Imap)
         && let Some(t) = term
@@ -10237,9 +10285,12 @@ fn wf_expr_inner_body<S: BuildHasher + Clone>(
             if ctx.in_precondition {
                 assume_in_reads_checks(out.get_mut(start..).unwrap_or_default(), &c_expr);
             }
+            let branch_start = out.len();
             wf_expr_guarded(ctx, then_branch, env, current_fn, fuel, Some(&c_expr), out);
+            let other = out.len();
             let not_c = BoogieExpr::not(c_expr);
             wf_expr_guarded(ctx, else_branch, env, current_fn, fuel, Some(&not_c), out);
+            mark_branches(out, branch_start, other);
         }
         TypedExprKind::PrefixEq { k, left, right, .. } => {
             wf_expr_inner(ctx, k, env, current_fn, fuel, out);
@@ -10294,11 +10345,14 @@ fn wf_expr_inner_body<S: BuildHasher + Clone>(
             if ctx.mentions_reference(&scrutinee.ty, 0) && !ctx.has_checked_type(scrutinee) {
                 wf_element_type(ctx, scrutinee, &scrutinee.ty, env, out);
             }
+            let mut starts = Vec::with_capacity(cases.len());
             for c in cases {
+                starts.push(out.len());
                 let mut c_env = env.clone();
                 wf_bind_pat_locals(ctx, &c.pattern, &mut c_env, out);
                 wf_expr_inner(ctx, &c.body, &c_env, current_fn, fuel, out);
             }
+            mark_cases(out, &starts);
         }
         _ => wf_expr_inner_heap(ctx, expr, env, current_fn, fuel, out),
     }

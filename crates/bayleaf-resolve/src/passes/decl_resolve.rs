@@ -3010,7 +3010,13 @@ fn register_function(
         )
         || (opts.function_syntax == bayleaf_core::FunctionSyntax::V3
             && matches!(f.kind, FunctionKind::Function | FunctionKind::Predicate));
-    let is_opaque = f.is_opaque || has_attr(&f.attrs, "opaque");
+    let is_opaque_by_default = opts.default_function_opacity.as_deref() == Some("Opaque")
+        && !matches!(
+            f.kind,
+            FunctionKind::LeastPredicate | FunctionKind::GreatestPredicate
+        )
+        && !has_attr(&f.attrs, "transparent");
+    let is_opaque = f.is_opaque || has_attr(&f.attrs, "opaque") || is_opaque_by_default;
     let is_abstemious = has_attr(&f.attrs, "abstemious");
     let is_axiom = has_attr(&f.attrs, "axiom");
     let is_concurrent = has_attr(&f.attrs, "concurrent");

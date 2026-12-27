@@ -310,6 +310,11 @@ fn hash_boogie_decl(h: &mut Sha256, decl: &BoogieDecl) {
             h.update_str(gate);
             hash_boogie_expr(h, expr);
         }
+        BoogieDecl::Definition { expr, name, .. } => {
+            h.update_u8(6);
+            h.update_str(name);
+            hash_boogie_expr(h, expr);
+        }
     }
 }
 
@@ -539,6 +544,7 @@ mod tests {
             assertions: Vec::new(),
             parts: None,
             time_limit: None,
+            revealed: None,
             resource_limit: None,
         }
     }

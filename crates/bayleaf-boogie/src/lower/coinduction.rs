@@ -531,13 +531,14 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
             ),
             can_call_app.clone(),
         );
-        ctx.decls.push(BoogieDecl::Axiom {
+        ctx.decls.push(BoogieDecl::Definition {
             expr: BoogieExpr::forall(
                 params.clone(),
                 vec![vec![p_step.clone()]],
                 None,
                 BoogieExpr::implies(guard, step_fact),
             ),
+            name: prefix_name.clone(),
             uses: uses.clone(),
         });
 
@@ -567,7 +568,7 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
             BoogieExpr::and(reveal_guard, BoogieExpr::and(k_pos, k_is_lim)),
             can_call_app,
         );
-        ctx.decls.push(BoogieDecl::Axiom {
+        ctx.decls.push(BoogieDecl::Definition {
             expr: BoogieExpr::forall(
                 params.clone(),
                 vec![vec![p_step.clone()]],
@@ -577,6 +578,7 @@ pub fn emit_extreme_predicate_prefix<S: std::hash::BuildHasher + Clone>(
                     BoogieExpr::bin(BBinOp::Equiv, p_step, limit_rhs),
                 ),
             ),
+            name: prefix_name.clone(),
             uses: uses.clone(),
         });
     }

@@ -5,6 +5,8 @@ use std::sync::{Arc, OnceLock};
 use bayleaf_boogie::{AssertMeta, BoogieExpr, BoogieSort};
 
 use crate::dsa::{DsaCmd, DsaResult};
+use crate::focus::{FocusPart, first_blocks, focus_parts};
+use crate::reveal::{FirstBranch, RevealedState, revealed_at_assertions};
 
 #[derive(Debug, Clone)]
 pub struct VcPlan {
@@ -16,6 +18,20 @@ pub struct VcPlan {
     pub goal_formula: BoogieExpr,
     pub resource_limit: Option<u64>,
     pub time_limit: Option<u64>,
+    /// The definitions that the plan can use. `None` if it can use all.
+    pub revealed: Option<RevealedState>,
+}
+
+/// How the assertions of a procedure are divided over plans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Division {
+    /// One plan for each part of the procedure.
+    Parts,
+    /// One plan for each assertion, which is a part of its own.
+    Assertions,
+    /// One plan for each assertion, to find the assertions of a part that fail. Each plan can use
+    /// the definitions that the part can use.
+    AssertionsOfParts,
 }
 
 /// Returns `true` when `plan`'s goal or any boolean definition contains an existential quantifier.
@@ -63,11 +79,18 @@ pub struct PartsPlan {
     /// For each assertion of the outer plan, its checks in `checks`.
     pub ranges: Vec<Range<usize>>,
     dsa: Arc<DsaResult>,
+    focus: Option<FocusPart>,
+    revealed: Option<RevealedState>,
     plan: OnceLock<VcPlan>,
 }
 
 impl PartsPlan {
-    fn new(dsa: Arc<DsaResult>, group: &[Goal]) -> Self {
+    fn new(
+        dsa: Arc<DsaResult>,
+        focus: Option<FocusPart>,
+        revealed: Option<RevealedState>,
+        group: &[Goal],
+    ) -> Self {
         let mut checks = Vec::new();
         let mut ranges = Vec::with_capacity(group.len());
         for goal in group {
@@ -80,6 +103,8 @@ impl PartsPlan {
             checks,
             ranges,
             dsa,
+            focus,
+            revealed,
             plan: OnceLock::new(),
         }
     }
@@ -88,8 +113,12 @@ impl PartsPlan {
     /// it, so it is made only now.
     pub fn plan(&self) -> &VcPlan {
         self.plan.get_or_init(|| {
-            let bool_defs = definitions(&self.dsa, true).bool_defs;
-            plan_of_flags(&bool_defs, &self.dsa.vars, self.checks.clone())
+            let bool_defs =
+                definitions(&self.dsa, self.focus.as_ref(), true, &HashSet::new()).bool_defs;
+            VcPlan {
+                revealed: self.revealed.clone(),
+                ..plan_of_flags(&bool_defs, &self.dsa.vars, self.checks.clone())
+            }
         })
     }
 }
@@ -97,7 +126,8 @@ impl PartsPlan {
 /// An assertion of a condition with the checks that Dafny makes for it.
 struct Goal {
     checks: Vec<AssertMeta>,
-    flag: String,
+    /// `None` for a check that is the literal `true` and is not kept as a dummy goal.
+    flag: Option<String>,
 }
 
 /// The definitions of a condition: whether each point can be reached, and whether each assertion
@@ -109,7 +139,13 @@ struct Definitions {
 }
 
 /// If `split_goals`, each check of a goal is an assertion.
-fn definitions(dsa: &DsaResult, split_goals: bool) -> Definitions {
+#[allow(clippy::too_many_lines)]
+fn definitions(
+    dsa: &DsaResult,
+    focus: Option<&FocusPart>,
+    split_goals: bool,
+    kept: &HashSet<usize>,
+) -> Definitions {
     let mut bool_defs: Vec<(String, BoogieExpr)> = Vec::new();
     let mut block_exit_reach: Vec<Option<String>> = vec![None; dsa.blocks.len()];
     let mut goals: Vec<Goal> = Vec::new();
@@ -118,6 +154,10 @@ fn definitions(dsa: &DsaResult, split_goals: bool) -> Definitions {
     let mut has_open_check = false;
 
     for &bb_id in &dsa.topo_order {
+        if focus.is_some_and(|part| !part.blocks.contains(&bb_id)) {
+            continue;
+        }
+        let is_assumed = focus.is_some_and(|part| part.assumed.contains(&bb_id));
         let blk = &dsa.blocks[bb_id];
         let reach_in = if bb_id == 0 {
             BoogieExpr::BoolLit(true)
@@ -155,25 +195,45 @@ fn definitions(dsa: &DsaResult, split_goals: bool) -> Definitions {
                 DsaCmd::Assert(meta, e) => (vec![meta.clone()], e),
                 DsaCmd::Goal(whole, parts) => {
                     let check = |part: &DsaCmd| match part {
-                        DsaCmd::Assert(meta, _) => Some(meta.clone()),
+                        DsaCmd::Assert(meta, _) | DsaCmd::Holds(meta) => Some(meta.clone()),
                         _ => None,
                     };
                     (parts.iter().filter_map(check).collect(), whole)
                 }
+                DsaCmd::Holds(meta) => {
+                    if !is_assumed {
+                        let flag = kept.contains(&bb_id).then(|| {
+                            let flag = format!("bayleaf_fail_{}", meta.id);
+                            bool_defs.push((flag.clone(), BoogieExpr::BoolLit(false)));
+                            flag
+                        });
+                        goals.push(Goal {
+                            checks: vec![meta.clone()],
+                            flag,
+                        });
+                    }
+                    continue;
+                }
+                DsaCmd::Reveal(_) => continue,
             };
             if let Some(first) = checks.first() {
-                let flag = format!("bayleaf_fail_{}", first.id);
                 let is_wf = first.kind == "well-formedness";
                 let is_reads_only = first.kind == AssertMeta::READS_CHECK_ONLY;
-                has_open_check |= *assumed != BoogieExpr::BoolLit(true);
-                bool_defs.push((
-                    flag.clone(),
-                    BoogieExpr::and(
-                        BoogieExpr::var(&cur_reach),
-                        BoogieExpr::not(assumed.clone()),
-                    ),
-                ));
-                goals.push(Goal { checks, flag });
+                if !is_assumed {
+                    let flag = format!("bayleaf_fail_{}", first.id);
+                    has_open_check |= *assumed != BoogieExpr::BoolLit(true);
+                    bool_defs.push((
+                        flag.clone(),
+                        BoogieExpr::and(
+                            BoogieExpr::var(&cur_reach),
+                            BoogieExpr::not(assumed.clone()),
+                        ),
+                    ));
+                    goals.push(Goal {
+                        checks,
+                        flag: Some(flag),
+                    });
+                }
                 if is_reads_only || (is_wf && contains_quant(assumed, false)) {
                     continue;
                 }
@@ -196,50 +256,84 @@ fn definitions(dsa: &DsaResult, split_goals: bool) -> Definitions {
     }
 }
 
-/// The plans for the solver. If `isolate_assertions`, each check of Dafny has its own plan.
+/// The plans for the solver, divided according to `division`.
 #[must_use]
-pub fn generate_vc_plans(dsa: &Arc<DsaResult>, isolate_assertions: bool) -> Vec<VcPlan> {
+pub fn generate_vc_plans(dsa: &Arc<DsaResult>, division: Division) -> Vec<VcPlan> {
+    let Some(parts) = focus_parts(dsa) else {
+        return plans_of_part(dsa, None, division);
+    };
+    parts
+        .iter()
+        .flat_map(|part| plans_of_part(dsa, Some(part), division))
+        .collect()
+}
+
+fn plans_of_part(
+    dsa: &Arc<DsaResult>,
+    focus: Option<&FocusPart>,
+    division: Division,
+) -> Vec<VcPlan> {
+    // Boogie removes a block that has only checks which are the literal `true`, but never the first
+    // block. Without a focus, the first block has no checks.
+    let kept = match focus {
+        Some(part) if division == Division::Assertions => first_blocks(dsa, part),
+        _ => HashSet::new(),
+    };
     let Definitions {
         bool_defs,
-        mut goals,
+        goals,
         has_open_check,
-    } = definitions(dsa, isolate_assertions);
+    } = definitions(dsa, focus, division == Division::Assertions, &kept);
     if !has_open_check {
         return Vec::new();
-    }
-    if goals.iter().flat_map(|g| &g.checks).any(|m| m.is_focus) {
-        goals.retain(|g| g.checks.iter().any(|m| m.is_focus));
     }
 
     let mut groups: Vec<Vec<Goal>> = Vec::new();
     for mut goal in goals {
-        if isolate_assertions {
+        if division == Division::Assertions {
             for meta in &mut goal.checks {
                 meta.is_path_split = false;
             }
         }
-        let starts_group =
-            isolate_assertions || (goal.checks.iter()).any(|m| m.is_split_here || m.is_path_split);
+        let starts_group = division == Division::Assertions
+            || (goal.checks.iter()).any(|m| m.is_split_here || m.is_path_split);
         match groups.last_mut() {
             Some(last) if !starts_group => last.push(goal),
             _ => groups.push(vec![goal]),
         }
     }
-    groups
-        .into_iter()
-        .map(|group| {
-            let parts = (group.iter().any(|goal| goal.checks.len() > 1))
-                .then(|| Box::new(PartsPlan::new(Arc::clone(dsa), &group)));
-            let first_checks = group
+    let revealed = revealed_in_parts(dsa, focus, &groups, division);
+    let mut plans = Vec::with_capacity(groups.len());
+    for (group, revealed) in groups.into_iter().zip(revealed) {
+        let group: Vec<Goal> = group.into_iter().filter(|g| g.flag.is_some()).collect();
+        if group.is_empty() {
+            continue;
+        }
+        let batches: Vec<Vec<Goal>> = match division {
+            Division::Parts | Division::Assertions => vec![group],
+            Division::AssertionsOfParts => group.into_iter().map(|g| vec![g]).collect(),
+        };
+        for batch in batches {
+            let parts = (batch.iter().any(|goal| goal.checks.len() > 1)).then(|| {
+                Box::new(PartsPlan::new(
+                    Arc::clone(dsa),
+                    focus.cloned(),
+                    revealed.clone(),
+                    &batch,
+                ))
+            });
+            let first_checks = batch
                 .into_iter()
-                .filter_map(|goal| Some((goal.checks.into_iter().next()?, goal.flag)))
+                .filter_map(|goal| Some((goal.checks.into_iter().next()?, goal.flag?)))
                 .collect();
-            VcPlan {
+            plans.push(VcPlan {
                 parts,
+                revealed: revealed.clone(),
                 ..plan_of_flags(&bool_defs, &dsa.vars, first_checks)
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    plans
 }
 
 /// The plan that asks if one of `assertions` can fail.
@@ -254,6 +348,45 @@ fn plan_of_flags(
         .reduce(BoogieExpr::or)
         .unwrap_or(BoogieExpr::BoolLit(false));
     build_sliced_plan(bool_defs, vars, assertions, goal)
+}
+
+/// The definitions that each part can use: those that are visible at one of its assertions.
+fn revealed_in_parts(
+    dsa: &DsaResult,
+    focus: Option<&FocusPart>,
+    parts: &[Vec<Goal>],
+    division: Division,
+) -> Vec<Option<RevealedState>> {
+    let first = if focus.is_none() && parts.len() == 1 && division != Division::Assertions {
+        FirstBranch::Then
+    } else {
+        FirstBranch::Else
+    };
+    let Some(mut revealed) = revealed_at_assertions(dsa, focus, first) else {
+        return vec![None; parts.len()];
+    };
+    // Boogie has one check of a postcondition, after all the `return` statements.
+    let at_exit: Vec<usize> = (parts.iter().flatten())
+        .flat_map(|goal| &goal.checks)
+        .filter(|meta| meta.is_at_exit())
+        .map(|meta| meta.id)
+        .collect();
+    let merged = (at_exit.iter())
+        .filter_map(|id| revealed.get(id).cloned())
+        .reduce(|a, b| a.merge(&b));
+    if let Some(merged) = merged {
+        revealed.extend(at_exit.into_iter().map(|id| (id, merged.clone())));
+    }
+    parts
+        .iter()
+        .map(|part| {
+            let state = (part.iter())
+                .flat_map(|goal| &goal.checks)
+                .filter_map(|meta| revealed.get(&meta.id))
+                .fold(RevealedState::all_hidden(), |a, b| a.merge(b));
+            (!state.hides_nothing()).then_some(state)
+        })
+        .collect()
 }
 
 fn build_sliced_plan(
@@ -306,6 +439,7 @@ fn build_sliced_plan(
         goal_formula,
         resource_limit: None,
         time_limit: None,
+        revealed: None,
     }
 }
 
