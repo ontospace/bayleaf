@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-27
+
+- Synced upstream Dafny nightly to `nightly-2026-12-26-97b3bc0` (`4.11.1+97b3bc0`, Boogie `3.5.8`) and enabled `--type-system-refresh`, `--general-newtypes`, and `--general-traits=datatype` by default.
+- Added Z3 unsat-core proof dependency tracking: `--warn-contradictory-assumptions`, `--warn-redundant-assumptions`, `--analyze-proofs`, `--suggest-proof-refactoring` (with `--show-hints` gating `Info:` hints), `hidden functions:` hints, and `--verification-coverage-report` / `--no-timestamp-for-coverage-report`, supporting both in-process and external pipe Z3 with unchanged default SMT-LIB2 output.
+- Honored `{:isolate_assertions}`, `{:IsolateAssertions}`, and `{:vcs_split_on_every_assert}` (zero-argument only), modeled `$IsGoodMultiSet` soundly, and extended automatic and multi-variable induction to `set`, `multiset`, `bool`, and `map`.
+- Isolated per-`requires` quantifier reads checks via `WfItem::Isolated` so duplicate `exists`/`forall` preconditions cannot mask each other (matching Dafny's fresh havoc'd witnesses and `b$reqreads#i`).
 - Wrapped bit-vector-to-integer conversions in Dafny's `nat_from_bvN` helper with its range axiom, and avoided eager `dtype` instantiations for collection elements and redundant field refinement checks. This fixes the `SchorrWaite-stages` verification timeout regression from PR #36 and speeds up `comp/rust/newtypes`.
 - Checked nested arrow types inside collections and maps, and matched Dafny's default collection-element type inference on array assignments.
 - Fixed false proofs: a function could use its own postcondition before its termination check, for example in a lambda expression or in `seq(3, i => F(i))`. As in Dafny, facts about a call are now known only where the call is well-formed.
