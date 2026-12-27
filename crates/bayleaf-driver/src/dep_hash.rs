@@ -1504,6 +1504,7 @@ fn hash_function_interface(ctx: &mut HashCtx<'_>, f: &FunctionHir) {
     ctx.h.update_bool(f.is_recursive);
     ctx.opt_usize(f.fuel);
     ctx.opt_u64(f.resource_limit);
+    ctx.h.update_bool(f.isolate_assertions);
     ctx.opt_u64(f.time_limit);
     ctx.opt_usize(f.auto_reveal_depth);
     ctx.seq(&f.type_params, HashCtx::hash_type_param);
@@ -1545,6 +1546,7 @@ fn hash_method_interface(ctx: &mut HashCtx<'_>, m: &MethodHir) {
         ctx.h.update_u32(cid);
     }
     ctx.opt_u64(m.resource_limit);
+    ctx.h.update_bool(m.isolate_assertions);
     ctx.opt_u64(m.time_limit);
     ctx.opt_usize(m.auto_reveal_depth);
     ctx.seq(&m.type_params, HashCtx::hash_type_param);

@@ -44,6 +44,7 @@ pub struct VerificationCondition {
     pub kind: &'static str,
     pub span: Span,
     pub time_limit: Option<u64>,
+    pub isolated: bool,
     pub smt2: String,
     pub uses_shared: bool,
     pub smt2_delta: String,
@@ -87,7 +88,12 @@ fn lower_proc_plans<'a>(
 ) -> Vec<(VerificationCondition, VcPlan, PrunedDecls<'a>)> {
     let cfg = build_cfg(&proc_decl.body);
     let dsa = passify_cfg(&cfg, &proc_decl.params, &proc_decl.locals);
-    generate_vc_plans(&Arc::new(dsa), division)
+    let proc_div = if proc_decl.isolate_assertions {
+        Division::Assertions
+    } else {
+        division
+    };
+    generate_vc_plans(&Arc::new(dsa), proc_div)
         .into_iter()
         .enumerate()
         .map(|(idx, mut plan)| {
@@ -107,6 +113,7 @@ fn lower_proc_plans<'a>(
                 kind: proc_decl.kind,
                 span: proc_decl.span,
                 time_limit: plan.time_limit,
+                isolated: proc_div == Division::Assertions,
                 smt2: String::new(),
                 uses_shared: false,
                 smt2_delta: String::new(),
@@ -781,6 +788,7 @@ fn batch_plans<'a>(
         let vc = &vcs[idx];
         if vc.member_name.starts_with("Vacuity_")
             || has_exists[idx]
+            || vc.isolated
             // The conditions of a batch share their declarations, also a definition that is
             // hidden in one of them.
             || plan.revealed.is_some()
@@ -1145,6 +1153,7 @@ mod tests {
             file_id: FileId(0),
             is_included: false,
             resource_limit: None,
+            isolate_assertions: false,
             time_limit: None,
             span: Span::dummy(),
             params: vec![("x".to_owned(), BoogieSort::Int)],
@@ -1223,6 +1232,7 @@ mod tests {
             file_id: fid,
             is_included: false,
             resource_limit: None,
+            isolate_assertions: false,
             time_limit: None,
             span: Span::new(fid, 2, 3), // line 2
             params: vec![("x".to_owned(), BoogieSort::Int)],

@@ -2153,17 +2153,118 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
             vec![("s", BoogieSort::Set)],
             BoogieSort::MultiSet,
         ),
+        (
+            "$IsGoodMultiSet",
+            vec![("ms", BoogieSort::MultiSet)],
+            BoogieSort::Bool,
+        ),
     ] {
         decls.push(BoogieDecl::Function {
             name: name.to_owned(),
             params: params.into_iter().map(|(n, s)| (n.to_owned(), s)).collect(),
             ret,
             body: None,
-            uses: if matches!(name, "MultiSet#FromSeq" | "MultiSet#FromSet") {
+            uses: if matches!(
+                name,
+                "MultiSet#FromSeq" | "MultiSet#FromSet" | "$IsGoodMultiSet"
+            ) {
                 vec![name.to_owned()]
             } else {
                 uses.clone()
             },
+        });
+    }
+
+    let good_ms = |e: BoogieExpr| BoogieExpr::app("$IsGoodMultiSet", vec![e]);
+    let good_uses = vec!["$IsGoodMultiSet".to_owned()];
+    let vms = BoogieExpr::var("ms");
+    let vbx = BoogieExpr::var("bx");
+    let vms_card = BoogieExpr::app("MultiSet#Card", vec![vms.clone()]);
+    let vms_mult = BoogieExpr::Select(Box::new(vms.clone()), Box::new(vbx));
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("ms".to_owned(), BoogieSort::MultiSet)],
+            vec![vec![good_ms(vms.clone())]],
+            None,
+            BoogieExpr::bin(
+                BBinOp::Equiv,
+                good_ms(vms),
+                BoogieExpr::forall(
+                    vec![("bx".to_owned(), BoogieSort::Box)],
+                    vec![vec![vms_mult.clone()]],
+                    None,
+                    BoogieExpr::and(
+                        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), vms_mult.clone()),
+                        BoogieExpr::bin(BBinOp::Le, vms_mult, vms_card),
+                    ),
+                ),
+            ),
+        ),
+        uses: good_uses.clone(),
+    });
+    decls.push(BoogieDecl::Axiom {
+        expr: good_ms(BoogieExpr::app("MultiSet#Empty", Vec::new())),
+        uses: good_uses.clone(),
+    });
+    let sequence_arg = BoogieExpr::var("s");
+    let from_sequence = BoogieExpr::app("MultiSet#FromSeq", vec![sequence_arg]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("s".to_owned(), BoogieSort::Seq)],
+            vec![vec![from_sequence.clone()]],
+            None,
+            good_ms(from_sequence),
+        ),
+        uses: vec!["$IsGoodMultiSet".to_owned(), "MultiSet#FromSeq".to_owned()],
+    });
+    let finite_set_arg = BoogieExpr::var("s");
+    let from_finite_set = BoogieExpr::app("MultiSet#FromSet", vec![finite_set_arg]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("s".to_owned(), BoogieSort::Set)],
+            vec![vec![from_finite_set.clone()]],
+            None,
+            good_ms(from_finite_set),
+        ),
+        uses: vec!["$IsGoodMultiSet".to_owned(), "MultiSet#FromSet".to_owned()],
+    });
+    let ms_arg = BoogieExpr::var("m");
+    let elem_arg = BoogieExpr::var("x");
+    let uone_good = BoogieExpr::app("MultiSet#UnionOne", vec![ms_arg.clone(), elem_arg]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("m".to_owned(), BoogieSort::MultiSet),
+                ("x".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![uone_good.clone()]],
+            None,
+            BoogieExpr::implies(good_ms(ms_arg), good_ms(uone_good)),
+        ),
+        uses: good_uses.clone(),
+    });
+    for op_name in [
+        "MultiSet#Union",
+        "MultiSet#Intersection",
+        "MultiSet#Difference",
+    ] {
+        let lhs_ms = BoogieExpr::var("a");
+        let rhs_ms = BoogieExpr::var("b");
+        let res_good = BoogieExpr::app(op_name, vec![lhs_ms.clone(), rhs_ms.clone()]);
+        decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![
+                    ("a".to_owned(), BoogieSort::MultiSet),
+                    ("b".to_owned(), BoogieSort::MultiSet),
+                ],
+                vec![vec![res_good.clone()]],
+                None,
+                BoogieExpr::implies(
+                    BoogieExpr::and(good_ms(lhs_ms), good_ms(rhs_ms)),
+                    good_ms(res_good),
+                ),
+            ),
+            uses: good_uses.clone(),
         });
     }
 
@@ -2184,15 +2285,12 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
             ],
             vec![vec![uone.clone()]],
             None,
-            BoogieExpr::and(
-                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), mult(vm.clone(), vx.clone())),
-                BoogieExpr::eq(
-                    mult(uone.clone(), vx.clone()),
-                    BoogieExpr::bin(
-                        BBinOp::Add,
-                        mult(vm.clone(), vx.clone()),
-                        BoogieExpr::int(1),
-                    ),
+            BoogieExpr::eq(
+                mult(uone.clone(), vx.clone()),
+                BoogieExpr::bin(
+                    BBinOp::Add,
+                    mult(vm.clone(), vx.clone()),
+                    BoogieExpr::int(1),
                 ),
             ),
         ),
@@ -2239,18 +2337,12 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 vec![union.clone(), mult(vb.clone(), vo.clone())],
             ],
             None,
-            BoogieExpr::and(
-                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), mult(va.clone(), vo.clone())),
-                BoogieExpr::and(
-                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), mult(vb.clone(), vo.clone())),
-                    BoogieExpr::eq(
-                        mult(union, vo.clone()),
-                        BoogieExpr::bin(
-                            BBinOp::Add,
-                            mult(va.clone(), vo.clone()),
-                            mult(vb.clone(), vo),
-                        ),
-                    ),
+            BoogieExpr::eq(
+                mult(union, vo.clone()),
+                BoogieExpr::bin(
+                    BBinOp::Add,
+                    mult(va.clone(), vo.clone()),
+                    mult(vb.clone(), vo),
                 ),
             ),
         ),

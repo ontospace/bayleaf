@@ -271,6 +271,8 @@ pub struct FunctionHir {
     pub scc_id: Option<usize>,
     pub fuel: Option<usize>,
     pub resource_limit: Option<u64>,
+    /// `{:isolate_assertions}`: each assertion is a verification condition of its own.
+    pub isolate_assertions: bool,
     pub time_limit: Option<u64>,
     pub auto_reveal_depth: Option<usize>,
     pub type_params: Vec<TypeParamHir>,
@@ -319,6 +321,8 @@ pub struct MethodHir {
     pub induction_disabled: bool,
     pub induction_vars: Vec<LocalId>,
     pub resource_limit: Option<u64>,
+    /// `{:isolate_assertions}`: each assertion is a verification condition of its own.
+    pub isolate_assertions: bool,
     pub time_limit: Option<u64>,
     pub auto_reveal_depth: Option<usize>,
     pub type_params: Vec<TypeParamHir>,

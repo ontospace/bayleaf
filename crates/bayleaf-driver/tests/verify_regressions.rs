@@ -4617,3 +4617,119 @@ fn fp_codegen_emits_valid_math_and_bit_helpers_across_targets() {
         }
     }
 }
+
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn isolate_assertions_attribute_splits_only_without_arguments() {
+    let iso_src = r"
+method {:isolate_assertions} M(x: int) {
+  assert x == 0;
+  assert true;
+}
+";
+    let (exit, out) = verify_src(&["--no-cache"], iso_src);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(out.contains("1 verified, 1 error"), "out={out}");
+
+    let vcs_src = r"
+method {:vcs_split_on_every_assert} M(x: int) {
+  assert x == 0;
+  assert true;
+}
+";
+    let (exit, out) = verify_src(&["--no-cache"], vcs_src);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(out.contains("1 verified, 1 error"), "out={out}");
+
+    let arg_src = r"
+method {:isolate_assertions false} M(x: int) {
+  assert x == 0;
+  assert true;
+}
+";
+    let (exit, out) = verify_src(&["--no-cache"], arg_src);
+    assert_eq!(exit, ExitValue::VerificationError, "out={out}");
+    assert!(out.contains("0 verified, 1 error"), "out={out}");
+}
+
+#[test]
+fn multiset_good_multiplicity_and_soundness() {
+    let b1 = "lemma b1(ns: multiset<int>, i: int) requires forall x :: x in ns ==> 0 <= x < i ensures ns[i] == 0 { }";
+    assert_verify_ok(&["--no-cache"], b1, "multiset b1");
+
+    let b2 = "lemma b2(ns: multiset<int>, i: int) requires forall x :: x in ns ==> 0 <= x <= i ensures ns[i] == 0 { }";
+    assert_verify_err(&["--no-cache"], b2, "multiset b2");
+
+    let b3 = "lemma b3(ms: multiset<int>, ns: multiset<int>, i: int) requires i in ms && ns <= ms && forall x :: x in ns ==> x < i ensures ns + multiset{i} <= ms { }";
+    assert_verify_ok(&["--no-cache"], b3, "multiset b3");
+
+    let unsound = "lemma UnsoundMultiSet(m: multiset<int>) ensures false { }";
+    assert_verify_err(&["--no-cache"], unsound, "multiset soundness");
+}
+
+#[test]
+fn auto_induction_on_sets_bools_and_explicit_multi_vars() {
+    let auto_src = r"
+type Tag
+ghost function Pick(s: set<int>): int
+  requires s != {}
+  ensures Pick(s) in s
+{
+  var x :| x in s; x
+}
+ghost function SumSet(s: set<int>, doubled: bool): int
+  decreases s, doubled
+{
+  if s == {} then 0
+  else if doubled then 2 * SumSet(s, false)
+  else var x := Pick(s); (if x >= 0 then x else 0) + SumSet(s - {x}, false)
+}
+lemma SumSetTagged(t: Tag, s: set<int>, doubled: bool)
+  ensures SumSet(s, doubled) >= 0
+{
+}
+";
+    assert_verify_ok(&["--no-cache"], auto_src, "set+bool auto induction");
+
+    let explicit_src = r"
+ghost function Pick(s: set<int>): int
+  requires s != {}
+  ensures Pick(s) in s
+{
+  var x :| x in s; x
+}
+ghost function SumSet(s: set<int>, doubled: bool): int
+  decreases s, doubled
+{
+  if s == {} then 0
+  else if doubled then 2 * SumSet(s, false)
+  else var x := Pick(s); (if x >= 0 then x else 0) + SumSet(s - {x}, false)
+}
+lemma {:induction s, doubled} SumSetExplicit(s: set<int>, doubled: bool)
+  ensures SumSet(s, doubled) >= 0
+{
+}
+";
+    assert_verify_ok(&["--no-cache"], explicit_src, "explicit {:induction s, b}");
+
+    let unsound_src = r"
+ghost function Pick(s: set<int>): int
+  requires s != {}
+  ensures Pick(s) in s
+{
+  var x :| x in s; x
+}
+ghost function SumSet(s: set<int>, doubled: bool): int
+  decreases s, doubled
+{
+  if s == {} then 0
+  else if doubled then 2 * SumSet(s, false)
+  else var x := Pick(s); (if x >= 0 then x else 0) + SumSet(s - {x}, false)
+}
+lemma {:induction s, doubled} BadLemma(s: set<int>, doubled: bool)
+  ensures SumSet(s, doubled) < 0 && false
+{
+}
+";
+    assert_verify_err(&["--no-cache"], unsound_src, "set+bool induction soundness");
+}

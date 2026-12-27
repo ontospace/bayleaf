@@ -3323,27 +3323,34 @@ impl<'a> LowerCtx<'a> {
                     each_element(&(bx_name, BoogieSort::Box), &mem, &mem, elem_c)
                 })
             }
-            Ty::MultiSet(elem) if depth < 4 => {
-                let bx_name = format!("$bx_{depth}");
-                let bx_v = BoogieExpr::var(&bx_name);
-                self.type_constraint_at(
-                    &self.unbox_expr(bx_v.clone(), elem),
-                    elem,
-                    depth + 1,
-                    false,
-                )
-                .map(|elem_c| {
-                    let cnt = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx_v));
-                    BoogieExpr::forall(
-                        vec![(bx_name, BoogieSort::Box)],
-                        vec![vec![cnt.clone()]],
-                        None,
-                        BoogieExpr::implies(
-                            BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), cnt),
-                            elem_c,
-                        ),
-                    )
-                })
+            Ty::MultiSet(elem) => {
+                let mut acc =
+                    is_where.then(|| BoogieExpr::app("$IsGoodMultiSet", vec![expr.clone()]));
+                if depth < 4 {
+                    let bx_name = format!("$bx_{depth}");
+                    let bx_v = BoogieExpr::var(&bx_name);
+                    if let Some(elem_c) = self.type_constraint_at(
+                        &self.unbox_expr(bx_v.clone(), elem),
+                        elem,
+                        depth + 1,
+                        false,
+                    ) {
+                        let cnt = BoogieExpr::Select(Box::new(expr.clone()), Box::new(bx_v));
+                        conjoin(
+                            &mut acc,
+                            BoogieExpr::forall(
+                                vec![(bx_name, BoogieSort::Box)],
+                                vec![vec![cnt.clone()]],
+                                None,
+                                BoogieExpr::implies(
+                                    BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), cnt),
+                                    elem_c,
+                                ),
+                            ),
+                        );
+                    }
+                }
+                acc
             }
             Ty::Map(k, v) | Ty::IMap(k, v) if depth < 4 => {
                 let bx_name = format!("$bx_{depth}");

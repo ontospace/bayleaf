@@ -1282,10 +1282,21 @@ fn build_multi_param_induction_assumption(
     let sp = m.span;
     let mut binders = Vec::with_capacity(m.params.len());
     let mut sub_map = HashMap::new();
-    for p in &m.params {
+    let quantify_only_lex = lex_indices.len() >= 2
+        && (!m.induction_vars.is_empty()
+            || lex_indices.iter().any(|&i| {
+                matches!(
+                    m.params[i].ty.unwrap_subset_base(),
+                    Ty::Set(_) | Ty::MultiSet(_) | Ty::Bool | Ty::Map(..)
+                )
+            }));
+    for (i, p) in m.params.iter().enumerate() {
+        if quantify_only_lex && !lex_indices.contains(&i) {
+            continue;
+        }
         if matches!(p.ty.unwrap_subset_base(), Ty::Arrow { .. })
             && p.id != param.id
-            && !lex_indices.iter().any(|&i| m.params[i].id == p.id)
+            && !lex_indices.iter().any(|&j| m.params[j].id == p.id)
         {
             continue;
         }
@@ -1296,7 +1307,10 @@ fn build_multi_param_induction_assumption(
         binders.push(pvar);
     }
     let orig_ref = local_ref(param, sp);
-    let prime_ref = sub_map[&param.id].clone();
+    let prime_ref = sub_map
+        .get(&param.id)
+        .cloned()
+        .unwrap_or_else(|| orig_ref.clone());
     let dec_lt = if (2..=3).contains(&lex_indices.len()) {
         build_lex_decreases_lt(m, lex_indices, &sub_map)
     } else {
@@ -1363,6 +1377,9 @@ fn should_use_multi_param_induction(
     rec_arg_locals: &HashSet<LocalId>,
     force_all: bool,
 ) -> bool {
+    if m.induction_vars.len() >= 2 {
+        return true;
+    }
     m.induction_vars.is_empty()
         && m.params.len() > 1
         && (m
@@ -1432,7 +1449,25 @@ fn lex_induction_indices(
     prefix_k_locals: &HashSet<LocalId>,
     rec_arg_locals: &HashSet<LocalId>,
 ) -> Vec<usize> {
-    if m.has_explicit_decreases || !m.induction_vars.is_empty() {
+    if m.has_explicit_decreases {
+        return Vec::new();
+    }
+    if m.induction_vars.len() >= 2 {
+        let mut indices = Vec::new();
+        for id in &m.induction_vars {
+            if let Some(i) = m
+                .params
+                .iter()
+                .position(|p| p.id == *id && is_inductive_ty(&p.ty))
+                && !indices.contains(&i)
+            {
+                indices.push(i);
+            }
+        }
+        indices.truncate(3);
+        return indices;
+    }
+    if !m.induction_vars.is_empty() {
         return Vec::new();
     }
     let mut indices = Vec::new();
@@ -1783,7 +1818,15 @@ fn mentions_valid_target(
 fn is_inductive_ty(ty: &Ty) -> bool {
     matches!(
         ty.unwrap_subset_base(),
-        Ty::Nat | Ty::Int | Ty::Ordinal | Ty::Seq(_) | Ty::Datatype { .. }
+        Ty::Nat
+            | Ty::Int
+            | Ty::Ordinal
+            | Ty::Seq(_)
+            | Ty::Set(_)
+            | Ty::MultiSet(_)
+            | Ty::Bool
+            | Ty::Map(..)
+            | Ty::Datatype { .. }
     )
 }
 
@@ -1803,6 +1846,29 @@ fn build_decreases_lt(smaller: &TypedExpr, larger: &TypedExpr, ty: &Ty) -> Optio
                 span: sp,
             };
             Some(compare(BinOp::Lt, len(smaller), len(larger)))
+        }
+        Ty::Set(_) | Ty::MultiSet(_) => Some(compare(BinOp::Lt, smaller.clone(), larger.clone())),
+        Ty::Bool => Some(and_expr(
+            TypedExpr {
+                kind: TypedExprKind::Unary {
+                    op: bayleaf_syntax::UnOp::Not,
+                    expr: Box::new(smaller.clone()),
+                },
+                ty: Ty::Bool,
+                span: sp,
+            },
+            larger.clone(),
+        )),
+        Ty::Map(k, _) => {
+            let keys = |e: &TypedExpr| TypedExpr {
+                kind: TypedExprKind::MapMember {
+                    receiver: Box::new(e.clone()),
+                    member: bayleaf_resolve::MapMemberKind::Keys,
+                },
+                ty: Ty::Set(k.clone()),
+                span: sp,
+            };
+            Some(compare(BinOp::Lt, keys(smaller), keys(larger)))
         }
         Ty::Datatype { .. } => Some(compare(BinOp::DecreasesTo, larger.clone(), smaller.clone())),
         _ => None,
