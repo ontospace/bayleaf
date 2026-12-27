@@ -8,7 +8,7 @@ use bayleaf_vc::VerificationCondition;
 use z3::ast::Bool;
 use z3::{Config, Params, SatResult, Solver, StatisticsValue};
 
-use crate::cancel::{interruptible, is_cancelled};
+use crate::cancel::{current_token, interruptible, is_cancelled, with_inherited_token};
 use crate::checks::Checks;
 use crate::strategy::{
     self, Answer, Backend, Outcome, Query, QueryLimits, UserLimits, WHOLE_RLIMIT,
@@ -99,7 +99,10 @@ fn with_z3_context_models<R: Send + Sync>(models: bool, f: impl FnOnce() -> R + 
     let mut cfg = Config::new();
     cfg.set_model_generation(models);
     cfg.set_bool_param_value("auto_config", false);
-    z3::with_z3_config(&cfg, || interruptible(f))
+    let token = current_token();
+    z3::with_z3_config(&cfg, move || {
+        with_inherited_token(token.as_ref(), || interruptible(f))
+    })
 }
 
 #[derive(Debug)]
