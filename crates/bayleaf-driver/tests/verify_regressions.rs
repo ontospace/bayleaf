@@ -4650,3 +4650,18 @@ method {:isolate_assertions false} M(x: int) {
     assert_eq!(exit, ExitValue::VerificationError, "out={out}");
     assert!(out.contains("0 verified, 1 error"), "out={out}");
 }
+
+#[test]
+fn multiset_good_multiplicity_and_soundness() {
+    let b1 = "lemma b1(ns: multiset<int>, i: int) requires forall x :: x in ns ==> 0 <= x < i ensures ns[i] == 0 { }";
+    assert_verify_ok(&["--no-cache"], b1, "multiset b1");
+
+    let b2 = "lemma b2(ns: multiset<int>, i: int) requires forall x :: x in ns ==> 0 <= x <= i ensures ns[i] == 0 { }";
+    assert_verify_err(&["--no-cache"], b2, "multiset b2");
+
+    let b3 = "lemma b3(ms: multiset<int>, ns: multiset<int>, i: int) requires i in ms && ns <= ms && forall x :: x in ns ==> x < i ensures ns + multiset{i} <= ms { }";
+    assert_verify_ok(&["--no-cache"], b3, "multiset b3");
+
+    let unsound = "lemma UnsoundMultiSet(m: multiset<int>) ensures false { }";
+    assert_verify_err(&["--no-cache"], unsound, "multiset soundness");
+}
