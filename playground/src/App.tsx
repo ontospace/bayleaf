@@ -122,7 +122,7 @@ export default function App() {
     return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? true
   })
 
-  const [version, setVersion] = useState("0.6.0")
+  const [version, setVersion] = useState("0.6.1")
   const [coreLoaded, setCoreLoaded] = useState(false)
   const [z3Loaded, setZ3Loaded] = useState(false)
   const [activeTab, setActiveTab] = useState<RightTab>("verify")
