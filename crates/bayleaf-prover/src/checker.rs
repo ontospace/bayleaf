@@ -450,6 +450,38 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
                 BoogieExpr::BoolLit(val),
             ))
         }
+        ProofStep::IteTrue {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let c = env.fact(*cond)?;
+            Ok(BoogieExpr::bin(
+                BBinOp::Eq,
+                BoogieExpr::Ite(
+                    Box::new(c.clone()),
+                    Box::new(then_br.clone()),
+                    Box::new(else_br.clone()),
+                ),
+                then_br.clone(),
+            ))
+        }
+        ProofStep::IteFalse {
+            not_cond,
+            then_br,
+            else_br,
+        } => {
+            let c = as_not(env.fact(*not_cond)?).ok_or(ProofError::RuleMismatch("IteFalse"))?;
+            Ok(BoogieExpr::bin(
+                BBinOp::Eq,
+                BoogieExpr::Ite(
+                    Box::new(c.clone()),
+                    Box::new(then_br.clone()),
+                    Box::new(else_br.clone()),
+                ),
+                else_br.clone(),
+            ))
+        }
     }
 }
 
@@ -631,11 +663,20 @@ fn check_farkas_lia(env: &Env<'_>, terms: &[(FactId, i128)]) -> Result<(), Proof
     }
     let mut sum = LinForm::default();
     for &(fid, mult) in terms {
-        if mult <= 0 {
+        let fact = env.fact(fid)?;
+        if mult == 0 {
             return Err(ProofError::InvalidFarkasMultiplier(mult));
         }
-        let ineq = fact_to_le_zero(env, env.fact(fid)?)?;
-        sum.add_scaled(&ineq, mult)?;
+        let lin = if let BoogieExpr::Binary(BBinOp::Eq, l, r) = fact {
+            let mut form = expr_to_lin(l)?;
+            form.sub_form(&expr_to_lin(r)?)?;
+            form
+        } else if mult > 0 {
+            fact_to_le_zero(env, fact)?
+        } else {
+            return Err(ProofError::InvalidFarkasMultiplier(mult));
+        };
+        sum.add_scaled(&lin, mult)?;
     }
     if !sum.coeffs.is_empty() || sum.constant <= 0 {
         return Err(ProofError::InvalidFarkasResidual);
@@ -999,6 +1040,10 @@ fn eval_ground_bool(expr: &BoogieExpr, depth: usize) -> Option<bool> {
             BBinOp::Eq => {
                 if let (Some(lb), Some(rb)) = (eval_ground_bool(l, d), eval_ground_bool(r, d)) {
                     Some(lb == rb)
+                } else if let (Some((lv, lw)), Some((rv, rw))) =
+                    (eval_ground_bv(l, d), eval_ground_bv(r, d))
+                {
+                    (lw == rw).then_some(lv == rv)
                 } else {
                     Some(eval_ground_int(l, d)? == eval_ground_int(r, d)?)
                 }
@@ -1006,6 +1051,10 @@ fn eval_ground_bool(expr: &BoogieExpr, depth: usize) -> Option<bool> {
             BBinOp::Neq => {
                 if let (Some(lb), Some(rb)) = (eval_ground_bool(l, d), eval_ground_bool(r, d)) {
                     Some(lb != rb)
+                } else if let (Some((lv, lw)), Some((rv, rw))) =
+                    (eval_ground_bv(l, d), eval_ground_bv(r, d))
+                {
+                    (lw == rw).then_some(lv != rv)
                 } else {
                     Some(eval_ground_int(l, d)? != eval_ground_int(r, d)?)
                 }
@@ -1014,8 +1063,69 @@ fn eval_ground_bool(expr: &BoogieExpr, depth: usize) -> Option<bool> {
             BBinOp::Le => Some(eval_ground_int(l, d)? <= eval_ground_int(r, d)?),
             BBinOp::Gt => Some(eval_ground_int(l, d)? > eval_ground_int(r, d)?),
             BBinOp::Ge => Some(eval_ground_int(l, d)? >= eval_ground_int(r, d)?),
+            BBinOp::BvULt => {
+                let ((lv, lw), (rv, rw)) = (eval_ground_bv(l, d)?, eval_ground_bv(r, d)?);
+                (lw == rw).then_some(lv < rv)
+            }
+            BBinOp::BvULe => {
+                let ((lv, lw), (rv, rw)) = (eval_ground_bv(l, d)?, eval_ground_bv(r, d)?);
+                (lw == rw).then_some(lv <= rv)
+            }
+            BBinOp::BvUGt => {
+                let ((lv, lw), (rv, rw)) = (eval_ground_bv(l, d)?, eval_ground_bv(r, d)?);
+                (lw == rw).then_some(lv > rv)
+            }
+            BBinOp::BvUGe => {
+                let ((lv, lw), (rv, rw)) = (eval_ground_bv(l, d)?, eval_ground_bv(r, d)?);
+                (lw == rw).then_some(lv >= rv)
+            }
             _ => None,
         },
+        _ => None,
+    }
+}
+
+fn bv_mask(width: u32) -> Option<u128> {
+    if width == 0 || width > 128 {
+        return None;
+    }
+    if width == 128 {
+        Some(u128::MAX)
+    } else {
+        Some((1_u128 << width) - 1)
+    }
+}
+
+fn eval_ground_bv(expr: &BoogieExpr, depth: usize) -> Option<(u128, u32)> {
+    if depth > MAX_EVAL_DEPTH {
+        return None;
+    }
+    let d = depth + 1;
+    match expr {
+        BoogieExpr::BvLit(val, width) => {
+            let mask = bv_mask(*width)?;
+            let parsed = val.parse::<u128>().ok()?;
+            Some((parsed & mask, *width))
+        }
+        BoogieExpr::IntToBv(width, inner) => {
+            let mask = bv_mask(*width)?;
+            let iv = eval_ground_int(inner, d)?;
+            let bits = u128::try_from(iv).ok()?;
+            Some((bits & mask, *width))
+        }
+        BoogieExpr::Binary(op, l, r) => {
+            let ((lv, lw), (rv, rw)) = (eval_ground_bv(l, d)?, eval_ground_bv(r, d)?);
+            if lw != rw {
+                return None;
+            }
+            let mask = bv_mask(lw)?;
+            let val = match op {
+                BBinOp::BvAdd => lv.wrapping_add(rv) & mask,
+                BBinOp::BvSub => lv.wrapping_sub(rv) & mask,
+                _ => return None,
+            };
+            Some((val, lw))
+        }
         _ => None,
     }
 }
@@ -1027,6 +1137,10 @@ fn eval_ground_int(expr: &BoogieExpr, depth: usize) -> Option<i128> {
     let d = depth + 1;
     match expr {
         BoogieExpr::IntLit(s) => s.parse::<i128>().ok(),
+        BoogieExpr::BvToInt(inner) => {
+            let (val, _) = eval_ground_bv(inner, d)?;
+            i128::try_from(val).ok()
+        }
         BoogieExpr::Unary(BUnOp::Neg, inner) => eval_ground_int(inner, d)?.checked_neg(),
         BoogieExpr::Binary(op, l, r) => {
             let lv = eval_ground_int(l, d)?;

@@ -14,28 +14,38 @@ use bayleaf_core::Span;
 pub(super) fn check_fp_literals(ctx: &ResolverCtx, diags: &mut Vec<(Span, String)>) {
     let mut checker = FpLitChecker { diags };
     for f in &ctx.program.functions {
-        crate::model::visitor::walk_function(&mut checker, f);
+        if !f.is_included {
+            crate::model::visitor::walk_function(&mut checker, f);
+        }
     }
     for m in &ctx.program.methods {
-        crate::model::visitor::walk_method(&mut checker, m);
+        if !m.is_included {
+            crate::model::visitor::walk_method(&mut checker, m);
+        }
     }
     for c in &ctx.program.consts {
-        if let Some(init) = &c.init {
+        if !c.is_included
+            && let Some(init) = &c.init
+        {
             checker.visit_expr(init);
         }
     }
     for s in &ctx.program.subsets {
-        checker.visit_expr(&s.constraint);
-        if let crate::model::hir::TypedWitness::Expr(w) = &s.witness {
-            checker.visit_expr(w);
+        if !ctx.included_files.contains(&s.span.file.source()) {
+            checker.visit_expr(&s.constraint);
+            if let crate::model::hir::TypedWitness::Expr(w) = &s.witness {
+                checker.visit_expr(w);
+            }
         }
     }
     for n in &ctx.program.newtypes {
-        if let Some(expr) = &n.constraint {
-            checker.visit_expr(expr);
-        }
-        if let crate::model::hir::TypedWitness::Expr(w) = &n.witness {
-            checker.visit_expr(w);
+        if !ctx.included_files.contains(&n.span.file.source()) {
+            if let Some(expr) = &n.constraint {
+                checker.visit_expr(expr);
+            }
+            if let crate::model::hir::TypedWitness::Expr(w) = &n.witness {
+                checker.visit_expr(w);
+            }
         }
     }
 }

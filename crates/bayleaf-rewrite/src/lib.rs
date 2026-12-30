@@ -39,6 +39,7 @@ pub fn rewrite_program_owned(
     rewrite_quantifiers_and_triggers_with_id(
         &mut rewritten,
         opts.manual_triggers,
+        opts.verify_included_files,
         &mut next_local_id,
     );
     rewritten.next_local_id = next_local_id;

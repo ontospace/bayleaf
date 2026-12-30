@@ -161,7 +161,7 @@ impl<'o> Lowered<'o> {
         let (writer, boogie) = self.split();
         let result = writer
             .prepare(boogie, prefixes)
-            .and_then(|prepared| writer.write_all(&prepared, limit));
+            .and_then(|mut prepared| writer.write_all(&mut prepared, limit));
         result.unwrap_or_else(|err| {
             let vcs = match writer.shape.scripts {
                 Scripts::Standalone => "\"vcs\":[]",
@@ -187,7 +187,7 @@ impl<'o> Lowered<'o> {
         let result = writer
             .prepare(boogie, prefixes)
             .map_err(Stop::from)
-            .and_then(|prepared| writer.write_parts(&prepared, part_bytes, emit));
+            .and_then(|mut prepared| writer.write_parts(&mut prepared, part_bytes, emit));
         match result {
             Ok(()) => Ok(format!("{{{},\"complete\":true}}", writer.status())),
             Err(Stop::Output(err)) => Ok(format!(
@@ -271,7 +271,7 @@ impl Writer<'_> {
 
     fn write_all(
         &self,
-        prepared: &PreparedVerification<'_>,
+        prepared: &mut PreparedVerification<'_>,
         limit: usize,
     ) -> Result<String, OutputError> {
         let mut out = Output::new(limit);
@@ -305,7 +305,7 @@ impl Writer<'_> {
 
     fn write_parts<E>(
         &self,
-        prepared: &PreparedVerification<'_>,
+        prepared: &mut PreparedVerification<'_>,
         part_bytes: usize,
         emit: &mut dyn FnMut(&str) -> Result<(), E>,
     ) -> Result<(), Stop<E>> {
@@ -355,37 +355,63 @@ impl Writer<'_> {
     fn write_vc(
         &self,
         out: &mut Output,
-        prepared: &PreparedVerification<'_>,
+        prepared: &mut PreparedVerification<'_>,
         i: usize,
     ) -> Result<(), OutputError> {
         if !can_allocate(self.headroom) {
             return Err(OutputError::OutOfMemory);
         }
-        let vc = &prepared.vcs[i];
-        out.push(&format!(
-            "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{},",
-            json_string(&vc.name),
-            json_string(&vc.member_name),
-            json_string(vc.kind),
-            self.span(vc.span)
-        ))?;
         let script = if self.shape.scripts == Scripts::Session {
-            let cert = prepared.plan_and_pruned(i).and_then(|(plan, pruned)| {
-                bayleaf_prover::try_prove_unsat(prepared.boogie_decls(), plan, pruned)
-            });
+            let mut proved_all = false;
+            let mut fast_path_steps = 0_usize;
+            let mut narrow_mask: Option<Vec<bool>> = None;
+            if let Some((plan, pruned)) = prepared.plan_and_pruned(i) {
+                let decls = prepared.boogie_decls();
+                if let Some(cert) = bayleaf_prover::try_prove_unsat(decls, plan, pruned) {
+                    proved_all = true;
+                    fast_path_steps = count_cert_steps(&cert);
+                } else if plan.assertions.len() > 1 && plan.resource_limit.is_none() {
+                    let (mask, steps) =
+                        bayleaf_prover::prove_assertions_with_steps(decls, plan, pruned);
+                    if !mask.is_empty() && mask.iter().all(|&p| p) {
+                        proved_all = true;
+                        fast_path_steps = steps;
+                    } else if mask.iter().any(|&p| p) {
+                        narrow_mask = Some(mask);
+                    }
+                }
+            }
+            if let Some(mask) = narrow_mask {
+                prepared.narrow_proved_assertions(i, &mask);
+            }
+            let vc = &prepared.vcs[i];
+            out.push(&format!(
+                "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{},",
+                json_string(&vc.name),
+                json_string(&vc.member_name),
+                json_string(vc.kind),
+                self.span(vc.span)
+            ))?;
             out.push(&format!(
                 "\"uses_shared\":{},\"proved_by_fast_path\":{},",
-                vc.uses_shared,
-                cert.is_some()
+                vc.uses_shared, proved_all
             ))?;
             if self.shape.rich {
-                let steps = cert.as_ref().map_or(0, count_cert_steps);
-                out.push(&format!("\"fast_path_steps\":{steps},"))?;
+                out.push(&format!("\"fast_path_steps\":{fast_path_steps},"))?;
             }
             prepared.session_vc_smt2(i, self.opts)
         } else {
+            let vc = &prepared.vcs[i];
+            out.push(&format!(
+                "{{\"index\":{i},\"name\":{},\"member\":{},\"kind\":{},\"span\":{},",
+                json_string(&vc.name),
+                json_string(&vc.member_name),
+                json_string(vc.kind),
+                self.span(vc.span)
+            ))?;
             prepared.vc_smt2(i, self.opts)
         };
+        let vc = &prepared.vcs[i];
         out.push("\"smt2\":")?;
         out.push_json_string(&script.ok_or(OutputError::MissingScript)?)?;
         let flag_names = json_array(vc.flag_names.iter().map(|f| json_string(f)));
@@ -575,7 +601,7 @@ mod tests {
         let mut prepared = writer.prepare(boogie, &[]).expect("has memory");
         let missing = prepared.vcs.len();
         prepared.batches[0].vc_indices = vec![missing];
-        let result = writer.write_all(&prepared, MAX_JS_STRING);
+        let result = writer.write_all(&mut prepared, MAX_JS_STRING);
         assert_eq!(result, Err(OutputError::MissingScript));
     }
 

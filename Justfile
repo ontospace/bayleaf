@@ -55,6 +55,9 @@ test:
 build:
     cargo build --release --bin bayleaf
 
+build-pgo:
+    ./scripts/build_pgo.sh
+
 # Same as CI: all four checks, including advisories (needs network).
 # The pre-commit hook runs the offline subset (licenses bans sources) on purpose;
 # advisories are enforced in CI and here, not in the hook.

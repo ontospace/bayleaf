@@ -25,7 +25,17 @@ fn main() -> ExitCode {
         return ExitCode::from(bayleaf_lsp::run_stdio_server(&opts) as u8);
     }
 
+    // Fast paths: handle --version, --help, and warm program-cache hits on the main thread
+    // without allocating a DEEP_NESTING_STACK_BYTES thread.
+    if matches!(opts.command, Command::Version | Command::Help) {
+        let exit = bayleaf_driver::run_with_options(&opts, None, &mut io::stdout().lock());
+        return ExitCode::from(exit as u8);
+    }
+
     bayleaf_driver::exit_when_verify_done();
+    if let Some(exit) = bayleaf_driver::try_program_cache_hit(&opts, &mut io::stdout().lock()) {
+        return ExitCode::from(exit as u8);
+    }
     allow_deep_nesting();
     let run = move || bayleaf_driver::run_with_options(&opts, None, &mut io::stdout().lock());
     let thread = (std::thread::Builder::new())

@@ -998,7 +998,7 @@ fn add_seq_append_and_update_axioms(decls: &mut Vec<BoogieDecl>) {
             seq_len(app_s.clone()),
             badd(seq_len(s0.clone()), seq_len(s1.clone())),
         ),
-        &["Seq"],
+        &["Seq#Append"],
     );
     push_forall(
         decls,
@@ -1025,7 +1025,7 @@ fn add_seq_append_and_update_axioms(decls: &mut Vec<BoogieDecl>) {
                 ),
             ),
         ),
-        &["Seq"],
+        &["Seq#Append"],
     );
 
     // Seq#Update
@@ -1043,7 +1043,7 @@ fn add_seq_append_and_update_axioms(decls: &mut Vec<BoogieDecl>) {
             in_bounds(&vi, seq_len(vs.clone())),
             BoogieExpr::eq(seq_len(upd.clone()), seq_len(vs.clone())),
         ),
-        &["Seq"],
+        &["Seq#Update"],
     );
     push_forall(
         decls,
@@ -1068,7 +1068,7 @@ fn add_seq_append_and_update_axioms(decls: &mut Vec<BoogieDecl>) {
                 ),
             ),
         ),
-        &["Seq"],
+        &["Seq#Update"],
     );
 }
 
@@ -1086,7 +1086,7 @@ fn add_seq_take_axioms(decls: &mut Vec<BoogieDecl>) {
         vec![vec![seq_len(take.clone())]],
         None,
         BoogieExpr::implies(n_range, BoogieExpr::eq(seq_len(take.clone()), vn.clone())),
-        &["Seq"],
+        &["Seq#Take"],
     );
     push_forall(
         decls,
@@ -1108,7 +1108,7 @@ fn add_seq_take_axioms(decls: &mut Vec<BoogieDecl>) {
             ),
             BoogieExpr::eq(seq_idx(take, vj.clone()), seq_idx(vs, vj)),
         ),
-        &["Seq"],
+        &["Seq#Take"],
     );
 }
 
@@ -1132,7 +1132,7 @@ fn add_seq_drop_axioms(decls: &mut Vec<BoogieDecl>) {
                 bsub(seq_len(vs.clone()), vn.clone()),
             ),
         ),
-        &["Seq"],
+        &["Seq#Drop"],
     );
     push_forall(
         decls,
@@ -1154,7 +1154,7 @@ fn add_seq_drop_axioms(decls: &mut Vec<BoogieDecl>) {
                 seq_idx(vs.clone(), badd(vj.clone(), vn.clone())),
             ),
         ),
-        &["Seq"],
+        &["Seq#Drop"],
     );
     push_forall(
         decls,
@@ -1173,7 +1173,7 @@ fn add_seq_drop_axioms(decls: &mut Vec<BoogieDecl>) {
             ),
             BoogieExpr::eq(seq_idx(drop_s, bsub(vj.clone(), vn)), seq_idx(vs, vj)),
         ),
-        &["Seq"],
+        &["Seq#Drop"],
     );
 }
 
@@ -1188,11 +1188,11 @@ fn add_seq_take_drop_boundary_axioms(decls: &mut Vec<BoogieDecl>) {
     let take_zero = bapp("Seq#Take", vec![vs.clone(), BoogieExpr::int(0)]);
     let take_all = bapp("Seq#Take", vec![vs.clone(), seq_len(vs.clone())]);
     let drop_all = bapp("Seq#Drop", vec![vs.clone(), seq_len(vs.clone())]);
-    for (term, rhs) in [
-        (drop_zero, vs.clone()),
-        (take_zero, empty.clone()),
-        (take_all, vs.clone()),
-        (drop_all, empty),
+    for (term, rhs, tag) in [
+        (drop_zero, vs.clone(), "Seq#Drop"),
+        (take_zero, empty.clone(), "Seq#Take"),
+        (take_all, vs.clone(), "Seq#Take"),
+        (drop_all, empty, "Seq#Drop"),
     ] {
         push_forall(
             decls,
@@ -1200,49 +1200,53 @@ fn add_seq_take_drop_boundary_axioms(decls: &mut Vec<BoogieDecl>) {
             vec![vec![term.clone()]],
             None,
             BoogieExpr::eq(term, rhs),
-            &["Seq"],
+            &[tag],
         );
     }
 
     let app_st = bapp("Seq#Append", vec![s0.clone(), s1.clone()]);
     let take_app = bapp("Seq#Take", vec![app_st.clone(), vn.clone()]);
     let drop_app = bapp("Seq#Drop", vec![app_st, vn.clone()]);
-    push_forall(
-        decls,
-        &[
-            ("s0", BoogieSort::Seq),
-            ("s1", BoogieSort::Seq),
-            ("n", BoogieSort::Int),
-        ],
-        vec![vec![take_app.clone()], vec![drop_app.clone()]],
-        None,
-        BoogieExpr::implies(
-            BoogieExpr::eq(vn.clone(), seq_len(s0.clone())),
-            BoogieExpr::and(BoogieExpr::eq(take_app, s0), BoogieExpr::eq(drop_app, s1)),
+    decls.push(BoogieDecl::GatedAxiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s0".to_owned(), BoogieSort::Seq),
+                ("s1".to_owned(), BoogieSort::Seq),
+                ("n".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![take_app.clone()], vec![drop_app.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::eq(vn.clone(), seq_len(s0.clone())),
+                BoogieExpr::and(BoogieExpr::eq(take_app, s0), BoogieExpr::eq(drop_app, s1)),
+            ),
         ),
-        &["Seq"],
-    );
+        gate: "Seq#Append".to_owned(),
+        uses: vec!["Seq#Take".to_owned(), "Seq#Drop".to_owned()],
+    });
 
     let build_sv = bapp("Seq#Build", vec![vs.clone(), vv.clone()]);
     let drop_build = bapp("Seq#Drop", vec![build_sv, vn.clone()]);
-    push_forall(
-        decls,
-        &[
-            ("s", BoogieSort::Seq),
-            ("v", BoogieSort::Box),
-            ("n", BoogieSort::Int),
-        ],
-        vec![vec![drop_build.clone()]],
-        None,
-        BoogieExpr::implies(
-            BoogieExpr::and(
-                ble(BoogieExpr::int(0), vn.clone()),
-                ble(vn.clone(), seq_len(vs.clone())),
+    decls.push(BoogieDecl::GatedAxiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("s".to_owned(), BoogieSort::Seq),
+                ("v".to_owned(), BoogieSort::Box),
+                ("n".to_owned(), BoogieSort::Int),
+            ],
+            vec![vec![drop_build.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    ble(BoogieExpr::int(0), vn.clone()),
+                    ble(vn.clone(), seq_len(vs.clone())),
+                ),
+                BoogieExpr::eq(drop_build, bapp("Seq#Build", vec![drop_s, vv])),
             ),
-            BoogieExpr::eq(drop_build, bapp("Seq#Build", vec![drop_s, vv])),
         ),
-        &["Seq"],
-    );
+        gate: "Seq#Build".to_owned(),
+        uses: vec!["Seq#Drop".to_owned()],
+    });
     let vm = bvar("m");
     let drop_drop = bapp(
         "Seq#Drop",
@@ -1256,7 +1260,7 @@ fn add_seq_take_drop_boundary_axioms(decls: &mut Vec<BoogieDecl>) {
             ("n", BoogieSort::Int),
         ],
         vec![vec![drop_drop.clone()]],
-        None,
+        Some(11),
         BoogieExpr::implies(
             band3(
                 ble(BoogieExpr::int(0), vm.clone()),
@@ -1265,7 +1269,7 @@ fn add_seq_take_drop_boundary_axioms(decls: &mut Vec<BoogieDecl>) {
             ),
             BoogieExpr::eq(drop_drop, bapp("Seq#Drop", vec![vs, badd(vm, vn)])),
         ),
-        &["Seq"],
+        &["Seq#Drop"],
     );
 }
 
@@ -1282,76 +1286,92 @@ fn add_seq_update_slice_axioms(decls: &mut Vec<BoogieDecl>) {
 
     let upd_siv = bapp("Seq#Update", vec![vs.clone(), vi.clone(), vv.clone()]);
     let take_upd = bapp("Seq#Take", vec![upd_siv.clone(), vn.clone()]);
-    push_forall(
-        decls,
-        &vars,
-        vec![vec![take_upd.clone()]],
-        None,
-        BoogieExpr::implies(
-            band3(
-                ble(BoogieExpr::int(0), vi.clone()),
-                blt(vi.clone(), vn.clone()),
-                ble(vn.clone(), seq_len(vs.clone())),
-            ),
-            BoogieExpr::eq(
-                take_upd.clone(),
-                bapp("Seq#Update", vec![take.clone(), vi.clone(), vv.clone()]),
-            ),
-        ),
-        &["Seq"],
-    );
-    push_forall(
-        decls,
-        &vars,
-        vec![vec![take_upd.clone()]],
-        None,
-        BoogieExpr::implies(
-            BoogieExpr::and(
-                ble(vn.clone(), vi.clone()),
-                blt(vi.clone(), seq_len(vs.clone())),
-            ),
-            BoogieExpr::eq(take_upd, take),
-        ),
-        &["Seq"],
-    );
-
-    let drop_upd = bapp("Seq#Drop", vec![upd_siv, vn.clone()]);
-    push_forall(
-        decls,
-        &vars,
-        vec![vec![drop_upd.clone()]],
-        None,
-        BoogieExpr::implies(
-            band3(
-                ble(BoogieExpr::int(0), vn.clone()),
-                ble(vn.clone(), vi.clone()),
-                blt(vi.clone(), seq_len(vs.clone())),
-            ),
-            BoogieExpr::eq(
-                drop_upd.clone(),
-                bapp(
-                    "Seq#Update",
-                    vec![drop_s.clone(), bsub(vi.clone(), vn.clone()), vv],
+    decls.push(BoogieDecl::GatedAxiom {
+        expr: BoogieExpr::forall(
+            vars.iter()
+                .map(|(n, s)| ((*n).to_owned(), s.clone()))
+                .collect(),
+            vec![vec![take_upd.clone()]],
+            None,
+            BoogieExpr::implies(
+                band3(
+                    ble(BoogieExpr::int(0), vi.clone()),
+                    blt(vi.clone(), vn.clone()),
+                    ble(vn.clone(), seq_len(vs.clone())),
+                ),
+                BoogieExpr::eq(
+                    take_upd.clone(),
+                    bapp("Seq#Update", vec![take.clone(), vi.clone(), vv.clone()]),
                 ),
             ),
         ),
-        &["Seq"],
-    );
-    push_forall(
-        decls,
-        &vars,
-        vec![vec![drop_upd.clone()]],
-        None,
-        BoogieExpr::implies(
-            band3(
-                ble(BoogieExpr::int(0), vi.clone()),
-                blt(vi, vn.clone()),
-                ble(vn, seq_len(vs)),
+        gate: "Seq#Update".to_owned(),
+        uses: vec!["Seq#Take".to_owned()],
+    });
+    decls.push(BoogieDecl::GatedAxiom {
+        expr: BoogieExpr::forall(
+            vars.iter()
+                .map(|(n, s)| ((*n).to_owned(), s.clone()))
+                .collect(),
+            vec![vec![take_upd.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(
+                    ble(vn.clone(), vi.clone()),
+                    blt(vi.clone(), seq_len(vs.clone())),
+                ),
+                BoogieExpr::eq(take_upd, take),
             ),
-            BoogieExpr::eq(drop_upd, drop_s),
         ),
-        &["Seq"],
-    );
+        gate: "Seq#Update".to_owned(),
+        uses: vec!["Seq#Take".to_owned()],
+    });
+
+    let drop_upd = bapp("Seq#Drop", vec![upd_siv, vn.clone()]);
+    decls.push(BoogieDecl::GatedAxiom {
+        expr: BoogieExpr::forall(
+            vars.iter()
+                .map(|(n, s)| ((*n).to_owned(), s.clone()))
+                .collect(),
+            vec![vec![drop_upd.clone()]],
+            None,
+            BoogieExpr::implies(
+                band3(
+                    ble(BoogieExpr::int(0), vn.clone()),
+                    ble(vn.clone(), vi.clone()),
+                    blt(vi.clone(), seq_len(vs.clone())),
+                ),
+                BoogieExpr::eq(
+                    drop_upd.clone(),
+                    bapp(
+                        "Seq#Update",
+                        vec![drop_s.clone(), bsub(vi.clone(), vn.clone()), vv],
+                    ),
+                ),
+            ),
+        ),
+        gate: "Seq#Update".to_owned(),
+        uses: vec!["Seq#Drop".to_owned()],
+    });
+    decls.push(BoogieDecl::GatedAxiom {
+        expr: BoogieExpr::forall(
+            vars.iter()
+                .map(|(n, s)| ((*n).to_owned(), s.clone()))
+                .collect(),
+            vec![vec![drop_upd.clone()]],
+            None,
+            BoogieExpr::implies(
+                band3(
+                    ble(BoogieExpr::int(0), vi.clone()),
+                    blt(vi, vn.clone()),
+                    ble(vn, seq_len(vs)),
+                ),
+                BoogieExpr::eq(drop_upd, drop_s),
+            ),
+        ),
+        gate: "Seq#Update".to_owned(),
+        uses: vec!["Seq#Drop".to_owned()],
+    });
 }
 
 fn add_seq_contains_core_axioms(decls: &mut Vec<BoogieDecl>) {
@@ -3722,12 +3742,17 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         "_System.array3.Length1",
         "_System.array3.Length2",
     ] {
+        let len_uses = if len_name == "_System.array.Length" {
+            uses.clone()
+        } else {
+            vec![len_name.to_owned()]
+        };
         d.push(BoogieDecl::Function {
             name: len_name.to_owned(),
             params: vec![("a".to_owned(), BoogieSort::Ref)],
             ret: BoogieSort::Int,
             body: None,
-            uses: uses.clone(),
+            uses: len_uses.clone(),
         });
         let va = BoogieExpr::var("a");
         let lapp = BoogieExpr::app(len_name, vec![va]);
@@ -3738,7 +3763,7 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
                 None,
                 BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), lapp),
             ),
-            uses: uses.clone(),
+            uses: len_uses,
         });
     }
 

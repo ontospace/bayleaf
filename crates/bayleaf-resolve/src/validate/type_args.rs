@@ -1,9 +1,9 @@
 //! Checks that type arguments have the characteristics and the bounds of their type parameters.
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use bayleaf_core::Span;
+use bayleaf_core::{FastHashMap as HashMap, Span};
 use bayleaf_syntax::{
     ArrowKind, BinOp, ExportItem, FieldDecl, FunctionKind, MethodKind, TypeExpr, TypeParam,
 };
@@ -117,7 +117,7 @@ enum Decl<'a> {
 fn declarations<'a>(ctx: &'a ResolverCtx, pending: &'a PendingUnits) -> Vec<(usize, Decl<'a>)> {
     type Position = (bayleaf_core::FileId, u32);
     let position = |span: Span| (span.file, span.start);
-    let mut owners: HashMap<DefId, Position> = HashMap::new();
+    let mut owners: HashMap<DefId, Position> = HashMap::default();
     let mut found: Vec<(usize, Option<Position>, Option<Position>, Decl<'a>)> = Vec::new();
     for opaque in &pending.opaques {
         owners.insert(opaque.id, position(opaque.decl.name.span));
@@ -314,8 +314,8 @@ impl<'a> TypeArgCheck<'a> {
             results: functions.chain(consts).collect(),
             fields,
             type_params: OnceCell::new(),
-            locals: HashMap::new(),
-            empty_displays: HashMap::new(),
+            locals: HashMap::default(),
+            empty_displays: HashMap::default(),
             inference_errors: Vec::new(),
             untyped: HashSet::new(),
             inferred: HashSet::new(),
@@ -1287,8 +1287,8 @@ impl<'a> TypeArgCheck<'a> {
     fn type_param_spans(&self) -> &HashMap<u32, Span> {
         self.type_params.get_or_init(|| {
             let pending = self.pending;
-            let mut found = HashMap::new();
-            let mut add = |ids: &HashMap<String, u32>, params: &[TypeParam]| {
+            let mut found = HashMap::default();
+            let mut add = |ids: &std::collections::HashMap<String, u32>, params: &[TypeParam]| {
                 for param in params {
                     if let Some(id) = ids.get(&param.name.name) {
                         found.insert(*id, param.name.span);

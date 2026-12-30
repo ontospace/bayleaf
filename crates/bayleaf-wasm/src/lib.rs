@@ -15,7 +15,7 @@ use bayleaf_core::{
     format_counterexample_text, format_json_log, json_string, parse_counterexample_bindings,
     parse_json,
 };
-use bayleaf_prover::{ProofCert, Refutation, RefutationEnd};
+use bayleaf_prover::count_cert_steps;
 use bayleaf_resolve::{ResolvedProgram, resolve_units};
 use bayleaf_rewrite::rewrite_program;
 use bayleaf_syntax::{
@@ -635,27 +635,6 @@ fn symbols_to_json(
     out
 }
 
-fn count_refutation_steps(r: &Refutation) -> usize {
-    let base = r.steps.len();
-    let tail = match &r.end {
-        RefutationEnd::OrSplit { left, right, .. } => {
-            count_refutation_steps(left) + count_refutation_steps(right)
-        }
-        RefutationEnd::ImpliesSplit { not_lhs, rhs, .. } => {
-            count_refutation_steps(not_lhs) + count_refutation_steps(rhs)
-        }
-        RefutationEnd::BoolSplit { pos, neg, .. } => {
-            count_refutation_steps(pos) + count_refutation_steps(neg)
-        }
-        _ => 1,
-    };
-    base + tail
-}
-
-fn count_cert_steps(cert: &ProofCert) -> usize {
-    count_refutation_steps(&cert.root)
-}
-
 fn load_and_resolve_project(
     files_json: &str,
     entry_file: &str,
@@ -1147,5 +1126,77 @@ method Bad(x: int) returns (y: int)
         );
         assert!(ce.contains("\"name\":\"x\",\"value\":\"(- 3)\""), "ce={ce}");
         assert!(!ce.contains("bayleaf_fail_0"), "ce={ce}");
+    }
+
+    #[test]
+    fn wasm_session_uses_sliced_prover_narrowing_and_respects_rlimit() {
+        let multi_ok = "\
+method Multi(x: int) returns (y: int)
+  requires x >= 0
+  ensures y >= 1
+{
+  y := x + 1;
+  assert y > x;
+  assert y >= 1;
+}
+";
+        let files_ok = format!(
+            r#"[{{"path":"multi.dfy","content":{}}}]"#,
+            json_string(multi_ok)
+        );
+        let opts_json = r#"{"allow_warnings":false,"timeout_secs":10}"#;
+        let ok_sess = compile_project_to_vcs_session(&files_ok, "multi.dfy", opts_json);
+        assert!(ok_sess.contains("\"ok\":true"), "ok_sess={ok_sess}");
+        assert!(
+            ok_sess.contains("\"proved_by_fast_path\":true"),
+            "expected multi-assertion method discharged by fast path: {ok_sess}"
+        );
+        assert!(
+            !ok_sess.contains("\"fast_path_steps\":0"),
+            "expected nonzero fast_path_steps: {ok_sess}"
+        );
+
+        let rlimit_src = "\
+method {:rlimit 1000} WithRlimit(x: int) returns (y: int)
+  requires x >= 0
+  ensures y >= 1
+{
+  y := x + 1;
+}
+";
+        let sr = compile_to_vcs_session(rlimit_src, "rlimit.dfy", 10);
+        assert!(sr.contains("\"ok\":true"), "sr={sr}");
+        assert!(
+            sr.contains("\"proved_by_fast_path\":false"),
+            "rlimit VC must fall back to Z3: {sr}"
+        );
+
+        let partial_src = "\
+method Partial(x: int) returns (y: int)
+  requires x >= 0
+  ensures y > 100
+{
+  y := x + 1;
+  assert y >= 1;
+}
+";
+        let sp = compile_to_vcs_session(partial_src, "partial.dfy", 10);
+        assert!(sp.contains("\"ok\":true"), "sp={sp}");
+        assert!(
+            sp.contains("\"proved_by_fast_path\":false"),
+            "partially provable VC must not be fully discharged: {sp}"
+        );
+        let parsed = parse_json(&sp).expect("valid json");
+        let smt2 = parsed
+            .get("vcs")
+            .and_then(JsonVal::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|vc| vc.get("smt2"))
+            .and_then(JsonVal::as_str)
+            .expect("vc smt2");
+        assert!(
+            smt2.contains("false"),
+            "expected narrowed assertion replaced with false in smt2: {smt2}"
+        );
     }
 }

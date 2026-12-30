@@ -18,7 +18,9 @@ pub use pool::{
     can_use_ast_path, lookup_structural_vc_cache, parallel_map_with, solve_vc_batches,
     solve_vcs_cached, solve_vcs_detailed, store_structural_vc_unsat,
 };
-pub use prepared::{PreparedSolveStats, solve_prepared_vcs};
+pub use prepared::{
+    PreparedSolveStats, ProverOutcome, solve_prepared_vcs, solve_prepared_vcs_partial,
+};
 pub use reachability::failing_checks;
 pub use solver::SmtSolver;
 pub use z3::Z3Status;

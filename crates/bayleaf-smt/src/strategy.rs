@@ -101,6 +101,15 @@ pub trait Backend {
     fn check(&mut self, query: Query, limits: QueryLimits) -> (Answer, u64);
     /// The assertions or parts in `asked` that fail in the model of the last query over all of them.
     fn model_flags(&mut self, asked: Range<usize>) -> Vec<usize>;
+    /// Candidate failing assertions captured from a partial/incomplete model, if available.
+    fn candidate_model_flags(&mut self, _asked: Range<usize>) -> Vec<usize> {
+        Vec::new()
+    }
+    /// Check a specific subset of assertion/part indices on a loaded solver.
+    /// Defaults to `Cut` when the backend does not support arbitrary subsets.
+    fn check_subset(&mut self, _indices: &[usize], _limits: QueryLimits) -> (Answer, u64) {
+        (Answer::Cut, 0)
+    }
     /// Assume in the solver of the last query that the assertions or parts in `failed` hold.
     fn exclude(&mut self, failed: &[usize]);
     /// The numbers of the parts of assertion `idx`, after those of the assertions. Dafny makes one
@@ -244,6 +253,8 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
     // Only the form that Boogie sends gives the limit of the user the meaning that it has there.
     let (first, second) = if user.rlimit > 0 {
         (Query::WholeAfterLoad, Query::Whole)
+    } else if flag_count > 1 {
+        (Query::Whole, Query::WholeAfterLoad)
     } else {
         (Query::Whole, Query::WholeIncremental)
     };
@@ -276,7 +287,21 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
         } else {
             run.retry_rlimit
         });
-        split = run.split(flag_count);
+        let suspects = (incremental == Answer::Incomplete && flag_count > 2)
+            .then(|| run.backend.candidate_model_flags(0..flag_count))
+            .filter(|s| !s.is_empty() && s.len() < flag_count);
+        if let Some(suspects) = suspects {
+            let rest: Vec<usize> = (0..flag_count).filter(|i| !suspects.contains(i)).collect();
+            if run.check_subset(&rest, run.range_rlimit) == Answer::Unsat {
+                for idx in suspects {
+                    run.split_range(idx, idx + 1, &mut split);
+                }
+            } else {
+                split = run.split(flag_count);
+            }
+        } else {
+            split = run.split(flag_count);
+        }
         if split.all_proved() {
             return Outcome::new(Z3Status::Unsat);
         }
@@ -415,6 +440,31 @@ impl<B: Backend> Run<'_, B> {
         let (answer, used) = self
             .backend
             .check(query, QueryLimits { rlimit, timeout_ms });
+        let used = if answer == Answer::Cut && !self.exhausted() {
+            used.max(u64::from(rlimit))
+        } else {
+            used
+        };
+        self.left = self.left.saturating_sub(used);
+        answer
+    }
+
+    fn check_subset(&mut self, indices: &[usize], cap: u64) -> Answer {
+        if self.exhausted() || indices.is_empty() {
+            return Answer::Cut;
+        }
+        let cap = if self.user.rlimit > 0 {
+            self.left
+        } else {
+            cap.min(self.left)
+        };
+        let rlimit = u32::try_from(cap).unwrap_or(u32::MAX);
+        let timeout_ms = self
+            .time_left_ms()
+            .map(|ms| u32::try_from(ms).unwrap_or(u32::MAX));
+        let (answer, used) = self
+            .backend
+            .check_subset(indices, QueryLimits { rlimit, timeout_ms });
         let used = if answer == Answer::Cut && !self.exhausted() {
             used.max(u64::from(rlimit))
         } else {
@@ -929,7 +979,7 @@ mod tests {
     #[test]
     fn time_limit_that_cuts_the_second_mode_is_a_timeout() {
         let script: Script = |query| match query {
-            Query::WholeIncremental => (Answer::Unsat, 9_000_000),
+            Query::WholeIncremental | Query::WholeAfterLoad => (Answer::Unsat, 9_000_000),
             _ => (Answer::Incomplete, 1_000),
         };
         let user = UserLimits {
@@ -1025,9 +1075,11 @@ mod tests {
     fn range_queries_cost_little_when_the_whole_vc_ended_early() {
         let script: Script = |query| match query {
             Query::Range(lo, hi) if hi - lo > 1 => (Answer::Cut, DIVERGES),
-            Query::Range(2, 3) | Query::Single(2) | Query::Whole | Query::WholeIncremental => {
-                (Answer::Incomplete, 20_000)
-            }
+            Query::Range(2, 3)
+            | Query::Single(2)
+            | Query::Whole
+            | Query::WholeIncremental
+            | Query::WholeAfterLoad => (Answer::Incomplete, 20_000),
             _ => (Answer::Unsat, 1_000),
         };
         let (outcome, fake) = run(script, 4, NO_LIMIT, FAST);

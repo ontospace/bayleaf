@@ -13,12 +13,17 @@ use crate::cache::{CachedVcVerdict, DeclHashCache, UnsatCache};
 use crate::cancel::{current_token, is_cancelled, with_inherited_token};
 use crate::checks::Checks;
 use crate::inproc::{
-    InProcZ3Worker, inproc_z3_version, with_batch_z3_context, with_dafny_z3_context,
+    InProcZ3Worker, SharedPreambleSession, inproc_z3_version, with_batch_z3_context,
+    with_dafny_z3_context,
 };
 
 /// Resource cap for one disjunctive batch check. A batch that needs more is
 /// cheaper to split into its members than to keep searching.
 const BATCH_RLIMIT: u32 = 2_000_000;
+/// Resource cap for one shared-preamble `(push) <delta> (check-sat) (pop)` fast check.
+const SHARED_FAST_RLIMIT: u32 = 150_000;
+/// Wall-clock cap (ms) for one shared-preamble fast check so hard/failing VCs bail immediately.
+const SHARED_FAST_TIMEOUT_MS: u32 = 150;
 
 use crate::strategy::QueryLimits;
 use crate::z3::{Z3EvalOutput, Z3Status, Z3Worker, query_z3_version};
@@ -651,12 +656,100 @@ pub fn solve_vcs_cached_with(
     let miss_cnt = AtomicUsize::new(0);
     let slots = vec![OnceLock::new(); vc_indices.len()];
 
+    // Sound Unsat-only fast path: share one parsed preamble per worker thread across >= 3 eligible VCs.
+    let shared_eligible: Vec<usize> = vc_indices
+        .iter()
+        .enumerate()
+        .filter_map(|(local_idx, &vc_idx)| {
+            let (plan, _) = prepared.plan_and_pruned(vc_idx)?;
+            (plan.resource_limit.is_none() && prepared.is_eligible_shared(vc_idx))
+                .then_some(local_idx)
+        })
+        .collect();
+    if opts.random_seed.is_none() && shared_eligible.len() >= 4 {
+        let preamble = prepared.ensure_shared_preamble(opts);
+        if !preamble.is_empty() {
+            let shared_pos = AtomicUsize::new(0);
+            let shared_workers = choose_worker_count(opts, shared_eligible.len());
+            run_workers(shared_workers, || {
+                with_batch_z3_context(|| {
+                    let Some(mut session) = SharedPreambleSession::new(preamble) else {
+                        return;
+                    };
+                    while !is_cancelled() {
+                        let p = shared_pos.fetch_add(1, Ordering::Relaxed);
+                        let Some(&local_idx) = shared_eligible.get(p) else {
+                            break;
+                        };
+                        let vc_idx = vc_indices[local_idx];
+                        let started = Instant::now();
+                        let Some((plan, _)) = prepared.plan_and_pruned(vc_idx) else {
+                            continue;
+                        };
+                        let cache_key = cache_ctx.key_for(prepared, vc_idx);
+                        if !already_looked_up
+                            && let Some(k) = cache_key
+                            && let Some(cached) = cache_ctx.cache.lookup_cached(k, false)
+                        {
+                            hit_cnt.fetch_add(1, Ordering::Relaxed);
+                            let res =
+                                VcSolveResult::from_cached(vc_idx, cached, elapsed_micros(started));
+                            let _ = slots[local_idx].set(res);
+                            continue;
+                        }
+                        let Some(delta) = prepared.vc_delta_smt2(vc_idx) else {
+                            continue;
+                        };
+                        let timeout_ms = Some(
+                            plan.time_limit
+                                .or(opts.verification_time_limit)
+                                .filter(|&s| s > 0)
+                                .map_or(SHARED_FAST_TIMEOUT_MS, |s| {
+                                    u32::try_from(s.saturating_mul(1000))
+                                        .unwrap_or(u32::MAX)
+                                        .min(SHARED_FAST_TIMEOUT_MS)
+                                }),
+                        );
+                        let limits = QueryLimits {
+                            rlimit: SHARED_FAST_RLIMIT,
+                            timeout_ms,
+                        };
+                        if let Some(rlimit) = session.try_unsat(&delta, limits) {
+                            ok_cnt.fetch_add(1, Ordering::Relaxed);
+                            if !already_looked_up && cache_key.is_some() {
+                                miss_cnt.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if let Some(k) = cache_key
+                                && !is_cancelled()
+                            {
+                                cache_ctx.cache.store_unsat(k, rlimit);
+                            }
+                            let _ = slots[local_idx].set(VcSolveResult {
+                                vc_index: vc_idx,
+                                status: Z3Status::Unsat,
+                                failing_assertions: Vec::new(),
+                                duration_micros: elapsed_micros(started),
+                                resource_count: rlimit,
+                                error_detail: None,
+                                counterexample: None,
+                                unsat_core: Vec::new(),
+                            });
+                        }
+                    }
+                });
+            });
+        }
+    }
+
     let run_worker = || {
         while !is_cancelled() {
             let pos = next_pos.fetch_add(1, Ordering::Relaxed);
             let Some(&local_idx) = order.get(pos) else {
                 break;
             };
+            if slots[local_idx].get().is_some() {
+                continue;
+            }
             let vc_idx = vc_indices[local_idx];
             let started = Instant::now();
             let Some((plan, _)) = prepared.plan_and_pruned(vc_idx) else {

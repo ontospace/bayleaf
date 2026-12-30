@@ -59,6 +59,9 @@ pub fn resolve_units(
         ctx.line_starts
             .insert(unit.file_id, unit.line_starts.clone());
         let is_included = unit.is_library || !unit.is_root;
+        if unit.is_library {
+            ctx.library_files.insert(unit.file_id);
+        }
         if is_included {
             pending.included_files.insert(unit.file_id);
             ctx.included_files.insert(unit.file_id);

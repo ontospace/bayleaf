@@ -11,7 +11,13 @@ use crate::cache::resolve_cache_root;
 
 /// Every cache directory that bayleaf has written, current and older formats. The cache root
 /// can hold unrelated files, so nothing else is touched.
-const CACHE_DIR_NAMES: [&str; 4] = ["vc-cache-v1", "vc-cache-v2", "prog-v1", "member-v1"];
+const CACHE_DIR_NAMES: [&str; 5] = [
+    "vc-cache-v1",
+    "vc-cache-v2",
+    "vc-cache-v3",
+    "prog-v1",
+    "member-v1",
+];
 /// Extensions of the entries in those directories, and of a write that did not complete.
 const ENTRY_EXTENSIONS: [&str; 5] = ["unsat", "vc", "cache", "ok", "tmp"];
 const STAMP_NAME: &str = "cleanup-stamp";

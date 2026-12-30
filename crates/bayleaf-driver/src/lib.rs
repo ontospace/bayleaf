@@ -34,8 +34,8 @@ use bayleaf_core::{
     parse_cli_args,
 };
 use bayleaf_smt::{
-    PreparedSolveStats, VcSolveResult, Z3Status, active_z3_version, can_use_ast_path,
-    clean_stale_cache_entries, solve_prepared_vcs, solve_vcs_detailed,
+    PreparedSolveStats, ProverOutcome, VcSolveResult, Z3Status, active_z3_version,
+    can_use_ast_path, clean_stale_cache_entries, solve_prepared_vcs_partial, solve_vcs_detailed,
 };
 pub use bayleaf_syntax::{DEEP_NESTING_STACK_BYTES, allow_deep_nesting};
 use bayleaf_vc::{
@@ -124,6 +124,45 @@ pub fn report_cli_error(err: &CliError, stdout: &mut impl io::Write) -> ExitValu
         let _ = stdout.write_all(err.message.as_bytes());
     }
     err.exit
+}
+
+/// Check the Tier 1 whole-program cache before spawning a deep-stack worker thread.
+///
+/// Returns `Some(exit)` on a cache hit after writing cached output and logs to `stdout`.
+pub fn try_program_cache_hit(
+    opts: &DafnyOptions,
+    stdout: &mut impl io::Write,
+) -> Option<ExitValue> {
+    if opts.command != Command::Verify {
+        return None;
+    }
+    let mut sink = io::sink();
+    let opts = inputs::prepare_inputs(opts, false, &mut sink).ok()?;
+    if !can_use_program_cache(&opts, None) {
+        return None;
+    }
+    let z3_ver = active_z3_version(&opts);
+    let cache = ProgramCache::new();
+    let key = ProgramCache::program_key(&opts, &z3_ver);
+    let entry = cache.lookup(&key)?;
+    let _ = stdout.write_all(&entry.diag_stdout);
+    let summary = &entry.summary_stdout;
+    let (summary, has_message) = summary
+        .strip_suffix(WARNINGS_FAILED_MSG)
+        .map_or((summary.as_slice(), false), |s| (s, true));
+    let _ = stdout.write_all(summary);
+    if let Err(exit) = write_log_formats(&opts, &entry.log_members, stdout) {
+        return Some(exit);
+    }
+    if has_message {
+        let _ = stdout.write_all(WARNINGS_FAILED_MSG);
+    }
+    if profile_enabled() {
+        eprintln!(
+            "{{\"profile\":\"bayleaf\",\"cache_tier\":\"program\",\"total_us\":0,\"inc_hits\":0,\"inc_misses\":0,\"vc_cache_hits\":0,\"vc_cache_misses\":0}}"
+        );
+    }
+    Some(exit_if_requested(entry.exit, &opts, stdout))
 }
 
 /// Run the pipeline using pre-parsed options and optional in-memory stdin buffer (useful for tests).
@@ -558,11 +597,28 @@ fn verify_boogie_collecting_logs_with_deps(
     let num_batches = prepared.batches.len();
     let shared_bytes = prepared.shared_preamble.len();
     let shared_decls_count = prepared.shared_indices().len();
-    let (mut report, stats) = solve_prepared_vcs(&mut prepared, opts, |decls, plan, pruned| {
-        // Only the solver has a resource count.
-        opts.command != Command::MeasureComplexity
-            && bayleaf_prover::try_prove_unsat(decls, plan, pruned).is_some()
-    });
+    let (mut report, stats) =
+        solve_prepared_vcs_partial(&mut prepared, opts, |decls, plan, pruned| {
+            // Only the solver has a resource count.
+            if opts.command == Command::MeasureComplexity {
+                return ProverOutcome::None;
+            }
+            if plan.assertions.len() > 1 {
+                let mask = bayleaf_prover::prove_assertions(decls, plan, pruned);
+                if mask.iter().all(|&ok| ok) {
+                    return ProverOutcome::AllProved;
+                }
+                if mask.iter().any(|&ok| ok) {
+                    return ProverOutcome::Partial(mask);
+                }
+                return ProverOutcome::None;
+            }
+            if bayleaf_prover::try_prove_unsat(decls, plan, pruned).is_some() {
+                ProverOutcome::AllProved
+            } else {
+                ProverOutcome::None
+            }
+        });
     let vcs = prepared.vcs;
     retry_timed_out_large_vcs_isolated(boogie, &vcs, &mut report.results, opts);
 

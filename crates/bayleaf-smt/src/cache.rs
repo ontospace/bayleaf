@@ -71,6 +71,7 @@ pub struct UnsatCache {
     dir: PathBuf,
     enabled: bool,
     prefix_key: String,
+    ir_prefix_sha: Sha256,
 }
 
 impl UnsatCache {
@@ -115,10 +116,14 @@ impl UnsatCache {
         if opts.disable_nonlinear_arithmetic {
             prefix_key.push_str("no-nl;");
         }
+        let mut ir_prefix_sha = Sha256::new();
+        ir_prefix_sha.update_str("ir-v2");
+        ir_prefix_sha.update_str(&prefix_key);
         Self {
             dir,
             enabled,
             prefix_key,
+            ir_prefix_sha,
         }
     }
 
@@ -145,9 +150,7 @@ impl UnsatCache {
         pruned: &PrunedDecls<'_>,
         decl_hashes: &DeclHashCache<'_>,
     ) -> String {
-        let mut h = Sha256::new();
-        h.update_str("ir-v2");
-        h.update_str(&self.prefix_key);
+        let mut h = self.ir_prefix_sha.clone();
         hash_opt_u64(&mut h, plan.time_limit);
         hash_opt_u64(&mut h, plan.resource_limit);
         h.update_usize(pruned.indices.len());

@@ -4,9 +4,9 @@
 //! iterators, the `by method` bodies, and the prefix predicates and prefix lemmas. A call of a
 //! member of another module gives no edge, except the call of a function of a trait.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use bayleaf_core::Span;
+use bayleaf_core::{FastHashMap as HashMap, FastHashSet, Span};
 use bayleaf_syntax::{FunctionKind, MethodKind};
 
 use super::frames::call_parenthesis;
@@ -42,7 +42,7 @@ struct ModuleGraph {
     edges: Vec<Vec<usize>>,
     /// The nodes that call themselves. In the postcondition of a function, a call with the
     /// parameters is the result, and not a call.
-    recursive: HashSet<Node>,
+    recursive: FastHashSet<Node>,
 }
 
 impl ModuleGraph {
@@ -82,7 +82,7 @@ impl CallGraph {
         let mut graph = Self {
             graphs: builder.graphs,
             cycles: Vec::new(),
-            cycle_of: HashMap::new(),
+            cycle_of: HashMap::default(),
         };
         graph.find_cycles(program);
         graph
@@ -126,7 +126,7 @@ impl CallGraph {
         ctx: &ResolverCtx,
         pending: &PendingUnits,
     ) -> Vec<(Span, String)> {
-        let lemmas: HashSet<DefId> = (ctx.program.methods.iter())
+        let lemmas: FastHashSet<DefId> = (ctx.program.methods.iter())
             .filter(|m| is_extreme_lemma(m))
             .map(|m| m.id)
             .collect();
@@ -175,7 +175,7 @@ impl CallGraph {
         program.datatype_sccs = (program.datatypes.iter())
             .filter_map(|d| Some((d.id, number(declaration(d.id))?)))
             .collect();
-        let functions: HashSet<DefId> = program.functions.iter().map(|f| f.id).collect();
+        let functions: FastHashSet<DefId> = program.functions.iter().map(|f| f.id).collect();
         program.mutual_scc_count = self.cycles.len();
         program.mixed_sccs = (self.cycles.iter().enumerate())
             .filter(|(_, cycle)| {
@@ -234,7 +234,7 @@ impl CallGraph {
             })
             .collect();
         // Dafny finds the longer cycles later, only if the module has no error.
-        let failed: HashSet<usize> = (errors.iter())
+        let failed: FastHashSet<usize> = (errors.iter())
             .map(|(span, _)| pending.module_spans.module_at(*span))
             .collect();
         let cycles = self.cycle_errors(program, pending, starts, reported);
@@ -298,8 +298,8 @@ struct Modules {
 }
 
 fn modules_of(program: &ResolvedProgram) -> Modules {
-    let mut paths: HashMap<&[String], usize> = HashMap::new();
-    let mut ids = HashMap::new();
+    let mut paths: HashMap<&[String], usize> = HashMap::default();
+    let mut ids = HashMap::default();
     let decls = (program.datatypes.iter().map(|d| (d.id, &d.module_path)))
         .chain(program.classes.iter().map(|d| (d.id, &d.module_path)))
         .chain(program.newtypes.iter().map(|d| (d.id, &d.module_path)))
@@ -546,7 +546,9 @@ impl<'a> Builder<'a> {
             self.add_edge(prefix, node);
             self.visit_function_parts(f);
         }
-        if let Some(body) = &f.by_method {
+        if let Some(body) = &f.by_method
+            && !f.is_included
+        {
             // The body has the contract of the function, and the function as its result.
             let by_method = (f.id, Part::ByMethod);
             self.enter(by_method);
@@ -596,8 +598,10 @@ impl<'a> Builder<'a> {
             self.visit_decreases(d);
         }
         self.visit_exprs(m.ensures.iter().map(|e| &e.expr));
-        for stmt in m.body.iter().flatten() {
-            self.visit_stmt(stmt);
+        if !m.is_included {
+            for stmt in m.body.iter().flatten() {
+                self.visit_stmt(stmt);
+            }
         }
     }
 
@@ -623,12 +627,12 @@ impl<'a> Builder<'a> {
     /// member that overrides.
     fn add_overrides(&mut self) {
         let program = self.program;
-        let mut parents: HashMap<DefId, &[Ty]> = HashMap::new();
+        let mut parents: HashMap<DefId, &[Ty]> = HashMap::default();
         parents.extend(program.classes.iter().map(|d| (d.id, d.extends.as_slice())));
         parents.extend(program.traits.iter().map(|d| (d.id, d.extends.as_slice())));
         parents.extend((program.datatypes.iter()).map(|d| (d.id, d.extends.as_slice())));
         parents.extend((program.newtypes.iter()).map(|d| (d.id, d.extends.as_slice())));
-        let mut declared: HashMap<(DefId, &str), DefId> = HashMap::new();
+        let mut declared: HashMap<(DefId, &str), DefId> = HashMap::default();
         for f in program.functions.iter().filter(|f| !f.is_static) {
             if let Some(owner) = f.enclosing_datatype {
                 declared.insert((owner, &f.name), f.id);
@@ -726,7 +730,7 @@ impl<'a> Builder<'a> {
 struct ExtremeLemmaCalls<'a> {
     graph: &'a CallGraph,
     lemma: &'a MethodHir,
-    lemmas: &'a HashSet<DefId>,
+    lemmas: &'a FastHashSet<DefId>,
     errors: &'a mut Vec<(Span, String)>,
 }
 

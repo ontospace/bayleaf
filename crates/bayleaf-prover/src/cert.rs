@@ -154,6 +154,19 @@ pub enum ProofStep {
     /// Evaluate a closed ground boolean/integer-literal expression `expr` to `true` or `false`,
     /// deriving `expr == BoolLit(val)` (or `expr` if `val` is `true`, `not(expr)` if `false`).
     BoolEval(BoogieExpr),
+    /// Conditional true branch: from `c` (`fact(cond)`), derives `ite(c, then_br, else_br) == then_br`.
+    IteTrue {
+        cond: FactId,
+        then_br: BoogieExpr,
+        else_br: BoogieExpr,
+    },
+    /// Conditional false branch: from `not(c)` (`fact(not_cond)`), derives
+    /// `ite(c, then_br, else_br) == else_br`.
+    IteFalse {
+        not_cond: FactId,
+        then_br: BoogieExpr,
+        else_br: BoogieExpr,
+    },
 }
 
 /// Reason a proof certificate was rejected by [`crate::checker::verify_proof`].

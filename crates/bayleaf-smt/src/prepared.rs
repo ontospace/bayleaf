@@ -39,6 +39,17 @@ impl PreparedSolveStats {
     }
 }
 
+/// Outcome of a pure-Rust fast-path proof attempt on one VC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProverOutcome {
+    /// Every assertion in the VC was discharged with a verified proof certificate.
+    AllProved,
+    /// A subset of assertions (aligned with `plan.assertions`) was discharged.
+    Partial(Vec<bool>),
+    /// Nothing could be proved without the SMT solver.
+    None,
+}
+
 /// Solve every VC in `prepared`, returning results in VC order. Takes `prepared.batches`.
 ///
 /// `fast_prove` is a sound check that can discharge a VC without Z3. It runs in parallel and
@@ -48,6 +59,23 @@ pub fn solve_prepared_vcs(
     prepared: &mut PreparedVerification<'_>,
     opts: &DafnyOptions,
     fast_prove: impl Fn(&[BoogieDecl], &VcPlan, &PrunedDecls<'_>) -> bool + Sync,
+) -> (SolveReport, PreparedSolveStats) {
+    solve_prepared_vcs_partial(prepared, opts, |decls, plan, pruned| {
+        if fast_prove(decls, plan, pruned) {
+            ProverOutcome::AllProved
+        } else {
+            ProverOutcome::None
+        }
+    })
+}
+
+/// Like [`solve_prepared_vcs`], but also accepts partial per-assertion discharge masks
+/// from `fast_prove`, narrowing `plan.goal_formula` before invoking Z3.
+#[must_use]
+pub fn solve_prepared_vcs_partial(
+    prepared: &mut PreparedVerification<'_>,
+    opts: &DafnyOptions,
+    fast_prove: impl Fn(&[BoogieDecl], &VcPlan, &PrunedDecls<'_>) -> ProverOutcome + Sync,
 ) -> (SolveReport, PreparedSolveStats) {
     let mut stats = PreparedSolveStats::default();
     let use_ast = can_use_ast_path(opts);
@@ -178,10 +206,10 @@ fn unsolved_indices(results: &[Option<VcSolveResult>]) -> Vec<usize> {
 
 /// Answer VCs from the structural cache, then run `fast_prove` on the misses.
 fn solve_without_z3(
-    prepared: &PreparedVerification<'_>,
+    prepared: &mut PreparedVerification<'_>,
     opts: &DafnyOptions,
     cache_ctx: &StructuralCacheCtx,
-    fast_prove: impl Fn(&[BoogieDecl], &VcPlan, &PrunedDecls<'_>) -> bool + Sync,
+    fast_prove: impl Fn(&[BoogieDecl], &VcPlan, &PrunedDecls<'_>) -> ProverOutcome + Sync,
     stats: &mut PreparedSolveStats,
 ) -> Vec<Option<VcSolveResult>> {
     let all_idxs: Vec<usize> = (0..prepared.vcs.len()).collect();
@@ -190,23 +218,36 @@ fn solve_without_z3(
     stats.cache_hits += results.len() - misses.len();
 
     let started = Instant::now();
-    let proved = parallel_map_with(
+    let outcomes = parallel_map_with(
         opts,
         misses.len(),
         || (),
         |(), i| {
             prepared
                 .plan_and_pruned(misses[i])
-                .is_some_and(|(plan, pruned)| fast_prove(prepared.boogie_decls(), plan, pruned))
+                .map_or(ProverOutcome::None, |(plan, pruned)| {
+                    fast_prove(prepared.boogie_decls(), plan, pruned)
+                })
         },
     );
     stats.prover_us = started.elapsed().as_micros();
 
     let mut proved_entries: Vec<(usize, u64)> = Vec::new();
-    for (vc_idx, proved) in misses.into_iter().zip(proved) {
-        if proved {
-            proved_entries.push((vc_idx, 0));
-            results[vc_idx] = Some(unsat_result(vc_idx, 0, 0));
+    for (vc_idx, outcome) in misses.into_iter().zip(outcomes) {
+        match outcome {
+            ProverOutcome::AllProved => {
+                proved_entries.push((vc_idx, 0));
+                results[vc_idx] = Some(unsat_result(vc_idx, 0, 0));
+            }
+            ProverOutcome::Partial(mask) => {
+                if !mask.is_empty() && mask.iter().all(|&ok| ok) {
+                    proved_entries.push((vc_idx, 0));
+                    results[vc_idx] = Some(unsat_result(vc_idx, 0, 0));
+                } else if mask.iter().any(|&ok| ok) {
+                    prepared.narrow_proved_assertions(vc_idx, &mask);
+                }
+            }
+            ProverOutcome::None => {}
         }
     }
     stats.prover_unsat = proved_entries.len();
