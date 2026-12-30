@@ -115,7 +115,8 @@ impl<'a> Loader<'a> {
     }
 
     fn push_library(&mut self, path: &Path, source: &str) {
-        let (file_id, program) = self.parse_source_with(path, false, source.to_owned(), true);
+        let is_doo = has_extension(path, "doo");
+        let (file_id, program) = self.parse_source_with(path, false, source.to_owned(), is_doo);
         if has_extension(path, "dfy") {
             let folder = path.parent().unwrap_or_else(|| Path::new("."));
             self.queue_includes(&program, folder);
