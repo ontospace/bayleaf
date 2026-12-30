@@ -1200,7 +1200,7 @@ mod tests {
             }
 
             fn candidate_model_flags(&mut self, asked: Range<usize>) -> Vec<usize> {
-                [0].into_iter().filter(|i| asked.contains(i)).collect()
+                std::iter::once(0).filter(|i| asked.contains(i)).collect()
             }
 
             fn check_subset(&mut self, indices: &[usize], _limits: QueryLimits) -> (Answer, u64) {
