@@ -101,13 +101,13 @@ impl<'a> Loader<'a> {
         let (tokens, lex_diags) = lex(id, text_ref, self.opts.unicode_char);
         self.diagnostics.extend(lex_diags);
         let (mut program, parse_diags) = parse_file(self.sources, id, &tokens, &self.opts);
-        if !skip_module_lint {
+        if !(skip_module_lint && has_extension(path, "doo")) {
             crate::parser::precedence::lint_precedence_with(
                 &mut program,
                 &tokens,
                 self.sources,
                 id,
-                false,
+                skip_module_lint,
             );
         }
         self.diagnostics.extend(parse_diags);
@@ -115,8 +115,7 @@ impl<'a> Loader<'a> {
     }
 
     fn push_library(&mut self, path: &Path, source: &str) {
-        let is_doo = has_extension(path, "doo");
-        let (file_id, program) = self.parse_source_with(path, false, source.to_owned(), is_doo);
+        let (file_id, program) = self.parse_source_with(path, false, source.to_owned(), true);
         if has_extension(path, "dfy") {
             let folder = path.parent().unwrap_or_else(|| Path::new("."));
             self.queue_includes(&program, folder);
