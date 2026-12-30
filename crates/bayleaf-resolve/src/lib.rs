@@ -59,7 +59,13 @@ pub fn resolve_units(
         ctx.line_starts
             .insert(unit.file_id, unit.line_starts.clone());
         let is_included = unit.is_library || !unit.is_root;
-        if unit.is_library {
+        if unit.is_library
+            && unit
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("doo"))
+        {
             ctx.library_files.insert(unit.file_id);
         }
         if is_included {
