@@ -287,7 +287,9 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
         } else {
             run.retry_rlimit
         });
-        let suspects = (incremental == Answer::Incomplete && flag_count > 2)
+        let suspects = (second == Query::WholeAfterLoad
+            && incremental == Answer::Incomplete
+            && flag_count > 4)
             .then(|| run.backend.candidate_model_flags(0..flag_count))
             .filter(|s| !s.is_empty() && s.len() < flag_count);
         if let Some(suspects) = suspects {
@@ -1179,5 +1181,71 @@ mod tests {
         run.scale_for_early_incomplete(100_000_000);
         assert_eq!(run.single_rlimit, SINGLE_RLIMIT);
         assert_eq!(run.retry_rlimit, RETRY_RLIMIT);
+    }
+
+    #[test]
+    fn candidate_subset_check_skipped_when_four_or_fewer_assertions() {
+        struct CandidateFake {
+            inner: Fake,
+            subset_called: bool,
+        }
+
+        impl Backend for CandidateFake {
+            fn check(&mut self, query: Query, limits: QueryLimits) -> (Answer, u64) {
+                self.inner.check(query, limits)
+            }
+
+            fn model_flags(&mut self, asked: Range<usize>) -> Vec<usize> {
+                self.inner.model_flags(asked)
+            }
+
+            fn candidate_model_flags(&mut self, asked: Range<usize>) -> Vec<usize> {
+                [0].into_iter().filter(|i| asked.contains(i)).collect()
+            }
+
+            fn check_subset(&mut self, indices: &[usize], _limits: QueryLimits) -> (Answer, u64) {
+                self.subset_called = true;
+                if indices == [1, 2, 3] {
+                    (Answer::Unsat, 1_000)
+                } else {
+                    (Answer::Incomplete, 1_000)
+                }
+            }
+
+            fn exclude(&mut self, failed: &[usize]) {
+                self.inner.exclude(failed);
+            }
+
+            fn parts(&self, idx: usize) -> Range<usize> {
+                self.inner.parts(idx)
+            }
+
+            fn has_other_arith(&self) -> bool {
+                self.inner.has_other_arith()
+            }
+
+            fn elapsed_ms(&self) -> u64 {
+                self.inner.elapsed_ms()
+            }
+
+            fn cancelled(&self) -> bool {
+                self.inner.cancelled()
+            }
+        }
+
+        let script: Script = |query| match query {
+            Query::Range(0, 1) | Query::Range(2, 3) => (Answer::Sat, 1_000),
+            Query::Range(1, 2) | Query::Range(3, 4) => (Answer::Unsat, 1_000),
+            _ => (Answer::Incomplete, 1_000),
+        };
+        let mut fake = CandidateFake {
+            inner: Fake::new(script, FAST),
+            subset_called: false,
+        };
+        fake.inner.failing = vec![0, 2];
+        let outcome = solve(&mut fake, 4, NO_LIMIT);
+        assert!(!fake.subset_called);
+        assert_eq!(outcome.status, Z3Status::Sat);
+        assert_eq!(outcome.failing, vec![0, 2]);
     }
 }
