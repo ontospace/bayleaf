@@ -60,6 +60,7 @@ refined.dfy(7,20): Warning: D: Declaration has explicit `{:axiom}` attribute. Po
 refined.dfy(7,49): Warning: E: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
 refined.dfy(7,64): Warning: E: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
 refined.dfy(8,16): Warning: S: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
+refined.dfy(9,48): Warning: It: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
 refined.dfy(9,11): Warning: _ctor: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
 refined.dfy(9,11): Warning: Valid: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
 refined.dfy(9,11): Warning: MoveNext: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
@@ -77,6 +78,6 @@ refined.dfy(16,34): Warning: LL: Definition has `assume` statement in body. Poss
 refined.dfy(17,23): Warning: LP: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
 refined.dfy(17,23): Warning: LP: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
 refined.dfy(11,36): Warning: TT: Trait method calls may not terminate (uses `@AssumeCrossModuleTermination`). Possible mitigation: Remove if possible.
-Dafny auditor completed with 39 findings
+Dafny auditor completed with 40 findings
 Dafny program verifier did not attempt verification
 [exit 0]
