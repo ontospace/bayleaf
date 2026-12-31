@@ -50,9 +50,12 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/bayleaf" dist/bayleaf
           tar -czf "dist/bayleaf-${{ matrix.target }}.tar.gz" -C dist bayleaf
+          (cd dist && shasum -a 256 "bayleaf-${{ matrix.target }}.tar.gz" > "bayleaf-${{ matrix.target }}.tar.gz.sha256")
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.tar.gz
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
 
   build-wasm:
     runs-on: ubuntu-latest
@@ -82,13 +85,15 @@ jobs:
           test "${gzip_bytes}" -lt 10485760
           node npm/bayleaf/test/resolve.test.js
           node npm/bayleaf/test/trap.test.js
+          node npm/bayleaf/test/cli.test.js
       - uses: actions/upload-artifact@v5
         with:
           name: bayleaf-wasm-pkg
           path: npm/bayleaf/wasm/pkg
 
   npm-publish:
-    needs: [build-wasm]
+    needs: [build, build-wasm]
+    if: always() && needs.build-wasm.result == 'success' && (github.event_name != 'push' || needs.build.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: read

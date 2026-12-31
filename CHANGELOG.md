@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-31
+
+- Added `bayleaf` and `dafny` CLI bin wrappers to `@ontoapp/bayleaf` (`npm/bayleaf/bin/bayleaf.mjs` and `wasm-cli.mjs`) that automatically use a native binary (from `BAYLEAF_PATH`, version-pinned `~/.cache/bayleaf`, `PATH`, or SHA-256-verified first-run download from GitHub Releases) and fall back to the bundled WebAssembly solver (`BAYLEAF_MODE=wasm`, fast-path prover + external `z3` or `z3-solver` when needed). Keeps pure-WASM `workerd` exports (`.` and `./wasm`) unchanged with zero `optionalDependencies`.
+- Updated `.github/workflows/release.yml` to publish `.tar.gz.sha256` checksum files alongside every native release tarball, run `npm/bayleaf/test/cli.test.js`, and publish `@ontoapp/bayleaf` only after all four native archives succeed.
+
 ## [0.7.0] - 2026-12-30
 
 - Enabled `lto = "fat"` (`codegen-units = 1`) in `[profile.release]` and added Profile-Guided Optimization (`scripts/build_pgo.sh`, `just build-pgo`, and native release CI in `.github/workflows/release.yml`).
