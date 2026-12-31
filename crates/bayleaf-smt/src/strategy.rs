@@ -275,31 +275,34 @@ fn solve_to_end<B: Backend>(backend: &mut B, flag_count: usize, user: UserLimits
     {
         return stopped;
     }
-    if run.proved_by_other_arith(None) {
-        return Outcome::new(Z3Status::Unsat);
-    }
 
     let mut split = Split::default();
     let is_one_check = flag_count == 0 || flag_count == 1 && run.backend.parts(0).is_empty();
+    let suspects = (!is_one_check
+        && second == Query::WholeAfterLoad
+        && incremental == Answer::Incomplete
+        && flag_count > 4)
+        .then(|| run.backend.candidate_model_flags(0..flag_count))
+        .filter(|s| !s.is_empty() && s.len() < flag_count);
+    let narrowed = suspects.filter(|s| {
+        let rest: Vec<usize> = (0..flag_count).filter(|i| !s.contains(i)).collect();
+        run.check_subset(&rest, run.range_rlimit) == Answer::Unsat
+    });
+    // Check `OtherArith(None)` only when candidate-model narrowing did not already isolate
+    // the failing subset; narrowed suspects still try `OtherArith(Some(idx))` inside `check_single`.
+    if narrowed.is_none() && run.proved_by_other_arith(None) {
+        return Outcome::new(Z3Status::Unsat);
+    }
+
     if !is_one_check {
         run.deep_rlimit = Some(if one_shot == Answer::Cut {
             DEEP_RLIMIT
         } else {
             run.retry_rlimit
         });
-        let suspects = (second == Query::WholeAfterLoad
-            && incremental == Answer::Incomplete
-            && flag_count > 4)
-            .then(|| run.backend.candidate_model_flags(0..flag_count))
-            .filter(|s| !s.is_empty() && s.len() < flag_count);
-        if let Some(suspects) = suspects {
-            let rest: Vec<usize> = (0..flag_count).filter(|i| !suspects.contains(i)).collect();
-            if run.check_subset(&rest, run.range_rlimit) == Answer::Unsat {
-                for idx in suspects {
-                    run.split_range(idx, idx + 1, &mut split);
-                }
-            } else {
-                split = run.split(flag_count);
+        if let Some(suspects) = narrowed {
+            for idx in suspects {
+                run.split_range(idx, idx + 1, &mut split);
             }
         } else {
             split = run.split(flag_count);

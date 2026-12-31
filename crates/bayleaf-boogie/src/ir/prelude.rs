@@ -3272,13 +3272,16 @@ fn add_map_theory(decls: &mut Vec<BoogieDecl>) {
     let map_build = BoogieExpr::app("Map#Build", vec![vm2.clone(), vk2.clone(), vv2.clone()]);
     let map_eq_empty = BoogieExpr::app("Map#Equal", vec![vm2.clone(), map_empty.clone()]);
     let empty_eq_map = BoogieExpr::app("Map#Equal", vec![map_empty.clone(), vm2.clone()]);
+    // Matches upstream Dafny (`DafnyPrelude.bpl`): trigger on `Map#Card(m)` rather than bare
+    // `Map#Domain(m)` so unrelated map-domain mentions do not trigger array extensionality splits.
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![("m".to_owned(), BoogieSort::Map)],
-            vec![vec![dom(vm2.clone())]],
+            vec![vec![card(vm2.clone())]],
             None,
-            BoogieExpr::implies(
-                BoogieExpr::eq(dom(vm2.clone()), BoogieExpr::app("Set#Empty", Vec::new())),
+            BoogieExpr::bin(
+                BBinOp::Equiv,
+                BoogieExpr::eq(card(vm2.clone()), BoogieExpr::int(0)),
                 BoogieExpr::eq(vm2.clone(), map_empty),
             ),
         ),
