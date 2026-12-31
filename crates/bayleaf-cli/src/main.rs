@@ -33,11 +33,23 @@ fn main() -> ExitCode {
     }
 
     bayleaf_driver::exit_when_verify_done();
-    if let Some(exit) = bayleaf_driver::try_program_cache_hit(&opts, &mut io::stdout().lock()) {
-        return ExitCode::from(exit as u8);
-    }
+    let miss = if opts.command == Command::Verify {
+        match bayleaf_driver::check_program_cache(&opts, &mut io::stdout().lock()) {
+            bayleaf_driver::ProgramCacheCheck::Hit(exit) => return ExitCode::from(exit as u8),
+            bayleaf_driver::ProgramCacheCheck::Miss(miss) => Some(miss),
+        }
+    } else {
+        None
+    };
     allow_deep_nesting();
-    let run = move || bayleaf_driver::run_with_options(&opts, None, &mut io::stdout().lock());
+    let run = move || {
+        let mut out = io::stdout().lock();
+        if let Some(miss) = miss {
+            bayleaf_driver::run_after_program_cache_miss(miss, &mut out)
+        } else {
+            bayleaf_driver::run_with_options(&opts, None, &mut out)
+        }
+    };
     let thread = (std::thread::Builder::new())
         .name("main".to_owned())
         .stack_size(DEEP_NESTING_STACK_BYTES)

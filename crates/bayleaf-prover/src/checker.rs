@@ -1,8 +1,9 @@
 //! Independent, auditable proof-checking kernel for [`ProofCert`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use bayleaf_boogie::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
+use bayleaf_core::{FastHashMap as HashMap, FastHashSet as HashSet};
 use bayleaf_vc::{PrunedDecls, VcPlan};
 
 use crate::cert::{FactId, ProofCert, ProofError, ProofStep, Refutation, RefutationEnd};
@@ -22,8 +23,8 @@ struct Env<'a> {
 impl<'a> Env<'a> {
     fn new(all_decls: &'a [BoogieDecl], plan: &'a VcPlan, pruned: &PrunedDecls<'a>) -> Self {
         let pruned_set: HashSet<usize> = pruned.indices.iter().copied().collect();
-        let mut int_vars = HashSet::new();
-        let mut int_fns = HashSet::new();
+        let mut int_vars = HashSet::default();
+        let mut int_fns = HashSet::default();
         for (name, sort) in &plan.dsa_vars {
             if *sort == BoogieSort::Int {
                 int_vars.insert(name.as_str());
@@ -271,6 +272,70 @@ fn check_step(env: &Env<'_>, step: &ProofStep) -> Result<BoogieExpr, ProofError>
                 Err(ProofError::RuleMismatch("EquivElimNegRev"))
             }
         }
+        ProofStep::NotEquivElim { neq, lhs } => {
+            let (a, b) = as_neq(env.fact(*neq)?).ok_or(ProofError::RuleMismatch("NotEquivElim"))?;
+            if env.fact(*lhs)? == a {
+                Ok(BoogieExpr::not(b.clone()))
+            } else {
+                Err(ProofError::RuleMismatch("NotEquivElim"))
+            }
+        }
+        ProofStep::NotEquivElimRev { neq, rhs } => {
+            let (a, b) =
+                as_neq(env.fact(*neq)?).ok_or(ProofError::RuleMismatch("NotEquivElimRev"))?;
+            if env.fact(*rhs)? == b {
+                Ok(BoogieExpr::not(a.clone()))
+            } else {
+                Err(ProofError::RuleMismatch("NotEquivElimRev"))
+            }
+        }
+        ProofStep::NotEquivElimNeg { neq, not_lhs } => {
+            let (a, b) =
+                as_neq(env.fact(*neq)?).ok_or(ProofError::RuleMismatch("NotEquivElimNeg"))?;
+            if matches_negation(env.fact(*not_lhs)?, a) {
+                Ok(b.clone())
+            } else {
+                Err(ProofError::RuleMismatch("NotEquivElimNeg"))
+            }
+        }
+        ProofStep::NotEquivElimNegRev { neq, not_rhs } => {
+            let (a, b) =
+                as_neq(env.fact(*neq)?).ok_or(ProofError::RuleMismatch("NotEquivElimNegRev"))?;
+            if matches_negation(env.fact(*not_rhs)?, b) {
+                Ok(a.clone())
+            } else {
+                Err(ProofError::RuleMismatch("NotEquivElimNegRev"))
+            }
+        }
+        ProofStep::TrueIntro => Ok(BoogieExpr::BoolLit(true)),
+        ProofStep::NotFalseIntro => Ok(BoogieExpr::not(BoogieExpr::BoolLit(false))),
+        ProofStep::AndIntro { left, right } => {
+            let l = env.fact(*left)?.clone();
+            let r = env.fact(*right)?.clone();
+            Ok(BoogieExpr::and(l, r))
+        }
+        ProofStep::NotAndUnitLeft { neg_and, rhs } => {
+            let inner =
+                as_not(env.fact(*neg_and)?).ok_or(ProofError::RuleMismatch("NotAndUnitLeft"))?;
+            let (a, b) =
+                as_bin(inner, BBinOp::And).ok_or(ProofError::RuleMismatch("NotAndUnitLeft"))?;
+            if env.fact(*rhs)? == b {
+                Ok(BoogieExpr::not(a.clone()))
+            } else {
+                Err(ProofError::RuleMismatch("NotAndUnitLeft"))
+            }
+        }
+        ProofStep::NotAndUnitRight { neg_and, lhs } => {
+            let inner =
+                as_not(env.fact(*neg_and)?).ok_or(ProofError::RuleMismatch("NotAndUnitRight"))?;
+            let (a, b) =
+                as_bin(inner, BBinOp::And).ok_or(ProofError::RuleMismatch("NotAndUnitRight"))?;
+            if env.fact(*lhs)? == a {
+                Ok(BoogieExpr::not(b.clone()))
+            } else {
+                Err(ProofError::RuleMismatch("NotAndUnitRight"))
+            }
+        }
         ProofStep::DefineFunExpand { decl_idx, args } => {
             let decl = env.decl_in_pruned(*decl_idx)?;
             let BoogieDecl::Function {
@@ -514,7 +579,8 @@ fn check_axiom_inst(
     if vars.len() != subst.len() {
         return Err(ProofError::InvalidSubstitution("quantifier arity mismatch"));
     }
-    let mut map: HashMap<&str, &BoogieExpr> = HashMap::with_capacity(subst.len());
+    let mut map: HashMap<&str, &BoogieExpr> = HashMap::default();
+    map.reserve(subst.len());
     for (vname, _) in vars {
         let Some((_, val)) = subst.iter().find(|(k, _)| k == vname) else {
             return Err(ProofError::InvalidSubstitution("missing bound var"));
@@ -755,9 +821,7 @@ fn expr_to_lin(expr: &BoogieExpr) -> Result<LinForm, ProofError> {
         }
         BoogieExpr::Binary(BBinOp::Mul, l, r) => {
             for (literal, factor) in [(l, r), (r, l)] {
-                if let BoogieExpr::IntLit(s) = literal.as_ref()
-                    && let Ok(k) = s.parse::<i128>()
-                {
+                if let Some(k) = as_int_const(literal) {
                     let mut out = LinForm::default();
                     out.add_scaled(&expr_to_lin(factor)?, k)?;
                     return Ok(out);
@@ -769,6 +833,14 @@ fn expr_to_lin(expr: &BoogieExpr) -> Result<LinForm, ProofError> {
             Ok(LinForm::atom(expr))
         }
         _ => Err(ProofError::RuleMismatch("FarkasLia non-linear term")),
+    }
+}
+
+fn as_int_const(expr: &BoogieExpr) -> Option<i128> {
+    match expr {
+        BoogieExpr::IntLit(s) => s.parse::<i128>().ok(),
+        BoogieExpr::Unary(BUnOp::Neg, inner) => as_int_const(inner)?.checked_neg(),
+        _ => None,
     }
 }
 

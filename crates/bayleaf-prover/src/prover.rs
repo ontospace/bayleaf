@@ -10,15 +10,20 @@ use crate::cert::{FactId, ProofCert, ProofStep, Refutation, RefutationEnd};
 use crate::simplex::{LinConstraint, find_simplex_farkas};
 
 const MAX_BOOL_DEFS: usize = 180;
-const MAX_STEPS_PER_VC: usize = 256;
+const MAX_STEPS_PER_VC: usize = 512;
 const MAX_SLICE_STEPS: usize = 128;
-const MAX_SPLITS_PER_VC: usize = 4;
+const MAX_SPLITS_PER_VC: usize = 12;
 const MAX_SLICE_SPLITS: usize = 2;
-const MAX_SPLIT_DEPTH: usize = 3;
+const MAX_SPLIT_DEPTH: usize = 4;
 const MAX_SLICE_DEPTH: usize = 2;
 const MAX_INST_PER_AXIOM: usize = 8;
+const MAX_AXIOM_VARS: usize = 10;
+const MAX_TRIGGERS_PER_AXIOM: usize = 4;
+const MAX_GATED_GROUND_AXIOMS: usize = 24;
+const MAX_ROUNDS: usize = 5;
 const MAX_EVAL_DEPTH: usize = 64;
 const MAX_APPS_PER_FN: usize = 8;
+const MAX_TRIGGER_APPS_PER_FN: usize = 16;
 const MAX_EUF_EQS: usize = 48;
 const MAX_PENDING_ITEMS: usize = 32;
 
@@ -419,15 +424,16 @@ struct Index<'a> {
 
 struct SimpleAxiom<'a> {
     decl_idx: usize,
-    /// `None` for a ground axiom, which needs no instantiation term.
-    trigger: Option<Trigger<'a>>,
+    /// Empty for a ground axiom, which needs no instantiation term.
+    triggers: Vec<Trigger<'a>>,
+    /// `true` for ground boolean/implication axioms emitted only when sharing a symbol with branch facts.
+    gated_ground: bool,
 }
 
-/// Multi-variable, single-pattern trigger matched structurally against ground applications.
+/// Multi-variable trigger group (1 or 2 `App` patterns) matched structurally against ground applications.
 struct Trigger<'a> {
     vars: Vec<&'a str>,
-    func: &'a str,
-    pattern: &'a BoogieExpr,
+    patterns: Vec<(&'a str, &'a BoogieExpr)>,
 }
 
 impl<'a> Index<'a> {
@@ -484,8 +490,10 @@ impl<'a> Index<'a> {
                 | BoogieDecl::Definition { expr, .. }
                 | BoogieDecl::GatedAxiom { expr, .. } => {
                     if let Some(ax) = classify_axiom(idx, expr) {
-                        if let Some(trigger) = &ax.trigger {
-                            axiom_trigger_fns.insert(trigger.func);
+                        for trigger in &ax.triggers {
+                            for &(func, _) in &trigger.patterns {
+                                axiom_trigger_fns.insert(func);
+                            }
                         }
                         simple_axioms.push(ax);
                     }
@@ -531,26 +539,52 @@ fn classify_axiom(decl_idx: usize, expr: &BoogieExpr) -> Option<SimpleAxiom<'_>>
             vars,
             triggers,
             ..
-        } if !vars.is_empty() && vars.len() <= 4 => {
-            let first_pat = triggers
-                .first()
-                .and_then(|tg| (tg.len() == 1).then(|| &tg[0]))?;
-            let BoogieExpr::App(fn_name, _) = first_pat else {
-                return None;
-            };
+        } if !vars.is_empty() && vars.len() <= MAX_AXIOM_VARS => {
             let var_names: Vec<&str> = vars.iter().map(|(n, _)| n.as_str()).collect();
-            let mut covered: HashSet<&str> = HashSet::default();
-            collect_pattern_vars(first_pat, &var_names, &mut covered);
-            if covered.len() != var_names.len() {
+            let mut single_trigs = Vec::new();
+            let mut pair_trigs = Vec::new();
+            for tg in triggers {
+                if tg.len() == 1
+                    && let BoogieExpr::App(fn_name, _) = &tg[0]
+                {
+                    let mut covered: HashSet<&str> = HashSet::default();
+                    collect_pattern_vars(&tg[0], &var_names, &mut covered);
+                    if covered.len() == var_names.len()
+                        && single_trigs.len() < MAX_TRIGGERS_PER_AXIOM
+                    {
+                        single_trigs.push(Trigger {
+                            vars: var_names.clone(),
+                            patterns: vec![(fn_name.as_str(), &tg[0])],
+                        });
+                    }
+                } else if tg.len() == 2
+                    && single_trigs.is_empty()
+                    && pair_trigs.len() < MAX_TRIGGERS_PER_AXIOM
+                    && let (BoogieExpr::App(fn0, _), BoogieExpr::App(fn1, _)) = (&tg[0], &tg[1])
+                {
+                    let mut covered: HashSet<&str> = HashSet::default();
+                    collect_pattern_vars(&tg[0], &var_names, &mut covered);
+                    collect_pattern_vars(&tg[1], &var_names, &mut covered);
+                    if covered.len() == var_names.len() {
+                        pair_trigs.push(Trigger {
+                            vars: var_names.clone(),
+                            patterns: vec![(fn0.as_str(), &tg[0]), (fn1.as_str(), &tg[1])],
+                        });
+                    }
+                }
+            }
+            let chosen = if single_trigs.is_empty() {
+                pair_trigs
+            } else {
+                single_trigs
+            };
+            if chosen.is_empty() {
                 return None;
             }
             Some(SimpleAxiom {
                 decl_idx,
-                trigger: Some(Trigger {
-                    vars: var_names,
-                    func: fn_name.as_str(),
-                    pattern: first_pat,
-                }),
+                triggers: chosen,
+                gated_ground: false,
             })
         }
         BoogieExpr::Binary(
@@ -559,7 +593,19 @@ fn classify_axiom(decl_idx: usize, expr: &BoogieExpr) -> Option<SimpleAxiom<'_>>
             _,
         ) => Some(SimpleAxiom {
             decl_idx,
-            trigger: None,
+            triggers: Vec::new(),
+            gated_ground: false,
+        }),
+        BoogieExpr::Binary(
+            BBinOp::Implies | BBinOp::And | BBinOp::Or | BBinOp::Equiv | BBinOp::Neq,
+            _,
+            _,
+        )
+        | BoogieExpr::Unary(BUnOp::Not, _)
+        | BoogieExpr::App(_, _) => Some(SimpleAxiom {
+            decl_idx,
+            triggers: Vec::new(),
+            gated_ground: true,
         }),
         _ => None,
     }
@@ -789,6 +835,10 @@ struct BranchState {
     emitted_eval: HashSet<u64>,
     pending_selects: Vec<(FactId, BoogieExpr, BoogieExpr)>,
     pending_ites: Vec<(FactId, BoogieExpr, BoogieExpr, BoogieExpr)>,
+    seen_apps: HashMap<String, Vec<Vec<BoogieExpr>>>,
+    true_fact: Option<FactId>,
+    not_false_fact: Option<FactId>,
+    gated_ground_emitted: usize,
     last_euf_counts: (usize, usize),
     last_lia_count: usize,
 }
@@ -850,7 +900,7 @@ fn solve_branch(
     let mut cursor = 0_usize;
     let mut theory_cursor = 0_usize;
     let mut rounds = 0_usize;
-    while rounds < 3 {
+    while rounds < MAX_ROUNDS {
         rounds += 1;
         let mut progressed = false;
 
@@ -907,10 +957,12 @@ fn solve_branch(
         }
     }
 
-    // 8. Bounded case split on disjunctions, implications, or Ite conditions.
+    // 8. Bounded case split on disjunctions, implications, not-and, or Ite conditions.
     if depth < budget.max_depth {
         let disj = state.facts.iter().enumerate().find_map(|(fi, f)| {
             if let BoogieExpr::Binary(BBinOp::Or, l, r) = f
+                && !matches!(l.as_ref(), BoogieExpr::BoolLit(_))
+                && !matches!(r.as_ref(), BoogieExpr::BoolLit(_))
                 && lookup_exact(&state.fact_ids, &state.facts, l).is_none()
                 && lookup_exact(&state.fact_ids, &state.facts, r).is_none()
             {
@@ -936,6 +988,8 @@ fn solve_branch(
         }
         let imp = state.facts.iter().enumerate().find_map(|(fi, f)| {
             if let BoogieExpr::Binary(BBinOp::Implies, l, r) = f
+                && !matches!(l.as_ref(), BoogieExpr::BoolLit(_))
+                && !matches!(r.as_ref(), BoogieExpr::BoolLit(true))
                 && lookup_exact(&state.fact_ids, &state.facts, l).is_none()
                 && lookup_not_exact(&state.fact_ids, &state.facts, l).is_none()
                 && lookup_exact(&state.fact_ids, &state.facts, r).is_none()
@@ -967,6 +1021,83 @@ fn solve_branch(
             })
         });
         if let Some(cond) = ite_cond {
+            if !budget.take_split() {
+                return None;
+            }
+            let pos = solve_split_child(idx, budget, &state, cond.clone(), depth + 1)?;
+            let neg = solve_split_child(
+                idx,
+                budget,
+                &state,
+                BoogieExpr::not(cond.clone()),
+                depth + 1,
+            )?;
+            return Some(Refutation {
+                steps: state.steps,
+                end: RefutationEnd::BoolSplit {
+                    cond,
+                    pos: Box::new(pos),
+                    neg: Box::new(neg),
+                },
+            });
+        }
+        let not_and_cond = state.facts.iter().find_map(|f| {
+            if let BoogieExpr::Unary(BUnOp::Not, inner) = f
+                && let BoogieExpr::Binary(BBinOp::And, l, r) = inner.as_ref()
+                && !matches!(l.as_ref(), BoogieExpr::BoolLit(_))
+                && lookup_exact(&state.fact_ids, &state.facts, l).is_none()
+                && lookup_not_exact(&state.fact_ids, &state.facts, l).is_none()
+                && lookup_exact(&state.fact_ids, &state.facts, r).is_none()
+                && lookup_not_exact(&state.fact_ids, &state.facts, r).is_none()
+            {
+                Some((**l).clone())
+            } else {
+                None
+            }
+        });
+        if let Some(cond) = not_and_cond {
+            if !budget.take_split() {
+                return None;
+            }
+            let pos = solve_split_child(idx, budget, &state, cond.clone(), depth + 1)?;
+            let neg = solve_split_child(
+                idx,
+                budget,
+                &state,
+                BoogieExpr::not(cond.clone()),
+                depth + 1,
+            )?;
+            return Some(Refutation {
+                steps: state.steps,
+                end: RefutationEnd::BoolSplit {
+                    cond,
+                    pos: Box::new(pos),
+                    neg: Box::new(neg),
+                },
+            });
+        }
+        let not_equiv_cond = state.facts.iter().find_map(|f| {
+            let (l, r, is_equiv) = match f {
+                BoogieExpr::Unary(BUnOp::Not, inner) => match inner.as_ref() {
+                    BoogieExpr::Binary(BBinOp::Equiv, l, r) => (l, r, true),
+                    BoogieExpr::Binary(BBinOp::Eq, l, r) => (l, r, false),
+                    _ => return None,
+                },
+                BoogieExpr::Binary(BBinOp::Neq, l, r) => (l, r, false),
+                _ => return None,
+            };
+            if (is_equiv || (is_clearly_bool_expr(l) && is_clearly_bool_expr(r)))
+                && lookup_exact(&state.fact_ids, &state.facts, l).is_none()
+                && lookup_not_exact(&state.fact_ids, &state.facts, l).is_none()
+                && lookup_exact(&state.fact_ids, &state.facts, r).is_none()
+                && lookup_not_exact(&state.fact_ids, &state.facts, r).is_none()
+            {
+                Some((**l).clone())
+            } else {
+                None
+            }
+        });
+        if let Some(cond) = not_equiv_cond {
             if !budget.take_split() {
                 return None;
             }
@@ -1073,7 +1204,7 @@ fn step_prop_closure(
         // contradiction and would self-feed `Eq(Eq(..., true), true)`).
         if !matches!(cur, BoogieExpr::BoolLit(_))
             && !is_decomposed_prop(&cur)
-            && !expr_size_exceeds(&cur, 32)
+            && !expr_size_exceeds(&cur, 64)
             && eval_if_ground_bool(&cur, 0) == Some(false)
         {
             let ekey = hash_expr(&cur);
@@ -1161,10 +1292,79 @@ fn apply_prop_rule(
                     )?
                     .1;
             }
+            BoogieExpr::Binary(BBinOp::And, l, r) => {
+                if matches!(r.as_ref(), BoogieExpr::BoolLit(true)) {
+                    let rid = ensure_true_intro(budget, state)?;
+                    progressed |= state
+                        .add(
+                            budget,
+                            ProofStep::NotAndUnitLeft {
+                                neg_and: cur_id,
+                                rhs: rid,
+                            },
+                            BoogieExpr::not((**l).clone()),
+                        )?
+                        .1;
+                } else if let Some(rid) = lookup_exact(&state.fact_ids, &state.facts, r) {
+                    progressed |= state
+                        .add(
+                            budget,
+                            ProofStep::NotAndUnitLeft {
+                                neg_and: cur_id,
+                                rhs: rid,
+                            },
+                            BoogieExpr::not((**l).clone()),
+                        )?
+                        .1;
+                }
+                if matches!(l.as_ref(), BoogieExpr::BoolLit(true)) {
+                    let lid = ensure_true_intro(budget, state)?;
+                    progressed |= state
+                        .add(
+                            budget,
+                            ProofStep::NotAndUnitRight {
+                                neg_and: cur_id,
+                                lhs: lid,
+                            },
+                            BoogieExpr::not((**r).clone()),
+                        )?
+                        .1;
+                } else if let Some(lid) = lookup_exact(&state.fact_ids, &state.facts, l) {
+                    progressed |= state
+                        .add(
+                            budget,
+                            ProofStep::NotAndUnitRight {
+                                neg_and: cur_id,
+                                lhs: lid,
+                            },
+                            BoogieExpr::not((**r).clone()),
+                        )?
+                        .1;
+                }
+            }
+            BoogieExpr::Binary(BBinOp::Eq | BBinOp::Equiv, l, r) => {
+                progressed |= apply_not_equiv_rules(budget, state, cur_id, l, r)?;
+            }
             _ => {}
         },
+        BoogieExpr::Binary(BBinOp::Neq, l, r) => {
+            progressed |= apply_not_equiv_rules(budget, state, cur_id, l, r)?;
+        }
         BoogieExpr::Binary(BBinOp::Implies, l, r) => {
             if let Some(lid) = lookup_exact(&state.fact_ids, &state.facts, l) {
+                progressed |= state
+                    .add(
+                        budget,
+                        ProofStep::ImpliesElim {
+                            imp: cur_id,
+                            lhs: lid,
+                        },
+                        (**r).clone(),
+                    )?
+                    .1;
+            } else if can_prove_conj(l, state, 4)
+                && let Some(lid) = ensure_conj_fact(l, budget, state, 4)
+            {
                 progressed |= state
                     .add(
                         budget,
@@ -1178,7 +1378,35 @@ fn apply_prop_rule(
             }
         }
         BoogieExpr::Binary(BBinOp::Or, l, r) => {
-            if let Some(nl_id) = find_negation(&state.fact_ids, &state.facts, l) {
+            if matches!(l.as_ref(), BoogieExpr::BoolLit(true))
+                || matches!(r.as_ref(), BoogieExpr::BoolLit(true))
+            {
+                // Trivially satisfied disjunction.
+            } else if matches!(l.as_ref(), BoogieExpr::BoolLit(false)) {
+                let nl_id = ensure_not_false_intro(budget, state)?;
+                progressed |= state
+                    .add(
+                        budget,
+                        ProofStep::OrUnitRight {
+                            disj: cur_id,
+                            not_lhs: nl_id,
+                        },
+                        (**r).clone(),
+                    )?
+                    .1;
+            } else if matches!(r.as_ref(), BoogieExpr::BoolLit(false)) {
+                let nr_id = ensure_not_false_intro(budget, state)?;
+                progressed |= state
+                    .add(
+                        budget,
+                        ProofStep::OrUnitLeft {
+                            disj: cur_id,
+                            not_rhs: nr_id,
+                        },
+                        (**l).clone(),
+                    )?
+                    .1;
+            } else if let Some(nl_id) = find_negation(&state.fact_ids, &state.facts, l) {
                 progressed |= state
                     .add(
                         budget,
@@ -1583,6 +1811,36 @@ fn step_array_rules(budget: &mut Budget, state: &mut BranchState, start: usize) 
     Some(progressed)
 }
 
+fn collect_gated_ground_allowed(idx: &Index<'_>, state: &BranchState) -> Option<HashSet<usize>> {
+    if state.gated_ground_emitted >= MAX_GATED_GROUND_AXIOMS
+        || !idx.simple_axioms.iter().any(|ax| ax.gated_ground)
+    {
+        return None;
+    }
+    let mut syms: HashSet<&str> = HashSet::default();
+    for f in &state.facts {
+        if !is_decomposed_prop(f) {
+            collect_expr_syms(f, &mut syms);
+        }
+    }
+    let allowed = idx
+        .simple_axioms
+        .iter()
+        .filter(|ax| ax.gated_ground && !state.instantiated.contains(&(ax.decl_idx, 0)))
+        .filter(|ax| {
+            let (BoogieDecl::Axiom { expr, .. }
+            | BoogieDecl::Definition { expr, .. }
+            | BoogieDecl::GatedAxiom { expr, .. }) = &idx.all_decls[ax.decl_idx]
+            else {
+                return false;
+            };
+            expr_shares_sym(expr, &syms)
+        })
+        .map(|ax| ax.decl_idx)
+        .collect();
+    Some(allowed)
+}
+
 fn step_axiom_inst(
     idx: &Index<'_>,
     budget: &mut Budget,
@@ -1593,26 +1851,21 @@ fn step_axiom_inst(
         return Some(false);
     }
     let mut progressed = false;
-    let mut all_apps: Vec<(String, Vec<BoogieExpr>)> = Vec::new();
     if !idx.axiom_trigger_fns.is_empty() {
-        let mut per_fn: HashMap<String, usize> = HashMap::default();
+        let mut new_apps: Vec<(String, Vec<BoogieExpr>)> = Vec::new();
         for f in &state.facts[start..] {
             if !is_decomposed_prop(f) {
-                collect_apps(f, Some(&idx.axiom_trigger_fns), &mut all_apps);
+                collect_apps(f, Some(&idx.axiom_trigger_fns), &mut new_apps);
             }
         }
-        all_apps.retain(|(name, _)| {
-            if let Some(c) = per_fn.get_mut(name.as_str()) {
-                if *c >= 16 {
-                    return false;
-                }
-                *c += 1;
-            } else {
-                per_fn.insert(name.clone(), 1);
+        for (name, args) in new_apps {
+            let bucket = state.seen_apps.entry(name).or_default();
+            if bucket.len() < MAX_TRIGGER_APPS_PER_FN && !bucket.contains(&args) {
+                bucket.push(args);
             }
-            true
-        });
+        }
     }
+    let gated_allowed = collect_gated_ground_allowed(idx, state);
     for ax in &idx.simple_axioms {
         let (BoogieDecl::Axiom { expr, .. }
         | BoogieDecl::Definition { expr, .. }
@@ -1620,8 +1873,22 @@ fn step_axiom_inst(
         else {
             continue;
         };
-        let Some(trigger) = &ax.trigger else {
+        if ax.triggers.is_empty() {
+            if ax.gated_ground {
+                if state.gated_ground_emitted >= MAX_GATED_GROUND_AXIOMS {
+                    continue;
+                }
+                if !gated_allowed
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&ax.decl_idx))
+                {
+                    continue;
+                }
+            }
             if state.instantiated.insert((ax.decl_idx, 0)) {
+                if ax.gated_ground {
+                    state.gated_ground_emitted += 1;
+                }
                 let step = ProofStep::AxiomInst {
                     decl_idx: ax.decl_idx,
                     subst: Vec::new(),
@@ -1629,47 +1896,302 @@ fn step_axiom_inst(
                 progressed |= state.add(budget, step, expr.clone())?.1;
             }
             continue;
-        };
-        let mut count = 0_usize;
+        }
         let BoogieExpr::Quant { body, .. } = expr else {
             continue;
         };
-        for (name, args) in &all_apps {
+        let mut count = 0_usize;
+        for trigger in &ax.triggers {
             if count >= MAX_INST_PER_AXIOM {
                 break;
             }
-            if name != trigger.func {
-                continue;
-            }
-            let candidate = BoogieExpr::App(name.clone(), args.clone());
-            let mut map: HashMap<&str, &BoogieExpr> = HashMap::default();
-            if !match_pattern(trigger.pattern, &candidate, &trigger.vars, &mut map) {
-                continue;
-            }
-            if map.len() != trigger.vars.len() {
-                continue;
-            }
-            let mut h = Fnv::new();
-            for &v in &trigger.vars {
-                h.feed_expr(map[v], 0);
-            }
-            if !state.instantiated.insert((ax.decl_idx, h.0)) {
-                continue;
-            }
-            if let Some(inst) = subst_simple(body, &map) {
-                count += 1;
-                let subst = trigger
-                    .vars
-                    .iter()
-                    .map(|&v| (v.to_owned(), map[v].clone()))
-                    .collect();
-                let step = ProofStep::AxiomInst {
-                    decl_idx: ax.decl_idx,
-                    subst,
-                };
-                progressed |= state.add(budget, step, inst)?.1;
+            let mut bindings_list: Vec<Vec<(String, BoogieExpr)>> = Vec::new();
+            let mut cur_map: HashMap<&str, BoogieExpr> = HashMap::default();
+            match_trigger_group(
+                trigger,
+                0,
+                &state.seen_apps,
+                &mut cur_map,
+                &mut bindings_list,
+                MAX_INST_PER_AXIOM - count,
+            );
+            for subst in bindings_list {
+                let mut h = Fnv::new();
+                for (_, val) in &subst {
+                    h.feed_expr(val, 0);
+                }
+                if !state.instantiated.insert((ax.decl_idx, h.0)) {
+                    continue;
+                }
+                let ref_map: HashMap<&str, &BoogieExpr> =
+                    subst.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                if let Some(inst) = subst_simple(body, &ref_map) {
+                    count += 1;
+                    let step = ProofStep::AxiomInst {
+                        decl_idx: ax.decl_idx,
+                        subst,
+                    };
+                    progressed |= state.add(budget, step, inst)?.1;
+                }
             }
         }
+    }
+    Some(progressed)
+}
+
+fn match_trigger_group<'a>(
+    trigger: &Trigger<'a>,
+    pat_idx: usize,
+    seen_apps: &HashMap<String, Vec<Vec<BoogieExpr>>>,
+    cur_map: &mut HashMap<&'a str, BoogieExpr>,
+    out: &mut Vec<Vec<(String, BoogieExpr)>>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    if pat_idx >= trigger.patterns.len() {
+        if cur_map.len() == trigger.vars.len() {
+            let mut ordered = Vec::with_capacity(trigger.vars.len());
+            for &v in &trigger.vars {
+                if let Some(val) = cur_map.get(v) {
+                    ordered.push((v.to_owned(), val.clone()));
+                } else {
+                    return;
+                }
+            }
+            out.push(ordered);
+        }
+        return;
+    }
+    let (fn_name, pattern) = trigger.patterns[pat_idx];
+    let Some(buckets) = seen_apps.get(fn_name) else {
+        return;
+    };
+    for args in buckets {
+        if out.len() >= limit {
+            return;
+        }
+        let candidate = BoogieExpr::App(fn_name.to_owned(), args.clone());
+        let mut local: HashMap<&str, &BoogieExpr> = HashMap::default();
+        if !match_pattern(pattern, &candidate, &trigger.vars, &mut local) {
+            continue;
+        }
+        let mut ok = true;
+        let mut added: Vec<&str> = Vec::new();
+        for (k, v) in local {
+            if let Some(existing) = cur_map.get(k) {
+                if existing != v {
+                    ok = false;
+                    break;
+                }
+            } else {
+                cur_map.insert(k, v.clone());
+                added.push(k);
+            }
+        }
+        if ok {
+            match_trigger_group(trigger, pat_idx + 1, seen_apps, cur_map, out, limit);
+        }
+        for k in added {
+            cur_map.remove(k);
+        }
+    }
+}
+
+fn collect_expr_syms<'a>(expr: &'a BoogieExpr, out: &mut HashSet<&'a str>) {
+    match expr {
+        BoogieExpr::Var(n) => {
+            out.insert(n.as_str());
+        }
+        BoogieExpr::App(n, args) => {
+            out.insert(n.as_str());
+            for a in args {
+                collect_expr_syms(a, out);
+            }
+        }
+        _ => for_each_child(expr, |c| collect_expr_syms(c, out)),
+    }
+}
+
+fn expr_shares_sym(expr: &BoogieExpr, syms: &HashSet<&str>) -> bool {
+    match expr {
+        BoogieExpr::Var(n) => syms.contains(n.as_str()),
+        BoogieExpr::App(n, args) => {
+            syms.contains(n.as_str()) || args.iter().any(|a| expr_shares_sym(a, syms))
+        }
+        BoogieExpr::Unary(_, e)
+        | BoogieExpr::BvZeroExtend(_, e)
+        | BoogieExpr::BvExtract(_, _, e)
+        | BoogieExpr::BvToInt(e)
+        | BoogieExpr::IntToBv(_, e)
+        | BoogieExpr::ConstArray(_, _, e) => expr_shares_sym(e, syms),
+        BoogieExpr::Binary(_, l, r) | BoogieExpr::Select(l, r) => {
+            expr_shares_sym(l, syms) || expr_shares_sym(r, syms)
+        }
+        BoogieExpr::Ite(c, t, e) | BoogieExpr::Store(c, t, e) => {
+            expr_shares_sym(c, syms) || expr_shares_sym(t, syms) || expr_shares_sym(e, syms)
+        }
+        _ => false,
+    }
+}
+
+fn is_clearly_bool_expr(expr: &BoogieExpr) -> bool {
+    matches!(
+        expr,
+        BoogieExpr::BoolLit(_)
+            | BoogieExpr::Unary(BUnOp::Not, _)
+            | BoogieExpr::Binary(
+                BBinOp::And
+                    | BBinOp::Or
+                    | BBinOp::Implies
+                    | BBinOp::Equiv
+                    | BBinOp::Eq
+                    | BBinOp::Neq
+                    | BBinOp::Lt
+                    | BBinOp::Le
+                    | BBinOp::Gt
+                    | BBinOp::Ge,
+                _,
+                _
+            )
+    )
+}
+
+fn ensure_true_intro(budget: &mut Budget, state: &mut BranchState) -> Option<FactId> {
+    if let Some(id) = state.true_fact {
+        return Some(id);
+    }
+    if let Some(id) = lookup_exact(&state.fact_ids, &state.facts, &BoogieExpr::BoolLit(true)) {
+        state.true_fact = Some(id);
+        return Some(id);
+    }
+    let id = state
+        .add(budget, ProofStep::TrueIntro, BoogieExpr::BoolLit(true))?
+        .0;
+    state.true_fact = Some(id);
+    Some(id)
+}
+
+fn ensure_not_false_intro(budget: &mut Budget, state: &mut BranchState) -> Option<FactId> {
+    if let Some(id) = state.not_false_fact {
+        return Some(id);
+    }
+    let expr = BoogieExpr::not(BoogieExpr::BoolLit(false));
+    if let Some(id) = lookup_exact(&state.fact_ids, &state.facts, &expr) {
+        state.not_false_fact = Some(id);
+        return Some(id);
+    }
+    let id = state.add(budget, ProofStep::NotFalseIntro, expr)?.0;
+    state.not_false_fact = Some(id);
+    Some(id)
+}
+
+fn can_prove_conj(expr: &BoogieExpr, state: &BranchState, depth: usize) -> bool {
+    if matches!(expr, BoogieExpr::BoolLit(true)) {
+        return true;
+    }
+    if lookup_exact(&state.fact_ids, &state.facts, expr).is_some() {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    if let BoogieExpr::Binary(BBinOp::And, l, r) = expr {
+        return can_prove_conj(l, state, depth - 1) && can_prove_conj(r, state, depth - 1);
+    }
+    false
+}
+
+fn ensure_conj_fact(
+    expr: &BoogieExpr,
+    budget: &mut Budget,
+    state: &mut BranchState,
+    depth: usize,
+) -> Option<FactId> {
+    if matches!(expr, BoogieExpr::BoolLit(true)) {
+        return ensure_true_intro(budget, state);
+    }
+    if let Some(id) = lookup_exact(&state.fact_ids, &state.facts, expr) {
+        return Some(id);
+    }
+    if depth == 0 {
+        return None;
+    }
+    if let BoogieExpr::Binary(BBinOp::And, l, r) = expr {
+        let lid = ensure_conj_fact(l, budget, state, depth - 1)?;
+        let rid = ensure_conj_fact(r, budget, state, depth - 1)?;
+        return Some(
+            state
+                .add(
+                    budget,
+                    ProofStep::AndIntro {
+                        left: lid,
+                        right: rid,
+                    },
+                    expr.clone(),
+                )?
+                .0,
+        );
+    }
+    None
+}
+
+fn apply_not_equiv_rules(
+    budget: &mut Budget,
+    state: &mut BranchState,
+    cur_id: FactId,
+    l: &BoogieExpr,
+    r: &BoogieExpr,
+) -> Option<bool> {
+    let mut progressed = false;
+    if let Some(lid) = lookup_exact(&state.fact_ids, &state.facts, l) {
+        progressed |= state
+            .add(
+                budget,
+                ProofStep::NotEquivElim {
+                    neq: cur_id,
+                    lhs: lid,
+                },
+                BoogieExpr::not(r.clone()),
+            )?
+            .1;
+    }
+    if let Some(rid) = lookup_exact(&state.fact_ids, &state.facts, r) {
+        progressed |= state
+            .add(
+                budget,
+                ProofStep::NotEquivElimRev {
+                    neq: cur_id,
+                    rhs: rid,
+                },
+                BoogieExpr::not(l.clone()),
+            )?
+            .1;
+    }
+    if let Some(nl_id) = find_negation(&state.fact_ids, &state.facts, l) {
+        progressed |= state
+            .add(
+                budget,
+                ProofStep::NotEquivElimNeg {
+                    neq: cur_id,
+                    not_lhs: nl_id,
+                },
+                r.clone(),
+            )?
+            .1;
+    }
+    if let Some(nr_id) = find_negation(&state.fact_ids, &state.facts, r) {
+        progressed |= state
+            .add(
+                budget,
+                ProofStep::NotEquivElimNegRev {
+                    neq: cur_id,
+                    not_rhs: nr_id,
+                },
+                l.clone(),
+            )?
+            .1;
     }
     Some(progressed)
 }
@@ -1679,7 +2201,7 @@ fn step_eq_rewrites(idx: &Index<'_>, budget: &mut Budget, state: &mut BranchStat
         return Some(false);
     }
     let mut progressed = false;
-    let mut eq_rewrites: Vec<(FactId, BoogieExpr, BoogieExpr)> = Vec::new();
+    let mut eq_rewrites: Vec<(FactId, BoogieExpr, BoogieExpr, bool)> = Vec::new();
     for (fi, f) in state.facts.iter().enumerate() {
         if eq_rewrites.len() >= 16 {
             break;
@@ -1688,40 +2210,45 @@ fn step_eq_rewrites(idx: &Index<'_>, budget: &mut Budget, state: &mut BranchStat
             continue;
         }
         if let BoogieExpr::Binary(BBinOp::Eq, l, r) = f {
+            let l_sz = expr_size(l);
+            let r_sz = expr_size(r);
             match (l.as_ref(), r.as_ref()) {
-                (BoogieExpr::App(name, _), _)
-                    if matches!(
-                        name.as_str(),
-                        "LitInt" | "LitBool" | "LitReal" | "LitSet" | "LitSeq"
-                    ) || name.starts_with("Unbox_")
-                        || name.starts_with("Box_") =>
+                (BoogieExpr::App(_, _), _)
+                    if !expr_contains_sub(r, l) && r_sz < l_sz && r_sz <= 64 =>
                 {
-                    if !expr_contains_sub(r, l) && expr_size(r) < expr_size(l) && expr_size(r) <= 64
-                    {
-                        eq_rewrites.push((FactId(fi), (**l).clone(), (**r).clone()));
-                    }
+                    eq_rewrites.push((FactId(fi), (**l).clone(), (**r).clone(), true));
                 }
                 (BoogieExpr::Var(v), _)
                     if !idx.bool_def_idx.contains_key(v.as_str())
                         && !matches!(r.as_ref(), BoogieExpr::Var(_))
                         && !expr_contains_sub(r, l)
-                        && expr_size(r) <= 64 =>
+                        && r_sz <= 64 =>
                 {
-                    eq_rewrites.push((FactId(fi), (**l).clone(), (**r).clone()));
+                    eq_rewrites.push((FactId(fi), (**l).clone(), (**r).clone(), r_sz < l_sz));
                 }
                 _ => {}
             }
         }
     }
     let cur_fact_count = state.facts.len();
-    for (eq_id, lhs, rhs) in eq_rewrites {
+    for (eq_id, lhs, rhs, size_reducing) in eq_rewrites {
+        let rhs_small = expr_size(&rhs) <= 16;
         for fi in 0..cur_fact_count {
             if fi == eq_id.0 {
                 continue;
             }
             let target = &state.facts[fi];
-            if is_decomposed_prop(target) || !is_ineq_or_not_ineq(target) || expr_size(target) > 128
-            {
+            if is_decomposed_prop(target) {
+                continue;
+            }
+            let t_sz = expr_size(target);
+            let allowed = if size_reducing {
+                t_sz <= 128
+            } else {
+                (is_ineq_or_not_ineq(target) && t_sz <= 128)
+                    || (rhs_small && t_sz <= 96 && is_rewritable_bool_target(target))
+            };
+            if !allowed {
                 continue;
             }
             let rw = replace_sub(target, &lhs, &rhs);
@@ -1740,6 +2267,17 @@ fn step_eq_rewrites(idx: &Index<'_>, budget: &mut Budget, state: &mut BranchStat
         }
     }
     Some(progressed)
+}
+
+fn is_rewritable_bool_target(expr: &BoogieExpr) -> bool {
+    match expr {
+        BoogieExpr::App(_, _) | BoogieExpr::Binary(BBinOp::And | BBinOp::Or, _, _) => true,
+        BoogieExpr::Unary(BUnOp::Not, inner) => matches!(
+            inner.as_ref(),
+            BoogieExpr::App(_, _) | BoogieExpr::Binary(BBinOp::And | BBinOp::Or, _, _)
+        ),
+        _ => false,
+    }
 }
 
 fn ensure_bool_def(
@@ -2201,26 +2739,16 @@ fn find_farkas_contradiction(idx: &Index<'_>, facts: &[BoogieExpr]) -> Option<Ve
             ineqs.push((FactId(fi), lin));
         }
     }
-    // Pairwise opposing single-variable cancellation: a*x + c1 <= 0, -b*x + c2 <= 0.
+    // Pairwise opposing scaled cancellation: m1 * l1 + m2 * l2 cancels all vars with c > 0.
     for i in 0..ineqs.len() {
         for j in (i + 1)..ineqs.len() {
             let (id1, ref l1) = ineqs[i];
             let (id2, ref l2) = ineqs[j];
-            if l1.coeffs.len() == l2.coeffs.len() && !l1.coeffs.is_empty() {
-                // Fast check for direct 1-to-1 opposite vectors (same scale ratio = 1).
-                let mut exact_opp = true;
-                for (k, &v1) in &l1.coeffs {
-                    if l2.coeffs.get(k).copied() != v1.checked_neg() {
-                        exact_opp = false;
-                        break;
-                    }
-                }
-                if exact_opp
-                    && let Some(c) = l1.constant.checked_add(l2.constant)
-                    && c > 0
-                {
-                    return Some(vec![(id1, 1), (id2, 1)]);
-                }
+            if l1.coeffs.len() == l2.coeffs.len()
+                && !l1.coeffs.is_empty()
+                && let Some((m1, m2)) = scaled_opposite_pair(l1, l2)
+            {
+                return Some(vec![(id1, m1), (id2, m2)]);
             }
         }
     }
@@ -2309,6 +2837,37 @@ fn find_farkas_contradiction(idx: &Index<'_>, facts: &[BoogieExpr]) -> Option<Ve
     find_simplex_farkas(&constraints)
 }
 
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn scaled_opposite_pair(l1: &Lin, l2: &Lin) -> Option<(i128, i128)> {
+    let (&k0, &v1) = l1.coeffs.iter().next()?;
+    let v2 = *l2.coeffs.get(&k0)?;
+    if v1 == 0 || v2 == 0 || (v1 > 0) == (v2 > 0) {
+        return None;
+    }
+    let g = gcd_u128(v1.unsigned_abs(), v2.unsigned_abs());
+    let m1 = i128::try_from(v2.unsigned_abs() / g).ok()?;
+    let m2 = i128::try_from(v1.unsigned_abs() / g).ok()?;
+    for (k, &a) in &l1.coeffs {
+        let b = *l2.coeffs.get(k)?;
+        if a.checked_mul(m1)?.checked_add(b.checked_mul(m2)?)? != 0 {
+            return None;
+        }
+    }
+    let c = l1
+        .constant
+        .checked_mul(m1)?
+        .checked_add(l2.constant.checked_mul(m2)?)?;
+    (c > 0).then_some((m1, m2))
+}
+
 fn find_first_ite_cond(expr: &BoogieExpr) -> Option<BoogieExpr> {
     if is_decomposed_prop(expr) {
         return None;
@@ -2395,9 +2954,7 @@ fn expr_to_lin(expr: &BoogieExpr) -> Option<Lin> {
         }
         BoogieExpr::Binary(BBinOp::Mul, l, r) => {
             for (literal, factor) in [(l, r), (r, l)] {
-                if let BoogieExpr::IntLit(s) = literal.as_ref()
-                    && let Ok(k) = s.parse::<i128>()
-                {
+                if let Some(k) = as_int_const(literal) {
                     let mut out = Lin::default();
                     out.add_scaled(&expr_to_lin(factor)?, k)?;
                     return Some(out);
@@ -2408,6 +2965,14 @@ fn expr_to_lin(expr: &BoogieExpr) -> Option<Lin> {
         BoogieExpr::Var(_) | BoogieExpr::App(_, _) | BoogieExpr::Select(_, _) => {
             Some(Lin::atom(expr))
         }
+        _ => None,
+    }
+}
+
+fn as_int_const(expr: &BoogieExpr) -> Option<i128> {
+    match expr {
+        BoogieExpr::IntLit(s) => s.parse::<i128>().ok(),
+        BoogieExpr::Unary(BUnOp::Neg, inner) => as_int_const(inner)?.checked_neg(),
         _ => None,
     }
 }

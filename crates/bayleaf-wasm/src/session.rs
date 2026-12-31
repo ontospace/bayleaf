@@ -121,7 +121,73 @@ impl Output {
     }
 
     fn push_json_string(&mut self, s: &str) -> Result<(), OutputError> {
-        self.push(&json_string(s))
+        use std::fmt::Write as _;
+        // Reserve conservatively for quotes + input length; grow via push() if escapes expand it.
+        let mut esc_len = 2_usize;
+        for b in s.bytes() {
+            esc_len = esc_len
+                .checked_add(match b {
+                    b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+                    0..=0x1F => 6,
+                    _ => 1,
+                })
+                .ok_or(OutputError::TooLarge(self.limit))?;
+        }
+        let len = self.text.len();
+        let needed = len
+            .checked_add(esc_len)
+            .filter(|&n| n <= self.limit)
+            .ok_or(OutputError::TooLarge(self.limit))?;
+        let capacity = self.text.capacity();
+        if needed > capacity {
+            let doubled = capacity.saturating_mul(2).min(self.limit).max(needed);
+            if self.text.try_reserve_exact(doubled - len).is_err() {
+                self.text
+                    .try_reserve_exact(esc_len)
+                    .map_err(|_| OutputError::OutOfMemory)?;
+            }
+        }
+        self.text.push('"');
+        let bytes = s.as_bytes();
+        let mut start = 0_usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            let esc = match b {
+                b'"' => Some("\\\""),
+                b'\\' => Some("\\\\"),
+                0x08 => Some("\\b"),
+                0x0C => Some("\\f"),
+                b'\n' => Some("\\n"),
+                b'\r' => Some("\\r"),
+                b'\t' => Some("\\t"),
+                0..=0x1F => {
+                    if i > start
+                        && let Some(chunk) = s.get(start..i)
+                    {
+                        self.text.push_str(chunk);
+                    }
+                    let _ = write!(self.text, "\\u{b:04x}");
+                    start = i + 1;
+                    continue;
+                }
+                _ => None,
+            };
+            if let Some(rep) = esc {
+                if i > start
+                    && let Some(chunk) = s.get(start..i)
+                {
+                    self.text.push_str(chunk);
+                }
+                self.text.push_str(rep);
+                start = i + 1;
+            }
+        }
+        if start < bytes.len()
+            && let Some(tail) = s.get(start..)
+        {
+            self.text.push_str(tail);
+        }
+        self.text.push('"');
+        Ok(())
     }
 }
 
@@ -399,7 +465,11 @@ impl Writer<'_> {
             if self.shape.rich {
                 out.push(&format!("\"fast_path_steps\":{fast_path_steps},"))?;
             }
-            prepared.session_vc_smt2(i, self.opts)
+            if proved_all {
+                Some(String::new())
+            } else {
+                prepared.session_vc_smt2(i, self.opts)
+            }
         } else {
             let vc = &prepared.vcs[i];
             out.push(&format!(

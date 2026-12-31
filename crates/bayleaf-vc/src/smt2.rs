@@ -718,8 +718,22 @@ pub fn emit_vc_delta_smt2<S: std::hash::BuildHasher>(
     cache: &DeclSmtCache<'_>,
 ) -> String {
     let mut out = String::with_capacity(8_192);
-    let items = [(plan, pruned)];
-    write_delta_decls(&mut out, &items, shared_set, shared_indices, cache, 0);
+    let delta_indices: Vec<usize> = pruned
+        .indices
+        .iter()
+        .copied()
+        .filter(|idx| !shared_set.contains(idx))
+        .collect();
+    write_decls_before_axioms(
+        &mut out,
+        &cache.entries(delta_indices.iter().copied()),
+        shared_indices.iter().map(|&idx| &cache.decls[idx]),
+    );
+    for idx in delta_indices {
+        if is_axiom(&cache.decls[idx]) {
+            write_batch_axiom(&mut out, cache.get(idx), &[0], 1, false);
+        }
+    }
     write_plan_tail(&mut out, plan);
     out
 }

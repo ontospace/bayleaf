@@ -126,6 +126,108 @@ pub fn report_cli_error(err: &CliError, stdout: &mut impl io::Write) -> ExitValu
     err.exit
 }
 
+/// Prepared state returned on a Tier 1 program-cache miss so the worker thread skips repeating
+/// input preparation, Z3 version discovery, key derivation, and manifest hashing.
+pub struct ProgramCacheMiss {
+    opts: DafnyOptions,
+    cache_ctx: Option<(ProgramCache, String)>,
+}
+
+/// Result of checking the Tier 1 whole-program cache before spawning the deep-stack thread.
+pub enum ProgramCacheCheck {
+    /// Cache hit; output and logs have already been written to `stdout`.
+    Hit(ExitValue),
+    /// Cache miss (or caching unavailable); pass into [`run_after_program_cache_miss`].
+    Miss(Box<ProgramCacheMiss>),
+}
+
+fn replay_program_cache_entry(
+    entry: &ProgramCacheEntry,
+    opts: &DafnyOptions,
+    stdout: &mut impl io::Write,
+    total_us: u128,
+) -> ExitValue {
+    let _ = stdout.write_all(&entry.diag_stdout);
+    // The logs come between the summary and the message about warnings.
+    let summary = &entry.summary_stdout;
+    let (summary, has_message) = summary
+        .strip_suffix(WARNINGS_FAILED_MSG)
+        .map_or((summary.as_slice(), false), |s| (s, true));
+    let _ = stdout.write_all(summary);
+    if let Err(exit) = write_log_formats(opts, &entry.log_members, stdout) {
+        return exit;
+    }
+    if has_message {
+        let _ = stdout.write_all(WARNINGS_FAILED_MSG);
+    }
+    if profile_enabled() {
+        eprintln!(
+            "{{\"profile\":\"bayleaf\",\"cache_tier\":\"program\",\"total_us\":{total_us},\"inc_hits\":0,\"inc_misses\":0,\"vc_cache_hits\":0,\"vc_cache_misses\":0}}"
+        );
+    }
+    exit_if_requested(entry.exit, opts, stdout)
+}
+
+/// Check the Tier 1 whole-program cache before spawning a deep-stack worker thread, returning
+/// the prepared options and cache key on a miss so they are not recomputed.
+pub fn check_program_cache(opts: &DafnyOptions, stdout: &mut impl io::Write) -> ProgramCacheCheck {
+    let mut sink = io::sink();
+    let Ok(prepared_opts) = inputs::prepare_inputs(opts, false, &mut sink) else {
+        return ProgramCacheCheck::Miss(Box::new(ProgramCacheMiss {
+            opts: opts.clone(),
+            cache_ctx: None,
+        }));
+    };
+    let use_prog_cache =
+        opts.command == Command::Verify && can_use_program_cache(&prepared_opts, None);
+    let cache_ctx = use_prog_cache.then(|| {
+        let z3_ver = active_z3_version(&prepared_opts);
+        let cache = ProgramCache::new();
+        let key = ProgramCache::program_key(&prepared_opts, &z3_ver);
+        (cache, key)
+    });
+    if let Some((ref cache, ref key)) = cache_ctx
+        && let Some(entry) = cache.lookup(key)
+    {
+        return ProgramCacheCheck::Hit(replay_program_cache_entry(
+            &entry,
+            &prepared_opts,
+            stdout,
+            0,
+        ));
+    }
+    ProgramCacheCheck::Miss(Box::new(ProgramCacheMiss {
+        opts: prepared_opts,
+        cache_ctx,
+    }))
+}
+
+/// Run the pipeline after [`check_program_cache`] returned [`ProgramCacheCheck::Miss`], reusing
+/// the already-prepared options and skipping a duplicate manifest hash / lookup.
+pub fn run_after_program_cache_miss(
+    miss: Box<ProgramCacheMiss>,
+    stdout: &mut impl io::Write,
+) -> ExitValue {
+    match miss.opts.command {
+        Command::Version => {
+            let _ = writeln!(stdout, "{DAFNY_COMPAT_VERSION}");
+            ExitValue::Success
+        }
+        Command::Help => {
+            let _ = stdout.write_all(HELP_TEXT.as_bytes());
+            ExitValue::Success
+        }
+        Command::Resolve | Command::Verify => {
+            let prechecked = match miss.cache_ctx {
+                Some((cache, key)) => PrecheckedCache::Ready(cache, key),
+                None => PrecheckedCache::Disabled,
+            };
+            run_resolve_or_verify(&miss.opts, None, stdout, prechecked)
+        }
+        _ => run_with_options(&miss.opts, None, stdout),
+    }
+}
+
 /// Check the Tier 1 whole-program cache before spawning a deep-stack worker thread.
 ///
 /// Returns `Some(exit)` on a cache hit after writing cached output and logs to `stdout`.
@@ -136,33 +238,10 @@ pub fn try_program_cache_hit(
     if opts.command != Command::Verify {
         return None;
     }
-    let mut sink = io::sink();
-    let opts = inputs::prepare_inputs(opts, false, &mut sink).ok()?;
-    if !can_use_program_cache(&opts, None) {
-        return None;
+    match check_program_cache(opts, stdout) {
+        ProgramCacheCheck::Hit(exit) => Some(exit),
+        ProgramCacheCheck::Miss(_) => None,
     }
-    let z3_ver = active_z3_version(&opts);
-    let cache = ProgramCache::new();
-    let key = ProgramCache::program_key(&opts, &z3_ver);
-    let entry = cache.lookup(&key)?;
-    let _ = stdout.write_all(&entry.diag_stdout);
-    let summary = &entry.summary_stdout;
-    let (summary, has_message) = summary
-        .strip_suffix(WARNINGS_FAILED_MSG)
-        .map_or((summary.as_slice(), false), |s| (s, true));
-    let _ = stdout.write_all(summary);
-    if let Err(exit) = write_log_formats(&opts, &entry.log_members, stdout) {
-        return Some(exit);
-    }
-    if has_message {
-        let _ = stdout.write_all(WARNINGS_FAILED_MSG);
-    }
-    if profile_enabled() {
-        eprintln!(
-            "{{\"profile\":\"bayleaf\",\"cache_tier\":\"program\",\"total_us\":0,\"inc_hits\":0,\"inc_misses\":0,\"vc_cache_hits\":0,\"vc_cache_misses\":0}}"
-        );
-    }
-    Some(exit_if_requested(entry.exit, &opts, stdout))
 }
 
 /// Run the pipeline using pre-parsed options and optional in-memory stdin buffer (useful for tests).
@@ -184,7 +263,9 @@ pub fn run_with_options(
             let _ = stdout.write_all(HELP_TEXT.as_bytes());
             ExitValue::Success
         }
-        Command::Resolve | Command::Verify => run_resolve_or_verify(opts, stdin_override, stdout),
+        Command::Resolve | Command::Verify => {
+            run_resolve_or_verify(opts, stdin_override, stdout, PrecheckedCache::NotChecked)
+        }
         Command::Translate | Command::Build | Command::Run | Command::Test => {
             codegen::run_codegen(opts, stdin_override, stdout)
         }
@@ -226,44 +307,45 @@ fn exit_if_requested(
     exit
 }
 
+enum PrecheckedCache {
+    NotChecked,
+    Disabled,
+    Ready(ProgramCache, String),
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_resolve_or_verify(
     opts: &DafnyOptions,
     stdin_override: Option<String>,
     stdout: &mut impl io::Write,
+    prechecked_cache: PrecheckedCache,
 ) -> ExitValue {
     let prof = profile_enabled();
     let t_total = Instant::now();
-    let use_prog_cache = can_use_program_cache(opts, stdin_override.as_deref());
-    let prog_cache_ctx = use_prog_cache.then(|| {
-        let z3_ver = active_z3_version(opts);
-        let cache = ProgramCache::new();
-        let key = ProgramCache::program_key(opts, &z3_ver);
-        (cache, key)
-    });
-    if let Some((ref cache, ref key)) = prog_cache_ctx
-        && let Some(entry) = cache.lookup(key)
-    {
-        let _ = stdout.write_all(&entry.diag_stdout);
-        // The logs come between the summary and the message about warnings.
-        let summary = &entry.summary_stdout;
-        let (summary, has_message) = (summary.strip_suffix(WARNINGS_FAILED_MSG))
-            .map_or((summary.as_slice(), false), |summary| (summary, true));
-        let _ = stdout.write_all(summary);
-        if let Err(exit) = write_log_formats(opts, &entry.log_members, stdout) {
-            return exit;
+    let (use_prog_cache, prog_cache_ctx) = match prechecked_cache {
+        PrecheckedCache::Disabled => (false, None),
+        PrecheckedCache::Ready(cache, key) => (true, Some((cache, key))),
+        PrecheckedCache::NotChecked => {
+            let use_prog_cache = can_use_program_cache(opts, stdin_override.as_deref());
+            let ctx = use_prog_cache.then(|| {
+                let z3_ver = active_z3_version(opts);
+                let cache = ProgramCache::new();
+                let key = ProgramCache::program_key(opts, &z3_ver);
+                (cache, key)
+            });
+            if let Some((ref cache, ref key)) = ctx
+                && let Some(entry) = cache.lookup(key)
+            {
+                return replay_program_cache_entry(
+                    &entry,
+                    opts,
+                    stdout,
+                    t_total.elapsed().as_micros(),
+                );
+            }
+            (use_prog_cache, ctx)
         }
-        if has_message {
-            let _ = stdout.write_all(WARNINGS_FAILED_MSG);
-        }
-        if prof {
-            let total_us = t_total.elapsed().as_micros();
-            eprintln!(
-                "{{\"profile\":\"bayleaf\",\"cache_tier\":\"program\",\"total_us\":{total_us},\"inc_hits\":0,\"inc_misses\":0,\"vc_cache_hits\":0,\"vc_cache_misses\":0}}"
-            );
-        }
-        return exit_if_requested(entry.exit, opts, stdout);
-    }
+    };
 
     let elapsed_us = |since: Instant| {
         if prof { since.elapsed().as_micros() } else { 0 }
