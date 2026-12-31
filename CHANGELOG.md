@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-31
+
+- Expanded the pure-Rust prover fast path and reduced driver, WASM, and VC overhead (#62).
+- Synced upstream Dafny `nightly-2026-12-28-60a6cc8` (#58, #63).
+- Migrated `DafnySet` from Z3 `(Array DafnyBox Bool)` to an uninterpreted `DafnySet` sort with upstream set cardinality/absorption axioms and alpha-canonical comprehension sharing across default fuel layers (#64).
+
 ## [0.8.0] - 2026-12-31
 
 - Added `bayleaf` and `dafny` CLI bin wrappers to `@ontoapp/bayleaf` (`npm/bayleaf/bin/bayleaf.mjs` and `wasm-cli.mjs`) that automatically use a native binary (from `BAYLEAF_PATH`, version-pinned `~/.cache/bayleaf`, `PATH`, or SHA-256-verified first-run download from GitHub Releases) and fall back to the bundled WebAssembly solver (`BAYLEAF_MODE=wasm`, fast-path prover + external `z3` or `z3-solver` when needed). Keeps pure-WASM `workerd` exports (`.` and `./wasm`) unchanged with zero `optionalDependencies`.
