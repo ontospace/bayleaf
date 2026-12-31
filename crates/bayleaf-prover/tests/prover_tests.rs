@@ -627,3 +627,198 @@ fn a_resource_limit_leaves_the_vc_to_z3() {
     plan.resource_limit = Some(1);
     assert_eq!(try_prove_unsat(&decls, &plan, &empty_pruned(&decls)), None);
 }
+
+#[test]
+fn simplex_farkas_proves_multi_var_system_with_equalities() {
+    let decls = vec![
+        konst("x", BoogieSort::Int, false),
+        konst("y", BoogieSort::Int, false),
+        konst("z", BoogieSort::Int, false),
+    ];
+    let x = BoogieExpr::var("x");
+    let y = BoogieExpr::var("y");
+    let z = BoogieExpr::var("z");
+    // x == y + z, y >= 3, z >= 4, x <= 6  ==>  UNSAT (3 + 4 = 7 > 6)
+    let goal = BoogieExpr::and(
+        BoogieExpr::and(
+            BoogieExpr::eq(
+                x.clone(),
+                BoogieExpr::bin(BBinOp::Add, y.clone(), z.clone()),
+            ),
+            BoogieExpr::bin(BBinOp::Ge, y, BoogieExpr::int(3)),
+        ),
+        BoogieExpr::and(
+            BoogieExpr::bin(BBinOp::Ge, z, BoogieExpr::int(4)),
+            BoogieExpr::bin(BBinOp::Le, x, BoogieExpr::int(6)),
+        ),
+    );
+    let plan = mk_plan(Vec::new(), Vec::new(), goal);
+    assert_proves(&decls, &plan, &empty_pruned(&decls), "simplex eq+ineq");
+
+    // Feasible counterpart: x <= 7  ==>  must NOT prove
+    let x2 = BoogieExpr::var("x");
+    let y2 = BoogieExpr::var("y");
+    let z2 = BoogieExpr::var("z");
+    let sat_goal = BoogieExpr::and(
+        BoogieExpr::and(
+            BoogieExpr::eq(
+                x2.clone(),
+                BoogieExpr::bin(BBinOp::Add, y2.clone(), z2.clone()),
+            ),
+            BoogieExpr::bin(BBinOp::Ge, y2, BoogieExpr::int(3)),
+        ),
+        BoogieExpr::and(
+            BoogieExpr::bin(BBinOp::Ge, z2, BoogieExpr::int(4)),
+            BoogieExpr::bin(BBinOp::Le, x2, BoogieExpr::int(7)),
+        ),
+    );
+    let sat_plan = mk_plan(Vec::new(), Vec::new(), sat_goal);
+    assert!(try_prove_unsat(&decls, &sat_plan, &empty_pruned(&decls)).is_none());
+}
+
+#[test]
+fn ite_true_and_ite_false_prove_and_checker_rejects_bad_ite_false() {
+    let decls = vec![
+        konst("c", BoogieSort::Bool, false),
+        konst("x", BoogieSort::Int, false),
+    ];
+    let c = BoogieExpr::var("c");
+    let x = BoogieExpr::var("x");
+    let ite = BoogieExpr::Ite(
+        Box::new(c.clone()),
+        Box::new(BoogieExpr::int(1)),
+        Box::new(BoogieExpr::int(2)),
+    );
+    // Goal: (x == ite(c, 1, 2)) && (x < 1) -> UNSAT via BoolSplit(c) + IteTrue/IteFalse + Farkas!
+    let goal = BoogieExpr::and(
+        BoogieExpr::bin(BBinOp::Eq, x.clone(), ite),
+        BoogieExpr::bin(BBinOp::Lt, x, BoogieExpr::int(1)),
+    );
+    let plan = mk_plan(
+        vec![("c", BoogieSort::Bool), ("x", BoogieSort::Int)],
+        vec![],
+        goal,
+    );
+    let pruned = empty_pruned(&decls);
+    assert_proves(&decls, &plan, &pruned, "ite bool split proof");
+
+    // Checker must reject IteFalse applied to a positive (non-negated) fact.
+    let bad_plan = mk_plan(vec![("c", BoogieSort::Bool)], vec![], c);
+    let bad_cert = ProofCert {
+        root: Refutation {
+            steps: vec![
+                ProofStep::Goal,
+                ProofStep::IteFalse {
+                    not_cond: FactId(0),
+                    then_br: BoogieExpr::int(1),
+                    else_br: BoogieExpr::int(2),
+                },
+            ],
+            end: RefutationEnd::FalseFact(FactId(1)),
+        },
+    };
+    assert!(verify_proof(&decls, &bad_plan, &empty_pruned(&decls), &bad_cert).is_err());
+}
+
+#[test]
+fn prove_assertions_slices_and_reports_partial_mask() {
+    let decls = vec![
+        konst("x", BoogieSort::Int, false),
+        konst("y", BoogieSort::Int, false),
+    ];
+    let x = BoogieExpr::var("x");
+    let y = BoogieExpr::var("y");
+    let bool_defs = vec![
+        ("bb_in_0", BoogieExpr::BoolLit(true)),
+        (
+            "step_0",
+            BoogieExpr::and(
+                BoogieExpr::var("bb_in_0"),
+                BoogieExpr::bin(BBinOp::Ge, x.clone(), BoogieExpr::int(0)),
+            ),
+        ),
+        (
+            "bayleaf_fail_0",
+            BoogieExpr::and(
+                BoogieExpr::var("step_0"),
+                BoogieExpr::not(BoogieExpr::bin(BBinOp::Ge, x, BoogieExpr::int(0))),
+            ),
+        ),
+        (
+            "bayleaf_fail_1",
+            BoogieExpr::and(
+                BoogieExpr::var("step_0"),
+                BoogieExpr::not(BoogieExpr::bin(BBinOp::Ge, y, BoogieExpr::int(0))),
+            ),
+        ),
+    ];
+    let mut plan = mk_plan(
+        vec![("x", BoogieSort::Int), ("y", BoogieSort::Int)],
+        bool_defs,
+        BoogieExpr::or(
+            BoogieExpr::var("bayleaf_fail_0"),
+            BoogieExpr::var("bayleaf_fail_1"),
+        ),
+    );
+    let meta = |id: usize| bayleaf_boogie::AssertMeta {
+        id,
+        span: bayleaf_core::Span::dummy(),
+        related: None,
+        related_message: None,
+        nested: Vec::new(),
+        message: format!("a{id}"),
+        kind: "assertion violation",
+        is_split_here: false,
+        is_path_split: false,
+        is_focus: false,
+        is_forced: false,
+        track_id: None,
+    };
+    plan.assertions = vec![
+        (meta(0), "bayleaf_fail_0".to_owned()),
+        (meta(1), "bayleaf_fail_1".to_owned()),
+    ];
+    let mask = bayleaf_prover::prove_assertions(&decls, &plan, &empty_pruned(&decls));
+    assert_eq!(mask, vec![true, false]);
+}
+
+#[test]
+fn ground_bitvec_eval_proves_and_rejects_correctly() {
+    let decls: Vec<BoogieDecl> = Vec::new();
+    let bad = BoogieExpr::bin(
+        BBinOp::BvULt,
+        BoogieExpr::bin(
+            BBinOp::BvAdd,
+            BoogieExpr::BvLit("3".to_owned(), 8),
+            BoogieExpr::BvLit("4".to_owned(), 8),
+        ),
+        BoogieExpr::BvLit("5".to_owned(), 8),
+    );
+    let plan = mk_plan(Vec::new(), Vec::new(), bad);
+    assert_proves(&decls, &plan, &empty_pruned(&decls), "ground bv 3+4 < 5");
+
+    let good = BoogieExpr::bin(
+        BBinOp::BvULt,
+        BoogieExpr::BvLit("3".to_owned(), 8),
+        BoogieExpr::BvLit("5".to_owned(), 8),
+    );
+    let sat_plan = mk_plan(Vec::new(), Vec::new(), good);
+    assert!(try_prove_unsat(&decls, &sat_plan, &empty_pruned(&decls)).is_none());
+}
+
+#[test]
+fn checker_rejects_negative_inequality_multiplier_in_farkas() {
+    let decls = vec![konst("x", BoogieSort::Int, false)];
+    let goal = BoogieExpr::bin(BBinOp::Le, BoogieExpr::var("x"), BoogieExpr::int(0));
+    let plan = mk_plan(Vec::new(), Vec::new(), goal);
+    let bad_cert = ProofCert {
+        root: Refutation {
+            steps: vec![ProofStep::Goal],
+            end: RefutationEnd::FarkasLia {
+                terms: vec![(FactId(0), -1)],
+            },
+        },
+    };
+    let err = verify_proof(&decls, &plan, &empty_pruned(&decls), &bad_cert);
+    assert_eq!(err, Err(ProofError::InvalidFarkasMultiplier(-1)));
+}

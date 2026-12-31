@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use bayleaf_core::{Diagnostic, FileId, Span};
+use bayleaf_core::{Diagnostic, FastHashMap, FastHashSet, FileId, Span};
 use bayleaf_syntax::{BinOp, ExportDecl};
 
 use crate::model::hir::{
@@ -311,6 +311,7 @@ pub struct ResolverCtx {
     /// The attributes of quantifiers and comprehensions that change the search for triggers.
     pub trigger_attrs: HashMap<Span, TriggerAttrs>,
     pub included_files: HashSet<FileId>,
+    pub library_files: FastHashSet<FileId>,
     /// All written types. A type that is resolved again is here again.
     pub written_types: Vec<WrittenType>,
     /// The byte offset of the start of each line.
@@ -349,15 +350,15 @@ pub struct ResolverCtx {
     /// The token of the first `modifies` expression of each loop, for the span of the loop.
     pub loop_frame_tokens: HashMap<Span, Span>,
     pub bind_or_return_info: HashMap<Span, (Ty, bool)>,
-    datatype_idx: HashMap<DefId, usize>,
-    class_idx: HashMap<DefId, usize>,
-    trait_idx: HashMap<DefId, usize>,
-    newtype_idx: HashMap<DefId, usize>,
-    subset_idx: HashMap<DefId, usize>,
-    opaque_idx: HashMap<DefId, usize>,
-    const_idx: HashMap<DefId, usize>,
-    function_idx: HashMap<DefId, usize>,
-    method_idx: HashMap<DefId, usize>,
+    datatype_idx: FastHashMap<DefId, usize>,
+    class_idx: FastHashMap<DefId, usize>,
+    trait_idx: FastHashMap<DefId, usize>,
+    newtype_idx: FastHashMap<DefId, usize>,
+    subset_idx: FastHashMap<DefId, usize>,
+    opaque_idx: FastHashMap<DefId, usize>,
+    const_idx: FastHashMap<DefId, usize>,
+    function_idx: FastHashMap<DefId, usize>,
+    method_idx: FastHashMap<DefId, usize>,
     method_names: HashSet<String>,
     next_def_id: u32,
     next_local_id: u32,
@@ -418,6 +419,7 @@ impl ResolverCtx {
             bare_patterns: None,
             trigger_attrs: HashMap::new(),
             included_files: HashSet::new(),
+            library_files: FastHashSet::default(),
             written_types: Vec::new(),
             line_starts: HashMap::new(),
             report_unresolved_types: false,
@@ -437,15 +439,15 @@ impl ResolverCtx {
             loop_frame_tokens: HashMap::new(),
             assign_tokens: HashMap::new(),
             bind_or_return_info: HashMap::new(),
-            datatype_idx: HashMap::new(),
-            class_idx: HashMap::new(),
-            trait_idx: HashMap::new(),
-            newtype_idx: HashMap::new(),
-            subset_idx: HashMap::new(),
-            opaque_idx: HashMap::new(),
-            const_idx: HashMap::new(),
-            function_idx: HashMap::new(),
-            method_idx: HashMap::new(),
+            datatype_idx: FastHashMap::default(),
+            class_idx: FastHashMap::default(),
+            trait_idx: FastHashMap::default(),
+            newtype_idx: FastHashMap::default(),
+            subset_idx: FastHashMap::default(),
+            opaque_idx: FastHashMap::default(),
+            const_idx: FastHashMap::default(),
+            function_idx: FastHashMap::default(),
+            method_idx: FastHashMap::default(),
             method_names: HashSet::new(),
             next_def_id: 0,
             next_local_id: 0,
@@ -1198,7 +1200,7 @@ impl LocalScope {
 
 /// The item with this ID. An index with all items also knows which IDs are not there.
 fn find_by_id<'a, T>(
-    index: &HashMap<DefId, usize>,
+    index: &FastHashMap<DefId, usize>,
     items: &'a [T],
     id: DefId,
     id_of: impl Fn(&T) -> DefId,

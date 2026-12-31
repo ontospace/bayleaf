@@ -10,7 +10,7 @@ A pure-Rust, drop-in replacement for upstream Dafny nightly (currently pinned to
 Try Dafny nightly directly in your browser (100% client-side WebAssembly, no server required): **[https://ontospace.github.io/bayleaf/](https://ontospace.github.io/bayleaf/)**
 
 - Live parse/resolve diagnostics, hover signatures, go-to-definition, outline, and formatter
-- Pure-Rust fast-path proofs (`bayleaf-prover`) + lazy-loaded Z3 WASM with counterexamples
+- Pure-Rust fast-path proofs (`bayleaf-prover` with per-assertion slicing, assertion narrowing, exact Dual Simplex, `IteTrue`/`IteFalse`, and ground BitVec evaluation) + lazy-loaded Z3 WASM with counterexamples
 - Multi-file `include` tabs and bundled Dafny nightly standard library (`Std.*`)
 - Boogie `3.5.8` IR, SMT-LIB2 delta, and `--log-format json` inspection
 - Lazy-loaded 6-target translation (`rs`, `js`, `py`, `go`, `cs`, `java`) and sandboxed JS execution (`Main()` and `{:test}`)
@@ -154,36 +154,66 @@ PATH="$PWD/.cache/bayleaf-bin:$PATH" lsc check --backend=dafny path/to/file.ts
 - Bundled upstream Dafny nightly standard library `.doo` archives and statically linked in-process Z3 solver on native targets.
 - Code generation across all six Dafny targets: Rust (`rs`), JavaScript (`js`), Python (`py`), Go (`go`), C# (`cs`), and Java (`java`).
 - Verified against the pinned upstream Dafny nightly (`nightly-2026-12-26-97b3bc0`) LitTest suite:
-  - Parse and resolve: `1856/1856` (`100.0%`, `367` negative cases matched)
-  - Verify: `856/856` (`100.0%`, `0` SMT-LIB errors)
-  - Compile and execute: `47/47` on `rs` and `48/48` on `js` (`100.0%`). A test that Dafny refuses for a target passes if `bayleaf` refuses it with the same exit code; for features that Dafny does not support, the first error must also be the same.
+  - Parse and resolve: `1767/1767` (`100.0%`, `353` negative parse/resolve cases matched, `112` non-standalone/CLI tests skipped)
+  - Verify: `807/807` (`100.0%`, `0` timeouts, `0` SMT-LIB errors, `666` non-verify/error tests skipped)
+  - Compile and execute: `44/44` on `rs` and `45/45` on `js` (`100.0%`). A test that Dafny refuses for a target passes if `bayleaf` refuses it with the same exit code; for features that Dafny does not support, the first error must also be the same.
   - Mutation soundness: `12/12` broken proofs rejected with exit code `4`, `0` false accepts
+- Release builds use fat LTO (`lto = "fat"`, `codegen-units = 1`) and Profile-Guided Optimization (`just build-pgo`), plus an `Unsat`-only shared-preamble Z3 fast path and bounded pure-Rust prover slicing (explicit `{:rlimit}` VCs always go to Z3).
 
 ## Benchmarks
 
-Measured sequentially against Dafny `4.11.0` (.NET) with `--release` builds on Apple M2 Max (`Darwin arm64`), `rustc 1.100.0`, and statically bundled Z3 `5.4.1`:
+Measured sequentially with `--release` builds on Apple Silicon (`Darwin arm64`), `rustc 1.100.1`, and statically bundled Z3 `5.4.1`:
 
-| Workload | Dafny `4.11.0` | `bayleaf` | Speedup |
+### `bayleaf v0.7.0` (PGO + fat LTO) vs `v0.6.1`
+
+| Workload | `v0.6.1` | `v0.7.0` | Speedup |
 |---|---:|---:|---:|
-| CLI cold start (`--version`, 10-run avg) | `116.9 ms` | `7.3 ms` | **`16.0x`** |
-| Resolve (10 `.dfy` files) | `5.631 s` | `0.158 s` | **`35.6x`** |
-| Verify cold (`--no-cache`, 10 files <= 500 lines) | `13.796 s` | `0.478 s` | **`28.9x`** |
-| Verify warm (SHA-256 VC cache, same 10 files) | `13.796 s` | `0.185 s` | **`74.6x`** |
+| CLI cold start (`--version`, 20-run avg) | `21.2 ms` | `10.8 ms` | **`1.97x`** |
+| Upstream LitTest parse/resolve (`1,767` files, fat LTO) | `109.42 s` | `33.18 s` | **`3.30x`** |
+| Upstream LitTest verify (`807` files, fat LTO) | `599.67 s` (2 timeouts) | `247.23 s` (0 timeouts) | **`2.43x`** |
+| Standard libraries (`--standard-libraries`, 3 files) | `12.31 s` | `5.78 s`–`7.97 s` | **`1.54x–2.13x`** |
+| `dafny1` cold passing (7 files) | `27.14 s` | `19.64 s` | **`1.38x`** |
+| Hard/failing parity suite (9 files cold) | `71.11 s` | `48.59 s` | **`1.46x`** |
+| `dafny1/BinaryTree.dfy` | `5.43 s` | `1.50 s` | **`3.63x`** |
+| `dafny1/ListReverse.dfy` | `123.5 ms` | `33.4 ms`–`39.7 ms` | **`3.11x–3.70x`** |
+| `dafny1/FindZero.dfy` | `210.7 ms` | `73.8 ms` | **`2.86x`** |
+| `dafny1/SchorrWaite.dfy` VC prep / prover | `840.4 / 1,455.3 ms` | `75.2 / 228.8 ms` | **`11.18x / 6.36x`** |
+| `dafny1/PriorityQueue.dfy` | `15.21 s` (`rc=4`) | `8.08 s` (`rc=0`) | **`1.88x` (now passes)** |
+| `ghost/Aliasing.dfy` (pure-Rust prover, 2/2) | `43.5 ms` | `11.0 ms` (`2.6 ms` in-proc) | **`3.95x`** |
+| `bayleaf-wasm` unit tests (`.wasm`: `2.68 MB` gzipped) | `33.60 s` | `4.88 s` | **`6.89x`** |
 
-Compared head-to-head against `bayleaf v0.2.0`, `v0.3.0` is `2.17x` faster on median cold verification (`1.247 s` to `0.576 s` across 5 interleaved runs, `2.57x` less CPU time).
+### `bayleaf v0.7.0` (PGO + fat LTO) vs upstream Dafny (`compat-harness --bench-parity`)
+
+| File | Upstream Dafny | `bayleaf v0.7.0` | Speedup | Exit |
+|---|---:|---:|---:|---:|
+| `ghost/Aliasing.dfy` | `3,126 ms` | `14 ms` | **`230.98x`** | `0=0` |
+| `dafny0/DTypes.dfy` | `8,629 ms` | `224 ms` | **`38.52x`** | `4=4` |
+| `dafny3/Inc.dfy` | `7,492 ms` | `290 ms` | **`25.80x`** | `4=4` |
+| `VSI-Benchmarks/b3.dfy` | `5,303 ms` | `2,966 ms` | **`1.79x`** | `0=0` |
+| `wishlist/git-issue-6158.dfy` | `5,793 ms` | `3,476 ms` | `1.67x` | `4!0` |
+| `vstte2012/Combinators.dfy` | `13,487 ms` | `10,501 ms` | **`1.28x`** | `0=0` |
+| `dafny1/PriorityQueue.dfy` | `9,495 ms` | `12,229 ms` | `0.78x` | `0=0` |
+| `git-issues/git-issue-867.dfy` | `6,845 ms` | `9,267 ms` | `0.74x` | `4=4` |
+| `dafny0/LegacyConversions.dfy` | `5,293 ms` | `15,250 ms` | `0.35x` | `4=4` |
+| `dafny0/MultiSets.dfy` | `4,126 ms` | `15,822 ms` | `0.26x` | `4=4` |
+| **Geometric mean (10 files)** | — | — | **`2.92x`** | — |
+
+On the earlier small-file Dafny `4.11.0` comparison (`<= 500` lines, Apple M2 Max), `bayleaf` was `16.0x` faster on CLI cold start (`7.3 ms` vs `116.9 ms`), `35.6x` faster on resolve (`0.158 s` vs `5.631 s`), `28.9x` faster on cold verify (`0.478 s` vs `13.796 s`), and `74.6x` faster with a warm SHA-256 VC cache (`0.185 s` vs `13.796 s`).
 
 Reproduce against the upstream Dafny test suite or your own directory of `.dfy` files:
 
 ```bash
 just setup-dafny-tests
-cargo build --release --workspace
+just build-pgo
+cargo build --release --bin compat-harness
 ./target/release/compat-harness --bench --corpus path/to/dfy-dir
 ./target/release/compat-harness --bench-verify --corpus path/to/dfy-dir
+./target/release/compat-harness --bench-parity
 ```
 
 ## Architecture
 
-`bayleaf` mirrors Dafny's compiler pipeline in pure Rust (`#![forbid(unsafe_code)]`), replacing .NET startup and per-VC solver subprocesses with an in-process Z3 worker pool, longest-VC-first scheduling, and a sound SHA-256 cache of proof results.
+`bayleaf` mirrors Dafny's compiler pipeline in pure Rust (`#![forbid(unsafe_code)]`), replacing .NET startup and per-VC solver subprocesses with PGO + fat-LTO binaries, an independently proof-checked pure-Rust prover (`bayleaf-prover`, shared with `bayleaf-wasm`), an in-process Z3 worker pool with an `Unsat`-only shared-preamble fast path, longest-VC-first scheduling, and a sound SHA-256 cache of proof results.
 
 ```mermaid
 flowchart LR
@@ -193,8 +223,9 @@ flowchart LR
     RES --> REW["bayleaf-rewrite<br/>Induction, triggers, match"]
     REW --> BOG["bayleaf-boogie<br/>Boogie 3.5.8 lowering"]
     BOG --> VC["bayleaf-vc<br/>DSA, WP VCGen, pruning, erasure"]
-    VC --> SMT["bayleaf-smt<br/>In-process Z3 pool & SHA-256 cache"]
-    VC --> WASM["bayleaf-wasm (@ontoapp/bayleaf)<br/>CF Workers, browser, Bun, Node"]
+    VC --> PRV["bayleaf-prover<br/>Pure-Rust proof-checked fast path"]
+    PRV --> SMT["bayleaf-smt<br/>In-process Z3 pool & SHA-256 cache"]
+    PRV --> WASM["bayleaf-wasm (@ontoapp/bayleaf)<br/>CF Workers, browser, Bun, Node"]
     RES --> CG["bayleaf-codegen<br/>rs/js/py/go/cs/java"]
     CORE --> LSP["bayleaf-lsp<br/>stdio LSP server"]
 ```

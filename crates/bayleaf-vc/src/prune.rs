@@ -1,7 +1,8 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use bayleaf_boogie::{BoogieDecl, BoogieExpr, BoogieSort};
+use bayleaf_core::FastHashMap as HashMap;
 
 use crate::wp::VcPlan;
 
@@ -71,7 +72,7 @@ struct SymInterner<'a> {
 impl<'a> SymInterner<'a> {
     fn new() -> Self {
         Self {
-            map: HashMap::new(),
+            map: HashMap::default(),
             count: 0,
         }
     }

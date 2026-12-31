@@ -1,7 +1,6 @@
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use bayleaf_core::Span;
+use bayleaf_core::{FastHashMap as HashMap, FastHashSet as HashSet, Span};
 use bayleaf_resolve::{
     LocalId, ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs, TypedAssignRhs,
     TypedDecreases, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
@@ -25,6 +24,7 @@ struct TriggerCtx<'a> {
 pub(crate) fn rewrite_quantifiers_and_triggers_with_id(
     prog: &mut ResolvedProgram,
     manual_triggers: bool,
+    verify_included: bool,
     next_local_id: &mut u32,
 ) {
     let mut ctx = TriggerCtx {
@@ -90,7 +90,9 @@ pub(crate) fn rewrite_quantifiers_and_triggers_with_id(
         if let Some(body) = &mut f.body {
             rewrite_expr_quantifiers(body, &mut ctx);
         }
-        if let Some(stmts) = &mut f.by_method {
+        if (!f.is_included || verify_included)
+            && let Some(stmts) = &mut f.by_method
+        {
             rewrite_stmt_list(stmts, &mut ctx);
         }
     }
@@ -121,7 +123,9 @@ pub(crate) fn rewrite_quantifiers_and_triggers_with_id(
                 rewrite_expr_quantifiers(e, &mut ctx);
             }
         }
-        if let Some(body) = &mut m.body {
+        if (!m.is_included || verify_included)
+            && let Some(body) = &mut m.body
+        {
             rewrite_stmt_list(body, &mut ctx);
         }
     }
@@ -495,7 +499,7 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                     &bound,
                     &candidates,
                     false,
-                    &HashSet::new(),
+                    &HashSet::default(),
                     false,
                     false,
                 ));
@@ -875,7 +879,7 @@ fn finalize_quantifier_triggers(
     let mut bound: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
     let mut cands = Vec::new();
     collect_trigger_candidates(body, &bound, &mut cands);
-    let mut lifted_vars = HashSet::new();
+    let mut lifted_vars = HashSet::default();
     if !flags.no_matching_loop_rewrite && !flags.allow_matching_loop {
         rewrite_matching_loop_arith(
             ctx,
@@ -913,8 +917,8 @@ fn rewrite_matching_loop_arith(
     lifted_vars: &mut HashSet<LocalId>,
     span: Span,
 ) {
-    let mut seen_keys = HashSet::new();
-    let mut sub_map: HashMap<String, TypedExpr> = HashMap::new();
+    let mut seen_keys = HashSet::default();
+    let mut sub_map: HashMap<String, TypedExpr> = HashMap::default();
     let mut eq_guards: Vec<TypedExpr> = Vec::new();
 
     let mut ids = KeyIds::default();
@@ -1092,8 +1096,8 @@ fn args_cause_loop(
         if let TypedExprKind::Local(v, _) = &c_arg.kind
             && bound.contains(v)
         {
-            let target = HashSet::from([*v]);
-            let mut fv = HashSet::new();
+            let target: HashSet<LocalId> = std::iter::once(*v).collect();
+            let mut fv = HashSet::default();
             collect_free_locals(o_arg, &target, &mut fv);
             if !fv.contains(v) {
                 return false;
@@ -1368,7 +1372,7 @@ fn push_candidate(
     bound: &HashSet<LocalId>,
     out: &mut Vec<(TypedExpr, HashSet<LocalId>)>,
 ) {
-    let mut vars = HashSet::new();
+    let mut vars = HashSet::default();
     collect_free_locals(expr, bound, &mut vars);
     if !vars.is_empty() {
         out.push((expr.clone(), vars));
@@ -1489,7 +1493,7 @@ fn collect_trigger_candidates(
             let mut body_out = Vec::new();
             collect_trigger_candidates(body, bound, &mut body_out);
             for (cand, cvars) in body_out {
-                let mut used_let = HashSet::new();
+                let mut used_let = HashSet::default();
                 collect_free_locals(&cand, &let_ids, &mut used_let);
                 if used_let.is_empty() {
                     out.push((cand, cvars));
@@ -1499,12 +1503,12 @@ fn collect_trigger_candidates(
         TypedExprKind::Match { scrutinee, cases } => {
             collect_trigger_candidates(scrutinee, bound, out);
             for c in cases {
-                let mut pat_ids = HashSet::new();
+                let mut pat_ids = HashSet::default();
                 collect_pattern_bound_locals(&c.pattern, &mut pat_ids);
                 let mut case_out = Vec::new();
                 collect_trigger_candidates(&c.body, bound, &mut case_out);
                 for (cand, cvars) in case_out {
-                    let mut used_pat = HashSet::new();
+                    let mut used_pat = HashSet::default();
                     collect_free_locals(&cand, &pat_ids, &mut used_pat);
                     if used_pat.is_empty() {
                         out.push((cand, cvars));
@@ -1640,7 +1644,10 @@ fn collect_trigger_candidates(
     }
 }
 
-pub(crate) fn collect_pattern_bound_locals(pat: &TypedPattern, out: &mut HashSet<LocalId>) {
+pub(crate) fn collect_pattern_bound_locals<S: std::hash::BuildHasher>(
+    pat: &TypedPattern,
+    out: &mut std::collections::HashSet<LocalId, S>,
+) {
     match pat {
         TypedPattern::Var(v) => {
             out.insert(v.id);
@@ -1919,7 +1926,7 @@ fn collect_free_locals_stmt(
             collect_free_locals(scrutinee, target, out);
             for c in cases {
                 collect_free_locals_pattern(&c.pattern, target, out);
-                let mut pat_ids = HashSet::new();
+                let mut pat_ids = HashSet::default();
                 collect_pattern_bound_locals(&c.pattern, &mut pat_ids);
                 let mut inner = target.clone();
                 inner.retain(|id| !pat_ids.contains(id));
@@ -2127,7 +2134,7 @@ fn collect_free_locals(expr: &TypedExpr, target: &HashSet<LocalId>, out: &mut Ha
             collect_free_locals(scrutinee, target, out);
             for c in cases {
                 collect_free_locals_pattern(&c.pattern, target, out);
-                let mut pat_ids = HashSet::new();
+                let mut pat_ids = HashSet::default();
                 collect_pattern_bound_locals(&c.pattern, &mut pat_ids);
                 let mut inner_target = target.clone();
                 inner_target.retain(|id| !pat_ids.contains(id));
@@ -2290,7 +2297,7 @@ impl KeyIds {
 
     /// Every strict subterm of the candidate `expr` without its leading `old` wrappers.
     fn strict_subterms(&mut self, expr: &TypedExpr) -> HashSet<u32> {
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         for_each_subterm_child(strip_old(expr), &mut |c| self.collect_subterms(c, &mut out));
         out
     }
@@ -2580,7 +2587,7 @@ fn contains_bound_var(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
         }
         TypedExprKind::ConstRef(_, _, Some(r), _) => contains_bound_var(r, bound),
         _ => {
-            let mut vars = HashSet::new();
+            let mut vars = HashSet::default();
             collect_free_locals(expr, bound, &mut vars);
             !vars.is_empty()
         }
@@ -2711,7 +2718,7 @@ fn uses_arith_on_bound_inner(
                 return true;
             }
             cases.iter().any(|c| {
-                let mut pat_ids = HashSet::new();
+                let mut pat_ids = HashSet::default();
                 collect_pattern_bound_locals(&c.pattern, &mut pat_ids);
                 let mut inner_bound = bound.clone();
                 inner_bound.retain(|id| !pat_ids.contains(id));
@@ -4150,7 +4157,7 @@ fn select_trigger_groups(
         .iter()
         .copied()
         .filter(|(i, (t, vars))| {
-            let mut sub_cov = HashSet::new();
+            let mut sub_cov = HashSet::default();
             for (j, (sub, sv)) in &indexed {
                 if (looping[*i] || !looping[*j])
                     && (prefer_field_triggers || is_field_trigger(t) || !is_field_trigger(sub))
@@ -4216,7 +4223,7 @@ fn select_trigger_groups(
             })
             .collect();
 
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut groups = Vec::new();
         for (i, term) in chosen {
             if seen.insert(keys[i].full) {
@@ -4270,7 +4277,7 @@ fn greedy_trigger_cover(
     active: &[(usize, &(TypedExpr, HashSet<LocalId>))],
     lifted_vars: &HashSet<LocalId>,
 ) -> Option<Vec<Vec<TypedExpr>>> {
-    let mut covered = HashSet::new();
+    let mut covered = HashSet::default();
     let mut selected = Vec::new();
     while covered.len() < bound.len() {
         let best = active
@@ -4352,7 +4359,7 @@ mod tests {
 
     #[test]
     fn deeply_nested_candidates_select_the_innermost_term() {
-        let bound = HashSet::from([LocalId(0)]);
+        let bound: HashSet<LocalId> = std::iter::once(LocalId(0)).collect();
         let mut term = local(0);
         let mut candidates = Vec::new();
         for _ in 0..120 {
@@ -4362,7 +4369,7 @@ mod tests {
         // Outermost first, so that the result does not come from the candidate order.
         candidates.reverse();
         let groups =
-            select_trigger_groups(&bound, &candidates, true, &HashSet::new(), false, false);
+            select_trigger_groups(&bound, &candidates, true, &HashSet::default(), false, false);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].len(), 1);
         assert_eq!(
@@ -4380,7 +4387,7 @@ mod tests {
         };
         let i = int_expr(TypedExprKind::Local(LocalId(0), "i".to_owned()));
         let two = int_expr(TypedExprKind::IntLit("2".to_owned()));
-        let bound = HashSet::from([LocalId(0)]);
+        let bound: HashSet<LocalId> = std::iter::once(LocalId(0)).collect();
         for op in [BinOp::Add, BinOp::Sub, BinOp::Mul] {
             let arith = int_expr(TypedExprKind::Binary {
                 op,

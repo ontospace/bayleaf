@@ -257,6 +257,9 @@ fn definitions(
                     continue;
                 }
             }
+            if tracked_assume_id.is_none() && *assumed == BoogieExpr::BoolLit(true) {
+                continue;
+            }
             let next_r = format!("step_{step_counter}");
             step_counter += 1;
             let step_fact = tracked_assume_id.map_or_else(

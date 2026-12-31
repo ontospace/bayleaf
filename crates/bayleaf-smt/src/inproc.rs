@@ -132,14 +132,17 @@ fn record_option<'a>(
     timeout_ms: &mut u64,
     rlimit: &mut u64,
 ) {
-    if key == "timeout"
-        && let Ok(ms) = val.parse::<u64>()
-    {
-        *timeout_ms = ms;
-    } else if key == "rlimit"
-        && let Ok(rl) = val.parse::<u64>()
-    {
-        *rlimit = rl;
+    if key == "timeout" {
+        if let Ok(ms) = val.parse::<u64>() {
+            *timeout_ms = ms;
+        }
+        return;
+    }
+    if key == "rlimit" {
+        if let Ok(rl) = val.parse::<u64>() {
+            *rlimit = rl;
+        }
+        return;
     }
     if !matches!(
         key,
@@ -433,6 +436,14 @@ fn has_explicit_arith_solver(options: &[(&str, &str)]) -> bool {
         .any(|(k, _)| matches!(*k, "smt.arith.solver" | "arith.solver"))
 }
 
+fn body_uses_real(body: &str) -> bool {
+    body.contains(" Real)")
+        || body.contains(" Real ")
+        || body.contains("(to_real ")
+        || body.contains("(to_int ")
+        || body.contains("|Real#")
+}
+
 fn check_smt2_with_arith_solver_6(
     body: &str,
     options: &[(&str, &str)],
@@ -477,6 +488,75 @@ fn make_flag_or_expr(flag_names: &[String]) -> Bool {
         borrowed[0].clone()
     } else {
         Bool::or(&borrowed)
+    }
+}
+
+/// In-process Z3 session holding a shared preamble loaded once, answering eligible VCs
+/// with `(push) <delta> (check-sat) (pop)` on a sound `Unsat`-only fast path.
+pub(crate) struct SharedPreambleSession {
+    solver: Solver,
+    preamble_body: String,
+    preamble_options: Vec<(String, String)>,
+    healthy: bool,
+}
+
+impl SharedPreambleSession {
+    pub(crate) fn new(preamble_smt2: &str) -> Option<Self> {
+        let parsed = split_smt2_for_inproc(preamble_smt2);
+        let solver = Solver::new();
+        let params = build_solver_params(&parsed.options);
+        solver.set_params(&params).ok()?;
+        solver.load_smtlib2(parsed.body.as_bytes()).ok()?;
+        let preamble_options = parsed
+            .options
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        Some(Self {
+            solver,
+            preamble_body: parsed.body.into_owned(),
+            preamble_options,
+            healthy: true,
+        })
+    }
+
+    /// Test one delta script. Returns `Some(rlimit)` strictly when proved `Unsat`.
+    pub(crate) fn try_unsat(&mut self, delta_smt2: &str, limits: QueryLimits) -> Option<u64> {
+        if !self.healthy {
+            let solver = Solver::new();
+            let opts: Vec<(&str, &str)> = self
+                .preamble_options
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let params = build_solver_params(&opts);
+            solver.set_params(&params).ok()?;
+            solver.load_smtlib2(self.preamble_body.as_bytes()).ok()?;
+            self.solver = solver;
+            self.healthy = true;
+        }
+        let body = delta_smt2
+            .trim_end()
+            .strip_suffix("(check-sat)")
+            .unwrap_or(delta_smt2);
+        let mut params = Params::new();
+        params.set_u32("solver2_unknown", 0);
+        set_limits(&mut params, limits);
+        if self.solver.set_params(&params).is_err() {
+            self.healthy = false;
+            return None;
+        }
+        self.solver.push();
+        if self.solver.load_smtlib2(body.as_bytes()).is_err() {
+            self.healthy = self.solver.pop(1).is_ok();
+            return None;
+        }
+        let (answer, used) = check_counted(&self.solver);
+        let pop_ok = self.solver.pop(1).is_ok();
+        if !pop_ok || answer == Answer::Cut {
+            self.healthy = false;
+        }
+        (answer == Answer::Unsat).then_some(used)
     }
 }
 
@@ -549,6 +629,7 @@ impl InProcZ3Worker {
             started: Instant::now(),
             solver: Solver::new(),
             loaded: None,
+            candidate_flags: Vec::new(),
         };
         let outcome = strategy::solve(&mut vc, checks.flag_names().len(), user);
         let resource_count = read_rlimit_count(&vc.solver);
@@ -710,6 +791,8 @@ struct InProcVc<'a> {
     solver: Solver,
     /// `solver` is incremental and holds exactly this text.
     loaded: Option<Text>,
+    /// Failing flags evaluated from a partial model on an `Incomplete` whole-VC check.
+    candidate_flags: Vec<usize>,
 }
 
 /// What a solver starts with.
@@ -783,9 +866,19 @@ impl InProcVc<'_> {
                     .assert(make_flag_or_expr(checks.all_part_flags()));
             }
             Query::WholeAfterLoad => {
+                self.candidate_flags.clear();
                 self.load(Text::Base, true, limits)?;
                 self.solver.push();
                 self.solver.assert(make_flag_or_expr(checks.flag_names()));
+                let checked = check_counted(&self.solver);
+                if checked.0 == Answer::Incomplete {
+                    self.candidate_flags =
+                        eval_model_failing_flags(&self.solver, checks.flag_names());
+                    self.loaded = self.solver.pop(1).is_ok().then_some(Text::Base);
+                } else if checked.0 == Answer::Cut {
+                    self.loaded = None;
+                }
+                return Ok(checked);
             }
             Query::Single(idx) => {
                 self.load(self.text_with(idx), false, limits)?;
@@ -861,6 +954,42 @@ impl Backend for InProcVc<'_> {
         failing.map(|idx| asked.start + idx).collect()
     }
 
+    fn candidate_model_flags(&mut self, asked: Range<usize>) -> Vec<usize> {
+        self.candidate_flags
+            .iter()
+            .copied()
+            .filter(|idx| asked.contains(idx))
+            .collect()
+    }
+
+    fn check_subset(&mut self, indices: &[usize], limits: QueryLimits) -> (Answer, u64) {
+        if indices.is_empty() {
+            return (Answer::Unsat, 0);
+        }
+        let text = self.text_with(indices[0]);
+        if indices.iter().any(|&i| self.text_with(i) != text) {
+            return (Answer::Cut, 0);
+        }
+        let ready = if self.loaded == Some(text) {
+            self.set_limits(limits)
+        } else {
+            self.load(text, true, limits)
+        };
+        if ready.is_err() {
+            return (Answer::Cut, 0);
+        }
+        let flags: Vec<String> = indices
+            .iter()
+            .map(|&i| self.checks.flags(i, i + 1)[0].clone())
+            .collect();
+        self.solver.push();
+        self.solver.assert(make_flag_or_expr(&flags));
+        let checked = check_counted(&self.solver);
+        let is_clean = self.solver.pop(1).is_ok() && checked.0 != Answer::Cut;
+        self.loaded = is_clean.then_some(text);
+        checked
+    }
+
     fn exclude(&mut self, failed: &[usize]) {
         for &idx in failed {
             let flag = make_flag_or_expr(self.checks.flags(idx, idx + 1));
@@ -873,7 +1002,7 @@ impl Backend for InProcVc<'_> {
     }
 
     fn has_other_arith(&self) -> bool {
-        self.parsed.body.contains("Real") && !has_explicit_arith_solver(&self.parsed.options)
+        body_uses_real(&self.parsed.body) && !has_explicit_arith_solver(&self.parsed.options)
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -946,7 +1075,7 @@ mod tests {
         let parsed = split_smt2_for_inproc(smt2);
         assert!(matches!(parsed.body, Cow::Borrowed(_)));
         assert_eq!(parsed.timeout_ms, 5000);
-        assert_eq!(parsed.options, vec![("timeout", "5000")]);
+        assert_eq!(parsed.options, [] as [(&str, &str); 0]);
         assert!(!parsed.body.contains("(check-sat)"));
     }
 }

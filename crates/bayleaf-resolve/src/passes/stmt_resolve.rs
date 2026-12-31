@@ -52,8 +52,19 @@ pub fn resolve_all_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &
         resolve_iterator_body(ctx, it);
     }
     let autocontracts = collect_autocontracts_owners(pending);
-    resolve_function_bodies(ctx, pending, &autocontracts);
-    resolve_method_bodies(ctx, pending, &autocontracts);
+    resolve_function_bodies(ctx, pending, &autocontracts, opts);
+    resolve_method_bodies(ctx, pending, &autocontracts, opts);
+}
+
+fn can_skip_library_body(opts: &DafnyOptions) -> bool {
+    !opts.verify_included_files
+        && matches!(
+            opts.command,
+            bayleaf_core::Command::Verify
+                | bayleaf_core::Command::Resolve
+                | bayleaf_core::Command::Format
+                | bayleaf_core::Command::MeasureComplexity
+        )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1438,7 +1449,9 @@ fn resolve_function_bodies(
     ctx: &mut ResolverCtx,
     pending: &PendingUnits,
     autocontracts: &HashSet<DefId>,
+    opts: &DafnyOptions,
 ) {
+    let skip_lib_body = can_skip_library_body(opts);
     for pf in &pending.functions {
         let Some(f) = ctx.function(pf.id).cloned() else {
             continue;
@@ -1500,6 +1513,9 @@ fn resolve_function_bodies(
 
         scope.in_ghost_code = false;
         let by_method = pf.decl.by_method.as_ref().map(|blk| {
+            if skip_lib_body && ctx.library_files.contains(&f.file_id) {
+                return Vec::new();
+            }
             if f.return_var.is_none() {
                 let id = ctx.alloc_local();
                 scope.return_vars.push(LocalBinding {
@@ -1624,7 +1640,9 @@ fn resolve_method_bodies(
     ctx: &mut ResolverCtx,
     pending: &PendingUnits,
     autocontracts: &HashSet<DefId>,
+    opts: &DafnyOptions,
 ) {
+    let skip_lib_body = can_skip_library_body(opts);
     for pm in &pending.methods {
         let Some(m) = ctx.method(pm.id).cloned() else {
             continue;
@@ -1663,11 +1681,13 @@ fn resolve_method_bodies(
             resolve_reads_clauses(ctx, &mut scope, &pm.decl.specs);
         let modifies = resolve_modifies_clauses(ctx, &mut scope, &pm.decl.specs);
 
-        let body = pm
-            .decl
-            .body
-            .as_ref()
-            .map(|blk| resolve_body(ctx, &mut scope, blk));
+        let body = pm.decl.body.as_ref().map(|blk| {
+            if skip_lib_body && ctx.library_files.contains(&m.file_id) {
+                Vec::new()
+            } else {
+                resolve_body(ctx, &mut scope, blk)
+            }
+        });
         ctx.warn_shadowing = warn_shadowing;
         scope.in_ghost_or_spec = prev_ghost;
 

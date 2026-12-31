@@ -12,6 +12,7 @@ description = "Pure-Rust proof-producing fast-path prover with an independent pr
 
 [dependencies]
 bayleaf-boogie.workspace = true
+bayleaf-core.workspace = true
 bayleaf-vc.workspace = true
 
 [lints]

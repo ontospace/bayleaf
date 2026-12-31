@@ -101,13 +101,15 @@ impl<'a> Loader<'a> {
         let (tokens, lex_diags) = lex(id, text_ref, self.opts.unicode_char);
         self.diagnostics.extend(lex_diags);
         let (mut program, parse_diags) = parse_file(self.sources, id, &tokens, &self.opts);
-        crate::parser::precedence::lint_precedence_with(
-            &mut program,
-            &tokens,
-            self.sources,
-            id,
-            skip_module_lint,
-        );
+        if !(skip_module_lint && has_extension(path, "doo")) {
+            crate::parser::precedence::lint_precedence_with(
+                &mut program,
+                &tokens,
+                self.sources,
+                id,
+                skip_module_lint,
+            );
+        }
         self.diagnostics.extend(parse_diags);
         (id, program)
     }

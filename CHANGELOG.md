@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+- Enabled `lto = "fat"` (`codegen-units = 1`) in `[profile.release]` and added Profile-Guided Optimization (`scripts/build_pgo.sh`, `just build-pgo`, and native release CI in `.github/workflows/release.yml`).
+- Added zero-unsafe `FxHasher` / `FastHashMap` / `FastHashSet` in `bayleaf-core`, eliminated allocations and deep `Ty` cloning in `bayleaf-resolve` trigger/underspecified passes, memoized `is_open`, skipped resolving `.doo` library method and `by_method` bodies on non-compile commands, and switched `call_graph`/`type_args`/`rewrite`/`prune` hot maps to fast hashing (`--upstream-parse` `109.42 s -> 33.18 s`, `--standard-libraries` `12.31 s -> 5.78–7.97 s`).
+- Improved Z3 query shaping, pruning, and caching: tightened `uses` tags and gated cross-op `Seq` axioms in `DafnyPrelude`, fixed `insert_map_theories` false matching, added `ensure_shared_preamble`/`vc_delta_smt2`/`narrow_proved_assertions`, added an `Unsat`-only `SharedPreambleSession` (capped at `150_000` rlimit / `150 ms`), switched multi-assertion fallback to `Query::WholeAfterLoad` with suspect subset checks, and skipped `timeout`/`rlimit` in solver option validation (`--verify-lit` `599.67 s -> 247.23 s`, `0` timeouts).
+- Expanded `bayleaf-prover` for both native and WebAssembly (`bayleaf-wasm`): added backward cone-of-influence slicing (`slice.rs`), exact rational Dual Simplex Farkas solver (`simplex.rs`), `IteTrue`/`IteFalse` proof rules and ground BitVec evaluation in `checker.rs`, fixed an O(F·A²·rounds) EUF hashing/cloning loop, added `prove_assertions_with_steps` with tight step/slice budgets, and wired sliced discharge and partial assertion narrowing into `bayleaf-driver` and `bayleaf-wasm` (explicit `{:rlimit}` VCs always go to Z3; `bayleaf-wasm` tests `33.60 s -> 4.88 s`, `.wasm` `2.68 MB` gzipped).
+- Added CLI fast paths in `bayleaf-cli` / `bayleaf-driver` to handle `--version`, `--help`, and warm `ProgramCache` hits directly on the main thread without spawning the deep-nesting stack thread (`--version` `21.22 ms -> 10.79 ms`).
+
 ## [0.6.1] - 2026-12-27
 
 - Bumped `z3` from `0.25.0` to `0.25.2` to resolve `RUSTSEC-2026-0725`, and propagated `CancelToken` across `z3::with_z3_config`'s spawned context thread in `bayleaf-smt` (#52).

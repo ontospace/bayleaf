@@ -85,12 +85,16 @@ const ARRAY_MAPS: &str = "\
 /// stay without them: an unused axiom or symbol changes the order of the proof search.
 fn insert_map_theories(out: &mut String, start: usize) {
     let uses = |name| out.get(start..).is_some_and(|text| text.contains(name));
-    let (uses_heap, uses_maps) = (uses("DafnyHeap"), uses("(Map"));
-    if uses_maps {
-        out.insert_str(start, ARRAY_MAPS);
-    }
-    if uses_heap {
+    let (uses_heap, uses_maps) = (uses("DafnyHeap"), uses("(Array DafnyBox "));
+    if uses_heap && uses_maps {
+        let mut prefix = String::with_capacity(HEAP_THEORY.len() + ARRAY_MAPS.len());
+        prefix.push_str(HEAP_THEORY);
+        prefix.push_str(ARRAY_MAPS);
+        out.insert_str(start, &prefix);
+    } else if uses_heap {
         out.insert_str(start, HEAP_THEORY);
+    } else if uses_maps {
+        out.insert_str(start, ARRAY_MAPS);
     }
     switch_arith_solver_for_fp(out, false);
 }

@@ -4,9 +4,10 @@
 //! open type variable is not sufficient for an error. [`Uses`] first collects the type variables
 //! that occur in a position that can determine a type, and those never give an error.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use bayleaf_core::Span;
+use bayleaf_core::{FastHashMap, Span};
 use bayleaf_syntax::BinOp;
 
 use super::visitor::{HirVisitor, walk_expr, walk_stmt};
@@ -32,6 +33,7 @@ pub fn underspecified_types(ctx: &ResolverCtx, pending: &PendingUnits) -> Vec<(S
         ctx,
         unifier: &ctx.unifier,
         determined: HashSet::new(),
+        open_cache: RefCell::new(FastHashMap::default()),
     };
     uses.visit_program();
     let mut checker = Checker {
@@ -101,10 +103,14 @@ fn open_variables(unifier: &TypeUnifier, ty: &Ty) -> HashSet<u32> {
 }
 
 fn mentions(ty: &Ty, param: u32) -> bool {
-    let mut found = matches!(ty, Ty::TypeParam { id, .. } if *id == param);
-    let _ = ty.map_children(&mut |child| {
-        found |= mentions(child, param);
-        child.clone()
+    if matches!(ty, Ty::TypeParam { id, .. } if *id == param) {
+        return true;
+    }
+    let mut found = false;
+    ty.for_each_child(&mut |child| {
+        if !found {
+            found = mentions(child, param);
+        }
     });
     found
 }
@@ -114,16 +120,51 @@ struct Uses<'a> {
     ctx: &'a ResolverCtx,
     unifier: &'a TypeUnifier,
     determined: HashSet<u32>,
+    open_cache: RefCell<FastHashMap<u32, bool>>,
 }
 
 impl Uses<'_> {
+    fn is_open_cached(&self, ty: &Ty) -> bool {
+        if let Ty::Proxy(id) = ty {
+            if let Some(&cached) = self.open_cache.borrow().get(id) {
+                return cached;
+            }
+            let open = match self.unifier.resolve(ty) {
+                Ty::Proxy(root) => !self.unifier.is_numeric_proxy(root),
+                resolved => self.is_open_cached(&resolved),
+            };
+            self.open_cache.borrow_mut().insert(*id, open);
+            return open;
+        }
+        let mut open = false;
+        ty.for_each_child(&mut |child| {
+            if !open {
+                open = self.is_open_cached(child);
+            }
+        });
+        open
+    }
+
+    fn open_vars(&self, ty: &Ty) -> HashSet<u32> {
+        if !self.is_open_cached(ty) {
+            return HashSet::new();
+        }
+        open_variables(self.unifier, ty)
+    }
+
     fn visit_program(&mut self) {
         for c in &self.ctx.program.consts {
+            if c.is_included {
+                continue;
+            }
             if let Some(init) = &c.init {
                 self.value(init, &c.ty);
             }
         }
         for f in &self.ctx.program.functions {
+            if f.is_included {
+                continue;
+            }
             self.signature(f.params.iter());
             self.determine(&f.return_ty);
             for expr in f
@@ -144,6 +185,9 @@ impl Uses<'_> {
                 .for_each(|s| self.visit_stmt(s));
         }
         for m in &self.ctx.program.methods {
+            if m.is_included {
+                continue;
+            }
             self.signature(m.params.iter().chain(&m.returns));
             for expr in m
                 .requires
@@ -172,14 +216,25 @@ impl Uses<'_> {
     }
 
     fn determine(&mut self, ty: &Ty) {
-        self.determined.extend(open_variables(self.unifier, ty));
+        if self.is_open_cached(ty) {
+            self.determined.extend(open_variables(self.unifier, ty));
+        }
     }
 
     /// The types must have the same type variables. If not, one of them gives the other its type.
     fn same(&mut self, a: &Ty, b: &Ty) {
-        if open_variables(self.unifier, a) != open_variables(self.unifier, b) {
-            self.determine(a);
-            self.determine(b);
+        let a_open = self.is_open_cached(a);
+        let b_open = self.is_open_cached(b);
+        if !a_open && !b_open {
+            return;
+        }
+        if self.open_vars(a) != self.open_vars(b) {
+            if a_open {
+                self.determine(a);
+            }
+            if b_open {
+                self.determine(b);
+            }
         }
     }
 
@@ -195,7 +250,7 @@ impl Uses<'_> {
         // An omitted type argument in a signature is a type parameter.
         let is_known = params.len() == args.len()
             && !params.iter().any(|param| param.name.starts_with('_'))
-            && (formals.iter()).all(|f| open_variables(self.unifier, &f.ty).is_empty());
+            && (formals.iter()).all(|f| !self.is_open_cached(&f.ty));
         for (index, arg) in args.iter().enumerate() {
             let is_free = is_known
                 && params.get(index).is_some_and(|param| {
@@ -211,10 +266,12 @@ impl Uses<'_> {
     fn results<'t>(&mut self, results: impl Iterator<Item = &'t Ty>, type_args: &[Ty]) {
         let mut known = HashSet::new();
         for ty in type_args {
-            known.extend(open_variables(self.unifier, ty));
+            if self.is_open_cached(ty) {
+                known.extend(open_variables(self.unifier, ty));
+            }
         }
         for ty in results {
-            if !open_variables(self.unifier, ty).is_subset(&known) {
+            if self.is_open_cached(ty) && !open_variables(self.unifier, ty).is_subset(&known) {
                 self.determine(ty);
             }
         }

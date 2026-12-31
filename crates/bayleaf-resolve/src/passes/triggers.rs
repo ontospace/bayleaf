@@ -5,19 +5,20 @@
 //! a [`Pool`], so a comparison of two expressions is a comparison of two numbers.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+use std::mem::{Discriminant, discriminant};
 use std::rc::Rc;
 
-use bayleaf_core::{Diagnostic, Span};
+use bayleaf_core::{Diagnostic, FastHashMap as HashMap, FastHashSet as HashSet, Span};
 use bayleaf_syntax::{BinOp, CompKind, FunctionKind, MethodKind, QuantKind, UnOp};
 
 use super::warnings::reads_heap;
 use crate::model::hir::{
-    MethodHir, SpecClauseHir, TypedAssignLhs, TypedAssignRhs, TypedCalcLine, TypedExpr,
-    TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, VarDeclHir,
+    MapMemberKind, MethodHir, SpecClauseHir, TypedAssignLhs, TypedAssignRhs, TypedCalcLine,
+    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, VarDeclHir,
 };
 use crate::model::scope::ResolverCtx;
-use crate::model::types::{LocalId, Ty};
+use crate::model::types::{DefId, LocalId, Ty};
 use crate::model::visitor::{HirVisitor, guard_vars, walk_expr, walk_stmt};
 
 pub use crate::model::scope::TriggerAttrs;
@@ -50,7 +51,30 @@ enum Head {
     False,
     Eq,
     Quantifier(QuantKind),
-    Text(String),
+    Kind(Discriminant<TypedExprKind>),
+    IntLit(String),
+    RealLit(String),
+    CharLit(String),
+    StringLit(String),
+    This,
+    Null,
+    Const(DefId),
+    SetDisplay(bool),
+    TupleIndex(usize),
+    DtCtor(Discriminant<TypedExprKind>, DefId, usize),
+    DtDestr(DefId, String),
+    FieldRead(Option<DefId>, String),
+    ArrayLength(usize),
+    MapMember(Discriminant<MapMemberKind>),
+    Call(DefId, Vec<Ty>, Vec<Ty>),
+    Slice(bool, bool),
+    Cast(Ty),
+    Old(Option<String>),
+    NegLit,
+    Comp(Discriminant<TypedExprKind>, Discriminant<CompKind>),
+    Bin(Discriminant<BinOp>),
+    CountInMultiset,
+    Unsplittable(Box<Self>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -252,7 +276,7 @@ impl Pool {
         if node.class == Class::Old {
             let mut inner = Vec::new();
             for part in node.parts {
-                self.subterms(part, &mut inner, &mut HashSet::new());
+                self.subterms(part, &mut inner, &mut HashSet::default());
             }
             for expr in inner {
                 let expr = self.in_old(id, expr);
@@ -310,7 +334,7 @@ impl Pool {
         let node = self.node(id).clone();
         match node.head {
             Head::Not | Head::And | Head::Or | Head::Implies => self.plain(
-                Head::Text(format!("{:?}", node.head)),
+                Head::Unsplittable(Box::new(node.head)),
                 node.class,
                 node.parts,
             ),
@@ -403,7 +427,7 @@ impl Pool {
     /// Dafny's `DetectAndFilterLoopingCandidates`.
     fn filter_loops(&mut self, part: &mut Part, attrs: TriggerAttrs) -> bool {
         let mut subterms = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for id in std::iter::once(part.range).chain(part.terms.iter().copied()) {
             self.subterms(id, &mut subterms, &mut seen);
         }
@@ -416,7 +440,7 @@ impl Pool {
                 for &original in &subterms {
                     let expr = self.prepare(original).0;
                     if matched.iter().all(|(other, _)| *other != expr)
-                        && self.matches(expr, term.expr, &part.bound, &mut HashMap::new())
+                        && self.matches(expr, term.expr, &part.bound, &mut HashMap::default())
                     {
                         matched.push((expr, original));
                     }
@@ -522,7 +546,7 @@ impl Pool {
         let inner: HashMap<Id, HashSet<Id>> = (ids.into_iter())
             .map(|id| {
                 let mut found = Vec::new();
-                self.subterms(id, &mut found, &mut HashSet::new());
+                self.subterms(id, &mut found, &mut HashSet::default());
                 (id, found.into_iter().filter(|&other| other != id).collect())
             })
             .collect();
@@ -589,7 +613,7 @@ impl Pool {
 }
 
 fn without_equal(terms: Vec<Term>) -> Vec<Term> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let terms = terms.into_iter();
     terms.filter(|term| seen.insert(term.expr)).collect()
 }
@@ -627,20 +651,16 @@ impl HirVisitor for Builder<'_, '_> {
 }
 
 impl Builder<'_, '_> {
-    fn text(&mut self, text: String, class: Class, parts: Vec<Id>) -> Id {
-        self.pool.plain(Head::Text(text), class, parts)
-    }
-
     fn build_all<'e>(&mut self, exprs: impl IntoIterator<Item = &'e TypedExpr>) -> Vec<Id> {
         exprs.into_iter().map(|e| self.build(e)).collect()
     }
 
     /// A node with all direct parts of the expression.
-    fn build_parts(&mut self, expr: &TypedExpr, name: String, class: Class) -> Id {
+    fn build_parts(&mut self, expr: &TypedExpr, head: Head, class: Class) -> Id {
         let before = std::mem::take(&mut self.parts);
         walk_expr(self, expr);
         let parts = std::mem::replace(&mut self.parts, before);
-        self.text(name, class, parts)
+        self.pool.plain(head, class, parts)
     }
 
     fn binder(&mut self, head: Head, declared: Vec<LocalId>, parts: Vec<Id>) -> Id {
@@ -657,7 +677,7 @@ impl Builder<'_, '_> {
     fn build(&mut self, expr: &TypedExpr) -> Id {
         use TypedExprKind as K;
         let kind = &expr.kind;
-        let variant = format!("{:?}", std::mem::discriminant(kind));
+        let kind_disc = discriminant(kind);
         match kind {
             K::Local(id, _) => match self.values.get(id) {
                 Some(value) => *value,
@@ -666,75 +686,91 @@ impl Builder<'_, '_> {
             K::This if self.this.is_some() => self.this.unwrap_or_default(),
             K::BoolLit(true) => self.pool.plain(Head::True, Class::Other, Vec::new()),
             K::BoolLit(false) => self.pool.plain(Head::False, Class::Other, Vec::new()),
-            K::IntLit(_)
-            | K::RealLit(_)
-            | K::CharLit(..)
-            | K::StringLit(..)
-            | K::This
-            | K::Null => self.text(format!("{kind:?}"), Class::Other, Vec::new()),
+            K::IntLit(s) => self
+                .pool
+                .plain(Head::IntLit(s.clone()), Class::Other, Vec::new()),
+            K::RealLit(s) => self
+                .pool
+                .plain(Head::RealLit(s.clone()), Class::Other, Vec::new()),
+            K::CharLit(ch, _) => {
+                self.pool
+                    .plain(Head::CharLit(ch.clone()), Class::Other, Vec::new())
+            }
+            K::StringLit(cs, _) => {
+                self.pool
+                    .plain(Head::StringLit(cs.clone()), Class::Other, Vec::new())
+            }
+            K::This => self.pool.plain(Head::This, Class::Other, Vec::new()),
+            K::Null => self.pool.plain(Head::Null, Class::Other, Vec::new()),
             K::ConstRef(id, _, receiver, _) => {
                 let parts = self.build_all(receiver.as_deref());
-                self.text(format!("const {id:?}"), Class::Candidate, parts)
+                self.pool.plain(Head::Const(*id), Class::Candidate, parts)
             }
             K::Tuple(_) | K::SeqDisplay(_) | K::MultiSetDisplay(_) | K::MapDisplay { .. } => {
-                self.build_parts(expr, variant, Class::Candidate)
+                self.build_parts(expr, Head::Kind(kind_disc), Class::Candidate)
             }
             K::SetDisplay { is_iset, .. } => {
-                self.build_parts(expr, format!("{variant} {is_iset}"), Class::Candidate)
+                self.build_parts(expr, Head::SetDisplay(*is_iset), Class::Candidate)
             }
             K::TupleIndex { index, .. } => {
-                self.build_parts(expr, format!("{variant} {index}"), Class::Candidate)
+                self.build_parts(expr, Head::TupleIndex(*index), Class::Candidate)
             }
             K::DatatypeCtor {
                 datatype, ctor_idx, ..
             }
             | K::DatatypeDiscriminator {
                 datatype, ctor_idx, ..
-            } => {
-                let name = format!("{variant} {datatype:?} {ctor_idx}");
-                self.build_parts(expr, name, Class::Candidate)
-            }
+            } => self.build_parts(
+                expr,
+                Head::DtCtor(kind_disc, *datatype, *ctor_idx),
+                Class::Candidate,
+            ),
             K::DatatypeDestructor {
                 datatype,
                 field_name,
                 ..
-            } => {
-                let name = format!("{variant} {datatype:?} {field_name}");
-                self.build_parts(expr, name, Class::Candidate)
-            }
+            } => self.build_parts(
+                expr,
+                Head::DtDestr(*datatype, field_name.clone()),
+                Class::Candidate,
+            ),
             K::FieldRead { owner, field, .. } => self.build_parts(
                 expr,
-                format!("{variant} {owner:?} {field}"),
+                Head::FieldRead(*owner, field.clone()),
                 Class::Candidate,
             ),
             K::ArrayLength { dim, .. } => {
-                self.build_parts(expr, format!("{variant} {dim}"), Class::Candidate)
+                self.build_parts(expr, Head::ArrayLength(*dim), Class::Candidate)
             }
-            K::MapMember { member, .. } => {
-                self.build_parts(expr, format!("{variant} {member:?}"), Class::Candidate)
-            }
+            K::MapMember { member, .. } => self.build_parts(
+                expr,
+                Head::MapMember(discriminant(member)),
+                Class::Candidate,
+            ),
             K::FunctionCall {
                 func,
                 owner_args,
                 type_args,
                 ..
-            } => {
-                let name = format!("call {func:?} {owner_args:?} {type_args:?}");
-                self.build_parts(expr, name, Class::Candidate)
-            }
-            K::Slice { start, end, .. } => {
-                let name = format!("{variant} {} {}", start.is_some(), end.is_some());
-                self.build_parts(expr, name, Class::Candidate)
-            }
+            } => self.build_parts(
+                expr,
+                Head::Call(*func, owner_args.clone(), type_args.clone()),
+                Class::Candidate,
+            ),
+            K::Slice { start, end, .. } => self.build_parts(
+                expr,
+                Head::Slice(start.is_some(), end.is_some()),
+                Class::Candidate,
+            ),
             K::Index { .. }
             | K::Apply { .. }
             | K::ArrowRequires { .. }
             | K::ArrowReads { .. }
             | K::PrefixEq { .. }
             | K::RealFloor(_)
-            | K::Cardinality(_) => self.build_parts(expr, variant, Class::Candidate),
+            | K::Cardinality(_) => self.build_parts(expr, Head::Kind(kind_disc), Class::Candidate),
             K::MultiSetFrom(_) | K::SeqComprehension { .. } => {
-                self.build_parts(expr, variant, Class::Other)
+                self.build_parts(expr, Head::Kind(kind_disc), Class::Other)
             }
             K::Cast { to, .. } => {
                 let class = if matches!(base(to), Ty::Ordinal) {
@@ -742,7 +778,7 @@ impl Builder<'_, '_> {
                 } else {
                     Class::Killer
                 };
-                self.build_parts(expr, format!("{variant} {to:?}"), class)
+                self.build_parts(expr, Head::Cast(to.clone()), class)
             }
             K::Old { at_label, expr } => {
                 let class = if reads_heap(self.ctx, expr) {
@@ -751,7 +787,8 @@ impl Builder<'_, '_> {
                     Class::Killer
                 };
                 let part = self.build(expr);
-                self.text(format!("old {at_label:?}"), class, vec![part])
+                self.pool
+                    .plain(Head::Old(at_label.clone()), class, vec![part])
             }
             K::Unary {
                 op: UnOp::Not,
@@ -764,7 +801,7 @@ impl Builder<'_, '_> {
                 op: UnOp::Neg,
                 expr: inner,
             } if matches!(inner.kind, K::IntLit(..) | K::RealLit(..)) => {
-                self.text(format!("{variant} -"), Class::Other, Vec::new())
+                self.pool.plain(Head::NegLit, Class::Other, Vec::new())
             }
             K::Binary { op, left, right } => {
                 let (l, r) = (self.build(left), self.build(right));
@@ -801,7 +838,7 @@ impl Builder<'_, '_> {
                 let mut parts = values;
                 parts.push(self.build(body));
                 let declared = vars.iter().map(|v| v.id).collect();
-                self.binder(Head::Text(variant), declared, parts)
+                self.binder(Head::Kind(kind_disc), declared, parts)
             }
             K::Match { scrutinee, cases } => {
                 let mut parts = vec![self.build(scrutinee)];
@@ -811,7 +848,7 @@ impl Builder<'_, '_> {
                     pattern_vars(&case.pattern, &mut declared);
                 }
                 self.pool.add(Node {
-                    head: Head::Text(variant),
+                    head: Head::Kind(kind_disc),
                     class: Class::Match,
                     parts,
                     declared,
@@ -844,7 +881,7 @@ impl Builder<'_, '_> {
                 let terms = term.as_deref().into_iter().chain(map_val.as_deref());
                 parts.extend(self.build_all(terms.chain(triggers.iter().flatten())));
                 let declared = binders.iter().map(|v| v.id).collect();
-                self.binder(Head::Text(format!("{variant} {kind:?}")), declared, parts)
+                self.binder(Head::Comp(kind_disc, discriminant(kind)), declared, parts)
             }
             K::Lambda {
                 params,
@@ -855,9 +892,9 @@ impl Builder<'_, '_> {
                 let mut parts = self.build_all(requires);
                 parts.push(self.build(body));
                 let declared = params.iter().map(|v| v.id).collect();
-                self.binder(Head::Text(variant), declared, parts)
+                self.binder(Head::Kind(kind_disc), declared, parts)
             }
-            _ => self.build_parts(expr, variant, Class::Killer),
+            _ => self.build_parts(expr, Head::Kind(kind_disc), Class::Killer),
         }
     }
 
@@ -872,7 +909,7 @@ impl Builder<'_, '_> {
         let parts = vec![left.1, right.1];
         let ty = base(&left.0.ty);
         let is_collection = matches!(ty, Ty::Set(_) | Ty::ISet(_) | Ty::MultiSet(_));
-        let head = Head::Text(format!("{op:?}"));
+        let head = Head::Bin(discriminant(&op));
         match op {
             BinOp::And => self.pool.plain(Head::And, Class::Killer, parts),
             BinOp::Or => self.pool.plain(Head::Or, Class::Killer, parts),
@@ -892,14 +929,20 @@ impl Builder<'_, '_> {
                 }
                 // `x in m` of a multiset is `m[x] > 0`.
                 let form = if matches!(base(&right.0.ty), Ty::MultiSet(_)) {
-                    let name = "count in multiset".to_owned();
                     (
-                        self.text(name, Class::Candidate, vec![right.1, left.1]),
+                        self.pool.plain(
+                            Head::CountInMultiset,
+                            Class::Candidate,
+                            vec![right.1, left.1],
+                        ),
                         true,
                     )
                 } else {
-                    let name = Head::Text(format!("{:?}", BinOp::In));
-                    let form = self.pool.plain(name, Class::Candidate, parts.clone());
+                    let form = self.pool.plain(
+                        Head::Bin(discriminant(&BinOp::In)),
+                        Class::Candidate,
+                        parts.clone(),
+                    );
                     if op == BinOp::In {
                         return form;
                     }
@@ -919,8 +962,11 @@ impl Builder<'_, '_> {
                 } else {
                     BinOp::Ge
                 };
-                let name = format!("{whole:?}");
-                let form = self.text(name, Class::Candidate, parts.clone());
+                let form = self.pool.plain(
+                    Head::Bin(discriminant(&whole)),
+                    Class::Candidate,
+                    parts.clone(),
+                );
                 self.pool.add(Node {
                     head,
                     class: Class::Candidate,
@@ -1013,7 +1059,7 @@ impl<'a> Finder<'a> {
         let mut builder = Builder {
             ctx: self.ctx,
             pool: &mut pool,
-            values: HashMap::new(),
+            values: HashMap::default(),
             parts: Vec::new(),
             this: None,
         };
@@ -1080,7 +1126,7 @@ impl<'a> Finder<'a> {
                 args,
                 ..
             } => Some(Call {
-                method: self.ctx.program.methods.iter().find(|m| m.id == *method)?,
+                method: self.ctx.method(*method)?,
                 receiver: receiver.as_ref(),
                 args,
             }),
@@ -1455,6 +1501,9 @@ pub fn find_missing_triggers(ctx: &ResolverCtx) -> Vec<Diagnostic> {
         is_in_old: false,
     };
     for f in &ctx.program.functions {
+        if f.is_included {
+            continue;
+        }
         // Dafny also makes a prefix predicate of an extreme predicate.
         let is_extreme = matches!(
             f.kind,
@@ -1471,6 +1520,9 @@ pub fn find_missing_triggers(ctx: &ResolverCtx) -> Vec<Diagnostic> {
         }
     }
     for m in &ctx.program.methods {
+        if m.is_included {
+            continue;
+        }
         let is_extreme = matches!(m.kind, MethodKind::LeastLemma | MethodKind::GreatestLemma);
         for _ in 0..=usize::from(is_extreme) {
             finder.clauses(&m.ensures);

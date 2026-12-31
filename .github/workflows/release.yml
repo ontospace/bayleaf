@@ -39,10 +39,10 @@ jobs:
         run: |
           set -euo pipefail
           rust_version="$(awk '/^channel / { gsub(/"/, "", $3); print $3 }' rust-toolchain.toml)"
-          rustup toolchain install "$rust_version" --profile minimal --target "${{ matrix.target }}"
+          rustup toolchain install "$rust_version" --profile minimal --component llvm-tools --target "${{ matrix.target }}"
           rustup default "$rust_version"
-      - name: Build release binary
-        run: cargo build --release --bin bayleaf --target ${{ matrix.target }}
+      - name: Build release binary (PGO + fat LTO)
+        run: ./scripts/build_pgo.sh --target ${{ matrix.target }}
       - name: Package artifact
         shell: bash
         run: |

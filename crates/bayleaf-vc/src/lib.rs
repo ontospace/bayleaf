@@ -267,6 +267,7 @@ pub struct PreparedVerification<'a> {
     pub vcs: Vec<VerificationCondition>,
     pub batches: Vec<VcBatch>,
     pub shared_preamble: String,
+    lazy_preamble: OnceLock<String>,
     boogie_decls: &'a [BoogieDecl],
     core_decl_count: usize,
     shared_indices: Vec<usize>,
@@ -290,6 +291,7 @@ impl<'a> PreparedVerification<'a> {
             vcs,
             batches: Vec::new(),
             shared_preamble: String::new(),
+            lazy_preamble: OnceLock::new(),
             boogie_decls,
             core_decl_count,
             shared_indices: Vec::new(),
@@ -329,6 +331,88 @@ impl<'a> PreparedVerification<'a> {
     #[must_use]
     pub fn is_eligible_shared(&self, vc_idx: usize) -> bool {
         self.eligible_shared.get(vc_idx).copied().unwrap_or(false)
+    }
+
+    /// Return the shared preamble text, emitting it lazily if `shared_indices` is non-empty
+    /// and at least 3 VCs are eligible.
+    #[must_use]
+    pub fn ensure_shared_preamble(&self, opts: &DafnyOptions) -> &str {
+        if !self.shared_preamble.is_empty() {
+            return &self.shared_preamble;
+        }
+        if self.shared_indices.is_empty()
+            || self.eligible_shared.iter().filter(|&&ok| ok).count() < 3
+        {
+            return "";
+        }
+        self.lazy_preamble
+            .get_or_init(|| {
+                let any_fp = self.plans.iter().any(|(_, p)| {
+                    p.indices
+                        .iter()
+                        .any(|&i| self.decl_cache.get(i).contains("(_ FloatingPoint"))
+                });
+                emit_shared_preamble(&self.shared_indices, &self.decl_cache, opts, any_fp)
+            })
+            .as_str()
+    }
+
+    /// Emit the delta SMT-LIB2 script for `vc_idx` against `shared_set`, if eligible.
+    #[must_use]
+    pub fn vc_delta_smt2(&self, vc_idx: usize) -> Option<String> {
+        if !self.is_eligible_shared(vc_idx) || self.shared_indices.is_empty() {
+            return None;
+        }
+        let (plan, pruned) = self.plan_and_pruned(vc_idx)?;
+        Some(emit_vc_delta_smt2(
+            plan,
+            pruned,
+            &self.shared_set,
+            &self.shared_indices,
+            &self.decl_cache,
+        ))
+    }
+
+    /// Replace assertions proven `false` (i.e. unprovable to fail) by `BoolLit(false)` in `plan`
+    /// while preserving `flag_names` and `assertions` indices for exact diagnostic parity.
+    ///
+    /// Callers MUST only pass masks backed by independently verified refutation certificates
+    /// and MUST compute any cache key before calling this method.
+    pub fn narrow_proved_assertions(&mut self, vc_idx: usize, proved: &[bool]) {
+        let Some((plan, _)) = self.plans.get_mut(vc_idx) else {
+            return;
+        };
+        if plan.assertions.len() != proved.len() {
+            return;
+        }
+        let proved_flags: HashSet<String> = plan
+            .assertions
+            .iter()
+            .zip(proved.iter())
+            .filter(|(_, ok)| **ok)
+            .map(|((_, flag), _)| flag.clone())
+            .collect();
+        if proved_flags.is_empty() {
+            return;
+        }
+        for (name, expr) in &mut plan.bool_defs {
+            if proved_flags.contains(name) {
+                *expr = bayleaf_boogie::BoogieExpr::BoolLit(false);
+            }
+        }
+        plan.goal_formula = plan
+            .assertions
+            .iter()
+            .zip(proved.iter())
+            .filter(|(_, ok)| !**ok)
+            .map(|((_, flag), _)| bayleaf_boogie::BoogieExpr::var(flag))
+            .reduce(bayleaf_boogie::BoogieExpr::or)
+            .unwrap_or(bayleaf_boogie::BoogieExpr::BoolLit(false));
+        // Force re-emission if a pre-materialized script existed for this VC.
+        if let Some(vc) = self.vcs.get_mut(vc_idx) {
+            vc.smt2.clear();
+            vc.smt2_delta.clear();
+        }
     }
 
     /// Borrow the `(VcPlan, PrunedDecls)` pair for `vc_idx` when retained.
@@ -809,12 +893,15 @@ fn batch_plans<'a>(
     opts: &DafnyOptions,
     text: ScriptText,
 ) -> PreparedVerification<'a> {
-    let (shared_indices, shared_set, eligible_shared) = if text == ScriptText::Nothing {
-        (Vec::new(), HashSet::new(), Vec::new())
-    } else {
+    let (shared_indices, shared_set, eligible_shared) = if plans.len() >= 3 {
         compute_shared_decls(&plans, opts)
+    } else {
+        (Vec::new(), HashSet::new(), Vec::new())
     };
-    let shared_preamble = if text == ScriptText::Nothing || shared_indices.is_empty() {
+    let shared_preamble = if text == ScriptText::Nothing
+        || shared_indices.is_empty()
+        || eligible_shared.iter().filter(|&&ok| ok).count() < 3
+    {
         String::new()
     } else {
         let any_fp = plans.iter().any(|(_, p)| {
@@ -882,11 +969,20 @@ fn batch_plans<'a>(
     };
 
     #[cfg(not(target_arch = "wasm32"))]
-    let max_batches = std::thread::available_parallelism()
+    let base_max_batches = std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
         .clamp(1, 8);
     #[cfg(target_arch = "wasm32")]
-    let max_batches = 4_usize;
+    let base_max_batches = 4_usize;
+    let small_vc_count = plans
+        .iter()
+        .filter(|(p, _)| p.bool_defs.len() <= 16 && p.assertions.len() <= 6)
+        .count();
+    let max_batches = if plans.len() <= 8 && small_vc_count >= 2 {
+        base_max_batches.min(small_vc_count.div_ceil(4).max(1))
+    } else {
+        base_max_batches
+    };
     for ((_, _, kind_bucket), mut idxs) in groups {
         idxs.sort_by_key(|&i| {
             let p = &plans[i].0;
@@ -936,7 +1032,7 @@ fn batch_plans<'a>(
     }
 
     let has_shared = !shared_preamble.is_empty();
-    let workers = batch_groups.len().min(max_batches);
+    let workers = batch_groups.len().min(base_max_batches);
     let build_one = |bi: usize| {
         let members = &batch_groups[bi];
         let uses_shared = has_shared && members.iter().all(|&i| eligible_shared[i]);
@@ -994,6 +1090,7 @@ fn batch_plans<'a>(
         vcs,
         batches,
         shared_preamble,
+        lazy_preamble: OnceLock::new(),
         boogie_decls: decls,
         core_decl_count,
         shared_indices,
