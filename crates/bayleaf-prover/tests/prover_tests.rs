@@ -1360,7 +1360,7 @@ fn proves_alternate_trigger_group_and_multi_arg_predicate_and_scaled_farkas() {
                 BoogieExpr::eq(
                     BoogieExpr::app(
                         "boxesOverlap",
-                        (0..8).map(|i| BoogieExpr::var(&format!("p{i}"))).collect(),
+                        (0..8).map(|i| BoogieExpr::var(format!("p{i}"))).collect(),
                     ),
                     BoogieExpr::bin(BBinOp::Lt, BoogieExpr::var("p0"), BoogieExpr::var("p6")),
                 ),
