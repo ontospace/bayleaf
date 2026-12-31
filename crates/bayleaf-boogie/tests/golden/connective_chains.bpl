@@ -305,10 +305,6 @@ function _module.__default.Relations#requires(v_85: DatatypeType, v_86: Datatype
 axiom (forall v_85: DatatypeType, v_86: DatatypeType, v_87: [Box]bool, v_88: [Box]bool, v_89: Map, v_90: real, v_91: Seq :: { _module.__default.Relations#requires(v_85, v_86, v_87, v_88, v_89, v_90, v_91) } (_module.__default.Relations#requires(v_85, v_86, v_87, v_88, v_89, v_90, v_91) == ($Is__module.Color(v_85) && $Is__module.Color(v_86))));
 axiom (forall v_85: DatatypeType, v_86: DatatypeType, v_87: [Box]bool, v_88: [Box]bool, v_89: Map, v_90: real, v_91: Seq :: { _module.__default.Relations#requires(v_85, v_86, v_87, v_88, v_89, v_90, v_91) } (_module.__default.Relations#requires(v_85, v_86, v_87, v_88, v_89, v_90, v_91) ==> _module.__default.Relations#canCall(v_85, v_86, v_87, v_88, v_89, v_90, v_91)));
 hideable axiom (forall v_85: DatatypeType, v_86: DatatypeType, v_87: [Box]bool, v_88: [Box]bool, v_89: Map, v_90: real, v_91: Seq :: { _module.__default.Relations(v_85, v_86, v_87, v_88, v_89, v_90, v_91) } (_module.__default.Relations#canCall(v_85, v_86, v_87, v_88, v_89, v_90, v_91) ==> (_module.__default.Relations(v_85, v_86, v_87, v_88, v_89, v_90, v_91) == ((((((((((((((!((v_85 == v_86)) && is#_module.Color.Blue(v_85)) && (LitInt(0) < _module.Color.v(v_85))) && Set#Subset(v_87, v_88)) && Set#Disjoint(v_87, v_88)) && v_87[Box_Int(LitInt(3))]) && !(Map#Domain(v_89)[Box_Int(LitInt(4))])) && (Set#Subset(v_87, Set#Union(v_87, v_88)) && !(Set#Equal(v_87, Set#Union(v_87, v_88))))) && (LitInt(0) < Unbox_Int(Map#Elements(v_89)[Box_Int(LitInt(3))]))) && (1.0 <= (v_90 / v_90))) && ((Seq#Length(v_91) <= Seq#Length(Seq#Append(v_91, v_91))) && Seq#SameUntil(v_91, Seq#Append(v_91, v_91), Seq#Length(v_91)))) && (char#ToInt(LitChar(char#FromInt(97))) < char#ToInt(LitChar(char#FromInt(98))))) && ((v_85 == v_86) <==> Set#Equal(v_87, v_88))) && (Seq#Rank(Seq#Drop(v_91, LitInt(1))) < Seq#Rank(v_91))) && (LitInt(0) < Unbox_Int(Seq#Index(v_91, LitInt(0))))))));
-function Comp_18(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_18(cc_0)[cx] } (Comp_18(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
-function Comp_19(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_19(cc_0)[cx] } (Comp_19(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
 function Box_Bv8(x: bv8): Box;
 function Unbox_Bv8(b: Box): bv8;
 axiom (forall x: bv8 :: { Box_Bv8(x) } (Unbox_Bv8(Box_Bv8(x)) == x));
@@ -1045,9 +1041,7 @@ procedure {:verboseName "M (correctness)"} Impl$$_module.__default.M(v_92: Seq, 
     assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(1))));
   }
   assume (!(v_95) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(1))))));
-  assert {:msg "assertion might not hold"} (((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) || _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1))))) || (LitInt(0) < Set#Card(Comp_18(v_93))));
-  assume (!(v_95) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(1))))));
-  assume (((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) || _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1))))) || (LitInt(0) < Set#Card(Comp_19(v_93))));
+  assert {:msg "assertion might not hold"} (((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) || _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1))))) || (LitInt(0) < Set#Card(Comp_11(v_93))));
   assert {:msg "out-parameter 'r', which is subject to definite-assignment rules, might be uninitialized at this return point"} $defass_ret_95;
   assume (v_95 ==> ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))))));
   assert {:msg "a postcondition could not be proved on this return path"} (v_95 ==> (v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))));

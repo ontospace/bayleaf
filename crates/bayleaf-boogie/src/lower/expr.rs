@@ -5097,7 +5097,8 @@ fn lower_set_or_map_comprehension<S: BuildHasher + Clone>(
         .as_ref()
         .is_some_and(|f| boogie_expr_mentions_var(f, "$ly"));
     let old_heaps = OldHeapCaps::capture(ctx, exprs.into_iter().flatten());
-    let cacheable = old_heaps.params.is_empty() && (fuel.is_none() || cap_ly);
+    let cacheable = old_heaps.params.is_empty()
+        && (fuel.is_none() || cap_ly || fuel.as_ref() == Some(&two_fuel()));
     let cache_key = cacheable.then(|| {
         crate::lower::lambda_canon::make_comp_canon_key(
             ctx,
