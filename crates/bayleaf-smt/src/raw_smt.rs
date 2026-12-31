@@ -1,0 +1,673 @@
+//! Raw SMT-LIB2 evaluation backed by Bayleaf's statically linked Z3.
+//!
+//! Uses standard Z3 settings (`auto_config = true`, model generation enabled)
+//! rather than Dafny's tactic overrides so `QF_S`, `QF_LIA`, `QF_LRA`,
+//! `QF_LIRA`, `QF_NRA`, and `ALL` queries behave like `z3 -in`.
+
+use std::fmt::Write as _;
+
+use z3::ast::Ast as _;
+use z3::{Config, FuncDecl, FuncInterp, Interp, Model, Params, SatResult, Solver};
+
+use crate::SolverVerdict;
+
+/// Optional CLI overrides for [`eval_raw_smt2`].
+///
+/// Any field set to `Some(_)` overrides the corresponding `(set-option ...)`
+/// directive inside the SMT-LIB2 input.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawSmtOptions {
+    pub timeout_ms: Option<u64>,
+    pub rlimit: Option<u64>,
+    pub seed: Option<u64>,
+}
+
+/// Output produced by [`eval_raw_smt2`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawSmtOutput {
+    pub verdict: SolverVerdict,
+    pub stdout: String,
+    pub model: Option<String>,
+    pub reason_unknown: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct ParsedRawSmt {
+    logic: Option<String>,
+    timeout_ms: Option<u64>,
+    rlimit: Option<u64>,
+    seed: Option<u64>,
+    want_model: bool,
+    saw_check_sat: bool,
+    body: String,
+}
+
+/// Evaluate a raw SMT-LIB2 query using Bayleaf's bundled in-process Z3.
+///
+/// # Errors
+/// Returns an SMT-LIB2 error message if the input has malformed syntax,
+/// invalid parameters, or Z3 fails to parse/load the assertions.
+pub fn eval_raw_smt2(input: &str, opts: &RawSmtOptions) -> Result<RawSmtOutput, String> {
+    let parsed = parse_raw_smt2(input)?;
+    let timeout_ms = opts.timeout_ms.or(parsed.timeout_ms);
+    let rlimit = opts.rlimit.or(parsed.rlimit);
+    let seed = opts.seed.or(parsed.seed);
+    let logic = parsed.logic;
+    let body = parsed.body;
+    let want_model = parsed.want_model;
+    let saw_check_sat = parsed.saw_check_sat;
+
+    let mut cfg = Config::new();
+    cfg.set_model_generation(true);
+    cfg.set_bool_param_value("auto_config", true);
+    cfg.set_bool_param_value("type_check", true);
+
+    z3::with_z3_config(&cfg, move || {
+        let solver = match logic.as_deref() {
+            Some(l) if !l.eq_ignore_ascii_case("ALL") => {
+                Solver::new_for_logic(l).unwrap_or_default()
+            }
+            _ => Solver::new(),
+        };
+
+        let mut params = Params::new();
+        let has_params = timeout_ms.is_some() || rlimit.is_some() || seed.is_some();
+        if let Some(ms) = timeout_ms {
+            params.set_u32("timeout", u32::try_from(ms).unwrap_or(u32::MAX));
+        }
+        if let Some(rl) = rlimit {
+            params.set_u32("rlimit", u32::try_from(rl).unwrap_or(u32::MAX));
+        }
+        if let Some(s) = seed {
+            params.set_u32("random_seed", u32::try_from(s).unwrap_or(u32::MAX));
+        }
+        if has_params && let Err(err) = solver.set_params(&params) {
+            return Err(format!(
+                "(error \"{}\")",
+                escape_smt_string(&err.to_string())
+            ));
+        }
+
+        if body.trim().is_empty() && !saw_check_sat {
+            return Ok(RawSmtOutput {
+                verdict: SolverVerdict::Sat,
+                stdout: String::new(),
+                model: None,
+                reason_unknown: None,
+            });
+        }
+
+        if let Err(err) = solver.load_smtlib2(body) {
+            return Err(format!(
+                "(error \"{}\")",
+                escape_smt_string(&err.to_string())
+            ));
+        }
+
+        match solver.check() {
+            SatResult::Unsat => Ok(RawSmtOutput {
+                verdict: SolverVerdict::Unsat,
+                stdout: "unsat\n".to_owned(),
+                model: None,
+                reason_unknown: None,
+            }),
+            SatResult::Sat => {
+                let model = if want_model {
+                    solver.get_model().map(|m| format_smt2_model(&m))
+                } else {
+                    None
+                };
+                let mut stdout = String::from("sat\n");
+                if let Some(ref rendered) = model {
+                    stdout.push_str(rendered);
+                }
+                Ok(RawSmtOutput {
+                    verdict: SolverVerdict::Sat,
+                    stdout,
+                    model,
+                    reason_unknown: None,
+                })
+            }
+            SatResult::Unknown => Ok(RawSmtOutput {
+                verdict: SolverVerdict::Unknown,
+                stdout: "unknown\n".to_owned(),
+                model: None,
+                reason_unknown: solver.get_reason_unknown(),
+            }),
+        }
+    })
+}
+
+fn escape_smt_string(s: &str) -> String {
+    s.replace('"', "\"\"")
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_raw_smt2(input: &str) -> Result<ParsedRawSmt, String> {
+    let mut out = ParsedRawSmt {
+        body: String::with_capacity(input.len()),
+        ..ParsedRawSmt::default()
+    };
+
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0_usize;
+
+    while pos < len {
+        let Some(&b) = bytes.get(pos) else {
+            break;
+        };
+        if b == b';' {
+            let start = pos;
+            while pos < len && bytes.get(pos) != Some(&b'\n') {
+                pos += 1;
+            }
+            if pos < len {
+                pos += 1;
+            }
+            if let Some(chunk) = input.get(start..pos) {
+                out.body.push_str(chunk);
+            }
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            let start = pos;
+            while pos < len && bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+                pos += 1;
+            }
+            if let Some(chunk) = input.get(start..pos) {
+                out.body.push_str(chunk);
+            }
+            continue;
+        }
+        if b != b'(' {
+            let start = pos;
+            while pos < len {
+                let Some(&c) = bytes.get(pos) else {
+                    break;
+                };
+                if c.is_ascii_whitespace() || c == b';' || c == b'(' || c == b')' {
+                    break;
+                }
+                pos += 1;
+            }
+            if pos == start {
+                pos += 1;
+            }
+            if let Some(chunk) = input.get(start..pos) {
+                out.body.push_str(chunk);
+            }
+            continue;
+        }
+
+        let start = pos;
+        let end = scan_sexp(bytes, start)
+            .ok_or_else(|| "(error \"unterminated s-expression\")".to_owned())?;
+        let sexp = input
+            .get(start..end)
+            .ok_or_else(|| "(error \"invalid UTF-8 boundary\")".to_owned())?;
+        pos = end;
+
+        let tokens = top_level_tokens(sexp);
+        let head = tokens.first().copied();
+        match head {
+            Some("set-logic") => {
+                if let Some(&logic) = tokens.get(1) {
+                    out.logic = Some(logic.to_owned());
+                }
+            }
+            Some("set-option") => {
+                if let (Some(&key), Some(&val)) = (tokens.get(1), tokens.get(2)) {
+                    match key {
+                        ":timeout" => {
+                            if let Ok(ms) = val.parse::<u64>() {
+                                out.timeout_ms = Some(ms);
+                            }
+                        }
+                        ":rlimit" => {
+                            if let Ok(rl) = val.parse::<u64>() {
+                                out.rlimit = Some(rl);
+                            }
+                        }
+                        ":random-seed" => {
+                            if let Ok(seed) = val.parse::<u64>() {
+                                out.seed = Some(seed);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("check-sat") => {
+                out.saw_check_sat = true;
+            }
+            Some("get-model") => {
+                out.want_model = true;
+            }
+            Some("exit") => {
+                break;
+            }
+            _ => {
+                out.body.push_str(sexp);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Scan a balanced S-expression starting at `start` (which must be `b'('`).
+/// Respects `;` line comments, `"..."` SMT-LIB2 strings (`""` escape), and `|...|` quoted symbols.
+fn scan_sexp(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut pos = start;
+    let mut depth = 0_usize;
+
+    while pos < len {
+        let &b = bytes.get(pos)?;
+        match b {
+            b';' => {
+                while pos < len && bytes.get(pos) != Some(&b'\n') {
+                    pos += 1;
+                }
+                if pos < len {
+                    pos += 1;
+                }
+            }
+            b'"' => {
+                pos += 1;
+                let mut closed = false;
+                while pos < len {
+                    if bytes.get(pos) == Some(&b'"') {
+                        if bytes.get(pos + 1) == Some(&b'"') {
+                            pos += 2;
+                            continue;
+                        }
+                        pos += 1;
+                        closed = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'|' => {
+                pos += 1;
+                let mut closed = false;
+                while pos < len {
+                    if bytes.get(pos) == Some(&b'|') {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                pos += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                pos += 1;
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+            _ => {
+                pos += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Extract top-level atom tokens inside an outer `(...)` S-expression.
+fn top_level_tokens(sexp: &str) -> Vec<&str> {
+    let inner = sexp
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(sexp);
+    let bytes = inner.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0_usize;
+    let mut out = Vec::new();
+
+    while pos < len {
+        let Some(&b) = bytes.get(pos) else {
+            break;
+        };
+        if b.is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+        if b == b';' {
+            while pos < len && bytes.get(pos) != Some(&b'\n') {
+                pos += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            let Some(end) = scan_sexp(bytes, pos) else {
+                break;
+            };
+            if let Some(tok) = inner.get(pos..end) {
+                out.push(tok);
+            }
+            pos = end;
+            continue;
+        }
+        if b == b'"' {
+            let start = pos;
+            pos += 1;
+            while pos < len {
+                if bytes.get(pos) == Some(&b'"') {
+                    if bytes.get(pos + 1) == Some(&b'"') {
+                        pos += 2;
+                        continue;
+                    }
+                    pos += 1;
+                    break;
+                }
+                pos += 1;
+            }
+            if let Some(tok) = inner.get(start..pos) {
+                out.push(tok);
+            }
+            continue;
+        }
+        if b == b'|' {
+            let start = pos;
+            pos += 1;
+            while pos < len && bytes.get(pos) != Some(&b'|') {
+                pos += 1;
+            }
+            if pos < len {
+                pos += 1;
+            }
+            if let Some(tok) = inner.get(start..pos) {
+                out.push(tok);
+            }
+            continue;
+        }
+        let start = pos;
+        while pos < len {
+            let Some(&c) = bytes.get(pos) else {
+                break;
+            };
+            if c.is_ascii_whitespace() || c == b';' || c == b'(' || c == b')' {
+                break;
+            }
+            pos += 1;
+        }
+        if let Some(tok) = inner.get(start..pos)
+            && !tok.is_empty()
+        {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+fn is_simple_symbol(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_ascii_digit() {
+        return false;
+    }
+    let is_sym_char = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '~' | '!'
+                    | '@'
+                    | '$'
+                    | '%'
+                    | '^'
+                    | '&'
+                    | '*'
+                    | '_'
+                    | '-'
+                    | '+'
+                    | '='
+                    | '<'
+                    | '>'
+                    | '.'
+                    | '?'
+                    | '/'
+            )
+    };
+    is_sym_char(first) && chars.all(is_sym_char)
+}
+
+fn quote_symbol(name: &str) -> String {
+    if is_simple_symbol(name) {
+        name.to_owned()
+    } else {
+        format!("|{name}|")
+    }
+}
+
+fn parse_func_decl_signature(decl: &FuncDecl) -> Option<(Vec<String>, String)> {
+    let rendered = decl.to_string();
+    let tokens = top_level_tokens(rendered.trim());
+    // (declare-fun <name> (<domains...>) <range>)
+    let domains_sexp = tokens.get(2)?;
+    let range = tokens.get(3)?;
+    let domains = top_level_tokens(domains_sexp)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    Some((domains, (*range).to_owned()))
+}
+
+fn format_func_interp(name: &str, decl: &FuncDecl, fi: &FuncInterp) -> Option<String> {
+    let (domains, range) = parse_func_decl_signature(decl)?;
+    let mut out = String::new();
+    let _ = write!(out, "  (define-fun {name} (");
+    for (idx, sort) in domains.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "(x!{idx} {sort})");
+    }
+    let _ = writeln!(out, ") {range}");
+
+    let else_val = fi
+        .get_else()
+        .map_or_else(|| "false".to_owned(), |v| v.to_string());
+    let entries = fi.get_entries();
+    let mut body = else_val;
+    for entry in entries.iter().rev() {
+        let args = entry.get_args();
+        let val = entry.get_value();
+        let cond = if args.len() == 1 {
+            format!("(= x!0 {})", args[0])
+        } else {
+            let mut parts = Vec::with_capacity(args.len());
+            for (idx, arg) in args.iter().enumerate() {
+                parts.push(format!("(= x!{idx} {arg})"));
+            }
+            format!("(and {})", parts.join(" "))
+        };
+        body = format!("(ite {cond} {val} {body})");
+    }
+    let _ = writeln!(out, "    {body})");
+    Some(out)
+}
+
+fn format_smt2_model(model: &Model) -> String {
+    let mut out = String::from("(\n");
+    let mut wrote_any = false;
+    for decl in model {
+        let sym = quote_symbol(&decl.name());
+        match model.get_interp(&decl) {
+            Some(Interp::Const(val)) => {
+                wrote_any = true;
+                let _ = writeln!(out, "  (define-fun {sym} () {} {val})", val.get_sort());
+            }
+            Some(Interp::Func(fi)) => {
+                if let Some(rendered) = format_func_interp(&sym, &decl, &fi) {
+                    wrote_any = true;
+                    out.push_str(&rendered);
+                }
+            }
+            None => {}
+        }
+    }
+    if !wrote_any {
+        let raw = model.to_string();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            for line in trimmed.lines() {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+    }
+    out.push_str(")\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solves_qf_lia_sat_with_model_and_unsat() {
+        let sat_q = "(set-logic QF_LIA)\n\
+                     (declare-const x Int)\n\
+                     (declare-const y Int)\n\
+                     (assert (= (+ x y) 10))\n\
+                     (assert (> x 6))\n\
+                     (check-sat)\n\
+                     (get-model)\n";
+        let sat = eval_raw_smt2(sat_q, &RawSmtOptions::default()).expect("sat query");
+        assert_eq!(sat.verdict, SolverVerdict::Sat);
+        assert!(sat.stdout.starts_with("sat\n(\n"), "stdout={}", sat.stdout);
+        assert!(
+            sat.stdout.contains("(define-fun x () Int "),
+            "stdout={}",
+            sat.stdout
+        );
+        assert!(
+            sat.stdout.contains("(define-fun y () Int "),
+            "stdout={}",
+            sat.stdout
+        );
+        assert!(sat.model.is_some());
+
+        let unsat_q = "(set-logic QF_LIA)\n\
+                       (declare-const x Int)\n\
+                       (assert (> x 5))\n\
+                       (assert (< x 5))\n\
+                       (check-sat)\n\
+                       (get-model)\n";
+        let unsat = eval_raw_smt2(unsat_q, &RawSmtOptions::default()).expect("unsat query");
+        assert_eq!(unsat.verdict, SolverVerdict::Unsat);
+        assert_eq!(unsat.stdout, "unsat\n");
+        assert!(unsat.model.is_none());
+    }
+
+    #[test]
+    fn solves_qf_lra_and_qf_nra() {
+        let lra = "(set-logic QF_LRA)\n\
+                   (declare-const r Real)\n\
+                   (assert (> r 0.5))\n\
+                   (assert (< r 1.5))\n\
+                   (check-sat)\n";
+        let out = eval_raw_smt2(lra, &RawSmtOptions::default()).expect("qf_lra");
+        assert_eq!(out.verdict, SolverVerdict::Sat);
+        assert_eq!(out.stdout, "sat\n");
+
+        let nra = "(set-logic QF_NRA)\n\
+                   (declare-const x Real)\n\
+                   (assert (= (* x x) 2.0))\n\
+                   (assert (> x 0.0))\n\
+                   (check-sat)\n";
+        let out = eval_raw_smt2(nra, &RawSmtOptions::default()).expect("qf_nra");
+        assert_eq!(out.verdict, SolverVerdict::Sat);
+    }
+
+    #[test]
+    fn solves_qf_s_ssrf_style_query_with_model() {
+        let query = "(set-logic QF_S)\n\
+                     (declare-const url String)\n\
+                     (assert (str.prefixof \"http://\" url))\n\
+                     (assert (str.contains url \"169.254.169.254\"))\n\
+                     (assert (str.in_re url (re.++ (str.to_re \"http://\") (re.* re.allchar) (str.to_re \"/latest/meta-data\"))))\n\
+                     (check-sat)\n\
+                     (get-model)\n";
+        let out = eval_raw_smt2(query, &RawSmtOptions::default()).expect("qf_s");
+        assert_eq!(out.verdict, SolverVerdict::Sat);
+        let model = out.model.expect("expected model");
+        assert!(
+            model.contains("(define-fun url () String "),
+            "model={model}"
+        );
+        assert!(model.contains("169.254.169.254"), "model={model}");
+    }
+
+    #[test]
+    fn preserves_comments_and_strings_containing_check_sat() {
+        let query = "; (check-sat) in comment must not trigger stripping\n\
+                     ; (set-logic QF_BV) in comment must be ignored\n\
+                     (set-logic QF_S)\n\
+                     (declare-const s String)\n\
+                     (assert (= s \"literal (check-sat) and \"\"(exit)\"\"\"))\n\
+                     (assert (str.contains s \"(check-sat)\"))\n\
+                     (check-sat)\n\
+                     (get-model)\n";
+        let out = eval_raw_smt2(query, &RawSmtOptions::default()).expect("comments/strings");
+        assert_eq!(out.verdict, SolverVerdict::Sat);
+        let model = out.model.expect("expected model");
+        assert!(model.contains("(check-sat)"), "model={model}");
+    }
+
+    #[test]
+    fn respects_rlimit_and_timeout_overrides() {
+        let query = "(set-logic QF_S)\n\
+                     (set-option :rlimit 1000000)\n\
+                     (declare-const a String)\n\
+                     (declare-const b String)\n\
+                     (assert (= (str.++ a b) (str.++ b a)))\n\
+                     (assert (= (str.len a) 17))\n\
+                     (check-sat)\n";
+        let out = eval_raw_smt2(
+            query,
+            &RawSmtOptions {
+                timeout_ms: Some(2000),
+                rlimit: Some(5000),
+                seed: Some(7),
+            },
+        )
+        .expect("override query");
+        assert!(
+            matches!(out.verdict, SolverVerdict::Sat | SolverVerdict::Unknown),
+            "unexpected verdict: {:?}",
+            out.verdict
+        );
+    }
+
+    #[test]
+    fn works_after_dafny_z3_context_sets_global_defaults() {
+        crate::inproc::with_dafny_z3_context(|| {
+            let _ = z3::Solver::new();
+        });
+        let query = "(set-logic QF_S)\n\
+                     (declare-const u String)\n\
+                     (assert (str.prefixof \"https://\" u))\n\
+                     (assert (str.suffixof \".example\" u))\n\
+                     (check-sat)\n\
+                     (get-model)\n";
+        let out = eval_raw_smt2(query, &RawSmtOptions::default()).expect("after dafny defaults");
+        assert_eq!(out.verdict, SolverVerdict::Sat);
+        assert!(out.model.is_some());
+    }
+}

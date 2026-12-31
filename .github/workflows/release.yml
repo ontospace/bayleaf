@@ -43,7 +43,9 @@ jobs:
           rustup default "$rust_version"
       - name: Build release binary (PGO + fat LTO)
         run: ./scripts/build_pgo.sh --target ${{ matrix.target }}
-      - name: Package artifact
+      - name: Build Node/Bun N-API addon
+        run: cargo build --release --target ${{ matrix.target }} -p bayleaf-napi
+      - name: Package artifacts
         shell: bash
         run: |
           set -euo pipefail
@@ -51,6 +53,13 @@ jobs:
           cp "target/${{ matrix.target }}/release/bayleaf" dist/bayleaf
           tar -czf "dist/bayleaf-${{ matrix.target }}.tar.gz" -C dist bayleaf
           (cd dist && shasum -a 256 "bayleaf-${{ matrix.target }}.tar.gz" > "bayleaf-${{ matrix.target }}.tar.gz.sha256")
+          if [[ -f "target/${{ matrix.target }}/release/libbayleaf_napi.dylib" ]]; then
+            cp "target/${{ matrix.target }}/release/libbayleaf_napi.dylib" dist/bayleaf.node
+          else
+            cp "target/${{ matrix.target }}/release/libbayleaf_napi.so" dist/bayleaf.node
+          fi
+          tar -czf "dist/bayleaf-node-${{ matrix.target }}.tar.gz" -C dist bayleaf.node
+          (cd dist && shasum -a 256 "bayleaf-node-${{ matrix.target }}.tar.gz" > "bayleaf-node-${{ matrix.target }}.tar.gz.sha256")
       - uses: softprops/action-gh-release@v2
         with:
           files: |

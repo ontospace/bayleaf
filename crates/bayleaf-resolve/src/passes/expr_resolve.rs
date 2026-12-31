@@ -8395,6 +8395,15 @@ fn resolve_arith_binary_ty(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty,
     }
     let res = ctx.unifier.resolve(lhs);
     let rhs_res = ctx.unifier.resolve(rhs);
+    if op == BinOp::Sub && matches!(res.unwrap_newtype_and_subset_base(), Ty::Seq(_)) {
+        ctx.error(
+            span,
+            format!(
+                "arguments to - must be of a numeric type, bitvector type, ORDINAL, char, or a set-like or map-like type (instead got {res} and {rhs_res})"
+            ),
+        );
+        return Ty::Error;
+    }
     if matches!(res, Ty::Nat) && (matches!(op, BinOp::Sub) || matches!(rhs_res, Ty::Int)) {
         Ty::Int
     } else if op == BinOp::Add

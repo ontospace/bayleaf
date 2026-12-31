@@ -1,6 +1,6 @@
 {
   "name": "@ontoapp/bayleaf",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Bayleaf (pure-Rust Dafny replacement tracking upstream nightly) CLI and WebAssembly module for Cloudflare Workers, Bun, and Node",
   "license": "MIT",
   "type": "module",
@@ -27,7 +27,11 @@
       "types": "./wasm/index.d.ts",
       "workerd": "./wasm/index.mjs",
       "default": "./wasm/index.mjs"
+    },
+    "./node": {
+      "types": "./node/index.d.ts",
+      "default": "./node/index.mjs"
     }
   },
-  "files": ["README.md", "bin", "wasm/index.mjs", "wasm/index.d.ts", "wasm/pkg"]
+  "files": ["README.md", "bin", "node", "wasm/index.mjs", "wasm/index.d.ts", "wasm/pkg"]
 }

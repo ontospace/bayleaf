@@ -33,6 +33,7 @@ pub enum Command {
     GenerateTests,
     FindDeadCode,
     MergeCoverageReports,
+    Smt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +133,9 @@ pub struct DafnyOptions {
     /// Writes the runtime next to the generated code. `None` is the default of the command.
     pub include_runtime: Option<bool>,
     pub stdin: bool,
+    pub smt_timeout_ms: Option<u64>,
+    pub smt_version: bool,
+    pub smt_help: bool,
     pub no_cache: bool,
     pub strict_fresh_solver: bool,
     pub disable_nonlinear_arithmetic: bool,
@@ -236,6 +240,9 @@ impl Default for DafnyOptions {
             find_project: false,
             include_runtime: None,
             stdin: false,
+            smt_timeout_ms: None,
+            smt_version: false,
+            smt_help: false,
             no_cache: false,
             strict_fresh_solver: false,
             disable_nonlinear_arithmetic: false,
@@ -684,6 +691,10 @@ where
         if !seen_command && !arg.starts_with('-') && !arg.starts_with('/') {
             if let Some(cmd) = parse_subcommand(arg) {
                 opts.command = cmd;
+                if cmd == Command::Smt {
+                    parse_smt_args(&raw[idx + 1..], &mut opts)?;
+                    return Ok(opts);
+                }
                 seen_command = true;
                 has_command = true;
                 idx += 1;
@@ -813,8 +824,96 @@ fn parse_subcommand(arg: &str) -> Option<Command> {
         "generate-tests" => Some(Command::GenerateTests),
         "find-dead-code" => Some(Command::FindDeadCode),
         "merge-coverage-reports" => Some(Command::MergeCoverageReports),
+        "smt" => Some(Command::Smt),
         _ => None,
     }
+}
+
+fn parse_smt_u64(flag: &str, raw: &str, allow_sci: bool) -> Result<u64, CliError> {
+    let parsed = if allow_sci {
+        parse_resource_limit(raw)
+    } else {
+        raw.trim().parse::<u64>().ok()
+    };
+    parsed.ok_or_else(|| {
+        usage_error(format!(
+            "Cannot parse argument '{raw}' for option '--{flag}' as unsigned integer.\n"
+        ))
+    })
+}
+
+fn parse_smt_args(args: &[String], opts: &mut DafnyOptions) -> Result<(), CliError> {
+    let mut idx = 0_usize;
+    let mut after_double_dash = false;
+    while let Some(arg) = args.get(idx) {
+        if after_double_dash {
+            opts.push_operand(arg);
+            idx += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => after_double_dash = true,
+            "-" | "-in" | "--stdin" => opts.stdin = true,
+            "-h" | "--help" | "-?" => {
+                opts.smt_help = true;
+                return Ok(());
+            }
+            "--version" | "-v" => {
+                opts.smt_version = true;
+                return Ok(());
+            }
+            _ if arg.starts_with('-') => {
+                let (name, inline_val) = split_flag(arg)
+                    .ok_or_else(|| usage_error(format!("Unrecognized option '{arg}'\n")))?;
+                let mut take_val = || -> Result<String, CliError> {
+                    if let Some(v) = inline_val {
+                        return Ok(v.to_owned());
+                    }
+                    let next_idx = idx + 1;
+                    let next = args.get(next_idx).ok_or_else(|| {
+                        usage_error(format!(
+                            "Required argument missing for option: '--{name}'.\n"
+                        ))
+                    })?;
+                    idx = next_idx;
+                    Ok(next.clone())
+                };
+                match name {
+                    "timeout" => {
+                        let v = take_val()?;
+                        opts.smt_timeout_ms = Some(parse_smt_u64("timeout", &v, false)?);
+                    }
+                    "rlimit" | "resource-limit" => {
+                        let v = take_val()?;
+                        opts.resource_limit = Some(parse_smt_u64("rlimit", &v, true)?);
+                    }
+                    "seed" | "random-seed" => {
+                        let v = take_val()?;
+                        opts.random_seed = Some(parse_smt_u64("seed", &v, false)?);
+                    }
+                    _ => {
+                        return Err(usage_error(format!(
+                            "Unrecognized option '{arg}' for 'smt'\n"
+                        )));
+                    }
+                }
+            }
+            _ => opts.push_operand(arg),
+        }
+        idx += 1;
+    }
+    if opts.inputs.len() > 1 {
+        return Err(usage_error(
+            "The 'smt' command accepts at most one input file.\n".to_owned(),
+        ));
+    }
+    if opts.stdin && !opts.inputs.is_empty() {
+        return Err(usage_error(
+            "Cannot specify both stdin ('-'/'-in'/'--stdin') and an input file for 'smt'.\n"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
@@ -1341,5 +1440,45 @@ mod tests {
         assert!(opts.type_system_refresh);
         assert!(opts.general_newtypes);
         assert_eq!(opts.general_traits, GeneralTraits::Datatype);
+    }
+
+    #[test]
+    fn parses_smt_subcommand_flags_and_inputs() {
+        let ver = parse_cli_args(["smt", "--version"]).expect("smt --version");
+        assert_eq!(ver.command, Command::Smt);
+        assert!(ver.smt_version);
+
+        let help = parse_cli_args(["smt", "-h"]).expect("smt -h");
+        assert_eq!(help.command, Command::Smt);
+        assert!(help.smt_help);
+
+        let stdin_opts = parse_cli_args([
+            "smt",
+            "--timeout",
+            "1500",
+            "--rlimit=20000",
+            "--seed:42",
+            "-in",
+        ])
+        .expect("smt stdin opts");
+        assert_eq!(stdin_opts.command, Command::Smt);
+        assert_eq!(stdin_opts.smt_timeout_ms, Some(1500));
+        assert_eq!(stdin_opts.resource_limit, Some(20_000));
+        assert_eq!(stdin_opts.random_seed, Some(42));
+        assert!(stdin_opts.stdin);
+
+        let dash = parse_cli_args(["smt", "-"]).expect("smt -");
+        assert!(dash.stdin);
+
+        let file = parse_cli_args(["smt", "--stdin"]).expect("smt --stdin");
+        assert!(file.stdin);
+
+        let path = parse_cli_args(["smt", "query.smt2"]).expect("smt file");
+        assert_eq!(path.inputs, vec![PathBuf::from("query.smt2")]);
+        assert!(!path.stdin);
+
+        assert!(parse_cli_args(["smt", "--stdin", "query.smt2"]).is_err());
+        assert!(parse_cli_args(["smt", "a.smt2", "b.smt2"]).is_err());
+        assert!(parse_cli_args(["smt", "--unknown"]).is_err());
     }
 }

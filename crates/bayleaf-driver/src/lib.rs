@@ -13,6 +13,7 @@ mod pipeline;
 mod progress;
 mod proof_dependencies;
 mod report_order;
+mod smt;
 mod task_names;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -55,7 +56,7 @@ use pipeline::{
 };
 use progress::{ProgressPlan, ProgressWriter};
 
-const DAFNY_COMPAT_VERSION: &str = "4.11.1+60a6cc8";
+pub const DAFNY_COMPAT_VERSION: &str = "4.11.1+60a6cc8";
 const WARNINGS_FAILED_MSG: &[u8] =
     b"Compilation failed because warnings were found and --allow-warnings is false\n";
 
@@ -96,6 +97,7 @@ Commands:
   generate-tests <file>      Generate unit tests from counterexamples.
   find-dead-code <file>      Find code that no execution of a {:testEntry} can reach.
   merge-coverage-reports     Merge multiple coverage report files.
+  smt [file.smt2 | -]        Solve raw SMT-LIB2 queries using bundled Z3.
 ";
 
 /// Run the CLI pipeline with explicit args (excluding argv[0]).
@@ -283,6 +285,7 @@ pub fn run_with_options(
         Command::GenerateTests => experimental::run_generate_tests(opts, stdin_override, stdout),
         Command::FindDeadCode => dead_code::run_find_dead_code(opts, stdin_override, stdout),
         Command::MergeCoverageReports => experimental::run_merge_coverage_reports(opts, stdout),
+        Command::Smt => smt::run_smt(opts, stdin_override, stdout),
     }
 }
 

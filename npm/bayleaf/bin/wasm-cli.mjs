@@ -506,6 +506,12 @@ export async function runWasmCli(args) {
   if (sub === "verify") return cmdVerify(rest)
   if (sub === "resolve") return cmdResolve(rest)
   if (sub === "format") return cmdFormat(rest)
+  if (sub === "smt") {
+    process.stderr.write(
+      "error: bayleaf smt requires the native bayleaf binary (bundled automatically unless BAYLEAF_MODE=wasm)\n"
+    )
+    return 2
+  }
   if (sub.endsWith(".dfy") || sub.startsWith("-")) return cmdVerify(args)
   process.stderr.write(`error: unsupported command in WASM fallback: ${sub}\n`)
   return 2

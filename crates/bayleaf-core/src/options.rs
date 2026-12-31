@@ -322,7 +322,7 @@ const FRONT_END: &[Block] = &[RESOLVER, PARSER];
 #[allow(clippy::too_many_lines)]
 const fn command_blocks(command: Command) -> &'static [&'static [Block]] {
     match command {
-        Command::Version | Command::Help => &[],
+        Command::Version | Command::Help | Command::Smt => &[],
         Command::Resolve => &[CONSOLE, FRONT_END],
         Command::Verify => &[
             &[

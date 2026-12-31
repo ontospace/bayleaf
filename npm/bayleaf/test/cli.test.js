@@ -162,6 +162,10 @@ try {
   const badRes = await runCli(["verify", badFile], { BAYLEAF_MODE: "wasm", PATH: "" })
   assert.equal(badRes.status, 2)
 
+  const smtWasm = await runCli(["smt", "--version"], { BAYLEAF_MODE: "wasm", PATH: "" })
+  assert.equal(smtWasm.status, 2)
+  assert.ok(smtWasm.stderr.includes("requires the native bayleaf binary"), `unexpected stderr: ${smtWasm.stderr}`)
+
   // 4. Optional Z3-backed verification when z3 is present on PATH.
   const z3Probe = spawnSync("z3", ["--version"], { encoding: "utf8" })
   if (z3Probe.status === 0) {

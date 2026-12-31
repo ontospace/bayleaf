@@ -1,6 +1,6 @@
 {
   "layers": [
-    {"name": "entrypoints",   "packages": ["crates/bayleaf-cli", "crates/bayleaf-codegen-wasm", "crates/bayleaf-wasm", "npm/bayleaf", "tools/compat-harness", "fuzz"]},
+    {"name": "entrypoints",   "packages": ["crates/bayleaf-cli", "crates/bayleaf-napi", "crates/bayleaf-codegen-wasm", "crates/bayleaf-wasm", "npm/bayleaf", "tools/compat-harness", "fuzz"]},
     {"name": "orchestration", "packages": ["crates/bayleaf-driver", "crates/bayleaf-lsp"]},
     {"name": "backends",      "packages": ["crates/bayleaf-smt", "crates/bayleaf-prover", "crates/bayleaf-codegen"]},
     {"name": "vc",            "packages": ["crates/bayleaf-vc"]},
