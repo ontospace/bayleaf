@@ -33,10 +33,12 @@ just playground-dev
 `@ontoapp/bayleaf` ships `bayleaf` compiled to WebAssembly with zero filesystem, OS thread, or subprocess dependencies. It runs on **Cloudflare Workers (`workerd`), browsers, Bun, Node, and any JS/WASM environment**, and pairs naturally with native binaries when supported.
 
 ```bash
-npm install @ontoapp/bayleaf
+npm install -D @ontoapp/bayleaf
 # or
-bun add @ontoapp/bayleaf
+bun add -D @ontoapp/bayleaf
 ```
+
+This also installs the `bayleaf` and `dafny` CLI commands in `node_modules/.bin/`, automatically loading a cached SHA-256-verified native binary when available and falling back to the bundled WebAssembly solver otherwise (`BAYLEAF_MODE=wasm` forces WASM; `BAYLEAF_NO_DOWNLOAD=1` skips automatic download).
 
 ```ts
 import { resolveDafny, compileToVcs, compileToVcsBatched, verifyDafnyWasm } from "@ontoapp/bayleaf"

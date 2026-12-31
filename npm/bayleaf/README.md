@@ -7,12 +7,24 @@ Runs on **Cloudflare Workers (`workerd`), browsers, Bun, Node, and any JS/WASM e
 ## Install
 
 ```bash
-npm install @ontoapp/bayleaf
+npm install -D @ontoapp/bayleaf
 # or
-bun add @ontoapp/bayleaf
+bun add -D @ontoapp/bayleaf
 ```
 
-## Usage
+## CLI (`bayleaf` and `dafny`)
+
+Installing `@ontoapp/bayleaf` adds both `bayleaf` and `dafny` to `node_modules/.bin/`. The wrapper automatically uses the native binary when available and falls back to the bundled WebAssembly module otherwise:
+
+1. `BAYLEAF_PATH` override (fails loudly if set to a missing file)
+2. Version-pinned cached binary (`$BAYLEAF_CACHE_DIR` or `~/.cache/bayleaf/v<version>/<target>/bayleaf`)
+3. Another native `bayleaf` executable on `PATH`
+4. First-run download from GitHub Releases (SHA-256 verified before extraction)
+5. Bundled WebAssembly fallback (`BAYLEAF_MODE=wasm` forces WASM; uses the fast-path prover plus `z3` on `PATH` or `z3-solver` when a VC needs SMT)
+
+Set `BAYLEAF_NO_DOWNLOAD=1` in air-gapped environments to skip the automatic download.
+
+## Library Usage
 
 ```ts
 import { resolveDafny, compileToVcs, compileToVcsBatched, verifyDafnyWasm, finalizeReport } from "@ontoapp/bayleaf"
