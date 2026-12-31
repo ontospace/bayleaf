@@ -14,8 +14,8 @@
     "registry": "https://registry.npmjs.org/"
   },
   "bin": {
-    "bayleaf": "./bin/bayleaf.mjs",
-    "dafny": "./bin/bayleaf.mjs"
+    "bayleaf": "bin/bayleaf.mjs",
+    "dafny": "bin/bayleaf.mjs"
   },
   "exports": {
     ".": {
