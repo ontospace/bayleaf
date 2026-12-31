@@ -99,6 +99,24 @@ pub enum ProofStep {
     EquivElimNeg { eq: FactId, not_lhs: FactId },
     /// From `a <=> b` (or `a == b` on Bool) and `not(b)`, derive `not(a)`.
     EquivElimNegRev { eq: FactId, not_rhs: FactId },
+    /// From `not(a == b)` (or `not(a <=> b)` or `a != b` on Bool) and `a`, derive `not(b)`.
+    NotEquivElim { neq: FactId, lhs: FactId },
+    /// From `not(a == b)` (or `not(a <=> b)` or `a != b` on Bool) and `b`, derive `not(a)`.
+    NotEquivElimRev { neq: FactId, rhs: FactId },
+    /// From `not(a == b)` (or `not(a <=> b)` or `a != b` on Bool) and `not(a)`, derive `b`.
+    NotEquivElimNeg { neq: FactId, not_lhs: FactId },
+    /// From `not(a == b)` (or `not(a <=> b)` or `a != b` on Bool) and `not(b)`, derive `a`.
+    NotEquivElimNegRev { neq: FactId, not_rhs: FactId },
+    /// Derives `BoolLit(true)`.
+    TrueIntro,
+    /// Derives `not(BoolLit(false))`.
+    NotFalseIntro,
+    /// From `a` and `b`, derives `a && b`.
+    AndIntro { left: FactId, right: FactId },
+    /// From `not(a && b)` and `b`, derives `not(a)`.
+    NotAndUnitLeft { neg_and: FactId, rhs: FactId },
+    /// From `not(a && b)` and `a`, derives `not(b)`.
+    NotAndUnitRight { neg_and: FactId, lhs: FactId },
     /// Expand a non-recursive `define-fun` declaration from `pruned.indices`:
     /// derives `name(args...) == body[params := args]`.
     DefineFunExpand {

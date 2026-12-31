@@ -586,6 +586,21 @@ fn can_call_symbols(functions: &[FunctionHir]) -> can_call::CanCallSymbols {
     symbols
 }
 
+static CORE_THEORY_UNICODE: std::sync::OnceLock<Vec<BoogieDecl>> = std::sync::OnceLock::new();
+static CORE_THEORY_ASCII: std::sync::OnceLock<Vec<BoogieDecl>> = std::sync::OnceLock::new();
+
+fn cached_core_theory(unicode_char: bool) -> Vec<BoogieDecl> {
+    if unicode_char {
+        CORE_THEORY_UNICODE
+            .get_or_init(|| build_core_theory(true))
+            .clone()
+    } else {
+        CORE_THEORY_ASCII
+            .get_or_init(|| build_core_theory(false))
+            .clone()
+    }
+}
+
 impl<'a> LowerCtx<'a> {
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -634,7 +649,7 @@ impl<'a> LowerCtx<'a> {
             )
         });
 
-        let decls = build_core_theory(opts.unicode_char);
+        let decls = cached_core_theory(opts.unicode_char);
         let core_decl_count = decls.len();
 
         Self {

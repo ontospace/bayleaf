@@ -822,3 +822,665 @@ fn checker_rejects_negative_inequality_multiplier_in_farkas() {
     let err = verify_proof(&decls, &plan, &empty_pruned(&decls), &bad_cert);
     assert_eq!(err, Err(ProofError::InvalidFarkasMultiplier(-1)));
 }
+
+fn assert_meta(id: usize) -> bayleaf_boogie::AssertMeta {
+    bayleaf_boogie::AssertMeta {
+        id,
+        span: bayleaf_core::Span::dummy(),
+        related: None,
+        related_message: None,
+        nested: Vec::new(),
+        message: format!("a{id}"),
+        kind: "assertion violation",
+        is_split_here: false,
+        is_path_split: false,
+        is_focus: false,
+        is_forced: false,
+        track_id: None,
+    }
+}
+
+#[test]
+fn prove_assertions_handles_over_16_assertion_chains_and_reuses_slice_index() {
+    let count = 40_usize;
+    let mut decls = Vec::new();
+    let mut dsa_vars = Vec::new();
+    let mut bool_defs = vec![("bb_in_0".to_owned(), BoogieExpr::BoolLit(true))];
+    let mut assertions = Vec::new();
+    let mut or_goal = BoogieExpr::BoolLit(false);
+
+    for i in 0..count {
+        let vname = format!("x_{i}");
+        decls.push(konst(&vname, BoogieSort::Int, false));
+        dsa_vars.push((vname.clone(), BoogieSort::Int));
+        let v = BoogieExpr::var(&vname);
+        let prev = if i == 0 {
+            "bb_in_0".to_owned()
+        } else {
+            format!("step_{}", i - 1)
+        };
+        let step_name = format!("step_{i}");
+        let cond = if i % 4 == 0 {
+            // Unprovable assertion branch: only assumes x_i >= 0, checks x_i >= 1.
+            BoogieExpr::bin(BBinOp::Ge, v.clone(), BoogieExpr::int(0))
+        } else {
+            BoogieExpr::bin(BBinOp::Ge, v.clone(), BoogieExpr::int(1))
+        };
+        bool_defs.push((
+            step_name.clone(),
+            BoogieExpr::and(BoogieExpr::var(&prev), cond),
+        ));
+        let fail_name = format!("bayleaf_fail_{i}");
+        bool_defs.push((
+            fail_name.clone(),
+            BoogieExpr::and(
+                BoogieExpr::var(&step_name),
+                BoogieExpr::not(BoogieExpr::bin(BBinOp::Ge, v, BoogieExpr::int(1))),
+            ),
+        ));
+        or_goal = BoogieExpr::or(or_goal, BoogieExpr::var(&fail_name));
+        assertions.push((assert_meta(i), fail_name));
+    }
+
+    let plan = VcPlan {
+        dsa_vars,
+        bool_defs,
+        assertions,
+        parts: None,
+        goal_formula: or_goal,
+        resource_limit: None,
+        time_limit: None,
+        revealed: None,
+        track_ids: Vec::new(),
+        visible_fn_dep_ids: Vec::new(),
+    };
+
+    // SliceIndex must produce identical slices to slice_plan_for_flag.
+    let mut slicer = bayleaf_prover::slice::SliceIndex::build(&plan);
+    for (_, flag) in &plan.assertions[..8] {
+        let a = slicer.slice_for_flag(flag);
+        let b = bayleaf_prover::slice::slice_plan_for_flag(&plan, flag);
+        assert_eq!(a.bool_defs, b.bool_defs);
+        assert_eq!(a.dsa_vars, b.dsa_vars);
+        assert_eq!(a.goal_formula, b.goal_formula);
+    }
+
+    let (mask, steps) =
+        bayleaf_prover::prove_assertions_with_steps(&decls, &plan, &empty_pruned(&decls));
+    assert!(steps > 0);
+    assert_eq!(mask.len(), count);
+    // The first 4 assertions: i=0 miss, i=1..3 proved; verify >16 assertions are actually reached!
+    assert!(!mask[0], "i=0 is unprovable");
+    assert!(mask[1], "i=1 should prove");
+    assert!(!mask[20], "i=20 is unprovable");
+    assert!(mask[21], "i=21 (>16) should prove");
+    assert!(
+        mask.iter().filter(|&&b| b).count() >= 16,
+        "should prove at least 16 assertions across sliced chains"
+    );
+}
+
+#[test]
+fn prove_assertions_bails_out_early_on_unprovable_large_vc() {
+    let count = 64_usize;
+    let mut decls = Vec::new();
+    let mut dsa_vars = Vec::new();
+    let mut bool_defs = Vec::new();
+    let mut assertions = Vec::new();
+    let mut or_goal = BoogieExpr::BoolLit(false);
+
+    for i in 0..count {
+        let vname = format!("u_{i}");
+        decls.push(konst(&vname, BoogieSort::Int, false));
+        dsa_vars.push((vname.clone(), BoogieSort::Int));
+        let fail_name = format!("bayleaf_fail_{i}");
+        bool_defs.push((
+            fail_name.clone(),
+            BoogieExpr::bin(BBinOp::Ge, BoogieExpr::var(&vname), BoogieExpr::int(0)),
+        ));
+        or_goal = BoogieExpr::or(or_goal, BoogieExpr::var(&fail_name));
+        assertions.push((assert_meta(i), fail_name));
+    }
+    let plan = VcPlan {
+        dsa_vars,
+        bool_defs,
+        assertions,
+        parts: None,
+        goal_formula: or_goal,
+        resource_limit: None,
+        time_limit: None,
+        revealed: None,
+        track_ids: Vec::new(),
+        visible_fn_dep_ids: Vec::new(),
+    };
+    let (mask, steps) =
+        bayleaf_prover::prove_assertions_with_steps(&decls, &plan, &empty_pruned(&decls));
+    assert_eq!(steps, 0);
+    assert!(mask.iter().all(|&b| !b));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn proves_ground_screenproof_datatype_invariant() {
+    let decls = vec![
+        BoogieDecl::Function {
+            name: "State".to_owned(),
+            params: vec![
+                ("count".to_owned(), BoogieSort::Int),
+                ("max".to_owned(), BoogieSort::Int),
+            ],
+            ret: BoogieSort::Datatype,
+            body: None,
+            uses: Vec::new(),
+        },
+        BoogieDecl::Function {
+            name: "State_count".to_owned(),
+            params: vec![("s".to_owned(), BoogieSort::Datatype)],
+            ret: BoogieSort::Int,
+            body: None,
+            uses: Vec::new(),
+        },
+        BoogieDecl::Function {
+            name: "State_max".to_owned(),
+            params: vec![("s".to_owned(), BoogieSort::Datatype)],
+            ret: BoogieSort::Int,
+            body: None,
+            uses: Vec::new(),
+        },
+        konst("sp_init", BoogieSort::Datatype, false),
+        konst("sp_init#canCall", BoogieSort::Bool, false),
+        BoogieDecl::Function {
+            name: "sp_invariant".to_owned(),
+            params: vec![("s".to_owned(), BoogieSort::Datatype)],
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: Vec::new(),
+        },
+        BoogieDecl::Function {
+            name: "sp_invariant#canCall".to_owned(),
+            params: vec![("s".to_owned(), BoogieSort::Datatype)],
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: Vec::new(),
+        },
+        // Datatype constructor/selector axiom:
+        // forall c, m :: {State(c, m)} State_count(State(c, m)) == c && State_max(State(c, m)) == m
+        BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![
+                    ("c".to_owned(), BoogieSort::Int),
+                    ("m".to_owned(), BoogieSort::Int),
+                ],
+                vec![vec![BoogieExpr::app(
+                    "State",
+                    vec![BoogieExpr::var("c"), BoogieExpr::var("m")],
+                )]],
+                None,
+                BoogieExpr::and(
+                    BoogieExpr::eq(
+                        BoogieExpr::app(
+                            "State_count",
+                            vec![BoogieExpr::app(
+                                "State",
+                                vec![BoogieExpr::var("c"), BoogieExpr::var("m")],
+                            )],
+                        ),
+                        BoogieExpr::var("c"),
+                    ),
+                    BoogieExpr::eq(
+                        BoogieExpr::app(
+                            "State_max",
+                            vec![BoogieExpr::app(
+                                "State",
+                                vec![BoogieExpr::var("c"), BoogieExpr::var("m")],
+                            )],
+                        ),
+                        BoogieExpr::var("m"),
+                    ),
+                ),
+            ),
+            uses: Vec::new(),
+        },
+        // Ground 0-arg function definition axiom (gated ground Implies):
+        // (true && sp_init#canCall) ==> (sp_init == State(0, 10))
+        BoogieDecl::Definition {
+            name: "sp_init".to_owned(),
+            expr: BoogieExpr::implies(
+                BoogieExpr::and(
+                    BoogieExpr::BoolLit(true),
+                    BoogieExpr::var("sp_init#canCall"),
+                ),
+                BoogieExpr::eq(
+                    BoogieExpr::var("sp_init"),
+                    BoogieExpr::app("State", vec![BoogieExpr::int(0), BoogieExpr::int(10)]),
+                ),
+            ),
+            uses: Vec::new(),
+            track_id: None,
+        },
+        // sp_invariant definition axiom:
+        // forall s :: {sp_invariant(s)} (true && sp_invariant#canCall(s)) ==> (sp_invariant(s) == (State_count(s) >= 0 && State_count(s) <= State_max(s)))
+        BoogieDecl::Definition {
+            name: "sp_invariant".to_owned(),
+            expr: BoogieExpr::forall(
+                vec![("s".to_owned(), BoogieSort::Datatype)],
+                vec![vec![BoogieExpr::app(
+                    "sp_invariant",
+                    vec![BoogieExpr::var("s")],
+                )]],
+                None,
+                BoogieExpr::implies(
+                    BoogieExpr::and(
+                        BoogieExpr::BoolLit(true),
+                        BoogieExpr::app("sp_invariant#canCall", vec![BoogieExpr::var("s")]),
+                    ),
+                    BoogieExpr::eq(
+                        BoogieExpr::app("sp_invariant", vec![BoogieExpr::var("s")]),
+                        BoogieExpr::and(
+                            BoogieExpr::bin(
+                                BBinOp::Ge,
+                                BoogieExpr::app("State_count", vec![BoogieExpr::var("s")]),
+                                BoogieExpr::int(0),
+                            ),
+                            BoogieExpr::bin(
+                                BBinOp::Le,
+                                BoogieExpr::app("State_count", vec![BoogieExpr::var("s")]),
+                                BoogieExpr::app("State_max", vec![BoogieExpr::var("s")]),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            uses: Vec::new(),
+            track_id: None,
+        },
+    ];
+    let goal = BoogieExpr::and(
+        BoogieExpr::and(
+            BoogieExpr::var("sp_init#canCall"),
+            BoogieExpr::app("sp_invariant#canCall", vec![BoogieExpr::var("sp_init")]),
+        ),
+        BoogieExpr::not(BoogieExpr::app(
+            "sp_invariant",
+            vec![BoogieExpr::var("sp_init")],
+        )),
+    );
+    let plan = mk_plan(Vec::new(), Vec::new(), goal);
+    assert_proves(
+        &decls,
+        &plan,
+        &empty_pruned(&decls),
+        "should prove sp_invariant(sp_init())",
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn proves_three_arm_datatype_update_with_two_pattern_exhaustiveness() {
+    let decls = vec![
+        konst("s", BoogieSort::Datatype, false),
+        konst("m", BoogieSort::Datatype, false),
+        BoogieDecl::Function {
+            name: "$Is_Msg".to_owned(),
+            params: vec![("d".to_owned(), BoogieSort::Datatype)],
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: Vec::new(),
+        },
+        BoogieDecl::Function {
+            name: "Msg_Inc?".to_owned(),
+            params: vec![("d".to_owned(), BoogieSort::Datatype)],
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: Vec::new(),
+        },
+        BoogieDecl::Function {
+            name: "Msg_Dec?".to_owned(),
+            params: vec![("d".to_owned(), BoogieSort::Datatype)],
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: Vec::new(),
+        },
+        BoogieDecl::Function {
+            name: "Msg_Reset?".to_owned(),
+            params: vec![("d".to_owned(), BoogieSort::Datatype)],
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: Vec::new(),
+        },
+        BoogieDecl::Function {
+            name: "next_count".to_owned(),
+            params: vec![
+                ("c".to_owned(), BoogieSort::Int),
+                ("mx".to_owned(), BoogieSort::Int),
+                ("d".to_owned(), BoogieSort::Datatype),
+            ],
+            ret: BoogieSort::Int,
+            body: None,
+            uses: Vec::new(),
+        },
+        // 2-pattern trigger exhaustiveness axiom mirroring bayleaf-boogie decls.rs:
+        // forall d :: {Msg_Inc?(d), $Is_Msg(d)} {Msg_Dec?(d), $Is_Msg(d)} $Is_Msg(d) ==> (false || Msg_Inc?(d) || Msg_Dec?(d) || Msg_Reset?(d))
+        BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("d".to_owned(), BoogieSort::Datatype)],
+                vec![
+                    vec![
+                        BoogieExpr::app("Msg_Inc?", vec![BoogieExpr::var("d")]),
+                        BoogieExpr::app("$Is_Msg", vec![BoogieExpr::var("d")]),
+                    ],
+                    vec![
+                        BoogieExpr::app("Msg_Dec?", vec![BoogieExpr::var("d")]),
+                        BoogieExpr::app("$Is_Msg", vec![BoogieExpr::var("d")]),
+                    ],
+                ],
+                None,
+                BoogieExpr::implies(
+                    BoogieExpr::app("$Is_Msg", vec![BoogieExpr::var("d")]),
+                    BoogieExpr::or(
+                        BoogieExpr::or(
+                            BoogieExpr::or(
+                                BoogieExpr::BoolLit(false),
+                                BoogieExpr::app("Msg_Inc?", vec![BoogieExpr::var("d")]),
+                            ),
+                            BoogieExpr::app("Msg_Dec?", vec![BoogieExpr::var("d")]),
+                        ),
+                        BoogieExpr::app("Msg_Reset?", vec![BoogieExpr::var("d")]),
+                    ),
+                ),
+            ),
+            uses: Vec::new(),
+        },
+        // Disjointness axioms emitted by decls.rs for each constructor discriminator.
+        BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("d".to_owned(), BoogieSort::Datatype)],
+                vec![vec![BoogieExpr::app(
+                    "Msg_Inc?",
+                    vec![BoogieExpr::var("d")],
+                )]],
+                None,
+                BoogieExpr::implies(
+                    BoogieExpr::app("Msg_Inc?", vec![BoogieExpr::var("d")]),
+                    BoogieExpr::and(
+                        BoogieExpr::not(BoogieExpr::app("Msg_Dec?", vec![BoogieExpr::var("d")])),
+                        BoogieExpr::not(BoogieExpr::app("Msg_Reset?", vec![BoogieExpr::var("d")])),
+                    ),
+                ),
+            ),
+            uses: Vec::new(),
+        },
+        BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("d".to_owned(), BoogieSort::Datatype)],
+                vec![vec![BoogieExpr::app(
+                    "Msg_Dec?",
+                    vec![BoogieExpr::var("d")],
+                )]],
+                None,
+                BoogieExpr::implies(
+                    BoogieExpr::app("Msg_Dec?", vec![BoogieExpr::var("d")]),
+                    BoogieExpr::and(
+                        BoogieExpr::not(BoogieExpr::app("Msg_Inc?", vec![BoogieExpr::var("d")])),
+                        BoogieExpr::not(BoogieExpr::app("Msg_Reset?", vec![BoogieExpr::var("d")])),
+                    ),
+                ),
+            ),
+            uses: Vec::new(),
+        },
+        BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("d".to_owned(), BoogieSort::Datatype)],
+                vec![vec![BoogieExpr::app(
+                    "Msg_Reset?",
+                    vec![BoogieExpr::var("d")],
+                )]],
+                None,
+                BoogieExpr::implies(
+                    BoogieExpr::app("Msg_Reset?", vec![BoogieExpr::var("d")]),
+                    BoogieExpr::and(
+                        BoogieExpr::not(BoogieExpr::app("Msg_Inc?", vec![BoogieExpr::var("d")])),
+                        BoogieExpr::not(BoogieExpr::app("Msg_Dec?", vec![BoogieExpr::var("d")])),
+                    ),
+                ),
+            ),
+            uses: Vec::new(),
+        },
+    ];
+    let c = BoogieExpr::var("c");
+    let mx = BoogieExpr::var("mx");
+    let m = BoogieExpr::var("m");
+    let inc_q = BoogieExpr::app("Msg_Inc?", vec![m.clone()]);
+    let dec_q = BoogieExpr::app("Msg_Dec?", vec![m.clone()]);
+    let upd = BoogieExpr::Ite(
+        Box::new(inc_q),
+        Box::new(BoogieExpr::Ite(
+            Box::new(BoogieExpr::bin(BBinOp::Lt, c.clone(), mx.clone())),
+            Box::new(BoogieExpr::bin(BBinOp::Add, c.clone(), BoogieExpr::int(1))),
+            Box::new(c.clone()),
+        )),
+        Box::new(BoogieExpr::Ite(
+            Box::new(dec_q),
+            Box::new(BoogieExpr::Ite(
+                Box::new(BoogieExpr::bin(BBinOp::Gt, c.clone(), BoogieExpr::int(0))),
+                Box::new(BoogieExpr::bin(BBinOp::Sub, c.clone(), BoogieExpr::int(1))),
+                Box::new(c.clone()),
+            )),
+            Box::new(BoogieExpr::int(0)),
+        )),
+    );
+    let nc = BoogieExpr::var("nc");
+    let goal = BoogieExpr::and(
+        BoogieExpr::and(
+            BoogieExpr::and(
+                BoogieExpr::app("$Is_Msg", vec![m]),
+                BoogieExpr::bin(BBinOp::Ge, c.clone(), BoogieExpr::int(0)),
+            ),
+            BoogieExpr::bin(BBinOp::Le, c, mx.clone()),
+        ),
+        BoogieExpr::and(
+            BoogieExpr::eq(nc.clone(), upd),
+            BoogieExpr::not(BoogieExpr::and(
+                BoogieExpr::bin(BBinOp::Ge, nc.clone(), BoogieExpr::int(0)),
+                BoogieExpr::bin(BBinOp::Le, nc, mx),
+            )),
+        ),
+    );
+    let plan = mk_plan(
+        vec![
+            ("c", BoogieSort::Int),
+            ("mx", BoogieSort::Int),
+            ("nc", BoogieSort::Int),
+        ],
+        Vec::new(),
+        goal,
+    );
+    assert_proves(
+        &decls,
+        &plan,
+        &empty_pruned(&decls),
+        "should prove 3-arm datatype + LIA update preservation",
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn proves_alternate_trigger_group_and_multi_arg_predicate_and_scaled_farkas() {
+    let decls = vec![
+        BoogieDecl::Function {
+            name: "f".to_owned(),
+            params: vec![("x".to_owned(), BoogieSort::Int)],
+            ret: BoogieSort::Int,
+            body: None,
+            uses: Vec::new(),
+        },
+        BoogieDecl::Function {
+            name: "g".to_owned(),
+            params: vec![("x".to_owned(), BoogieSort::Int)],
+            ret: BoogieSort::Int,
+            body: None,
+            uses: Vec::new(),
+        },
+        // First trigger group is a non-App expression (ignored previously), second trigger group is g(x)!
+        BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("x".to_owned(), BoogieSort::Int)],
+                vec![
+                    vec![BoogieExpr::bin(
+                        BBinOp::Add,
+                        BoogieExpr::var("x"),
+                        BoogieExpr::int(0),
+                    )],
+                    vec![BoogieExpr::app("g", vec![BoogieExpr::var("x")])],
+                ],
+                None,
+                BoogieExpr::eq(
+                    BoogieExpr::app("g", vec![BoogieExpr::var("x")]),
+                    BoogieExpr::var("x"),
+                ),
+            ),
+            uses: Vec::new(),
+        },
+        // 8-argument function mirroring boxesOverlap in screenproof geometry-rules.dfy.
+        BoogieDecl::Function {
+            name: "boxesOverlap".to_owned(),
+            params: (0..8).map(|i| (format!("p{i}"), BoogieSort::Int)).collect(),
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: Vec::new(),
+        },
+        BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                (0..8).map(|i| (format!("p{i}"), BoogieSort::Int)).collect(),
+                vec![vec![BoogieExpr::app(
+                    "boxesOverlap",
+                    (0..8).map(|i| BoogieExpr::var(format!("p{i}"))).collect(),
+                )]],
+                None,
+                BoogieExpr::eq(
+                    BoogieExpr::app(
+                        "boxesOverlap",
+                        (0..8).map(|i| BoogieExpr::var(format!("p{i}"))).collect(),
+                    ),
+                    BoogieExpr::bin(BBinOp::Lt, BoogieExpr::var("p0"), BoogieExpr::var("p6")),
+                ),
+            ),
+            uses: Vec::new(),
+        },
+    ];
+    let pruned = empty_pruned(&decls);
+
+    // Alternate trigger group test.
+    let alt_plan = mk_plan(
+        vec![("a", BoogieSort::Int)],
+        Vec::new(),
+        BoogieExpr::not(BoogieExpr::eq(
+            BoogieExpr::app("g", vec![BoogieExpr::var("a")]),
+            BoogieExpr::var("a"),
+        )),
+    );
+    assert_proves(&decls, &alt_plan, &pruned, "alternate trigger group");
+
+    // 8-arg boxesOverlap test.
+    let args: Vec<BoogieExpr> = (0..8).map(|i| BoogieExpr::var(format!("a{i}"))).collect();
+    let overlap_plan = mk_plan(
+        (0..8)
+            .map(|i| (format!("a{i}"), BoogieSort::Int))
+            .collect::<Vec<_>>()
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.clone()))
+            .collect(),
+        Vec::new(),
+        BoogieExpr::not(BoogieExpr::eq(
+            BoogieExpr::app("boxesOverlap", args),
+            BoogieExpr::bin(BBinOp::Lt, BoogieExpr::var("a0"), BoogieExpr::var("a6")),
+        )),
+    );
+    assert_proves(&decls, &overlap_plan, &pruned, "8-arg predicate axiom");
+
+    // Scaled linear pair cancellation: 2*x + 5 <= 0 && -3*x + 1 <= 0  ==>  UNSAT (3*5 + 2*1 = 17 > 0).
+    let x = BoogieExpr::var("x");
+    let scaled_goal = BoogieExpr::and(
+        BoogieExpr::bin(
+            BBinOp::Le,
+            BoogieExpr::bin(
+                BBinOp::Add,
+                BoogieExpr::bin(BBinOp::Mul, BoogieExpr::int(2), x.clone()),
+                BoogieExpr::int(5),
+            ),
+            BoogieExpr::int(0),
+        ),
+        BoogieExpr::bin(
+            BBinOp::Le,
+            BoogieExpr::bin(
+                BBinOp::Add,
+                BoogieExpr::bin(BBinOp::Mul, BoogieExpr::int(-3), x),
+                BoogieExpr::int(1),
+            ),
+            BoogieExpr::int(0),
+        ),
+    );
+    let scaled_plan = mk_plan(vec![("x", BoogieSort::Int)], Vec::new(), scaled_goal);
+    assert_proves(
+        &decls,
+        &scaled_plan,
+        &pruned,
+        "scaled linear pair cancellation",
+    );
+}
+
+#[test]
+fn checker_rejects_forged_new_proof_steps() {
+    let decls: Vec<BoogieDecl> = Vec::new();
+    let pruned = empty_pruned(&decls);
+    let a = BoogieExpr::var("a");
+    let b = BoogieExpr::var("b");
+
+    // NotAndUnitLeft on non-negated fact
+    let p1 = mk_plan(
+        vec![("a", BoogieSort::Bool), ("b", BoogieSort::Bool)],
+        Vec::new(),
+        BoogieExpr::and(a.clone(), b.clone()),
+    );
+    let bad1 = ProofCert {
+        root: Refutation {
+            steps: vec![
+                ProofStep::Goal,
+                ProofStep::NotAndUnitLeft {
+                    neg_and: FactId(0),
+                    rhs: FactId(0),
+                },
+            ],
+            end: RefutationEnd::FalseFact(FactId(1)),
+        },
+    };
+    assert!(matches!(
+        verify_proof(&decls, &p1, &pruned, &bad1),
+        Err(ProofError::RuleMismatch("NotAndUnitLeft"))
+    ));
+
+    // NotEquivElim with mismatched lhs
+    let p2 = mk_plan(
+        vec![("a", BoogieSort::Bool), ("b", BoogieSort::Bool)],
+        Vec::new(),
+        BoogieExpr::and(BoogieExpr::not(BoogieExpr::eq(a, b.clone())), b),
+    );
+    let bad2 = ProofCert {
+        root: Refutation {
+            steps: vec![
+                ProofStep::Goal,
+                ProofStep::AndElimLeft(FactId(0)),
+                ProofStep::AndElimRight(FactId(0)),
+                ProofStep::NotEquivElim {
+                    neq: FactId(1),
+                    lhs: FactId(2),
+                },
+            ],
+            end: RefutationEnd::FalseFact(FactId(3)),
+        },
+    };
+    assert!(matches!(
+        verify_proof(&decls, &p2, &pruned, &bad2),
+        Err(ProofError::RuleMismatch("NotEquivElim"))
+    ));
+}

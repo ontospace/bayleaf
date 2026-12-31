@@ -605,6 +605,20 @@ fn compute_shared_decls(
     let shared_set: HashSet<usize> = shared_vec.iter().copied().collect();
     // Soundness guard: a VC is eligible ONLY when its pruned set is a superset of shared_set
     // and it contains no existential quantifiers (which can behave differently under push/pop).
+    // Both `pruned.indices` (from `BitSet::iter_ones()`) and `shared_vec` (from `BTreeMap`) are sorted.
+    let is_sorted_subset = |superset: &[usize], subset: &[usize]| -> bool {
+        let mut j = 0_usize;
+        for &need in subset {
+            while j < superset.len() && superset[j] < need {
+                j += 1;
+            }
+            if j == superset.len() || superset[j] != need {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    };
     let eligible: Vec<bool> = plans
         .iter()
         .map(|(p, pruned)| {
@@ -614,8 +628,7 @@ fn compute_shared_decls(
             {
                 return false;
             }
-            let have: HashSet<usize> = pruned.indices.iter().copied().collect();
-            shared_vec.iter().all(|d| have.contains(d))
+            is_sorted_subset(&pruned.indices, &shared_vec)
         })
         .collect();
     let eligible_count = eligible.iter().filter(|&&ok| ok).count();

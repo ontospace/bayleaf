@@ -15,10 +15,17 @@ use bayleaf_vc::{PrunedDecls, VcPlan};
 pub use cert::{FactId, ProofCert, ProofError, ProofStep, Refutation, RefutationEnd};
 pub use checker::verify_proof;
 
-/// Hard step cap across all assertions of a single VC so unprovable VCs fall back to Z3 quickly.
-const MAX_TOTAL_STEPS_PER_VC: usize = 512;
-const MAX_ASSERTIONS_FOR_SLICE: usize = 16;
-const MAX_BOOL_DEFS_FOR_SLICE: usize = 180;
+/// Hard step cap base across all assertions of a single VC so unprovable VCs fall back to Z3 quickly.
+const MAX_TOTAL_STEPS_PER_VC: usize = 384;
+const MAX_TOTAL_STEPS_CEILING: usize = 1536;
+const STEPS_PER_ASSERTION_BUDGET: usize = 24;
+const MAX_ASSERTIONS_FOR_SLICE: usize = 64;
+const MAX_BOOL_DEFS_FOR_SLICE: usize = 240;
+const FAIL_FAST_MISSES_NO_HITS: usize = 2;
+const FAIL_FAST_STEPS_NO_HITS: usize = 128;
+const MAX_MISSES_NO_HITS: usize = 3;
+const FAIL_FAST_MISSES_WITH_HITS: usize = 4;
+const FAIL_FAST_STEPS_WITH_HITS: usize = 160;
 
 /// Attempt to refute `plan.goal_formula` in pure Rust and return a verified [`ProofCert`].
 ///
@@ -58,27 +65,44 @@ pub fn prove_assertions_with_steps(
     {
         return (vec![false; n], 0);
     }
+    let mut slice_index = slice::SliceIndex::build(plan);
     let mut proved = vec![false; n];
     let mut total_steps = 0_usize;
-    let mut remaining_steps = MAX_TOTAL_STEPS_PER_VC;
+    let total_budget = n
+        .saturating_mul(STEPS_PER_ASSERTION_BUDGET)
+        .clamp(MAX_TOTAL_STEPS_PER_VC, MAX_TOTAL_STEPS_CEILING);
+    let mut remaining_steps = total_budget;
     let mut consecutive_misses = 0_usize;
+    let mut steps_since_hit = 0_usize;
     for (i, (_, flag_name)) in plan.assertions.iter().enumerate() {
         if remaining_steps == 0 {
             break;
         }
-        let sliced = slice::slice_plan_for_flag(plan, flag_name);
+        let before = remaining_steps;
+        let sliced = slice_index.slice_for_flag(flag_name);
         if let Some(cert) =
             prover::prove_slice_budgeted(all_decls, &sliced, pruned, &mut remaining_steps)
             && verify_proof(all_decls, &sliced, pruned, &cert).is_ok()
         {
             proved[i] = true;
             consecutive_misses = 0;
+            steps_since_hit = 0;
             total_steps = total_steps.saturating_add(count_refutation_steps(&cert.root));
         } else {
             consecutive_misses += 1;
+            steps_since_hit =
+                steps_since_hit.saturating_add(before.saturating_sub(remaining_steps));
+            let spent = total_budget.saturating_sub(remaining_steps);
             if total_steps == 0
-                && consecutive_misses >= 3
-                && remaining_steps < MAX_TOTAL_STEPS_PER_VC / 2
+                && (consecutive_misses >= MAX_MISSES_NO_HITS
+                    || (consecutive_misses >= FAIL_FAST_MISSES_NO_HITS
+                        && spent >= FAIL_FAST_STEPS_NO_HITS))
+            {
+                break;
+            }
+            if total_steps > 0
+                && consecutive_misses >= FAIL_FAST_MISSES_WITH_HITS
+                && steps_since_hit >= FAIL_FAST_STEPS_WITH_HITS
             {
                 break;
             }
