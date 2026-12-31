@@ -1899,6 +1899,50 @@ fn add_set_theory(decls: &mut Vec<BoogieDecl>) {
         ),
         uses: uses.clone(),
     });
+    // Upstream DafnyPrelude.bpl absorption axioms plus idempotency for Set#Union / Set#Intersection.
+    for (trigger, rhs) in [
+        (
+            BoogieExpr::app("Set#Union", vec![union.clone(), vb.clone()]),
+            union.clone(),
+        ),
+        (
+            BoogieExpr::app("Set#Union", vec![va.clone(), union.clone()]),
+            union.clone(),
+        ),
+        (
+            BoogieExpr::app("Set#Intersection", vec![inter.clone(), vb.clone()]),
+            inter.clone(),
+        ),
+        (
+            BoogieExpr::app("Set#Intersection", vec![va.clone(), inter.clone()]),
+            inter.clone(),
+        ),
+    ] {
+        decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![
+                    ("a".to_owned(), BoogieSort::Set),
+                    ("b".to_owned(), BoogieSort::Set),
+                ],
+                vec![vec![trigger.clone()]],
+                None,
+                BoogieExpr::eq(trigger, rhs),
+            ),
+            uses: uses.clone(),
+        });
+    }
+    for op in ["Set#Union", "Set#Intersection"] {
+        let idem = BoogieExpr::app(op, vec![va.clone(), va.clone()]);
+        decls.push(BoogieDecl::Axiom {
+            expr: BoogieExpr::forall(
+                vec![("a".to_owned(), BoogieSort::Set)],
+                vec![vec![idem.clone()]],
+                None,
+                BoogieExpr::eq(idem, va.clone()),
+            ),
+            uses: uses.clone(),
+        });
+    }
     let diff = BoogieExpr::app("Set#Difference", vec![va.clone(), vb.clone()]);
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
@@ -2072,12 +2116,32 @@ fn add_set_theory(decls: &mut Vec<BoogieDecl>) {
             ],
             vec![vec![card(diff.clone())]],
             None,
-            BoogieExpr::eq(
-                card(diff),
-                BoogieExpr::bin(
-                    BBinOp::Sub,
-                    card(va.clone()),
-                    card(BoogieExpr::app("Set#Intersection", vec![va, vb])),
+            BoogieExpr::and(
+                BoogieExpr::eq(
+                    BoogieExpr::bin(
+                        BBinOp::Add,
+                        BoogieExpr::bin(
+                            BBinOp::Add,
+                            card(diff.clone()),
+                            card(BoogieExpr::app(
+                                "Set#Difference",
+                                vec![vb.clone(), va.clone()],
+                            )),
+                        ),
+                        card(BoogieExpr::app(
+                            "Set#Intersection",
+                            vec![va.clone(), vb.clone()],
+                        )),
+                    ),
+                    card(BoogieExpr::app("Set#Union", vec![va.clone(), vb.clone()])),
+                ),
+                BoogieExpr::eq(
+                    card(diff),
+                    BoogieExpr::bin(
+                        BBinOp::Sub,
+                        card(va.clone()),
+                        card(BoogieExpr::app("Set#Intersection", vec![va, vb])),
+                    ),
                 ),
             ),
         ),

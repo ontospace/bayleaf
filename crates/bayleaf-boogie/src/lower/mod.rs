@@ -35,6 +35,7 @@ use crate::ir::proof_dep::{ProofDep, ProofDepKind};
 const UNKNOWN_TYPE: &str = "$UnknownType";
 
 pub type LambdaCaptureKey = lambda_canon::LambdaCanonKey;
+pub type CompCaptureKey = lambda_canon::CompCanonKey;
 pub type SeqGenCaptureKey = (Span, Vec<LocalId>, bool, bool, bool);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -100,6 +101,7 @@ pub struct LowerCtx<'a> {
     pub skips_reads_checks: bool,
     pub can_call: can_call::CanCallSymbols,
     pub lambda_handles: HashMap<LambdaCaptureKey, String>,
+    pub(crate) comp_handles: HashMap<CompCaptureKey, String>,
     pub fn_handles: HashMap<(DefId, String, bool), String>,
     pub seq_gen_handles: HashMap<SeqGenCaptureKey, String>,
     pub string_lits: HashMap<Vec<u32>, String>,
@@ -695,6 +697,7 @@ impl<'a> LowerCtx<'a> {
             skips_reads_checks: false,
             can_call: can_call_symbols(&prog.program.functions),
             lambda_handles: HashMap::new(),
+            comp_handles: HashMap::new(),
             fn_handles: HashMap::new(),
             seq_gen_handles: HashMap::new(),
             string_lits: HashMap::new(),
