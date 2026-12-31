@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use bayleaf_boogie::{AssertMeta, BoogieExpr, BoogieSort};
+use bayleaf_boogie::{AssertMeta, BBinOp, BoogieExpr, BoogieSort};
 
 use crate::dsa::{DsaCmd, DsaResult};
 use crate::focus::{FocusPart, first_blocks, focus_parts};
@@ -269,9 +269,10 @@ fn definitions(
                     BoogieExpr::implies(BoogieExpr::var(tid), assumed.clone())
                 },
             );
+            let flattened = flatten_step_fact(&step_fact, &next_r, &mut bool_defs);
             bool_defs.push((
                 next_r.clone(),
-                BoogieExpr::and(BoogieExpr::var(&cur_reach), step_fact),
+                BoogieExpr::and(BoogieExpr::var(&cur_reach), flattened),
             ));
             cur_reach = next_r;
         }
@@ -569,5 +570,152 @@ fn collect_expr_vars<'a>(
         | BoogieExpr::Fp32Lit(_)
         | BoogieExpr::Fp64Lit(_)
         | BoogieExpr::BvLit(_, _) => {}
+    }
+}
+
+/// Minimum implication depth before flattening a right-nested `A0 && (P0 => (A1 && (P1 => ...)))`
+/// chain into guard-indexed `bool_defs`.
+const MIN_CHAIN_DEPTH: usize = 4;
+
+fn chain_implies_depth(mut expr: &BoogieExpr) -> usize {
+    let mut depth = 0_usize;
+    loop {
+        match expr {
+            BoogieExpr::Binary(BBinOp::And, _, rhs) => expr = rhs,
+            BoogieExpr::Binary(BBinOp::Implies, _, rhs) => {
+                depth += 1;
+                expr = rhs;
+            }
+            _ => return depth,
+        }
+    }
+}
+
+/// Flatten deep right-nested `And`/`Implies` chains (such as `can_call.rs` guarded assumptions)
+/// into equivalent boolean definitions `g_k = g_{k-1} && P_k`, `a_k = g_{k-1} => A_k`.
+///
+/// This is a classical-logic tautology
+/// (`A && (P => (B && (Q => C))) <=> A && (P => B) && ((P && Q) => C)`) that prevents Z3's
+/// simplifier from spending millions of rlimit on deep nested implications containing quantifiers.
+fn flatten_step_fact(
+    expr: &BoogieExpr,
+    prefix: &str,
+    bool_defs: &mut Vec<(String, BoogieExpr)>,
+) -> BoogieExpr {
+    let mut seq = 0_usize;
+    flatten_step_fact_inner(expr, prefix, &mut seq, bool_defs)
+}
+
+fn flatten_step_fact_inner(
+    expr: &BoogieExpr,
+    prefix: &str,
+    seq: &mut usize,
+    bool_defs: &mut Vec<(String, BoogieExpr)>,
+) -> BoogieExpr {
+    if chain_implies_depth(expr) >= MIN_CHAIN_DEPTH {
+        return flatten_conj_implies_chain(expr, prefix, seq, bool_defs);
+    }
+    match expr {
+        BoogieExpr::Binary(BBinOp::And, lhs, rhs) => {
+            let new_l = flatten_step_fact_inner(lhs, prefix, seq, bool_defs);
+            let new_r = flatten_step_fact_inner(rhs, prefix, seq, bool_defs);
+            BoogieExpr::and(new_l, new_r)
+        }
+        BoogieExpr::Binary(BBinOp::Implies, lhs, rhs) => {
+            let new_r = flatten_step_fact_inner(rhs, prefix, seq, bool_defs);
+            BoogieExpr::implies((**lhs).clone(), new_r)
+        }
+        _ => expr.clone(),
+    }
+}
+
+fn flatten_conj_implies_chain(
+    expr: &BoogieExpr,
+    prefix: &str,
+    seq: &mut usize,
+    bool_defs: &mut Vec<(String, BoogieExpr)>,
+) -> BoogieExpr {
+    let mut cur = expr;
+    let mut prev_guard: Option<String> = None;
+    let mut parts: Vec<BoogieExpr> = Vec::new();
+    loop {
+        match cur {
+            BoogieExpr::Binary(BBinOp::And, lhs, rhs) => {
+                let id = *seq;
+                *seq += 1;
+                let a_name = format!("{prefix}_a_{id}");
+                let a_expr = prev_guard.as_ref().map_or_else(
+                    || (**lhs).clone(),
+                    |g| BoogieExpr::implies(BoogieExpr::var(g), (**lhs).clone()),
+                );
+                bool_defs.push((a_name.clone(), a_expr));
+                parts.push(BoogieExpr::var(a_name));
+                cur = rhs;
+            }
+            BoogieExpr::Binary(BBinOp::Implies, lhs, rhs) => {
+                let id = *seq;
+                *seq += 1;
+                let g_name = format!("{prefix}_g_{id}");
+                let g_expr = prev_guard.as_ref().map_or_else(
+                    || (**lhs).clone(),
+                    |g| BoogieExpr::and(BoogieExpr::var(g), (**lhs).clone()),
+                );
+                bool_defs.push((g_name.clone(), g_expr));
+                prev_guard = Some(g_name);
+                cur = rhs;
+            }
+            _ => {
+                let id = *seq;
+                *seq += 1;
+                let a_name = format!("{prefix}_a_{id}");
+                let a_expr = prev_guard.as_ref().map_or_else(
+                    || cur.clone(),
+                    |g| BoogieExpr::implies(BoogieExpr::var(g), cur.clone()),
+                );
+                bool_defs.push((a_name.clone(), a_expr));
+                parts.push(BoogieExpr::var(a_name));
+                break;
+            }
+        }
+    }
+    parts
+        .into_iter()
+        .reduce(BoogieExpr::and)
+        .unwrap_or(BoogieExpr::BoolLit(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flatten_step_fact_leaves_shallow_exprs_unchanged() {
+        let mut defs = Vec::new();
+        let shallow = BoogieExpr::and(
+            BoogieExpr::var("a"),
+            BoogieExpr::implies(BoogieExpr::var("p"), BoogieExpr::var("b")),
+        );
+        let out = flatten_step_fact(&shallow, "step_0", &mut defs);
+        assert_eq!(out, shallow);
+        assert_eq!(defs, [] as [(String, BoogieExpr); 0]);
+    }
+
+    #[test]
+    fn flatten_step_fact_breaks_deep_and_implies_chain() {
+        let mut defs = Vec::new();
+        // Build a0 && (p0 => (a1 && (p1 => (a2 && (p2 => (a3 && (p3 => a4)))))))
+        let mut expr = BoogieExpr::var("a4");
+        for i in (0..4).rev() {
+            expr = BoogieExpr::and(
+                BoogieExpr::var(format!("a{i}")),
+                BoogieExpr::implies(BoogieExpr::var(format!("p{i}")), expr),
+            );
+        }
+        let out = flatten_step_fact(&expr, "step_7", &mut defs);
+        // 5 asserted parts + 4 cumulative guard vars = 9 defs.
+        assert_eq!(defs.len(), 9);
+        assert!(matches!(out, BoogieExpr::Binary(BBinOp::And, ..)));
+        assert!(defs.iter().any(|(n, _)| n == "step_7_g_1"));
+        assert!(defs.iter().any(|(n, _)| n == "step_7_a_8"));
     }
 }
