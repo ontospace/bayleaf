@@ -2250,8 +2250,8 @@ fn map_subexprs(kind: &TypedExprKind, rec: &dyn Fn(&TypedExpr) -> TypedExpr) -> 
             body,
         } => TypedExprKind::Lambda {
             params: params.clone(),
-            requires: requires.clone(),
-            reads: reads.clone(),
+            requires: all(requires),
+            reads: all(reads),
             reads_star: *reads_star,
             body: boxed(body),
         },

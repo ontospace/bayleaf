@@ -1204,7 +1204,7 @@ fn resolve_access_or_cast_expr(
             receiver,
             indices,
             span,
-        } => resolve_index_expr(ctx, scope, receiver, indices, *span),
+        } => resolve_index_expr(ctx, scope, receiver, indices, expected, *span),
         Expr::IndexUpdate {
             receiver,
             index,
@@ -2354,6 +2354,7 @@ fn resolve_index_expr(
     scope: &mut LocalScope,
     receiver: &Expr,
     indices: &[Expr],
+    expected: Option<&Ty>,
     span: Span,
 ) -> TypedExpr {
     let rec = resolve_expr(ctx, scope, receiver, None);
@@ -2385,7 +2386,11 @@ fn resolve_index_expr(
             for idx in indices {
                 r_indices.push(resolve_expr(ctx, scope, idx, Some(elem)));
             }
-            Ty::Nat
+            if matches!(rec_ty.unwrap_subset_base(), Ty::Newtype { .. }) {
+                newtype_over(expected, |b| matches!(b, Ty::Int | Ty::Nat)).unwrap_or(Ty::Nat)
+            } else {
+                Ty::Nat
+            }
         }
         _ => {
             for idx in indices {

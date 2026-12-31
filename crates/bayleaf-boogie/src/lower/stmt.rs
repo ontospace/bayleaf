@@ -7675,11 +7675,20 @@ fn lower_opaque_stmt(
     modifies: &[TypedExpr],
     ensures: &[bayleaf_resolve::SpecClauseHir],
     body: &[TypedStmt],
+    sp: Span,
     out: &mut Vec<BoogieCmd>,
 ) {
-    for m in modifies {
-        pb.emit_wf(m, out);
-    }
+    let opaque_frame = (!modifies.is_empty()).then(|| {
+        let (frame, checks) = lower_frame(pb, modifies, out);
+        let meta = pb.ctx.alloc_assert(
+            sp,
+            None,
+            "modified object in opaque block could not be proved to be in the current modifies clause",
+            "modifies violation",
+        );
+        out.push(BoogieCmd::Assert(meta, crate::lower::conjunction(checks)));
+        frame
+    });
     let fuel = default_fuel();
     let mut check_branch = Vec::new();
     for s in body {
@@ -7730,7 +7739,20 @@ fn lower_opaque_stmt(
         let heap = pb.ctx.cur_heap.clone();
         let pre_h_e = BoogieExpr::var(pb.bind_local("opaque_h", BoogieSort::Heap, heap, out));
         havoc_heap(pb.ctx, &pre_h_e, out);
-        assume_current_frame_preservation(pb, &pre_h_e, out);
+        if let Some(frame) = opaque_frame {
+            let cur_heap = pb.ctx.cur_heap.clone();
+            let fields = frame
+                .objects
+                .iter()
+                .filter_map(|i| i.field.clone())
+                .collect();
+            let o = BoogieExpr::var("$o");
+            let is_in_frame =
+                |target: FrameTarget<'_>| obj_in_items(pb.ctx, &o, &frame.objects, target);
+            assume_frame_preservation(&pre_h_e, &cur_heap, &fields, is_in_frame, out);
+        } else {
+            assume_current_frame_preservation(pb, &pre_h_e, out);
+        }
     }
     for (vname, vty) in assume_vars {
         pb.assume_type_if_assigned(&vname, &vty, out);
@@ -9415,7 +9437,7 @@ fn lower_stmt_kind(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             modifies,
             ensures,
             body,
-        } => lower_opaque_stmt(pb, modifies, ensures, body, out),
+        } => lower_opaque_stmt(pb, modifies, ensures, body, sp, out),
         TypedStmtKind::Forall {
             binders,
             range,

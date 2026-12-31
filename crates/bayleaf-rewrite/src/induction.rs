@@ -2332,6 +2332,7 @@ pub(crate) fn expr_mentions_any_local(expr: &TypedExpr, targets: &HashSet<LocalI
     targets.iter().any(|t| locals.contains(t))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn subst_locals_with_this(
     expr: &TypedExpr,
     map: &HashMap<LocalId, TypedExpr>,
@@ -2404,9 +2405,35 @@ pub(crate) fn subst_locals_with_this(
             }
             **body = subst_locals_with_this(body, &inner_map, this_rep);
         }
+        TypedExprKind::SetComprehension {
+            binders,
+            range,
+            term,
+            map_val,
+            triggers,
+            ..
+        } => {
+            let mut inner_map = map.clone();
+            for b in binders {
+                inner_map.remove(&b.id);
+            }
+            if let Some(r) = range {
+                **r = subst_locals_with_this(r, &inner_map, this_rep);
+            }
+            if let Some(t) = term {
+                **t = subst_locals_with_this(t, &inner_map, this_rep);
+            }
+            if let Some(v) = map_val {
+                **v = subst_locals_with_this(v, &inner_map, this_rep);
+            }
+            for tg in triggers {
+                for t in tg {
+                    *t = subst_locals_with_this(t, &inner_map, this_rep);
+                }
+            }
+        }
         // These are not substituted into.
-        TypedExprKind::SetComprehension { .. }
-        | TypedExprKind::Match { .. }
+        TypedExprKind::Match { .. }
         | TypedExprKind::StmtExpr { .. }
         | TypedExprKind::NewObject { .. }
         | TypedExprKind::Unchanged { .. }

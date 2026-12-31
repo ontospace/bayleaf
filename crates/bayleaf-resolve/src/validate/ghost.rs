@@ -341,12 +341,15 @@ fn check_bodies_semantic(
     let subsets = (ctx.program.subsets.iter()).map(|s| (s.span, &s.witness));
     let newtypes = (ctx.program.newtypes.iter()).map(|n| (n.span, &n.witness));
     for (span, witness) in subsets.chain(newtypes) {
-        if let TypedWitness::Expr(witness) = witness
-            && !is_inc(pending, span)
-        {
+        let (witness, is_ghost) = match witness {
+            TypedWitness::Expr(w) => (w, false),
+            TypedWitness::Ghost(w) => (w, true),
+            TypedWitness::Default | TypedWitness::Star => continue,
+        };
+        if !is_inc(pending, span) {
             let sc = SemCtx {
                 is_static: true,
-                in_ghost: false,
+                in_ghost: is_ghost,
                 allow_old: false,
                 allow_fresh: false,
                 in_ghost_block: false,
@@ -355,6 +358,28 @@ fn check_bodies_semantic(
                 owner: Owner::Expr,
             };
             check_expr_sem(ctx, meta, sc, ghosts, witness, diags);
+        }
+    }
+    for dt in &ctx.program.datatypes {
+        if is_inc(pending, dt.span) {
+            continue;
+        }
+        for ctor in &dt.ctors {
+            for p in &ctor.params {
+                if let Some(default) = &p.default {
+                    let sc = SemCtx {
+                        is_static: true,
+                        in_ghost: p.is_ghost || ctor.is_ghost,
+                        allow_old: false,
+                        allow_fresh: false,
+                        in_ghost_block: false,
+                        in_non_ghost_method: false,
+                        may_diverge: false,
+                        owner: Owner::Expr,
+                    };
+                    check_expr_sem(ctx, meta, sc, ghosts, default, diags);
+                }
+            }
         }
     }
     meta.by_method_calls.replace(by_method_calls);
@@ -414,6 +439,21 @@ fn check_bodies_semantic(
             may_diverge: false,
             owner: Owner::Expr,
         };
+        for p in &f.params {
+            if let Some(default) = &p.default {
+                let def_sc = SemCtx {
+                    is_static: f.is_static,
+                    in_ghost: f_ghost || p.is_ghost,
+                    allow_old: false,
+                    allow_fresh: false,
+                    in_ghost_block: false,
+                    in_non_ghost_method: false,
+                    may_diverge: false,
+                    owner: Owner::Expr,
+                };
+                check_expr_sem(ctx, meta, def_sc, ghosts, default, diags);
+            }
+        }
         for r in &f.requires {
             check_expr_sem(ctx, meta, req_sc, ghosts, &r.expr, diags);
         }

@@ -462,6 +462,11 @@ impl Auditor<'_> {
             is_trait && is_false(attrs, "termination", "Termination"),
             &TERMINATION_FALSE,
         );
+        if let TopDecl::Iterator(d) = decl
+            && !self.is_included(d.name.span)
+        {
+            entry.findings.extend(body_findings(decl, self.sources));
+        }
         self.push(entry);
         if let TopDecl::Iterator(d) = decl {
             self.iterator_members(d);

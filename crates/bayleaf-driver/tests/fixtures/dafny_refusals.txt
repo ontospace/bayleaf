@@ -3052,6 +3052,10 @@ u_g15.dfy(1,9): Error: iterator _module.I has no body
   |
 1 | iterator I()
   |          ^
+u_g15.dfy(2,15): Error: a loop without a body cannot be compiled
+  |
+2 | iterator J() { while true
+  |                ^^^^^
 Translation was aborted because errors were found
 ==== js u_g16
 function F(): int { forall x: int ensures x == x

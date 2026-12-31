@@ -1189,7 +1189,7 @@ fn lower_index_expr<S: BuildHasher + Clone>(
         || BoogieExpr::int(0),
         |i| lower_expr(ctx, i, env, fuel.cloned()),
     );
-    match rec_ty.unwrap_subset_base() {
+    match rec_ty.unwrap_newtype_and_subset_base() {
         Ty::Seq(elem_ty) => {
             let raw = BoogieExpr::app("Seq#Index", vec![lr, idx_expr]);
             ctx.unbox_expr(raw, elem_ty)
@@ -2586,7 +2586,7 @@ fn lower_index_update<S: BuildHasher + Clone>(
     let lr = lower_expr(ctx, receiver, env, fuel.clone());
     let li = lower_expr(ctx, index, env, fuel.clone());
     let lv = lower_expr(ctx, value, env, fuel);
-    match rec_ty.unwrap_subset_base() {
+    match rec_ty.unwrap_newtype_and_subset_base() {
         Ty::Seq(_) => BoogieExpr::app("Seq#Update", vec![lr, li, ctx.box_expr(lv, &value.ty)]),
         Ty::Map(k_ty, v_ty) | Ty::IMap(k_ty, v_ty) => BoogieExpr::app(
             "Map#Build",
@@ -8090,6 +8090,21 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
         TypedStmtKind::AssignSuchThat { .. } => {
             wf_assign_such_that_in_expr(ctx, stmt, env, current_fn, fuel, out);
         }
+        TypedStmtKind::While {
+            cond,
+            invariants,
+            body,
+            ..
+        } => wf_while_in_expr(
+            ctx,
+            cond.as_ref(),
+            invariants,
+            body.as_deref(),
+            env,
+            current_fn,
+            fuel,
+            out,
+        ),
         TypedStmtKind::If { .. }
         | TypedStmtKind::MethodCall { .. }
         | TypedStmtKind::Reveal { .. }
@@ -8102,7 +8117,6 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
         | TypedStmtKind::Modify { .. }
         | TypedStmtKind::Yield(_)
         | TypedStmtKind::Match { .. }
-        | TypedStmtKind::While { .. }
         | TypedStmtKind::For { .. }
         | TypedStmtKind::Forall { .. }
         | TypedStmtKind::ExprStmt(_)
@@ -8110,6 +8124,132 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
         | TypedStmtKind::Continue { .. } => {
             wf_stmt_ctrl_in_expr(ctx, stmt, env, current_fn, fuel, out);
         }
+    }
+}
+
+fn collect_assigned_local_tys(stmts: &[TypedStmt], out: &mut Vec<(LocalId, Ty)>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            TypedStmtKind::Assign { lhs, .. } | TypedStmtKind::AssignSuchThat { lhs, .. } => {
+                for l in lhs {
+                    if let TypedAssignLhs::Local(id, _, ty, _) = l
+                        && !out.iter().any(|(prev, _)| prev == id)
+                    {
+                        out.push((*id, ty.clone()));
+                    }
+                }
+            }
+            TypedStmtKind::Block(inner) | TypedStmtKind::Opaque { body: inner, .. } => {
+                collect_assigned_local_tys(inner, out);
+            }
+            TypedStmtKind::Label { stmt: inner, .. } => {
+                collect_assigned_local_tys(std::slice::from_ref(inner.as_ref()), out);
+            }
+            TypedStmtKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_assigned_local_tys(then_branch, out);
+                if let Some(eb) = else_branch {
+                    collect_assigned_local_tys(std::slice::from_ref(eb.as_ref()), out);
+                }
+            }
+            TypedStmtKind::Match { cases, .. } => {
+                for c in cases {
+                    collect_assigned_local_tys(&c.body, out);
+                }
+            }
+            TypedStmtKind::While {
+                body: Some(inner), ..
+            }
+            | TypedStmtKind::For {
+                body: Some(inner), ..
+            }
+            | TypedStmtKind::Forall {
+                body: Some(inner), ..
+            } => collect_assigned_local_tys(inner, out),
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wf_while_in_expr<S: BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    cond: Option<&TypedExpr>,
+    invariants: &[bayleaf_resolve::SpecClauseHir],
+    body: Option<&[TypedStmt]>,
+    env: &mut HashMap<LocalId, BoogieExpr, S>,
+    current_fn: Option<(DefId, &[BoogieExpr], &[Ty])>,
+    fuel: Option<&BoogieExpr>,
+    out: &mut Vec<WfItem>,
+) {
+    if let Some(c) = cond {
+        wf_expr_inner(ctx, c, env, current_fn, fuel, out);
+    }
+    for inv in invariants {
+        wf_condition_in_stmt(ctx, &inv.expr, env, current_fn, fuel, out);
+        let cond_expr = lower_assert_expr(ctx, &inv.expr, env, fuel.cloned());
+        let mut goal = split_goal(ctx, &inv.expr, cond_expr);
+        for part in &mut goal.parts {
+            part.nested.clear();
+        }
+        out.push(WfItem::Goal(
+            goal,
+            "this loop invariant could not be proved on entry",
+            false,
+        ));
+    }
+    let mut assigned = Vec::new();
+    if let Some(b) = body {
+        collect_assigned_local_tys(b, &mut assigned);
+    }
+    for (id, ty) in assigned {
+        if env.contains_key(&id) {
+            let cv = fresh_const(ctx, "wwhile", &ty);
+            if let Some(tc) = ctx.type_constraint(&cv, &ty) {
+                out.push(WfItem::Assume(tc));
+            }
+            env.insert(id, cv);
+        }
+    }
+    for inv in invariants {
+        out.push(WfItem::Assume(lower_expr(
+            ctx,
+            &inv.expr,
+            env,
+            fuel.cloned(),
+        )));
+    }
+    if let Some(c) = cond {
+        wf_expr_inner(ctx, c, env, current_fn, fuel, out);
+    }
+    if let Some(b) = body {
+        let mut body_env = env.clone();
+        let mut body_items = Vec::new();
+        if let Some(c) = cond {
+            body_items.push(WfItem::Assume(lower_expr(ctx, c, &body_env, fuel.cloned())));
+        }
+        wf_stmts_in_expr(ctx, b, &mut body_env, current_fn, fuel, &mut body_items);
+        for inv in invariants {
+            wf_condition_in_stmt(ctx, &inv.expr, &body_env, current_fn, fuel, &mut body_items);
+            let cond_expr = lower_assert_expr(ctx, &inv.expr, &body_env, fuel.cloned());
+            let mut goal = split_goal(ctx, &inv.expr, cond_expr);
+            for part in &mut goal.parts {
+                part.nested.clear();
+            }
+            body_items.push(WfItem::Goal(
+                goal,
+                "this loop invariant could not be proved to be maintained by the loop",
+                false,
+            ));
+        }
+        out.push(WfItem::Isolated(body_items));
+    }
+    if let Some(c) = cond {
+        let not_c = BoogieExpr::not(lower_expr(ctx, c, env, fuel.cloned()));
+        out.push(WfItem::Assume(not_c));
     }
 }
 
@@ -8896,7 +9036,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
         wf_expr_inner(ctx, i, env, current_fn, fuel, out);
     }
     let lr = lower_expr(ctx, receiver, env, None);
-    match receiver.ty.unwrap_subset_base() {
+    match receiver.ty.unwrap_newtype_and_subset_base() {
         Ty::Seq(_) => {
             if let Some(idx_e) = indices.first() {
                 let li = lower_expr(ctx, idx_e, env, None);
@@ -8916,6 +9056,21 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                     "element may not be in domain".to_owned(),
                     BoogieExpr::Select(Box::new(dom), Box::new(ctx.box_expr(li, k_ty))),
                 ));
+            }
+        }
+        Ty::MultiSet(_) => {
+            if matches!(expr.ty.unwrap_subset_base(), Ty::Newtype { .. }) {
+                let le = lower_expr(ctx, expr, env, fuel.cloned());
+                if let Some(tc) = ctx.type_constraint(&le, &expr.ty) {
+                    out.push(WfItem::Assert(
+                        expr.span,
+                        format!(
+                            "result of operation might violate newtype constraint for '{}'",
+                            expr.ty
+                        ),
+                        tc,
+                    ));
+                }
             }
         }
         Ty::Array { dims, elem, .. } => {

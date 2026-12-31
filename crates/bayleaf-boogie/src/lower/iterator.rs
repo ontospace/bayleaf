@@ -833,17 +833,22 @@ fn lower_body(
     for stmt in stmts {
         lower_stmt(pb, stmt, &mut body);
     }
-    // Dafny makes the procedure only if the body has a proof obligation. The postconditions of the
-    // iterator do not count.
+    // Clients get the ensures clauses from MoveNext, so "old" in them refers to the heap on entry
+    // to that call (`$_OldIterHeap`), and they must be checked even when the body has no other
+    // proof obligation.
+    with_iter_heap(pb, |pb| {
+        for ens in &pb.method.ensures {
+            let cond = lower_assert_expr(pb.ctx, &ens.expr, &pb.env, Some(default_fuel()));
+            pb.ensures_list
+                .push((split_goal(pb.ctx, &ens.expr, cond), None));
+        }
+    });
+    if !pb.ensures_list.is_empty() {
+        pb.emit_postconditions(it.body_span, true, &mut body);
+    }
     if !pb.ctx.has_call && !body.iter().any(cmd_has_assert) {
         return None;
     }
-    for ens in &pb.method.ensures {
-        let cond = lower_assert_expr(pb.ctx, &ens.expr, &pb.env, Some(default_fuel()));
-        pb.ensures_list
-            .push((split_goal(pb.ctx, &ens.expr, cond), None));
-    }
-    pb.emit_postconditions(it.body_span, true, &mut body);
     ensure_reveal_lbl_locals(&body, &mut pb.locals);
     Some(ProcSpec {
         name: format!("Impl$${}", cls.boogie_name),

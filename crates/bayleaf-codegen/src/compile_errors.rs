@@ -403,9 +403,28 @@ fn shared_errors(cp: &CompiledProgram<'_>, outline: &Outline) -> Vec<Finding> {
                 }
                 continue;
             }
-            if ty.kind == TypeKind::Iterator && !ty.has_body {
-                let message = format!("iterator {name} has no body");
-                add((place, MISSING_BODY, 0), ty.at, &message);
+            if ty.kind == TypeKind::Iterator {
+                if !ty.has_body {
+                    let message = format!("iterator {name} has no body");
+                    add((place, MISSING_BODY, 0), ty.at, &message);
+                } else if let Some(body) = bodies.iterators.get(&(ty.at.file, ty.start)) {
+                    let mut visitor = BodyErrors {
+                        cp,
+                        in_compiled_code: true,
+                        ghost_locals: HashSet::new(),
+                        ghost_returns: Vec::new(),
+                        arrays: Vec::new(),
+                        loops: Vec::new(),
+                        such_that: None,
+                        is_rust: false,
+                    };
+                    visitor.stmts(*body);
+                    for (stage, errors) in [(EMIT, visitor.arrays), (VISIT, visitor.loops)] {
+                        for (at, message) in errors {
+                            add((place, stage, at.start), at, message);
+                        }
+                    }
+                }
             }
             for (i, member) in ty.members.iter().enumerate() {
                 let place = Place(m, t + 1, i + 1);
@@ -496,6 +515,7 @@ fn member_errors(
 struct Bodies<'a> {
     functions: HashMap<(FileId, u32), &'a FunctionHir>,
     methods: HashMap<(FileId, u32), &'a MethodHir>,
+    iterators: HashMap<(FileId, u32), &'a [TypedStmt]>,
     /// The members that override a trait member with `{:extern}`. Dafny copies the attribute.
     externs: HashSet<(FileId, u32)>,
 }
@@ -504,6 +524,11 @@ impl<'a> Bodies<'a> {
     fn new(cp: &CompiledProgram<'a>, outline: &Outline) -> Self {
         let functions = cp.program.functions.iter();
         let methods = cp.program.methods.iter();
+        let iterators = cp
+            .program
+            .classes
+            .iter()
+            .filter_map(|c| Some(((c.span.file, c.span.start), c.iterator_body.as_deref()?)));
         let place = |id: &DefId| {
             let function = cp.functions.get(id).map(|f| f.span);
             let span = function.or_else(|| cp.methods.get(id).map(|m| m.span))?;
@@ -519,6 +544,7 @@ impl<'a> Bodies<'a> {
                 .map(|f| ((f.span.file, f.span.start), f))
                 .collect(),
             methods: methods.map(|m| ((m.span.file, m.span.start), m)).collect(),
+            iterators: iterators.collect(),
         }
     }
 }

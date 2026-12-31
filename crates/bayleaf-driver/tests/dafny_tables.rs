@@ -3642,7 +3642,7 @@ fn axioms_with_a_body_are_verified() {
             ),
             (4, 1, "module {:axiom} X { method M() ensures false { } }"),
             (4, 1, "class {:axiom} X { method M() ensures false { } }"),
-            (0, 0, "iterator {:axiom} It() ensures false { }"),
+            (4, 1, "iterator {:axiom} It() ensures false { }"),
             (4, 1, "predicate {:axiom} P(x: int) { 10 / x == 1 }"),
             (4, 1, "ghost function {:axiom} F(x: int): int { 10 / x }"),
             (
