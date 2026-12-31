@@ -46,6 +46,14 @@ pub(super) fn validate_termination(
             body.for_each(|s| check.visit_stmt(s));
         }
     }
+    for c in &ctx.program.consts {
+        if !c.is_included
+            && !is_inc(pending, c.span)
+            && let Some(init) = &c.init
+        {
+            check.visit_expr(init);
+        }
+    }
     check.diags
 }
 

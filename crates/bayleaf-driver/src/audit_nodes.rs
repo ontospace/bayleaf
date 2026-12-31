@@ -53,6 +53,7 @@ pub fn body_findings(member: &TopDecl, sources: &SourceMap) -> Vec<Finding> {
             builder.method(d),
             matches!(d.kind, MethodKind::LeastLemma | MethodKind::GreatestLemma),
         ),
+        TopDecl::Iterator(d) => (d.body.iter().map(|b| builder.block(b)).collect(), false),
         _ => return Vec::new(),
     };
     if is_extreme {

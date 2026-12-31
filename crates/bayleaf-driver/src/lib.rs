@@ -55,7 +55,7 @@ use pipeline::{
 };
 use progress::{ProgressPlan, ProgressWriter};
 
-const DAFNY_COMPAT_VERSION: &str = "4.11.1+97b3bc0";
+const DAFNY_COMPAT_VERSION: &str = "4.11.1+60a6cc8";
 const WARNINGS_FAILED_MSG: &[u8] =
     b"Compilation failed because warnings were found and --allow-warnings is false\n";
 
