@@ -1650,11 +1650,7 @@ fn add_set_theory(decls: &mut Vec<BoogieDecl>) {
         name: "Set#Empty".to_owned(),
         params: Vec::new(),
         ret: BoogieSort::Set,
-        body: Some(BoogieExpr::ConstArray(
-            BoogieSort::Box,
-            BoogieSort::Bool,
-            Box::new(BoogieExpr::BoolLit(false)),
-        )),
+        body: None,
         uses: uses.clone(),
     });
     decls.push(BoogieDecl::Function {
@@ -1717,6 +1713,17 @@ fn add_set_theory(decls: &mut Vec<BoogieDecl>) {
     let vx = BoogieExpr::var("x");
     let mem = |se: BoogieExpr, oe: BoogieExpr| BoogieExpr::Select(Box::new(se), Box::new(oe));
     let card = |se: BoogieExpr| BoogieExpr::app("Set#Card", vec![se]);
+
+    let s_empty_init = BoogieExpr::app("Set#Empty", Vec::new());
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("o".to_owned(), BoogieSort::Box)],
+            vec![vec![mem(s_empty_init.clone(), vo.clone())]],
+            None,
+            BoogieExpr::not(mem(s_empty_init, vo.clone())),
+        ),
+        uses: uses.clone(),
+    });
 
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
@@ -3223,6 +3230,7 @@ fn add_map_theory(decls: &mut Vec<BoogieDecl>) {
     });
 
     let meq = BoogieExpr::app("Map#Equal", vec![m0.clone(), m1.clone()]);
+    let vu = BoogieExpr::var("u");
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![
@@ -3235,7 +3243,19 @@ fn add_map_theory(decls: &mut Vec<BoogieDecl>) {
                 BBinOp::Equiv,
                 meq.clone(),
                 BoogieExpr::and(
-                    BoogieExpr::eq(dom(m0.clone()), dom(m1.clone())),
+                    BoogieExpr::forall(
+                        vec![("u".to_owned(), BoogieSort::Box)],
+                        vec![
+                            vec![in_dom(m0.clone(), vu.clone())],
+                            vec![in_dom(m1.clone(), vu.clone())],
+                        ],
+                        None,
+                        BoogieExpr::bin(
+                            BBinOp::Equiv,
+                            in_dom(m0.clone(), vu.clone()),
+                            in_dom(m1.clone(), vu),
+                        ),
+                    ),
                     BoogieExpr::forall(
                         vec![("k".to_owned(), BoogieSort::Box)],
                         vec![vec![in_dom(m0.clone(), vk.clone())]],
