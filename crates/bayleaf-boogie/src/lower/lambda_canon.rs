@@ -6,6 +6,7 @@ use bayleaf_resolve::{
     LocalId, Ty, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
     VarDeclHir,
 };
+use bayleaf_syntax::CompKind;
 
 use crate::ir::ast::BoogieExpr;
 use crate::lower::{LowerCtx, UNKNOWN_TYPE, canonical_ty_key};
@@ -23,6 +24,105 @@ pub struct LambdaCanonKey {
     uses_heap: bool,
     cap_ly: bool,
     type_tag_vars: Vec<String>,
+}
+
+/// Alpha-canonical structural key for lifted set/map comprehension symbols.
+///
+/// Matches comprehensions that differ only in source span, bound variable IDs,
+/// or captured variable IDs so Boogie reuses a single `Comp_*` function symbol
+/// (needed for `DafnySet` uninterpreted sort equality across lemmas and calls).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompCanonKey {
+    kind_and_body: String,
+    cap_this: bool,
+    uses_heap: bool,
+    cap_ly: bool,
+    type_tag_vars: Vec<String>,
+}
+
+/// Collects free captured locals from a comprehension's parts in deterministic first-use AST order.
+pub(crate) fn collect_comp_captures_ordered<S: BuildHasher>(
+    binders: &[VarDeclHir],
+    exprs: [Option<&TypedExpr>; 3],
+    env: &HashMap<LocalId, BoogieExpr, S>,
+) -> Vec<(LocalId, (BoogieExpr, Ty))> {
+    let mut bound: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for e in exprs.into_iter().flatten() {
+        collect_expr_ordered(e, &mut bound, env, &mut seen, &mut out);
+    }
+    out
+}
+
+/// Builds an alpha-canonical [`CompCanonKey`] for the given lifted set/map comprehension.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_comp_canon_key(
+    ctx: &LowerCtx<'_>,
+    kind: CompKind,
+    binders: &[VarDeclHir],
+    range: Option<&TypedExpr>,
+    term: Option<&TypedExpr>,
+    map_val: Option<&TypedExpr>,
+    captured: &[(LocalId, (BoogieExpr, Ty))],
+    cap_this: bool,
+    uses_heap: bool,
+    cap_ly: bool,
+    type_tag_vars: Vec<String>,
+) -> CompCanonKey {
+    let mut enc = CanonEncoder {
+        ctx,
+        cap_slots: captured
+            .iter()
+            .enumerate()
+            .map(|(i, (lid, _))| (*lid, i))
+            .collect(),
+        binders: HashMap::new(),
+        next_depth: 0,
+        nat_is_distinct: false,
+        buf: String::with_capacity(256),
+    };
+    let tag = match kind {
+        CompKind::Set => "set",
+        CompKind::Iset => "iset",
+        CompKind::Map => "map",
+        CompKind::Imap => "imap",
+    };
+    let _ = write!(enc.buf, "(comp {tag}");
+    if cap_this {
+        let _ = write!(enc.buf, " this:{:?}", ctx.cur_this_sort);
+    }
+    for (_, (_, cty)) in captured {
+        enc.push_str(" :");
+        enc.push_ty_key(normalize_cap_ty(cty));
+    }
+    enc.push_str(" | ");
+    for b in binders {
+        enc.push_binder(b.id, &b.ty);
+        match b.ty {
+            Ty::Nat => enc.push_str(":N"),
+            Ty::Subset { id, .. } => {
+                let _ = write!(enc.buf, ":S{}", id.0);
+            }
+            _ => {}
+        }
+    }
+    for (label, expr) in [(" range[", range), (" term[", term), (" val[", map_val)] {
+        enc.push_str(label);
+        if let Some(e) = expr {
+            enc.encode_expr(e);
+        }
+        enc.push_str("]");
+    }
+    enc.push_str(")");
+
+    CompCanonKey {
+        kind_and_body: enc.buf,
+        cap_this,
+        uses_heap,
+        cap_ly,
+        type_tag_vars,
+    }
 }
 
 /// Collects free captured locals from a lambda's specs and body in deterministic first-use AST order.

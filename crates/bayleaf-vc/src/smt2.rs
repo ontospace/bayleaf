@@ -55,9 +55,10 @@ const CORE_SORTS_HEADER: &str = "\
 (declare-sort DafnyField 0)
 ";
 
-/// The heap is not an array of Z3. Like Boogie, it has uninterpreted functions with two axioms each,
-/// because the array theory of Z3 needs very long for the frame conditions of many calls. The
-/// other maps stay arrays. Z3 selects the version of `MapSelect` with the sort of the map.
+/// Sets and the heap are not Z3 arrays. Like Boogie, they use uninterpreted functions so Z3's
+/// array theory does not explode on frame conditions or quadratic `array-ext-ax` splits across
+/// `Map#Domain` / set terms. Multisets and map elements stay arrays. Z3 selects the version of
+/// `MapSelect` from the sort of the first argument.
 const HEAP_THEORY: &str = "\
 (declare-sort DafnyHeap 0)
 (declare-sort DafnyFields 0)
@@ -71,10 +72,14 @@ const HEAP_THEORY: &str = "\
 (assert (forall ((v DafnyBox) (m DafnyFields) (x DafnyField) (y DafnyField)) (! (or (= x y) (= (MapSelect (MapStore m x v) y) (MapSelect m y))) :weight 0)))
 ";
 
+/// `DafnySet` matches upstream Dafny's uninterpreted `Set` sort and `Set#IsMember`.
+const SET_THEORY: &str = "\
+(declare-sort DafnySet 0)
+(declare-fun MapSelect (DafnySet DafnyBox) Bool)
+";
+
 /// The names of the array functions for the maps that stay arrays.
 const ARRAY_MAPS: &str = "\
-(define-fun MapSelect ((m (Array DafnyBox Bool)) (x DafnyBox)) Bool (select m x))
-(define-fun MapStore ((m (Array DafnyBox Bool)) (x DafnyBox) (v Bool)) (Array DafnyBox Bool) (store m x v))
 (define-fun MapSelect ((m (Array DafnyBox Int)) (x DafnyBox)) Int (select m x))
 (define-fun MapStore ((m (Array DafnyBox Int)) (x DafnyBox) (v Int)) (Array DafnyBox Int) (store m x v))
 (define-fun MapSelect ((m (Array DafnyBox DafnyBox)) (x DafnyBox)) DafnyBox (select m x))
@@ -85,16 +90,27 @@ const ARRAY_MAPS: &str = "\
 /// stay without them: an unused axiom or symbol changes the order of the proof search.
 fn insert_map_theories(out: &mut String, start: usize) {
     let uses = |name| out.get(start..).is_some_and(|text| text.contains(name));
-    let (uses_heap, uses_maps) = (uses("DafnyHeap"), uses("(Array DafnyBox "));
-    if uses_heap && uses_maps {
-        let mut prefix = String::with_capacity(HEAP_THEORY.len() + ARRAY_MAPS.len());
-        prefix.push_str(HEAP_THEORY);
-        prefix.push_str(ARRAY_MAPS);
+    let (uses_heap, uses_sets, uses_maps) = (
+        uses("DafnyHeap"),
+        uses("DafnySet"),
+        uses("(Array DafnyBox "),
+    );
+    if uses_heap || uses_sets || uses_maps {
+        let mut prefix = String::with_capacity(
+            usize::from(uses_heap) * HEAP_THEORY.len()
+                + usize::from(uses_sets) * SET_THEORY.len()
+                + usize::from(uses_maps) * ARRAY_MAPS.len(),
+        );
+        if uses_heap {
+            prefix.push_str(HEAP_THEORY);
+        }
+        if uses_sets {
+            prefix.push_str(SET_THEORY);
+        }
+        if uses_maps {
+            prefix.push_str(ARRAY_MAPS);
+        }
         out.insert_str(start, &prefix);
-    } else if uses_heap {
-        out.insert_str(start, HEAP_THEORY);
-    } else if uses_maps {
-        out.insert_str(start, ARRAY_MAPS);
     }
     switch_arith_solver_for_fp(out, false);
 }
@@ -149,6 +165,7 @@ const fn is_core_sort_name(name: &str) -> bool {
             | b"DafnyLayer"
             | b"DafnyChar"
             | b"DafnySeq"
+            | b"DafnySet"
             | b"DafnyMap"
             | b"DafnyIMap"
             | b"DafnyDt"
@@ -642,6 +659,7 @@ pub fn emit_shared_preamble(
     out.push('\n');
     out.push_str(CORE_SORTS_HEADER);
     out.push_str(HEAP_THEORY);
+    out.push_str(SET_THEORY);
     out.push_str(ARRAY_MAPS);
 
     write_decls(&mut out, &cache.entries(shared_indices.iter().copied()));
@@ -998,7 +1016,7 @@ fn write_smt_sort(out: &mut String, sort: &BoogieSort) {
         BoogieSort::Box => out.push_str("DafnyBox"),
         BoogieSort::LayerType => out.push_str("DafnyLayer"),
         BoogieSort::Seq => out.push_str("DafnySeq"),
-        BoogieSort::Set => out.push_str("(Array DafnyBox Bool)"),
+        BoogieSort::Set => out.push_str("DafnySet"),
         BoogieSort::MultiSet => out.push_str("(Array DafnyBox Int)"),
         BoogieSort::Map => out.push_str("DafnyMap"),
         BoogieSort::Datatype => out.push_str("DafnyDt"),

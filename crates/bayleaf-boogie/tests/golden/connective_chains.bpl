@@ -167,120 +167,74 @@ axiom (forall v_46: Seq, v_47: int :: { _module.__default.CompFirst#requires(v_4
 function Comp_11(cc_0: int): [Box]bool;
 axiom (forall cc_0: int, cx: Box :: { Comp_11(cc_0)[cx] } (Comp_11(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
 hideable axiom (forall v_46: Seq, v_47: int :: { _module.__default.CompFirst(v_46, v_47) } (_module.__default.CompFirst#canCall(v_46, v_47) ==> (((LitInt(0) < Set#Card(Comp_11(v_47))) ==> ((v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_46, LitInt(2)))))) && (_module.__default.CompFirst(v_46, v_47) == ((((LitInt(0) < Set#Card(Comp_11(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_46, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_46, LitInt(3))), v_47)))))));
-function Comp_12(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_12(cc_0)[cx] } (Comp_12(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
-function Comp_13(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_13(cc_0)[cx] } (Comp_13(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
-function Comp_14(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_14(cc_0)[cx] } (Comp_14(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
-function Comp_15(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_15(cc_0)[cx] } (Comp_15(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
 function _module.__default.CompMiddle(v_48: Seq, v_49: int): bool;
 function _module.__default.CompMiddle#canCall(v_48: Seq, v_49: int): bool;
 function _module.__default.CompMiddle#requires(v_48: Seq, v_49: int): bool;
 axiom (forall v_48: Seq, v_49: int :: { _module.__default.CompMiddle#requires(v_48, v_49) } (_module.__default.CompMiddle#requires(v_48, v_49) == true));
 axiom (forall v_48: Seq, v_49: int :: { _module.__default.CompMiddle#requires(v_48, v_49) } (_module.__default.CompMiddle#requires(v_48, v_49) ==> _module.__default.CompMiddle#canCall(v_48, v_49)));
-function Comp_16(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_16(cc_0)[cx] } (Comp_16(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
-hideable axiom (forall v_48: Seq, v_49: int :: { _module.__default.CompMiddle(v_48, v_49) } (_module.__default.CompMiddle#canCall(v_48, v_49) ==> (((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) ==> ((LitInt(0) < Set#Card(Comp_16(v_49))) ==> ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_48, LitInt(2))))))) && (_module.__default.CompMiddle(v_48, v_49) == (((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_16(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_48, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_48, LitInt(3))), v_49)))))));
-function Comp_17(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_17(cc_0)[cx] } (Comp_17(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
-function Comp_18(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_18(cc_0)[cx] } (Comp_18(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
-function Comp_19(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_19(cc_0)[cx] } (Comp_19(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
-function Comp_20(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_20(cc_0)[cx] } (Comp_20(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
+hideable axiom (forall v_48: Seq, v_49: int :: { _module.__default.CompMiddle(v_48, v_49) } (_module.__default.CompMiddle#canCall(v_48, v_49) ==> (((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) ==> ((LitInt(0) < Set#Card(Comp_11(v_49))) ==> ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_48, LitInt(2))))))) && (_module.__default.CompMiddle(v_48, v_49) == (((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_11(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_48, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_48, LitInt(3))), v_49)))))));
 function _module.__default.CompLast(v_50: Seq, v_51: int): bool;
 function _module.__default.CompLast#canCall(v_50: Seq, v_51: int): bool;
 function _module.__default.CompLast#requires(v_50: Seq, v_51: int): bool;
 axiom (forall v_50: Seq, v_51: int :: { _module.__default.CompLast#requires(v_50, v_51) } (_module.__default.CompLast#requires(v_50, v_51) == true));
 axiom (forall v_50: Seq, v_51: int :: { _module.__default.CompLast#requires(v_50, v_51) } (_module.__default.CompLast#requires(v_50, v_51) ==> _module.__default.CompLast#canCall(v_50, v_51)));
-function Comp_21(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_21(cc_0)[cx] } (Comp_21(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
-hideable axiom (forall v_50: Seq, v_51: int :: { _module.__default.CompLast(v_50, v_51) } (_module.__default.CompLast#canCall(v_50, v_51) ==> ((((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_50, LitInt(2))))) && (_module.__default.CompLast(v_50, v_51) == ((((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_50, LitInt(2))))) && (LitInt(0) < Set#Card(Comp_21(v_51))))))));
-function Comp_22(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_22(cc_0)[cx] } (Comp_22(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
+hideable axiom (forall v_50: Seq, v_51: int :: { _module.__default.CompLast(v_50, v_51) } (_module.__default.CompLast#canCall(v_50, v_51) ==> ((((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_50, LitInt(2))))) && (_module.__default.CompLast(v_50, v_51) == ((((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_50, LitInt(2))))) && (LitInt(0) < Set#Card(Comp_11(v_51))))))));
 function _module.__default.MapAndSeqComp(v_52: Seq, v_53: int): bool;
 function _module.__default.MapAndSeqComp#canCall(v_52: Seq, v_53: int): bool;
 function _module.__default.MapAndSeqComp#requires(v_52: Seq, v_53: int): bool;
 axiom (forall v_52: Seq, v_53: int :: { _module.__default.MapAndSeqComp#requires(v_52, v_53) } (_module.__default.MapAndSeqComp#requires(v_52, v_53) == true));
 axiom (forall v_52: Seq, v_53: int :: { _module.__default.MapAndSeqComp#requires(v_52, v_53) } (_module.__default.MapAndSeqComp#requires(v_52, v_53) ==> _module.__default.MapAndSeqComp#canCall(v_52, v_53)));
-function Comp_23(cc_0: int): Map;
-axiom (forall cc_0: int :: { Comp_23(cc_0) } $IsMap(Comp_23(cc_0)));
-axiom (forall cc_0: int, cx: Box :: { Map#Domain(Comp_23(cc_0))[cx] } (Map#Domain(Comp_23(cc_0))[cx] <==> ((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10)))));
-axiom (forall cc_0: int, cx: Box :: { Map#Elements(Comp_23(cc_0))[cx] } (Map#Domain(Comp_23(cc_0))[cx] ==> (Map#Elements(Comp_23(cc_0))[cx] == Box_Int((Unbox_Int(cx) + cc_0)))));
-function SeqGen_24(n_len: int, sc_0: int): Seq;
-axiom (forall n_len: int, sc_0: int :: { Seq#Length(SeqGen_24(n_len, sc_0)) } ((0 <= n_len) ==> (Seq#Length(SeqGen_24(n_len, sc_0)) == n_len)));
-axiom (forall n_len: int, sc_0: int, idx_i: int :: { Seq#Index(SeqGen_24(n_len, sc_0), idx_i) } (((0 <= idx_i) && (idx_i < n_len)) ==> (Seq#Index(SeqGen_24(n_len, sc_0), idx_i) == Box_Int((idx_i + sc_0)))));
-hideable axiom (forall v_52: Seq, v_53: int :: { _module.__default.MapAndSeqComp(v_52, v_53) } (_module.__default.MapAndSeqComp#canCall(v_52, v_53) ==> (((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> ((LitInt(0) < Unbox_Int(Map#Elements(Comp_23(v_53))[Box_Int(LitInt(3))])) ==> ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))) ==> ((LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_52, LitInt(2)))))))) && (_module.__default.MapAndSeqComp(v_52, v_53) == ((((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_23(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2))))) && _module.__default.P(Unbox_Int(Seq#Index(v_52, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_52, LitInt(3))), v_53)))))));
-function Comp_25(cc_0: int): Map;
-axiom (forall cc_0: int :: { Comp_25(cc_0) } $IsMap(Comp_25(cc_0)));
-axiom (forall cc_0: int, cx: Box :: { Map#Domain(Comp_25(cc_0))[cx] } (Map#Domain(Comp_25(cc_0))[cx] <==> ((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10)))));
-axiom (forall cc_0: int, cx: Box :: { Map#Elements(Comp_25(cc_0))[cx] } (Map#Domain(Comp_25(cc_0))[cx] ==> (Map#Elements(Comp_25(cc_0))[cx] == Box_Int((Unbox_Int(cx) + cc_0)))));
-function Comp_26(cc_0: int): Map;
-axiom (forall cc_0: int :: { Comp_26(cc_0) } $IsMap(Comp_26(cc_0)));
-axiom (forall cc_0: int, cx: Box :: { Map#Domain(Comp_26(cc_0))[cx] } (Map#Domain(Comp_26(cc_0))[cx] <==> ((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10)))));
-axiom (forall cc_0: int, cx: Box :: { Map#Elements(Comp_26(cc_0))[cx] } (Map#Domain(Comp_26(cc_0))[cx] ==> (Map#Elements(Comp_26(cc_0))[cx] == Box_Int((Unbox_Int(cx) + cc_0)))));
-function Comp_27(cc_0: int): Map;
-axiom (forall cc_0: int :: { Comp_27(cc_0) } $IsMap(Comp_27(cc_0)));
-axiom (forall cc_0: int, cx: Box :: { Map#Domain(Comp_27(cc_0))[cx] } (Map#Domain(Comp_27(cc_0))[cx] <==> ((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10)))));
-axiom (forall cc_0: int, cx: Box :: { Map#Elements(Comp_27(cc_0))[cx] } (Map#Domain(Comp_27(cc_0))[cx] ==> (Map#Elements(Comp_27(cc_0))[cx] == Box_Int((Unbox_Int(cx) + cc_0)))));
-function LambdaHandle_28(c_0: int): HandleType;
+function Comp_12(cc_0: int): Map;
+axiom (forall cc_0: int :: { Comp_12(cc_0) } $IsMap(Comp_12(cc_0)));
+axiom (forall cc_0: int, cx: Box :: { Map#Domain(Comp_12(cc_0))[cx] } (Map#Domain(Comp_12(cc_0))[cx] <==> ((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10)))));
+axiom (forall cc_0: int, cx: Box :: { Map#Elements(Comp_12(cc_0))[cx] } (Map#Domain(Comp_12(cc_0))[cx] ==> (Map#Elements(Comp_12(cc_0))[cx] == Box_Int((Unbox_Int(cx) + cc_0)))));
+function SeqGen_13(n_len: int, sc_0: int): Seq;
+axiom (forall n_len: int, sc_0: int :: { Seq#Length(SeqGen_13(n_len, sc_0)) } ((0 <= n_len) ==> (Seq#Length(SeqGen_13(n_len, sc_0)) == n_len)));
+axiom (forall n_len: int, sc_0: int, idx_i: int :: { Seq#Index(SeqGen_13(n_len, sc_0), idx_i) } (((0 <= idx_i) && (idx_i < n_len)) ==> (Seq#Index(SeqGen_13(n_len, sc_0), idx_i) == Box_Int((idx_i + sc_0)))));
+hideable axiom (forall v_52: Seq, v_53: int :: { _module.__default.MapAndSeqComp(v_52, v_53) } (_module.__default.MapAndSeqComp#canCall(v_52, v_53) ==> (((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> ((LitInt(0) < Unbox_Int(Map#Elements(Comp_12(v_53))[Box_Int(LitInt(3))])) ==> ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))) ==> ((LitInt(0) < Unbox_Int(Seq#Index(SeqGen_13(LitInt(5), v_53), LitInt(2)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_52, LitInt(2)))))))) && (_module.__default.MapAndSeqComp(v_52, v_53) == ((((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_12(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_13(LitInt(5), v_53), LitInt(2))))) && _module.__default.P(Unbox_Int(Seq#Index(v_52, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_52, LitInt(3))), v_53)))))));
+function LambdaHandle_14(c_0: int): HandleType;
 function Requires#1(h: HandleType, a0: Box): bool;
-axiom (forall c_0: int, la_0: Box :: { Apply#1(LambdaHandle_28(c_0), la_0) } (Apply#1(LambdaHandle_28(c_0), la_0) == Box_Int((Unbox_Int(la_0) + c_0))));
-axiom (forall c_0: int, la_0: Box :: { Requires#1(LambdaHandle_28(c_0), la_0) } Requires#1(LambdaHandle_28(c_0), la_0));
+axiom (forall c_0: int, la_0: Box :: { Apply#1(LambdaHandle_14(c_0), la_0) } (Apply#1(LambdaHandle_14(c_0), la_0) == Box_Int((Unbox_Int(la_0) + c_0))));
+axiom (forall c_0: int, la_0: Box :: { Requires#1(LambdaHandle_14(c_0), la_0) } Requires#1(LambdaHandle_14(c_0), la_0));
 function Reads#1(h: HandleType, a0: Box): [Box]bool;
-axiom (forall c_0: int, la_0: Box :: { Reads#1(LambdaHandle_28(c_0), la_0) } (Reads#1(LambdaHandle_28(c_0), la_0) == Set#Empty()));
-function Comp_29(cc_0: int): Map;
-axiom (forall cc_0: int :: { Comp_29(cc_0) } $IsMap(Comp_29(cc_0)));
-axiom (forall cc_0: int, cx: Box :: { Map#Domain(Comp_29(cc_0))[cx] } (Map#Domain(Comp_29(cc_0))[cx] <==> ((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10)))));
-axiom (forall cc_0: int, cx: Box :: { Map#Elements(Comp_29(cc_0))[cx] } (Map#Domain(Comp_29(cc_0))[cx] ==> (Map#Elements(Comp_29(cc_0))[cx] == Box_Int((Unbox_Int(cx) + cc_0)))));
-function Comp_30(cc_0: int): Map;
-axiom (forall cc_0: int :: { Comp_30(cc_0) } $IsMap(Comp_30(cc_0)));
-axiom (forall cc_0: int, cx: Box :: { Map#Domain(Comp_30(cc_0))[cx] } (Map#Domain(Comp_30(cc_0))[cx] <==> ((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10)))));
-axiom (forall cc_0: int, cx: Box :: { Map#Elements(Comp_30(cc_0))[cx] } (Map#Domain(Comp_30(cc_0))[cx] ==> (Map#Elements(Comp_30(cc_0))[cx] == Box_Int((Unbox_Int(cx) + cc_0)))));
-function Comp_31(cc_0: int): Map;
-axiom (forall cc_0: int :: { Comp_31(cc_0) } $IsMap(Comp_31(cc_0)));
-axiom (forall cc_0: int, cx: Box :: { Map#Domain(Comp_31(cc_0))[cx] } (Map#Domain(Comp_31(cc_0))[cx] <==> ((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10)))));
-axiom (forall cc_0: int, cx: Box :: { Map#Elements(Comp_31(cc_0))[cx] } (Map#Domain(Comp_31(cc_0))[cx] ==> (Map#Elements(Comp_31(cc_0))[cx] == Box_Int((Unbox_Int(cx) + cc_0)))));
+axiom (forall c_0: int, la_0: Box :: { Reads#1(LambdaHandle_14(c_0), la_0) } (Reads#1(LambdaHandle_14(c_0), la_0) == Set#Empty()));
 function _module.__default.LambdaFirst(v_54: Seq, v_55: int): bool;
 function _module.__default.LambdaFirst#canCall(v_54: Seq, v_55: int): bool;
 function _module.__default.LambdaFirst#requires(v_54: Seq, v_55: int): bool;
 axiom (forall v_54: Seq, v_55: int :: { _module.__default.LambdaFirst#requires(v_54, v_55) } (_module.__default.LambdaFirst#requires(v_54, v_55) == true));
 axiom (forall v_54: Seq, v_55: int :: { _module.__default.LambdaFirst#requires(v_54, v_55) } (_module.__default.LambdaFirst#requires(v_54, v_55) ==> _module.__default.LambdaFirst#canCall(v_54, v_55)));
-hideable axiom (forall v_54: Seq, v_55: int :: { _module.__default.LambdaFirst(v_54, v_55) } (_module.__default.LambdaFirst#canCall(v_54, v_55) ==> ((Requires#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) ==> ((v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_54, LitInt(2))))))) && (_module.__default.LambdaFirst(v_54, v_55) == ((((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_54, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_54, LitInt(3))), v_55)))))));
+hideable axiom (forall v_54: Seq, v_55: int :: { _module.__default.LambdaFirst(v_54, v_55) } (_module.__default.LambdaFirst#canCall(v_54, v_55) ==> ((Requires#1(LambdaHandle_14(v_55), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_14(v_55), Box_Int(LitInt(3))))) ==> ((v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_54, LitInt(2))))))) && (_module.__default.LambdaFirst(v_54, v_55) == ((((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_14(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_54, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_54, LitInt(3))), v_55)))))));
 function _module.__default.LambdaMiddle(v_56: Seq, v_57: int): bool;
 function _module.__default.LambdaMiddle#canCall(v_56: Seq, v_57: int): bool;
 function _module.__default.LambdaMiddle#requires(v_56: Seq, v_57: int): bool;
 axiom (forall v_56: Seq, v_57: int :: { _module.__default.LambdaMiddle#requires(v_56, v_57) } (_module.__default.LambdaMiddle#requires(v_56, v_57) == true));
 axiom (forall v_56: Seq, v_57: int :: { _module.__default.LambdaMiddle#requires(v_56, v_57) } (_module.__default.LambdaMiddle#requires(v_56, v_57) ==> _module.__default.LambdaMiddle#canCall(v_56, v_57)));
-function LambdaHandle_32(c_0: int): HandleType;
-axiom (forall c_0: int, la_0: Box :: { Apply#1(LambdaHandle_32(c_0), la_0) } (Apply#1(LambdaHandle_32(c_0), la_0) == Box_Int(Mul(Unbox_Int(la_0), c_0))));
-axiom (forall c_0: int, la_0: Box :: { Requires#1(LambdaHandle_32(c_0), la_0) } Requires#1(LambdaHandle_32(c_0), la_0));
-axiom (forall c_0: int, la_0: Box :: { Reads#1(LambdaHandle_32(c_0), la_0) } (Reads#1(LambdaHandle_32(c_0), la_0) == Set#Empty()));
-hideable axiom (forall v_56: Seq, v_57: int :: { _module.__default.LambdaMiddle(v_56, v_57) } (_module.__default.LambdaMiddle#canCall(v_56, v_57) ==> (((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> (Requires#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))))) ==> ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_56, LitInt(2)))))))) && (_module.__default.LambdaMiddle(v_56, v_57) == (((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_56, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_56, LitInt(3))), v_57)))))));
+function LambdaHandle_15(c_0: int): HandleType;
+axiom (forall c_0: int, la_0: Box :: { Apply#1(LambdaHandle_15(c_0), la_0) } (Apply#1(LambdaHandle_15(c_0), la_0) == Box_Int(Mul(Unbox_Int(la_0), c_0))));
+axiom (forall c_0: int, la_0: Box :: { Requires#1(LambdaHandle_15(c_0), la_0) } Requires#1(LambdaHandle_15(c_0), la_0));
+axiom (forall c_0: int, la_0: Box :: { Reads#1(LambdaHandle_15(c_0), la_0) } (Reads#1(LambdaHandle_15(c_0), la_0) == Set#Empty()));
+hideable axiom (forall v_56: Seq, v_57: int :: { _module.__default.LambdaMiddle(v_56, v_57) } (_module.__default.LambdaMiddle#canCall(v_56, v_57) ==> (((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> (Requires#1(LambdaHandle_15(v_57), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_15(v_57), Box_Int(LitInt(3))))) ==> ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_56, LitInt(2)))))))) && (_module.__default.LambdaMiddle(v_56, v_57) == (((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_15(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_56, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_56, LitInt(3))), v_57)))))));
 function _module.__default.LambdaLast(v_58: Seq, v_59: int): bool;
 function _module.__default.LambdaLast#canCall(v_58: Seq, v_59: int): bool;
 function _module.__default.LambdaLast#requires(v_58: Seq, v_59: int): bool;
 axiom (forall v_58: Seq, v_59: int :: { _module.__default.LambdaLast#requires(v_58, v_59) } (_module.__default.LambdaLast#requires(v_58, v_59) == true));
 axiom (forall v_58: Seq, v_59: int :: { _module.__default.LambdaLast#requires(v_58, v_59) } (_module.__default.LambdaLast#requires(v_58, v_59) ==> _module.__default.LambdaLast#canCall(v_58, v_59)));
-function LambdaHandle_33(c_0: int): HandleType;
-axiom (forall c_0: int, la_0: Box :: { Apply#1(LambdaHandle_33(c_0), la_0) } (Apply#1(LambdaHandle_33(c_0), la_0) == Box_Int((Unbox_Int(la_0) - c_0))));
-axiom (forall c_0: int, la_0: Box :: { Requires#1(LambdaHandle_33(c_0), la_0) } Requires#1(LambdaHandle_33(c_0), la_0));
-axiom (forall c_0: int, la_0: Box :: { Reads#1(LambdaHandle_33(c_0), la_0) } (Reads#1(LambdaHandle_33(c_0), la_0) == Set#Empty()));
-hideable axiom (forall v_58: Seq, v_59: int :: { _module.__default.LambdaLast(v_58, v_59) } (_module.__default.LambdaLast#canCall(v_58, v_59) ==> ((!((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0))))) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_58, LitInt(2)))) && (!(_module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2))))) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_58, LitInt(3))), v_59))) ==> Requires#1(LambdaHandle_33(v_59), Box_Int(LitInt(3))))))) && (_module.__default.LambdaLast(v_58, v_59) == ((((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0)))) || _module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2))))) || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_58, LitInt(3))), v_59))) || (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_33(v_59), Box_Int(LitInt(3))))))))));
+function LambdaHandle_16(c_0: int): HandleType;
+axiom (forall c_0: int, la_0: Box :: { Apply#1(LambdaHandle_16(c_0), la_0) } (Apply#1(LambdaHandle_16(c_0), la_0) == Box_Int((Unbox_Int(la_0) - c_0))));
+axiom (forall c_0: int, la_0: Box :: { Requires#1(LambdaHandle_16(c_0), la_0) } Requires#1(LambdaHandle_16(c_0), la_0));
+axiom (forall c_0: int, la_0: Box :: { Reads#1(LambdaHandle_16(c_0), la_0) } (Reads#1(LambdaHandle_16(c_0), la_0) == Set#Empty()));
+hideable axiom (forall v_58: Seq, v_59: int :: { _module.__default.LambdaLast(v_58, v_59) } (_module.__default.LambdaLast#canCall(v_58, v_59) ==> ((!((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0))))) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_58, LitInt(2)))) && (!(_module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2))))) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_58, LitInt(3))), v_59))) ==> Requires#1(LambdaHandle_16(v_59), Box_Int(LitInt(3))))))) && (_module.__default.LambdaLast(v_58, v_59) == ((((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0)))) || _module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2))))) || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_58, LitInt(3))), v_59))) || (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_16(v_59), Box_Int(LitInt(3))))))))));
 function _module.__default.FunctionValue(v_60: HandleType, v_61: Seq, v_62: int): bool;
 function _module.__default.FunctionValue#canCall(v_60: HandleType, v_61: Seq, v_62: int): bool;
 function _module.__default.FunctionValue#requires(v_60: HandleType, v_61: Seq, v_62: int): bool;
 axiom (forall v_60: HandleType, v_61: Seq, v_62: int :: { _module.__default.FunctionValue#requires(v_60, v_61, v_62) } (_module.__default.FunctionValue#requires(v_60, v_61, v_62) == true));
 axiom (forall v_60: HandleType, v_61: Seq, v_62: int :: { _module.__default.FunctionValue#requires(v_60, v_61, v_62) } (_module.__default.FunctionValue#requires(v_60, v_61, v_62) ==> _module.__default.FunctionValue#canCall(v_60, v_61, v_62)));
-const FnHandle_34: HandleType;
-axiom (forall la_0: Box :: { Apply#1(FnHandle_34, la_0) } (Apply#1(FnHandle_34, la_0) == Box_Bool(_module.__default.Even(Unbox_Int(la_0)))));
-axiom (forall lu_0: int :: { _module.__default.Even(lu_0) } (Apply#1(FnHandle_34, Box_Int(lu_0)) == Box_Bool(_module.__default.Even(lu_0))));
-axiom (forall la_0: Box :: { Requires#1(FnHandle_34, la_0) } (Requires#1(FnHandle_34, la_0) == _module.__default.Even#requires(Unbox_Int(la_0))));
-axiom (forall la_0: Box :: { Reads#1(FnHandle_34, la_0) } (Reads#1(FnHandle_34, la_0) == Set#Empty()));
-hideable axiom (forall v_60: HandleType, v_61: Seq, v_62: int :: { _module.__default.FunctionValue(v_60, v_61, v_62) } (_module.__default.FunctionValue#canCall(v_60, v_61, v_62) ==> (((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_34) ==> (Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))) && (Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_61, LitInt(2)))))))) && (_module.__default.FunctionValue(v_60, v_61, v_62) == (((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) && _module.__default.P(Unbox_Int(Seq#Index(v_61, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_61, LitInt(3))), v_62)))))));
+const FnHandle_17: HandleType;
+axiom (forall la_0: Box :: { Apply#1(FnHandle_17, la_0) } (Apply#1(FnHandle_17, la_0) == Box_Bool(_module.__default.Even(Unbox_Int(la_0)))));
+axiom (forall lu_0: int :: { _module.__default.Even(lu_0) } (Apply#1(FnHandle_17, Box_Int(lu_0)) == Box_Bool(_module.__default.Even(lu_0))));
+axiom (forall la_0: Box :: { Requires#1(FnHandle_17, la_0) } (Requires#1(FnHandle_17, la_0) == _module.__default.Even#requires(Unbox_Int(la_0))));
+axiom (forall la_0: Box :: { Reads#1(FnHandle_17, la_0) } (Reads#1(FnHandle_17, la_0) == Set#Empty()));
+hideable axiom (forall v_60: HandleType, v_61: Seq, v_62: int :: { _module.__default.FunctionValue(v_60, v_61, v_62) } (_module.__default.FunctionValue#canCall(v_60, v_61, v_62) ==> (((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_17) ==> (Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))) && (Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_61, LitInt(2)))))))) && (_module.__default.FunctionValue(v_60, v_61, v_62) == (((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_17)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) && _module.__default.P(Unbox_Int(Seq#Index(v_61, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_61, LitInt(3))), v_62)))))));
 function _module.__default.StringFirst(v_63: Seq, v_64: Seq, v_65: int): bool;
 function _module.__default.StringFirst#canCall(v_63: Seq, v_64: Seq, v_65: int): bool;
 function _module.__default.StringFirst#requires(v_63: Seq, v_64: Seq, v_65: int): bool;
@@ -351,10 +305,6 @@ function _module.__default.Relations#requires(v_85: DatatypeType, v_86: Datatype
 axiom (forall v_85: DatatypeType, v_86: DatatypeType, v_87: [Box]bool, v_88: [Box]bool, v_89: Map, v_90: real, v_91: Seq :: { _module.__default.Relations#requires(v_85, v_86, v_87, v_88, v_89, v_90, v_91) } (_module.__default.Relations#requires(v_85, v_86, v_87, v_88, v_89, v_90, v_91) == ($Is__module.Color(v_85) && $Is__module.Color(v_86))));
 axiom (forall v_85: DatatypeType, v_86: DatatypeType, v_87: [Box]bool, v_88: [Box]bool, v_89: Map, v_90: real, v_91: Seq :: { _module.__default.Relations#requires(v_85, v_86, v_87, v_88, v_89, v_90, v_91) } (_module.__default.Relations#requires(v_85, v_86, v_87, v_88, v_89, v_90, v_91) ==> _module.__default.Relations#canCall(v_85, v_86, v_87, v_88, v_89, v_90, v_91)));
 hideable axiom (forall v_85: DatatypeType, v_86: DatatypeType, v_87: [Box]bool, v_88: [Box]bool, v_89: Map, v_90: real, v_91: Seq :: { _module.__default.Relations(v_85, v_86, v_87, v_88, v_89, v_90, v_91) } (_module.__default.Relations#canCall(v_85, v_86, v_87, v_88, v_89, v_90, v_91) ==> (_module.__default.Relations(v_85, v_86, v_87, v_88, v_89, v_90, v_91) == ((((((((((((((!((v_85 == v_86)) && is#_module.Color.Blue(v_85)) && (LitInt(0) < _module.Color.v(v_85))) && Set#Subset(v_87, v_88)) && Set#Disjoint(v_87, v_88)) && v_87[Box_Int(LitInt(3))]) && !(Map#Domain(v_89)[Box_Int(LitInt(4))])) && (Set#Subset(v_87, Set#Union(v_87, v_88)) && !(Set#Equal(v_87, Set#Union(v_87, v_88))))) && (LitInt(0) < Unbox_Int(Map#Elements(v_89)[Box_Int(LitInt(3))]))) && (1.0 <= (v_90 / v_90))) && ((Seq#Length(v_91) <= Seq#Length(Seq#Append(v_91, v_91))) && Seq#SameUntil(v_91, Seq#Append(v_91, v_91), Seq#Length(v_91)))) && (char#ToInt(LitChar(char#FromInt(97))) < char#ToInt(LitChar(char#FromInt(98))))) && ((v_85 == v_86) <==> Set#Equal(v_87, v_88))) && (Seq#Rank(Seq#Drop(v_91, LitInt(1))) < Seq#Rank(v_91))) && (LitInt(0) < Unbox_Int(Seq#Index(v_91, LitInt(0))))))));
-function Comp_35(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_35(cc_0)[cx] } (Comp_35(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
-function Comp_36(cc_0: int): [Box]bool;
-axiom (forall cc_0: int, cx: Box :: { Comp_36(cc_0)[cx] } (Comp_36(cc_0)[cx] <==> (((LitInt(0) <= Unbox_Int(cx)) && (Unbox_Int(cx) < LitInt(10))) && (cc_0 < Unbox_Int(cx)))));
 function Box_Bv8(x: bv8): Box;
 function Unbox_Bv8(b: Box): bv8;
 axiom (forall x: bv8 :: { Box_Bv8(x) } (Unbox_Bv8(Box_Bv8(x)) == x));
@@ -689,18 +639,18 @@ procedure {:verboseName "SuchThatLast (well-formedness)"} CheckWellformed$$_modu
 procedure {:verboseName "CompFirst (well-formedness)"} CheckWellformed$$_module.__default.CompFirst(v_46: Seq, v_47: int)
 {
   var res_20: bool;
-  assert {:msg "index out of range"} ((LitInt(0) < Set#Card(Comp_12(v_47))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_46))));
-  if (((LitInt(0) < Set#Card(Comp_13(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1)))))) {
+  assert {:msg "index out of range"} ((LitInt(0) < Set#Card(Comp_11(v_47))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_46))));
+  if (((LitInt(0) < Set#Card(Comp_11(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1)))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_46)));
     assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_46, LitInt(2))));
   }
-  assume ((LitInt(0) < Set#Card(Comp_14(v_47))) ==> ((v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_46, LitInt(2))))));
-  if ((((LitInt(0) < Set#Card(Comp_14(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_46, LitInt(2)))))) {
+  assume ((LitInt(0) < Set#Card(Comp_11(v_47))) ==> ((v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_46, LitInt(2))))));
+  if ((((LitInt(0) < Set#Card(Comp_11(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_46, LitInt(2)))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_46)));
     assert {:msg "possible division by zero"} (v_47 != 0);
   }
-  assume ((LitInt(0) < Set#Card(Comp_15(v_47))) ==> ((v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_46, LitInt(2))))));
-  res_20 := ((((LitInt(0) < Set#Card(Comp_15(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_46, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_46, LitInt(3))), v_47)));
+  assume ((LitInt(0) < Set#Card(Comp_11(v_47))) ==> ((v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_46, LitInt(2))))));
+  res_20 := ((((LitInt(0) < Set#Card(Comp_11(v_47))) && (v_47 < Unbox_Int(Seq#Index(v_46, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_46, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_46, LitInt(3))), v_47)));
   assume (_module.__default.CompFirst(v_46, v_47) == res_20);
 }
 
@@ -708,18 +658,18 @@ procedure {:verboseName "CompMiddle (well-formedness)"} CheckWellformed$$_module
 {
   var res_21: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_48)));
-  assert {:msg "index out of range"} (((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_17(v_49)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_48))));
-  if ((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_18(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))))) {
+  assert {:msg "index out of range"} (((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_11(v_49)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_48))));
+  if ((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_11(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_48)));
     assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_48, LitInt(2))));
   }
-  assume ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) ==> ((LitInt(0) < Set#Card(Comp_19(v_49))) ==> ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_48, LitInt(2)))))));
-  if (((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_19(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_48, LitInt(2)))))) {
+  assume ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) ==> ((LitInt(0) < Set#Card(Comp_11(v_49))) ==> ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_48, LitInt(2)))))));
+  if (((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_11(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_48, LitInt(2)))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_48)));
     assert {:msg "possible division by zero"} (v_49 != 0);
   }
-  assume ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) ==> ((LitInt(0) < Set#Card(Comp_20(v_49))) ==> ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_48, LitInt(2)))))));
-  res_21 := (((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_20(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_48, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_48, LitInt(3))), v_49)));
+  assume ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) ==> ((LitInt(0) < Set#Card(Comp_11(v_49))) ==> ((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_48, LitInt(2)))))));
+  res_21 := (((((v_49 < Unbox_Int(Seq#Index(v_48, LitInt(0)))) && (LitInt(0) < Set#Card(Comp_11(v_49)))) && (v_49 < Unbox_Int(Seq#Index(v_48, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_48, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_48, LitInt(3))), v_49)));
   assume (_module.__default.CompMiddle(v_48, v_49) == res_21);
 }
 
@@ -733,7 +683,7 @@ procedure {:verboseName "CompLast (well-formedness)"} CheckWellformed$$_module._
     assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_50, LitInt(2))));
   }
   assume (((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_50, LitInt(2)))));
-  res_22 := ((((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_50, LitInt(2))))) && (LitInt(0) < Set#Card(Comp_22(v_51))));
+  res_22 := ((((v_51 < Unbox_Int(Seq#Index(v_50, LitInt(0)))) ==> (v_51 < Unbox_Int(Seq#Index(v_50, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_50, LitInt(2))))) && (LitInt(0) < Set#Card(Comp_11(v_51))));
   assume (_module.__default.CompLast(v_50, v_51) == res_22);
 }
 
@@ -741,44 +691,44 @@ procedure {:verboseName "MapAndSeqComp (well-formedness)"} CheckWellformed$$_mod
 {
   var res_23: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_52)));
-  assert {:msg "element may not be in domain"} ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> Map#Domain(Comp_25(v_53))[Box_Int(LitInt(3))]);
-  assert {:msg "index out of range"} (((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_26(v_53))[Box_Int(LitInt(3))]))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_52))));
-  if ((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_27(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))))) {
+  assert {:msg "element may not be in domain"} ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> Map#Domain(Comp_12(v_53))[Box_Int(LitInt(3))]);
+  assert {:msg "index out of range"} (((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_12(v_53))[Box_Int(LitInt(3))]))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_52))));
+  if ((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_12(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))))) {
     assert {:msg "seq length might be negative"} (0 <= LitInt(5));
-    assert {:msg "function precondition could not be proved"} (forall $seq_i: int :: (((0 <= $seq_i) && ($seq_i < LitInt(5))) ==> Requires#1(LambdaHandle_28(v_53), Box_Int($seq_i))));
-    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(SeqGen_24(LitInt(5), v_53))));
+    assert {:msg "function precondition could not be proved"} (forall $seq_i: int :: (((0 <= $seq_i) && ($seq_i < LitInt(5))) ==> Requires#1(LambdaHandle_14(v_53), Box_Int($seq_i))));
+    assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(SeqGen_13(LitInt(5), v_53))));
   }
-  if (((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_29(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2)))))) {
+  if (((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_12(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_13(LitInt(5), v_53), LitInt(2)))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_52)));
     assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_52, LitInt(2))));
   }
-  assume ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> ((LitInt(0) < Unbox_Int(Map#Elements(Comp_30(v_53))[Box_Int(LitInt(3))])) ==> ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))) ==> ((LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_52, LitInt(2))))))));
-  if ((((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_30(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2))))) && _module.__default.P(Unbox_Int(Seq#Index(v_52, LitInt(2)))))) {
+  assume ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> ((LitInt(0) < Unbox_Int(Map#Elements(Comp_12(v_53))[Box_Int(LitInt(3))])) ==> ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))) ==> ((LitInt(0) < Unbox_Int(Seq#Index(SeqGen_13(LitInt(5), v_53), LitInt(2)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_52, LitInt(2))))))));
+  if ((((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_12(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_13(LitInt(5), v_53), LitInt(2))))) && _module.__default.P(Unbox_Int(Seq#Index(v_52, LitInt(2)))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_52)));
     assert {:msg "possible division by zero"} (v_53 != 0);
   }
-  assume ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> ((LitInt(0) < Unbox_Int(Map#Elements(Comp_31(v_53))[Box_Int(LitInt(3))])) ==> ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))) ==> ((LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_52, LitInt(2))))))));
-  res_23 := ((((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_31(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_24(LitInt(5), v_53), LitInt(2))))) && _module.__default.P(Unbox_Int(Seq#Index(v_52, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_52, LitInt(3))), v_53)));
+  assume ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> ((LitInt(0) < Unbox_Int(Map#Elements(Comp_12(v_53))[Box_Int(LitInt(3))])) ==> ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))) ==> ((LitInt(0) < Unbox_Int(Seq#Index(SeqGen_13(LitInt(5), v_53), LitInt(2)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_52, LitInt(2))))))));
+  res_23 := ((((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_12(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1))))) && (LitInt(0) < Unbox_Int(Seq#Index(SeqGen_13(LitInt(5), v_53), LitInt(2))))) && _module.__default.P(Unbox_Int(Seq#Index(v_52, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_52, LitInt(3))), v_53)));
   assume (_module.__default.MapAndSeqComp(v_52, v_53) == res_23);
 }
 
 procedure {:verboseName "LambdaFirst (well-formedness)"} CheckWellformed$$_module.__default.LambdaFirst(v_54: Seq, v_55: int)
 {
   var res_24: bool;
-  assume Requires#1(LambdaHandle_28(v_55), Box_Int(LitInt(3)));
-  assert {:msg "index out of range"} ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_54))));
-  assume Requires#1(LambdaHandle_28(v_55), Box_Int(LitInt(3)));
-  if (((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))))) {
+  assume Requires#1(LambdaHandle_14(v_55), Box_Int(LitInt(3)));
+  assert {:msg "index out of range"} ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_14(v_55), Box_Int(LitInt(3))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_54))));
+  assume Requires#1(LambdaHandle_14(v_55), Box_Int(LitInt(3)));
+  if (((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_14(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_54)));
     assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_54, LitInt(2))));
   }
-  assume (Requires#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) ==> ((v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_54, LitInt(2)))))));
-  if ((((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_54, LitInt(2)))))) {
+  assume (Requires#1(LambdaHandle_14(v_55), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_14(v_55), Box_Int(LitInt(3))))) ==> ((v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_54, LitInt(2)))))));
+  if ((((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_14(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_54, LitInt(2)))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_54)));
     assert {:msg "possible division by zero"} (v_55 != 0);
   }
-  assume (Requires#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) ==> ((v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_54, LitInt(2)))))));
-  res_24 := ((((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_54, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_54, LitInt(3))), v_55)));
+  assume (Requires#1(LambdaHandle_14(v_55), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_14(v_55), Box_Int(LitInt(3))))) ==> ((v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_54, LitInt(2)))))));
+  res_24 := ((((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_14(v_55), Box_Int(LitInt(3))))) && (v_55 < Unbox_Int(Seq#Index(v_54, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_54, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_54, LitInt(3))), v_55)));
   assume (_module.__default.LambdaFirst(v_54, v_55) == res_24);
 }
 
@@ -786,20 +736,20 @@ procedure {:verboseName "LambdaMiddle (well-formedness)"} CheckWellformed$$_modu
 {
   var res_25: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_56)));
-  assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> Requires#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))));
-  assert {:msg "index out of range"} (((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_56))));
-  assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> Requires#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))));
-  if ((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))))) {
+  assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> Requires#1(LambdaHandle_15(v_57), Box_Int(LitInt(3))));
+  assert {:msg "index out of range"} (((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_15(v_57), Box_Int(LitInt(3)))))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_56))));
+  assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> Requires#1(LambdaHandle_15(v_57), Box_Int(LitInt(3))));
+  if ((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_15(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_56)));
     assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_56, LitInt(2))));
   }
-  assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> (Requires#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))))) ==> ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_56, LitInt(2))))))));
-  if (((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_56, LitInt(2)))))) {
+  assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> (Requires#1(LambdaHandle_15(v_57), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_15(v_57), Box_Int(LitInt(3))))) ==> ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_56, LitInt(2))))))));
+  if (((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_15(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_56, LitInt(2)))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_56)));
     assert {:msg "possible division by zero"} (v_57 != 0);
   }
-  assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> (Requires#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3))))) ==> ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_56, LitInt(2))))))));
-  res_25 := (((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_32(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_56, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_56, LitInt(3))), v_57)));
+  assume ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) ==> (Requires#1(LambdaHandle_15(v_57), Box_Int(LitInt(3))) && ((LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_15(v_57), Box_Int(LitInt(3))))) ==> ((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1)))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_56, LitInt(2))))))));
+  res_25 := (((((v_57 < Unbox_Int(Seq#Index(v_56, LitInt(0)))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_15(v_57), Box_Int(LitInt(3)))))) && (v_57 < Unbox_Int(Seq#Index(v_56, LitInt(1))))) && _module.__default.P(Unbox_Int(Seq#Index(v_56, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_56, LitInt(3))), v_57)));
   assume (_module.__default.LambdaMiddle(v_56, v_57) == res_25);
 }
 
@@ -816,8 +766,8 @@ procedure {:verboseName "LambdaLast (well-formedness)"} CheckWellformed$$_module
     assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_58)));
     assert {:msg "possible division by zero"} (v_59 != 0);
   }
-  assume (!((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0))))) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_58, LitInt(2)))) && (!(_module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2))))) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_58, LitInt(3))), v_59))) ==> Requires#1(LambdaHandle_33(v_59), Box_Int(LitInt(3)))))));
-  res_26 := ((((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0)))) || _module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2))))) || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_58, LitInt(3))), v_59))) || (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_33(v_59), Box_Int(LitInt(3))))));
+  assume (!((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0))))) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_58, LitInt(2)))) && (!(_module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2))))) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_58, LitInt(3))), v_59))) ==> Requires#1(LambdaHandle_16(v_59), Box_Int(LitInt(3)))))));
+  res_26 := ((((v_59 < Unbox_Int(Seq#Index(v_58, LitInt(0)))) || _module.__default.P(Unbox_Int(Seq#Index(v_58, LitInt(2))))) || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_58, LitInt(3))), v_59))) || (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_16(v_59), Box_Int(LitInt(3))))));
   assume (_module.__default.LambdaLast(v_58, v_59) == res_26);
 }
 
@@ -826,19 +776,19 @@ procedure {:verboseName "FunctionValue (well-formedness)"} CheckWellformed$$_mod
   var res_27: bool;
   assume (forall $arg_0: Box :: { Requires#1(v_60, $arg_0) } Requires#1(v_60, $arg_0));
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_61)));
-  assert {:msg "index out of range"} (((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_61))));
-  assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_34) ==> Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))));
-  if ((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))))) {
+  assert {:msg "index out of range"} (((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_17)) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_61))));
+  assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_17) ==> Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))));
+  if ((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_17)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_61)));
     assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_61, LitInt(2))));
   }
-  assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_34) ==> (Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))) && (Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_61, LitInt(2))))))));
-  if (((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) && _module.__default.P(Unbox_Int(Seq#Index(v_61, LitInt(2)))))) {
+  assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_17) ==> (Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))) && (Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_61, LitInt(2))))))));
+  if (((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_17)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) && _module.__default.P(Unbox_Int(Seq#Index(v_61, LitInt(2)))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_61)));
     assert {:msg "possible division by zero"} (v_62 != 0);
   }
-  assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_34) ==> (Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))) && (Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_61, LitInt(2))))))));
-  res_27 := (((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_34)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) && _module.__default.P(Unbox_Int(Seq#Index(v_61, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_61, LitInt(3))), v_62)));
+  assume ((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) ==> ((v_60 == FnHandle_17) ==> (Requires#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))) && (Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1)))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_61, LitInt(2))))))));
+  res_27 := (((((v_62 < Unbox_Int(Seq#Index(v_61, LitInt(0)))) && (v_60 == FnHandle_17)) && Unbox_Bool(Apply#1(v_60, Box_Int(Unbox_Int(Seq#Index(v_61, LitInt(1))))))) && _module.__default.P(Unbox_Int(Seq#Index(v_61, LitInt(2))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_61, LitInt(3))), v_62)));
   assume (_module.__default.FunctionValue(v_60, v_61, v_62) == res_27);
 }
 
@@ -1073,13 +1023,13 @@ procedure {:verboseName "M (correctness)"} Impl$$_module.__default.M(v_92: Seq, 
     assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(v_92)));
     assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(2))));
   }
-  assume ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))) && (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2)))) ==> Requires#1(LambdaHandle_28(v_93), Box_Int(LitInt(3)))))));
-  if (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_93), Box_Int(LitInt(3))))))) {
+  assume ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))) && (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2)))) ==> Requires#1(LambdaHandle_14(v_93), Box_Int(LitInt(3)))))));
+  if (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_14(v_93), Box_Int(LitInt(3))))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(3)) && (LitInt(3) < Seq#Length(v_92)));
     assert {:msg "possible division by zero"} (v_93 != 0);
   }
-  assume ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))) && (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2)))) ==> Requires#1(LambdaHandle_28(v_93), Box_Int(LitInt(3)))))));
-  v_95 := (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_28(v_93), Box_Int(LitInt(3)))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(3))), v_93)));
+  assume ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))) && (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2)))) ==> Requires#1(LambdaHandle_14(v_93), Box_Int(LitInt(3)))))));
+  v_95 := (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_14(v_93), Box_Int(LitInt(3)))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(3))), v_93)));
   $defass_ret_95 := true;
   assert {:msg "variable 'r', which is subject to definite-assignment rules, might be uninitialized here"} $defass_ret_95;
   if (!(v_95)) {
@@ -1091,9 +1041,7 @@ procedure {:verboseName "M (correctness)"} Impl$$_module.__default.M(v_92: Seq, 
     assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(1))));
   }
   assume (!(v_95) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(1))))));
-  assert {:msg "assertion might not hold"} (((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) || _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1))))) || (LitInt(0) < Set#Card(Comp_35(v_93))));
-  assume (!(v_95) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(1))))));
-  assume (((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) || _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1))))) || (LitInt(0) < Set#Card(Comp_36(v_93))));
+  assert {:msg "assertion might not hold"} (((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) || _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1))))) || (LitInt(0) < Set#Card(Comp_11(v_93))));
   assert {:msg "out-parameter 'r', which is subject to definite-assignment rules, might be uninitialized at this return point"} $defass_ret_95;
   assume (v_95 ==> ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))))));
   assert {:msg "a postcondition could not be proved on this return path"} (v_95 ==> (v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))));

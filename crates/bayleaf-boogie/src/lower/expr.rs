@@ -4972,10 +4972,12 @@ struct CompCapsState {
 #[allow(clippy::too_many_lines)]
 fn setup_comp_caps(
     ctx: &mut LowerCtx<'_>,
-    binders: &[VarDeclHir],
-    exprs: [Option<&TypedExpr>; 3],
-    captured: BTreeMap<LocalId, (BoogieExpr, Ty)>,
-    fuel: Option<&BoogieExpr>,
+    captured: Vec<(LocalId, (BoogieExpr, Ty))>,
+    tag_vars: Vec<String>,
+    cap_this: bool,
+    uses_heap: bool,
+    cap_ly: bool,
+    old_heaps: OldHeapCaps,
 ) -> CompCapsState {
     let mut fparams = Vec::new();
     let mut fargs = Vec::new();
@@ -4989,25 +4991,11 @@ fn setup_comp_caps(
         fargs.push(ev);
         axiom_env.insert(lid, BoogieExpr::var(cname));
     }
-    for tname in active_type_tag_vars(ctx) {
+    for tname in tag_vars {
         fparams.push((tname.clone(), BoogieSort::Int));
         qvars.push((tname.clone(), BoogieSort::Int));
         fargs.push(BoogieExpr::var(tname));
     }
-    let cap_this = ctx.cur_this.is_some()
-        && exprs
-            .into_iter()
-            .flatten()
-            .any(|e| expr_mentions_this(ctx, e));
-    let uses_heap = exprs
-        .into_iter()
-        .flatten()
-        .any(|e| expr_mentions_heap(e, &ctx.heap_funcs))
-        || (ctx.heap_in_scope
-            && binders.iter().any(|b| {
-                ctx.binder_alloc_constraint(&BoogieExpr::var("$x"), &b.ty, &ctx.cur_heap)
-                    .is_some()
-            }));
     let prev_this = if cap_this && let Some(te) = ctx.cur_this.clone() {
         let tsort = ctx.cur_this_sort.clone().unwrap_or(BoogieSort::Ref);
         fparams.push(("$cap_this".to_owned(), tsort.clone()));
@@ -5028,13 +5016,12 @@ fn setup_comp_caps(
     } else {
         None
     };
-    let old_heaps = OldHeapCaps::capture(ctx, exprs.into_iter().flatten());
     fparams.extend(old_heaps.params.iter().cloned());
     qvars.extend(old_heaps.params.iter().cloned());
     fargs.extend(old_heaps.args.iter().cloned());
     let prev_heap_in_scope = ctx.heap_in_scope;
     ctx.heap_in_scope = uses_heap;
-    if fuel.is_some_and(|f| boogie_expr_mentions_var(f, "$ly")) {
+    if cap_ly {
         fparams.push(("$ly".to_owned(), BoogieSort::LayerType));
         qvars.push(("$ly".to_owned(), BoogieSort::LayerType));
         fargs.push(BoogieExpr::var("$ly"));
@@ -5052,6 +5039,33 @@ fn setup_comp_caps(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn comp_cache_hit(
+    ctx: &LowerCtx<'_>,
+    key: &crate::lower::CompCaptureKey,
+    captured: &[(LocalId, (BoogieExpr, Ty))],
+    tag_vars: &[String],
+    cap_this: bool,
+    uses_heap: bool,
+    cap_ly: bool,
+) -> Option<BoogieExpr> {
+    let existing = ctx.comp_handles.get(key).cloned()?;
+    let mut fargs: Vec<BoogieExpr> = captured.iter().map(|(_, (e, _))| e.clone()).collect();
+    for tname in tag_vars {
+        fargs.push(BoogieExpr::var(tname));
+    }
+    if cap_this && let Some(te) = &ctx.cur_this {
+        fargs.push(te.clone());
+    }
+    if uses_heap {
+        fargs.push(ctx.cur_heap.clone());
+    }
+    if cap_ly {
+        fargs.push(BoogieExpr::var("$ly"));
+    }
+    Some(apply_or_var(existing, fargs))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lower_set_or_map_comprehension<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     kind: CompKind,
@@ -5062,22 +5076,62 @@ fn lower_set_or_map_comprehension<S: BuildHasher + Clone>(
     env: &HashMap<LocalId, BoogieExpr, S>,
     fuel: Option<BoogieExpr>,
 ) -> BoogieExpr {
+    let exprs = [range, term, map_val];
+    let captured = crate::lower::lambda_canon::collect_comp_captures_ordered(binders, exprs, env);
+    let tag_vars = active_type_tag_vars(ctx);
+    let cap_this = ctx.cur_this.is_some()
+        && exprs
+            .into_iter()
+            .flatten()
+            .any(|e| expr_mentions_this(ctx, e));
+    let uses_heap = exprs
+        .into_iter()
+        .flatten()
+        .any(|e| expr_mentions_heap(e, &ctx.heap_funcs))
+        || (ctx.heap_in_scope
+            && binders.iter().any(|b| {
+                ctx.binder_alloc_constraint(&BoogieExpr::var("$x"), &b.ty, &ctx.cur_heap)
+                    .is_some()
+            }));
+    let cap_ly = fuel
+        .as_ref()
+        .is_some_and(|f| boogie_expr_mentions_var(f, "$ly"));
+    let old_heaps = OldHeapCaps::capture(ctx, exprs.into_iter().flatten());
+    let cacheable = old_heaps.params.is_empty()
+        && (fuel.is_none() || cap_ly || fuel.as_ref() == Some(&two_fuel()));
+    let cache_key = cacheable.then(|| {
+        crate::lower::lambda_canon::make_comp_canon_key(
+            ctx,
+            kind,
+            binders,
+            range,
+            term,
+            map_val,
+            &captured,
+            cap_this,
+            uses_heap,
+            cap_ly,
+            tag_vars.clone(),
+        )
+    });
+    if let Some(key) = cache_key.as_ref()
+        && let Some(hit) =
+            comp_cache_hit(ctx, key, &captured, &tag_vars, cap_this, uses_heap, cap_ly)
+    {
+        old_heaps.restore(ctx);
+        return hit;
+    }
+
     let fn_name = ctx.fresh_var("Comp");
+    if let Some(key) = cache_key {
+        ctx.comp_handles.insert(key, fn_name.clone());
+    }
     let ret_sort = match kind {
         CompKind::Set | CompKind::Iset => BoogieSort::Set,
         CompKind::Map | CompKind::Imap => BoogieSort::Map,
     };
-    let bound: HashSet<LocalId> = binders.iter().map(|b| b.id).collect();
-    let mut captured = BTreeMap::new();
-    for e in [range, term, map_val].into_iter().flatten() {
-        collect_free_env_refs(e, &bound, env, &mut captured);
-    }
     let caps = setup_comp_caps(
-        ctx,
-        binders,
-        [range, term, map_val],
-        captured,
-        fuel.as_ref(),
+        ctx, captured, tag_vars, cap_this, uses_heap, cap_ly, old_heaps,
     );
     let base_uses = vec![fn_name.clone()];
     let coll_expr = declare_comp_symbol(
