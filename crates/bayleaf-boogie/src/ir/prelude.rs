@@ -1857,6 +1857,30 @@ fn add_set_theory(decls: &mut Vec<BoogieDecl>) {
         ),
         uses: uses.clone(),
     });
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("a".to_owned(), BoogieSort::Set),
+                ("b".to_owned(), BoogieSort::Set),
+            ],
+            vec![vec![union.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::app("Set#Disjoint", vec![va.clone(), vb.clone()]),
+                BoogieExpr::and(
+                    BoogieExpr::eq(
+                        BoogieExpr::app("Set#Difference", vec![union.clone(), va.clone()]),
+                        vb.clone(),
+                    ),
+                    BoogieExpr::eq(
+                        BoogieExpr::app("Set#Difference", vec![union.clone(), vb.clone()]),
+                        va.clone(),
+                    ),
+                ),
+            ),
+        ),
+        uses: uses.clone(),
+    });
     let inter = BoogieExpr::app("Set#Intersection", vec![va.clone(), vb.clone()]);
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
