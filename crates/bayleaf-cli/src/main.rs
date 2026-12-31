@@ -27,7 +27,10 @@ fn main() -> ExitCode {
 
     // Fast paths: handle --version, --help, and warm program-cache hits on the main thread
     // without allocating a DEEP_NESTING_STACK_BYTES thread.
-    if matches!(opts.command, Command::Version | Command::Help) {
+    if matches!(
+        opts.command,
+        Command::Version | Command::Help | Command::Smt
+    ) {
         let exit = bayleaf_driver::run_with_options(&opts, None, &mut io::stdout().lock());
         return ExitCode::from(exit as u8);
     }

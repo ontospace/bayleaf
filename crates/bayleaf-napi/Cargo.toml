@@ -1,0 +1,48 @@
+[package]
+name = "bayleaf-napi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Node.js and Bun N-API v8 in-process native addon for bayleaf."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+bayleaf-core.workspace = true
+bayleaf-driver.workspace = true
+bayleaf-smt.workspace = true
+napi = { version = "2", default-features = false, features = ["napi8", "async"] }
+napi-derive = "2"
+
+[build-dependencies]
+napi-build = "2"
+
+[lints.rust]
+warnings = "deny"
+# `#[napi]` macro expansion emits `unsafe extern "C"` shims. Keep zero hand-written unsafe in src/.
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+multiple_crate_versions = "allow"
+doc_markdown = "allow"
+missing_const_for_fn = "allow"
+module_name_repetitions = "allow"
+dbg_macro = "deny"
+error_impl_error = "deny"
+infinite_loop = "deny"
+lossy_float_literal = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "allow"

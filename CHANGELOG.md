@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-31
+
+- Added `bayleaf smt` subcommand exposing Bayleaf's statically linked Z3 for raw SMT-LIB2 queries (`QF_S`, `QF_LIA`, `QF_LRA`, `QF_LIRA`, `QF_NRA`, `ALL`) with `--timeout`, `--rlimit`, `--seed`, `--stdin`/`-in`/`-`, `--version`, and `-h`/`--help`.
+- Added in-process Node.js / Bun N-API v8 native addon (`crates/bayleaf-napi`) and typed `@ontoapp/bayleaf/node` SDK (`verifyDafny`, `solveSmt2`, `z3Version`, `bayleafVersion`, `isNativeAddonAvailable`) with SHA-256-verified auto-download.
+- Fixed type resolution to reject binary `-` on `seq<T>` / `string` operands (matching Dafny).
+- Updated `.github/workflows/release.yml` to build and publish `bayleaf-node-<target>.tar.gz` and `.sha256` checksums across all four native targets.
+
 ## [0.9.0] - 2026-12-31
 
 - Expanded the pure-Rust prover fast path and reduced driver, WASM, and VC overhead (#62).

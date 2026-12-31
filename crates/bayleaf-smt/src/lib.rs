@@ -5,6 +5,7 @@ pub mod cleanup;
 pub mod inproc;
 pub mod pool;
 pub mod prepared;
+pub mod raw_smt;
 pub mod reachability;
 pub mod solver;
 mod strategy;
@@ -13,6 +14,7 @@ pub mod z3;
 pub use cache::resolve_cache_root;
 pub use cancel::{CancelToken, with_cancel_token};
 pub use cleanup::clean_stale_cache_entries;
+pub use inproc::inproc_z3_version;
 pub use pool::{
     BatchSolveResult, CachedSolveOutcome, SolveReport, WORKER_STACK_BYTES, active_z3_version,
     can_use_ast_path, lookup_structural_vc_cache, parallel_map_with, solve_vc_batches,
@@ -21,6 +23,7 @@ pub use pool::{
 pub use prepared::{
     PreparedSolveStats, ProverOutcome, solve_prepared_vcs, solve_prepared_vcs_partial,
 };
+pub use raw_smt::{RawSmtOptions, RawSmtOutput, eval_raw_smt2};
 pub use reachability::failing_checks;
 pub use solver::SmtSolver;
 pub use z3::Z3Status;

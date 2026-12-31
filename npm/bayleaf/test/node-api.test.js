@@ -1,0 +1,76 @@
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import {
+  bayleafVersion,
+  isNativeAddonAvailable,
+  solveSmt2,
+  verifyDafny,
+  z3Version,
+} from "../node/index.mjs"
+
+const here = dirname(fileURLToPath(import.meta.url))
+const pkg = JSON.parse(readFileSync(join(here, "../package.json"), "utf8"))
+
+assert.equal(
+  isNativeAddonAvailable(),
+  true,
+  "expected native addon to be cached or pointed to by BAYLEAF_NATIVE_ADDON_PATH"
+)
+
+const z3Ver = z3Version()
+assert.ok(/\d+\.\d+/.test(z3Ver), `unexpected z3Version(): ${z3Ver}`)
+
+const blVer = bayleafVersion()
+assert.ok(blVer.startsWith(pkg.version), `expected bayleafVersion() to start with ${pkg.version}, got: ${blVer}`)
+
+// 1. verifyDafny: verified
+const ok = await verifyDafny(
+  "method Inc(x: int) returns (y: int)\n  requires x >= 0\n  ensures y > x\n{\n  y := x + 1;\n}\n"
+)
+assert.equal(ok.ok, true, JSON.stringify(ok))
+assert.equal(ok.status, "Correct")
+assert.ok(/\d+\.\d+/.test(ok.solverVersion), JSON.stringify(ok))
+assert.ok(ok.durationMs >= 0)
+
+// 2. verifyDafny: refuted with counterexample
+const bad = await verifyDafny(
+  "method Bad(x: int) returns (y: int)\n  requires x >= 0\n  ensures y > x\n{\n  y := x - 1;\n}\n",
+  { extractCounterexample: true }
+)
+assert.equal(bad.ok, false, JSON.stringify(bad))
+assert.equal(bad.status, "Errors")
+assert.ok(typeof bad.counterexample === "string" && bad.counterexample.length > 0, JSON.stringify(bad))
+
+// 3. verifyDafny: string subtraction rejected at type resolution
+const seqSub = await verifyDafny(
+  "method Cat(a: string, b: string) returns (r: string) {\n  r := a - b;\n}\n"
+)
+assert.equal(seqSub.ok, false, JSON.stringify(seqSub))
+assert.equal(seqSub.status, "Error", JSON.stringify(seqSub))
+assert.ok(seqSub.reason?.includes("arguments to -"), JSON.stringify(seqSub))
+
+// 4. solveSmt2: QF_LIA sat with model
+const lia = await solveSmt2(
+  "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (> x 41))\n(assert (< x 43))\n(check-sat)\n(get-model)\n"
+)
+assert.equal(lia.status, "sat", JSON.stringify(lia))
+assert.ok(lia.model?.includes("(define-fun x () Int 42)"), JSON.stringify(lia))
+
+// 5. solveSmt2: QF_S with model
+const qfs = await solveSmt2(
+  '(set-logic QF_S)\n(declare-const url String)\n(assert (str.prefixof "http://" url))\n(assert (str.contains url "169.254.169.254"))\n(check-sat)\n(get-model)\n'
+)
+assert.equal(qfs.status, "sat", JSON.stringify(qfs))
+assert.ok(qfs.model?.includes("169.254.169.254"), JSON.stringify(qfs))
+
+// 6. solveSmt2: unsat
+const unsat = await solveSmt2(
+  "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (> x 5))\n(assert (< x 5))\n(check-sat)\n"
+)
+assert.equal(unsat.status, "unsat", JSON.stringify(unsat))
+assert.equal(unsat.model, null)
+
+const runtime = typeof Bun !== "undefined" ? `bun ${Bun.version}` : `node ${process.version}`
+console.log(`node-api.test.js (${runtime}): PASS`)

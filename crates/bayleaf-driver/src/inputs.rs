@@ -26,7 +26,11 @@ pub fn prepare_inputs(
     let mut opts = opts.clone();
     if matches!(
         opts.command,
-        Command::Version | Command::Help | Command::Server | Command::MergeCoverageReports
+        Command::Version
+            | Command::Help
+            | Command::Server
+            | Command::MergeCoverageReports
+            | Command::Smt
     ) {
         return Ok(opts);
     }
