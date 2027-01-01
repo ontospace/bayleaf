@@ -1095,6 +1095,20 @@ fn a_widened_type_is_not_trusted() {
         "method M() { assert forall n :: GE(n) || true; }",
         "method M() { ghost var s := iset n | EvenNat(n) && n == 3 :: n; }",
     ] {
+        // The pinned nightly infers the base domain. 4.11 inferred the
+        // subset, which is still correct when the refresh is disabled.
+        let text = format!("{decls}\n{src}");
+        let (exit, out) = verify_src_with(
+            &text,
+            &["--type-system-refresh=false", "--general-newtypes=false"],
+        );
+        assert_eq!(exit, ExitValue::Success, "{src}\n{out}");
+        assert_error_lines(&text, &[2]);
+    }
+    for src in [
+        "method M() { assert forall n: E :: GE(n) || true; }",
+        "method M() { ghost var s := iset n: nat | EvenNat(n) && n == 3 :: n; }",
+    ] {
         let (exit, out) = verify_src(&format!("{decls}\n{src}"));
         assert_eq!(exit, ExitValue::Success, "{src}\n{out}");
     }

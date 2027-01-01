@@ -2329,8 +2329,18 @@ fn has_other_type(
             bounds.collect(&ctx.program, open, formal, &actual, Position::Lower);
         }
     }
-    (bounds.fixed_types().iter())
-        .any(|(id, ty)| resolve_failed_ty(&ctx.unifier, &Ty::Proxy(*id)) != *ty)
+    // A parameter of a function argument supplies an upper bound, not a
+    // substitution. In Map(x => x + 1, xs: L<nat>), x ranges over int but
+    // L fixes the type argument to nat. Recompute the call with that lower
+    // or invariant bound before checking the lambda against its context.
+    let changed = |id, ty: &Ty| resolve_failed_ty(&ctx.unifier, &Ty::Proxy(id)) != *ty;
+    if !ctx.type_system_refresh {
+        return bounds.fixed_types().iter().any(|(id, ty)| changed(*id, ty));
+    }
+    bounds.choose(ctx).iter().any(|(id, ty)| {
+        let has = |pos| bounds.entries.iter().any(|(k, p, _)| k == id && *p == pos);
+        has(Position::Upper) && (has(Position::Equal) || has(Position::Lower)) && changed(*id, ty)
+    })
 }
 
 /// Replaces the type variables that have a type in `types`.
