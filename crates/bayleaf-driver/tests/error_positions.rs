@@ -176,3 +176,30 @@ fn the_log_has_each_part_of_a_proved_condition() {
     let output = verify(program, &["--log-format", "text"]);
     assert_eq!(output.matches("(4,").count(), 3, "{output}");
 }
+
+/// A predicate on all ints can take a nat. Its argument does not widen
+/// the sequence. An int-valued callback result can still be negative.
+#[test]
+fn callback_variance_and_numeric_display_types() {
+    let out = verify(
+        r"function Pick<T>(items: seq<T>, test: T -> bool): seq<T>
+{ if items == [] || !test(items[0]) then [] else [items[0]] }
+function Transform<T>(items: seq<T>, f: int -> T): seq<T> { [f(0)] }
+method Good(s:seq<nat>) { var a:seq<nat> := Pick(s, x => x > 0); }
+method GoodInt(s:seq<nat>, p:int -> bool) { var a:seq<nat> := Pick(s, p); }
+method FilterInt(s:seq<int>) { var a:seq<nat> := Pick(s, x => x > 0); }
+method BadResult(s:seq<nat>, f:int -> int) { var a:seq<nat> := Transform(s, f); }
+method Accepted() { var a:map<nat,nat> := map[0:=1, 1:=0]; }
+method Rejected(i:int) { var a:map<nat,nat> := map[0:=i]; }
+",
+        &[],
+    );
+    assert_eq!(positions(&out), ["(7,72): Error", "(9,47): Error"], "{out}");
+    assert!(out.contains("of type 'seq<int>'"), "{out}");
+    assert!(out.contains("of type 'map<int, int>'"), "{out}");
+    assert!(
+        out.lines()
+            .any(|line| line.trim() == "|                                                ^^^"),
+        "{out}"
+    );
+}

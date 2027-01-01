@@ -1043,8 +1043,23 @@ pub fn join_display_elements(ctx: &ResolverCtx, display: &mut TypedExpr) {
         )
         .map(|elem| with_element(&ty, elem)),
         (TypedExprKind::MapDisplay { entries, .. }, Ty::Map(key, value) | Ty::IMap(key, value)) => {
-            let wider_key = join(ctx, key, entries.iter().map(|(key, _)| key), false);
-            let wider_value = join(ctx, value, entries.iter().map(|(_, value)| value), false);
+            // Keys and values infer their own types independently. A column
+            // consisting solely of integer literals has no nat-valued peer
+            // to constrain it. Check the resulting map against the target.
+            let column = |ty: &Ty, project: fn(&(TypedExpr, TypedExpr)) -> &TypedExpr| {
+                let mut values = entries.iter().map(project);
+                if ty == &Ty::Nat
+                    && !entries.is_empty()
+                    && values.all(|item| {
+                        flexible_number(item, &ctx.unifier.resolve(&item.ty)) == Some(FLEXIBLE_INT)
+                    })
+                {
+                    return Some(Ty::Int);
+                }
+                join(ctx, ty, entries.iter().map(project), false)
+            };
+            let wider_key = column(key, |(k, _)| k);
+            let wider_value = column(value, |(_, v)| v);
             (wider_key.is_some() || wider_value.is_some()).then(|| {
                 let key = wider_key.unwrap_or_else(|| (**key).clone());
                 let value = wider_value.unwrap_or_else(|| (**value).clone());
@@ -2361,6 +2376,26 @@ pub fn fixed_type_arg(ctx: &ResolverCtx, tp: u32, params: &[Ty], args: &[Ty]) ->
         bounds.collect(&ctx.program, &open, &formal, &actual, Position::Lower);
     }
     bounds.fixed_types().pop().map(|(_, ty)| ty)
+}
+
+/// Does a nested argument impose a lower bound or an exact type?
+///
+/// A predicate on all integers accepts every natural number. It does not
+/// force a sequence of natural numbers in the same call to widen.
+pub fn supplies_lower_bound(ctx: &ResolverCtx, tp: u32, param: &Ty, actual: &Ty) -> bool {
+    let mut bounds = Bounds::new(ctx);
+    let formal = param.substitute_params(&[(tp, Ty::Proxy(tp))]);
+    bounds.collect(
+        &ctx.program,
+        &HashSet::from([tp]),
+        &formal,
+        actual,
+        Position::Lower,
+    );
+    bounds
+        .entries
+        .iter()
+        .any(|(_, pos, _)| matches!(pos, Position::Lower | Position::Equal))
 }
 
 /// Replaces the type variables of a discarded resolution, whose numbers are in use again.

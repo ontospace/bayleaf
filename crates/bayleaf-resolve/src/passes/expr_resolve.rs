@@ -22,7 +22,7 @@ use crate::passes::local_types::{
     check_inferred_operand, declare_open_var, deep_base_type, fixed_type_arg, function_type,
     has_kept_type, inferred_type, is_display_with_type, is_reference, join_display_elements,
     join_references, join_values, keep_nulls, keep_pattern_types, needs_downcast,
-    resolve_call_args, variance_of,
+    resolve_call_args, supplies_lower_bound, variance_of,
 };
 use crate::passes::mismatch::{
     Callee, Target, literal_kind, report, report_value, resolve_value, retarget,
@@ -6909,6 +6909,7 @@ pub(crate) fn widen_type_args(
                 if matches!(cur, Ty::Nat)
                     && ty_mentions_tp(p, *tp)
                     && p.substitute_params(&[(*tp, Ty::Int)]) == *a_ty
+                    && supplies_lower_bound(ctx, *tp, p, a_ty)
                 {
                     cur = Ty::Int;
                 }

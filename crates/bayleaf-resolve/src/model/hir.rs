@@ -396,12 +396,28 @@ impl TypedExpr {
     #[must_use]
     pub fn value_span(&self) -> Span {
         let span = self.span;
-        match &self.kind {
-            TypedExprKind::DatatypeCtor { args, .. } if !args.is_empty() => {
-                Span::new(span.file, span.start, span.end.min(span.start + 1))
-            }
-            _ => span,
+        if let TypedExprKind::DatatypeCtor { args, .. } = &self.kind
+            && !args.is_empty()
+        {
+            return Span::new(span.file, span.start, span.end.min(span.start + 1));
         }
+        self.display_span()
+    }
+
+    /// The first token of a collection display. Preserve other spans for
+    /// the caller, which may need the opening parenthesis of a method call.
+    #[must_use]
+    pub fn display_span(&self) -> Span {
+        let span = self.span;
+        let length = match &self.kind {
+            TypedExprKind::SeqDisplay(_) | TypedExprKind::SetDisplay { is_iset: false, .. } => 1,
+            TypedExprKind::MapDisplay { is_imap: false, .. } => 3,
+            TypedExprKind::MapDisplay { is_imap: true, .. }
+            | TypedExprKind::SetDisplay { is_iset: true, .. } => 4,
+            TypedExprKind::MultiSetDisplay(_) => 8,
+            _ => return span,
+        };
+        Span::new(span.file, span.start, span.end.min(span.start + length))
     }
 }
 

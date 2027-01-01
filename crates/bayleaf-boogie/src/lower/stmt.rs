@@ -2751,7 +2751,7 @@ impl ProcBuilder<'_, '_> {
             return;
         }
         let meta = self.ctx.alloc_assert(
-            arg.span,
+            arg.display_span(),
             Some(p.span),
             (self.ctx).type_check_message(&self.ctx.own_type(arg), &c.ty),
             AssertMeta::TYPE_CHECK,
@@ -8377,7 +8377,7 @@ fn check_assigned_type(
         let results = body_results(val, coerced);
         check_result_paths(ctx, &results, fits, &message, out);
     } else {
-        let meta = ctx.alloc_assert(val.span, None, message, AssertMeta::TYPE_CHECK);
+        let meta = ctx.alloc_assert(val.display_span(), None, message, AssertMeta::TYPE_CHECK);
         out.push(BoogieCmd::Assert(meta, fits));
     }
 }
@@ -11008,7 +11008,7 @@ fn assert_value_type(
         let message = pb.ctx.type_check_message(&pb.ctx.own_type(e), ty);
         let meta = pb
             .ctx
-            .alloc_assert(e.span, None, message, AssertMeta::TYPE_CHECK);
+            .alloc_assert(e.display_span(), None, message, AssertMeta::TYPE_CHECK);
         out.push(BoogieCmd::Assert(meta, constraint));
     }
 }

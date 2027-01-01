@@ -10206,7 +10206,11 @@ fn merge_number_checks(ctx: &LowerCtx<'_>, display: &TypedExpr, out: &mut Vec<Wf
     if let Some(condition) = conditions.into_iter().reduce(BoogieExpr::and) {
         let own = (display.ty.unwrap_subset_base()).map_children(&mut |_| Ty::Int);
         let message = ctx.type_check_message(&own, &display.ty);
-        out.push(WfItem::AssertType(display.span, message, condition));
+        out.push(WfItem::AssertType(
+            display.display_span(),
+            message,
+            condition,
+        ));
     }
 }
 
@@ -10255,7 +10259,7 @@ fn wf_element_type<S: BuildHasher + Clone>(
         return;
     }
     let message = ctx.type_check_message(&ctx.own_type(e), ty);
-    out.push(WfItem::AssertType(e.span, message, constraint));
+    out.push(WfItem::AssertType(e.display_span(), message, constraint));
 }
 
 /// True for the condition `0 <= n`, where `n` is a literal without a sign.
