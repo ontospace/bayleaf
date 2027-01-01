@@ -1199,7 +1199,16 @@ fn part_type_of_kind(ctx: &ResolverCtx, value: &TypedExpr, ty: &Ty) -> Ty {
             if element_of(ty).is_some()
                 || (*op == BinOp::Add && matches!(ty, Ty::Map(..) | Ty::IMap(..))) =>
         {
-            join(vec![part(left), part(right)])
+            if *op == BinOp::Sub
+                && matches!(
+                    ty.unwrap_subset_base(),
+                    Ty::Set(_) | Ty::ISet(_) | Ty::MultiSet(_)
+                )
+            {
+                part(left)
+            } else {
+                join(vec![part(left), part(right)])
+            }
         }
         _ if is_arithmetic(value) && !ctx.type_system_refresh && has_kept_type(ctx, value) => {
             arithmetic_type(ctx, value, ty)

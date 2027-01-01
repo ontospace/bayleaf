@@ -1,5 +1,6 @@
 mod bench;
 mod corpus;
+mod diff;
 mod lit;
 mod process;
 
@@ -16,7 +17,22 @@ fn arg_dir_or(args: &[String], default: impl FnOnce() -> PathBuf) -> PathBuf {
             skip_next = false;
             continue;
         }
-        if matches!(arg.as_str(), "--seeds" | "--corpus" | "--targets") {
+        if matches!(
+            arg.as_str(),
+            "--seeds"
+                | "--corpus"
+                | "--targets"
+                | "--diff-tsv"
+                | "--base"
+                | "--out"
+                | "--limit"
+                | "--timeout"
+                | "--workers"
+                | "--count"
+                | "--seed"
+                | "--known-diffs"
+                | "--suites"
+        ) {
             skip_next = true;
             continue;
         }
@@ -70,13 +86,29 @@ fn find_stdlib_doo() -> Option<PathBuf> {
 }
 
 fn find_bayleaf_bin() -> PathBuf {
-    let exe = env::current_exe().expect("current_exe");
-    let dir = exe.parent().expect("parent");
-    let candidate = dir.join("bayleaf");
-    if candidate.exists() {
-        return candidate;
-    }
-    PathBuf::from("target/release/bayleaf")
+    let raw = if let Ok(env_bin) = env::var("BAYLEAF_BIN")
+        && !env_bin.trim().is_empty()
+    {
+        PathBuf::from(env_bin)
+    } else {
+        let exe = env::current_exe().expect("current_exe");
+        let dir = exe.parent().expect("parent");
+        let candidate = dir.join("bayleaf");
+        if candidate.exists() {
+            candidate
+        } else {
+            PathBuf::from("target/release/bayleaf")
+        }
+    };
+    std::path::absolute(&raw).unwrap_or(raw)
+}
+
+fn parse_usize_flag(args: &[String], flag: &str) -> Option<usize> {
+    flag_value(args, flag).and_then(|v| v.parse::<usize>().ok())
+}
+
+fn parse_u64_flag(args: &[String], flag: &str) -> Option<u64> {
+    flag_value(args, flag).and_then(|v| v.parse::<u64>().ok())
 }
 
 fn parse_targets_arg(args: &[String]) -> Vec<String> {
@@ -131,9 +163,15 @@ fn main() -> ExitCode {
     let bench = has("--bench");
     let upstream_parse = has("--upstream-parse");
     let verify_lit = has("--verify-lit");
+    let strict_lit_counts = has("--strict-lit-counts");
     let comp_lit = has("--comp-lit");
     let verify_mode = has("--verify");
     let mutation_mode = has("--mutation");
+    let diff_fixtures = has("--diff-fixtures");
+    let diff_corpus = has("--diff-corpus");
+    let diff_mutate = has("--diff-mutate");
+    let diff_tsv = flag_value(&args, "--diff-tsv");
+    let cold_flag = has("--cold");
     let bench_verify = has("--bench-verify");
     let bench_parity = has("--bench-parity");
     let compare_dafny = has("--compare-dafny");
@@ -149,9 +187,25 @@ fn main() -> ExitCode {
                     | "--bench"
                     | "--upstream-parse"
                     | "--verify-lit"
+                    | "--strict-lit-counts"
                     | "--comp-lit"
                     | "--verify"
                     | "--mutation"
+                    | "--diff-fixtures"
+                    | "--diff-corpus"
+                    | "--diff-mutate"
+                    | "--diff-tsv"
+                    | "--base"
+                    | "--out"
+                    | "--limit"
+                    | "--timeout"
+                    | "--workers"
+                    | "--cold"
+                    | "--count"
+                    | "--seed"
+                    | "--known-diffs"
+                    | "--strict-diffs"
+                    | "--suites"
                     | "--bench-verify"
                     | "--bench-parity"
                     | "--compare-dafny"
@@ -162,6 +216,16 @@ fn main() -> ExitCode {
             )
             && !arg.starts_with("--corpus=")
             && !arg.starts_with("--targets=")
+            && !arg.starts_with("--diff-tsv=")
+            && !arg.starts_with("--base=")
+            && !arg.starts_with("--out=")
+            && !arg.starts_with("--limit=")
+            && !arg.starts_with("--timeout=")
+            && !arg.starts_with("--workers=")
+            && !arg.starts_with("--count=")
+            && !arg.starts_with("--seed=")
+            && !arg.starts_with("--known-diffs=")
+            && !arg.starts_with("--suites=")
         {
             eprintln!("Unknown compat-harness flag: {arg}");
             return ExitCode::FAILURE;
@@ -173,6 +237,92 @@ fn main() -> ExitCode {
         "compat-harness using bayleaf binary: {}",
         bayleaf_bin.display()
     );
+
+    if diff_fixtures {
+        let timeout_secs = parse_u64_flag(&args, "--timeout").unwrap_or(30);
+        let out_path = flag_value(&args, "--out").map(PathBuf::from);
+        let known_diffs = flag_value(&args, "--known-diffs").map(PathBuf::from);
+        let strict_diffs = has("--strict-diffs");
+        return diff::run_diff_fixtures(
+            &bayleaf_bin,
+            timeout_secs,
+            out_path.as_deref(),
+            known_diffs.as_deref(),
+            strict_diffs,
+        );
+    }
+
+    if let Some(tsv_str) = diff_tsv {
+        let Some(base_str) = flag_value(&args, "--base") else {
+            eprintln!("--diff-tsv requires --base <dir>");
+            return ExitCode::FAILURE;
+        };
+        let timeout_secs = parse_u64_flag(&args, "--timeout").unwrap_or(30);
+        let limit = parse_usize_flag(&args, "--limit");
+        let workers = parse_usize_flag(&args, "--workers");
+        let out_path = flag_value(&args, "--out").map(PathBuf::from);
+        let known_diffs = flag_value(&args, "--known-diffs").map(PathBuf::from);
+        let strict_diffs = has("--strict-diffs");
+        return diff::run_diff_tsv(
+            &bayleaf_bin,
+            Path::new(&tsv_str),
+            Path::new(&base_str),
+            diff::TsvRunOptions {
+                out_json: out_path.as_deref(),
+                limit,
+                timeout_secs,
+                workers,
+                cold: cold_flag,
+                known_diffs: known_diffs.as_deref(),
+                strict_diffs,
+                suites: None,
+            },
+        );
+    }
+
+    if diff_corpus {
+        let base_path = flag_value(&args, "--base").map(PathBuf::from);
+        let timeout_secs = parse_u64_flag(&args, "--timeout").unwrap_or(90);
+        let limit = parse_usize_flag(&args, "--limit");
+        let workers = parse_usize_flag(&args, "--workers");
+        let out_path = flag_value(&args, "--out").map(PathBuf::from);
+        let known_diffs = flag_value(&args, "--known-diffs").map(PathBuf::from);
+        let strict_diffs = has("--strict-diffs");
+        let suites: Option<Vec<String>> = flag_value(&args, "--suites").map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        return diff::run_diff_corpus(
+            &bayleaf_bin,
+            base_path.as_deref(),
+            diff::TsvRunOptions {
+                out_json: out_path.as_deref(),
+                limit,
+                timeout_secs,
+                workers,
+                cold: cold_flag,
+                known_diffs: known_diffs.as_deref(),
+                strict_diffs,
+                suites: suites.as_deref(),
+            },
+        );
+    }
+
+    if diff_mutate {
+        let count = parse_usize_flag(&args, "--count").unwrap_or(40);
+        let seed = parse_u64_flag(&args, "--seed").unwrap_or(1);
+        let timeout_secs = parse_u64_flag(&args, "--timeout").unwrap_or(30);
+        let corpus_opt = flag_value(&args, "--corpus").map(PathBuf::from);
+        return diff::run_diff_mutate(
+            &bayleaf_bin,
+            corpus_opt.as_deref(),
+            count,
+            seed,
+            timeout_secs,
+        );
+    }
 
     if !process::run_smoke_checks(&bayleaf_bin) {
         return ExitCode::FAILURE;
@@ -196,6 +346,7 @@ fn main() -> ExitCode {
             &bayleaf_bin,
             &arg_dir_or(&args, default_upstream_dir),
             allow_failures,
+            strict_lit_counts,
         );
     }
 

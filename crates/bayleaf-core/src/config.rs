@@ -98,6 +98,8 @@ pub struct DafnyOptions {
     pub general_traits: GeneralTraits,
     pub verification_time_limit: Option<u64>,
     pub resource_limit: Option<u64>,
+    /// Maximum errors reported per procedure (`0` = unlimited). Defaults to `5`, matching Dafny.
+    pub error_limit: usize,
     pub cores: Option<String>,
     pub verify_included_files: bool,
     pub filter_symbol: Vec<String>,
@@ -210,6 +212,7 @@ impl Default for DafnyOptions {
             general_traits: GeneralTraits::Datatype,
             verification_time_limit: None,
             resource_limit: None,
+            error_limit: 5,
             cores: None,
             verify_included_files: false,
             filter_symbol: Vec::new(),
@@ -418,6 +421,9 @@ impl DafnyOptions {
                     .ok_or_else(|| usage_error(format!("Cannot parse resource limit: {v}\n")))?;
                 opts.resource_limit = Some(parsed);
             }
+            "error-limit" => {
+                opts.error_limit = flag.uint()?;
+            }
             "cores" => {
                 let cores = flag.value()?;
                 check_cores(&cores)?;
@@ -577,7 +583,6 @@ impl DafnyOptions {
             | "print-mode"
             | "rewrite-focal-predicates"
             | "compile"
-            | "error-limit"
             | "vcs-max-keep-going-splits"
             | "vcs-max-splits"
             | "vcs-load"

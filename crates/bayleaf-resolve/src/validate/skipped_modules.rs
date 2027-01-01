@@ -61,6 +61,11 @@ pub fn skip_dependent_modules(ctx: &mut ResolverCtx, pending: &PendingUnits, uni
         modules.state(module);
     }
     let states = modules.states;
+    ctx.skipped_modules = states
+        .iter()
+        .filter(|(_, state)| state.is_skipped)
+        .map(|(&module, _)| module)
+        .collect();
     let with_early_errors: HashSet<usize> = (duplicates.iter())
         .filter(|duplicate| !duplicate.is_member)
         .map(|duplicate| duplicate.module)

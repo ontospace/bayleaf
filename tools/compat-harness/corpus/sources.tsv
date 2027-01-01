@@ -1,0 +1,6 @@
+# External Dafny reference corpus repositories (tab-separated: name, url, pinned 40-char SHA).
+# Fetched into .dafny-corpus/<name> by `scripts/setup_dafny_corpus.sh` (`just setup-dafny-corpus`).
+HumanEval-Dafny	https://github.com/JetBrains-Research/HumanEval-Dafny.git	69c950c138d83ef13f92c59e00af472cd18f1f79
+e-voting	https://github.com/uuverifiers/e-voting.git	4101b7f1647dd9cc1629cc8efe0ed74963dcf827
+DafnyMPI	https://github.com/Dargones/DafnyMPI.git	36f4e61869d3ca129a02adbf42453c26ced1a720
+DafnyBench	https://github.com/sun-wendy/DafnyBench.git	0cd28feed9cd0179b07fdb9d002f8c39063658e4

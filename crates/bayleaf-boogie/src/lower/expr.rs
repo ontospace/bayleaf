@@ -9074,6 +9074,7 @@ fn wf_let_expr<S: BuildHasher + Clone>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn wf_index_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -9158,11 +9159,27 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                 all_bounds = BoogieExpr::and(all_bounds, bounds_d);
             }
             let val = lower_expr(ctx, expr, env, fuel.cloned());
-            if let Some(tc) = ctx.is_constraint(&val, elem) {
-                out.push(WfItem::Assume(BoogieExpr::implies(
-                    BoogieExpr::and(BoogieExpr::neq(lr, BoogieExpr::var("null")), all_bounds),
-                    tc,
-                )));
+            let mut guard = BoogieExpr::and(
+                BoogieExpr::neq(lr.clone(), BoogieExpr::var("null")),
+                all_bounds,
+            );
+            let ac_fact = if ctx.heap_in_scope {
+                ctx.alloc_constraint(&val, elem, &ctx.cur_heap)
+            } else {
+                None
+            };
+            if ac_fact.is_some()
+                && let Some(recv_ac) = ctx.alloc_constraint(&lr, &receiver.ty, &ctx.cur_heap)
+            {
+                guard = BoogieExpr::and(guard, recv_ac);
+            }
+            if let Some(conj) = ctx
+                .is_constraint(&val, elem)
+                .into_iter()
+                .chain(ac_fact)
+                .reduce(BoogieExpr::and)
+            {
+                out.push(WfItem::Assume(BoogieExpr::implies(guard, conj)));
             }
         }
         _ => {}

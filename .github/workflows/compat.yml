@@ -42,9 +42,49 @@ jobs:
         run: ./scripts/setup_dafny_tests.sh
       - name: Run compat smoke, mutation, parse, and verify parity suites
         run: |
+          ./scripts/sync_upstream_dafny.sh --check-docs
           cargo build --release --bin bayleaf --bin compat-harness
           ./target/release/compat-harness --smoke-only
           ./target/release/compat-harness --mutation
+          ./target/release/compat-harness --diff-fixtures
+          ./target/release/compat-harness --diff-mutate --count 60 --seed 1
           ./target/release/compat-harness --upstream-parse
           ./target/release/compat-harness --verify-lit
           cargo test -p bayleaf-wasm
+
+  corpus:
+    name: External Dafny Corpus Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup show active-toolchain
+      - name: Cache upstream Dafny oracle
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .dafny-bin
+          key: dafny-bin-${{ runner.os }}-${{ hashFiles('.dafny-version') }}
+      - name: Install pinned Dafny nightly oracle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/setup_dafny_oracle.sh --github-path
+      - name: Cache external Dafny reference corpus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .dafny-corpus
+          key: dafny-corpus-${{ hashFiles('tools/compat-harness/corpus/sources.tsv') }}
+      - name: Fetch external Dafny reference corpus
+        run: ./scripts/setup_dafny_corpus.sh
+      - name: Run external corpus differential parity suite
+        run: |
+          cargo build --release --bin bayleaf --bin compat-harness
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ./target/release/compat-harness --diff-corpus --cold --suites humaneval,evoting,mpi
+          else
+            ./target/release/compat-harness --diff-corpus --cold
+          fi

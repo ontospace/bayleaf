@@ -867,10 +867,12 @@ fn register_field(
         pt.fields.push((f.clone(), file_id, is_included));
         return;
     }
-    ctx.error(
-        f.span,
-        "mutable fields are allowed only in reference types (consider declaring the field as `const`)",
-    );
+    for (name, _) in &f.names {
+        ctx.error(
+            name.span,
+            "mutable fields are allowed only in reference types (consider declaring the field as a 'const')",
+        );
+    }
 }
 
 fn build_iterator_valid_fn(
@@ -959,6 +961,7 @@ fn build_iterator_ctor_method(
         auto_reveal_depth: None,
         type_params: Vec::new(),
         k_param: None,
+        k_is_nat: false,
         this_param: None,
         params: Vec::new(),
         returns: Vec::new(),
@@ -1015,6 +1018,7 @@ fn build_iterator_move_next_method(
         auto_reveal_depth: None,
         type_params: Vec::new(),
         k_param: None,
+        k_is_nat: false,
         this_param: None,
         params: Vec::new(),
         returns: vec![VarDeclHir {
@@ -2948,6 +2952,7 @@ fn register_const(
     } else {
         ctx.modules[mod_idx].insert_value(c.name.name.clone(), ValueDef::Const(id));
     }
+    record_verify_only(ctx, &c.attrs, id, file_id);
     ctx.push_const(ConstHir {
         id,
         module_path: mod_path,
@@ -3056,6 +3061,7 @@ fn register_function(
     let time_limit = extract_time_limit(&f.attrs, opts);
     let auto_reveal_depth = extract_auto_reveal_depth(&f.attrs);
 
+    record_verify_only(ctx, &f.attrs, id, file_id);
     ctx.push_function(FunctionHir {
         id,
         module_path: mod_path,
@@ -3209,6 +3215,7 @@ fn register_method(
     let time_limit = extract_time_limit(&m.attrs, opts);
     let auto_reveal_depth = extract_auto_reveal_depth(&m.attrs);
 
+    record_verify_only(ctx, &m.attrs, id, file_id);
     ctx.push_method(MethodHir {
         id,
         module_path: mod_path,
@@ -3234,6 +3241,7 @@ fn register_method(
         auto_reveal_depth,
         type_params: tp_hirs,
         k_param: None,
+        k_is_nat: false,
         this_param: None,
         params: Vec::new(),
         returns: Vec::new(),
@@ -4781,6 +4789,23 @@ pub fn make_local_scope_for_callable(
 #[must_use]
 pub fn has_attr(attrs: &[Attribute], name: &str) -> bool {
     attrs.iter().any(|a| a.name == name)
+}
+
+fn record_verify_only(ctx: &mut ResolverCtx, attrs: &[Attribute], id: DefId, file_id: FileId) {
+    // Matches Dafny's member-level `@VerifyOnly` / `{:only}` detection (including when invalid
+    // arguments are supplied; `shadow.rs` emits the corresponding warnings).
+    let is_only = attrs.iter().any(|attr| {
+        attr.name
+            == if attr.is_at_attr {
+                "VerifyOnly"
+            } else {
+                "only"
+            }
+    });
+    if is_only {
+        ctx.program.verify_only_files.insert(file_id.source());
+        ctx.program.verify_only_defs.insert(id);
+    }
 }
 
 #[must_use]

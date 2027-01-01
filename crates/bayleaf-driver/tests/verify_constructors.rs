@@ -84,7 +84,7 @@ method M() { assume {:axiom} P<int>(5); var k := new K<int>.I(5); }",
         &[],
     ),
     (
-        "trait T { var z: int } class K extends T { var q: int constructor I(o: K) ensures z == q == 1 { z := 1; q := 1; } }",
+        "trait T extends object { var z: int } class K extends T { var q: int constructor I(o: K) ensures z == q == 1 { z := 1; q := 1; } }",
         &[],
     ),
     (

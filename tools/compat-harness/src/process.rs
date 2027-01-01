@@ -59,7 +59,7 @@ pub fn run_bayleaf_with_timeout(
 }
 
 /// Read a child pipe to the end on its own thread so the child never blocks on it.
-fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+pub fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = pipe.read_to_end(&mut buf);
@@ -67,7 +67,7 @@ fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
     })
 }
 
-fn kill_process_tree(child: &mut Child) {
+pub fn kill_process_tree(child: &mut Child) {
     #[cfg(unix)]
     {
         let pgid = format!("-{}", child.id());

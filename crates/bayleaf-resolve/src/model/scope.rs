@@ -328,6 +328,8 @@ pub struct ResolverCtx {
     pub call_positions: Vec<(DefId, Span)>,
     /// The names `T?` of traits, each with the error for a trait that is not a reference type.
     pub nullable_traits: Vec<(DefId, Span, String)>,
+    /// Modules skipped because a nested or imported module failed resolution.
+    pub skipped_modules: HashSet<usize>,
     /// Errors that do not stop the later stages of Dafny.
     pub late_error_spans: HashSet<Span>,
     /// The locals with a type in the text.
@@ -428,6 +430,7 @@ impl ResolverCtx {
             inferred_real_tests: HashSet::new(),
             call_positions: Vec::new(),
             nullable_traits: Vec::new(),
+            skipped_modules: HashSet::new(),
             late_error_spans: HashSet::new(),
             typed_locals: HashSet::new(),
             declaration_error_count: 0,

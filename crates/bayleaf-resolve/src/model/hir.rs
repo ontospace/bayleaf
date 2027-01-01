@@ -327,6 +327,8 @@ pub struct MethodHir {
     pub auto_reveal_depth: Option<usize>,
     pub type_params: Vec<TypeParamHir>,
     pub k_param: Option<LocalId>,
+    /// True when the least/greatest lemma explicitly declares `[nat]`.
+    pub k_is_nat: bool,
     pub this_param: Option<VarDeclHir>,
     pub params: Vec<VarDeclHir>,
     pub returns: Vec<VarDeclHir>,
@@ -1160,6 +1162,11 @@ pub struct ResolvedProgram {
     /// type only by its name uses the characteristics.
     pub type_characteristics: std::collections::HashMap<DefId, TypeCharacteristics>,
     pub included_files: std::collections::HashSet<FileId>,
+    /// Files containing at least one member (`method`, `function`, or `const`) with
+    /// `@VerifyOnly` or `{:only}`.
+    pub verify_only_files: std::collections::HashSet<FileId>,
+    /// Members (`method`, `function`, or `const`) annotated with `@VerifyOnly` or `{:only}`.
+    pub verify_only_defs: std::collections::HashSet<DefId>,
     /// The ghost variables, also those that are ghost only because of the code around them.
     pub ghost_locals: std::collections::HashSet<LocalId>,
     /// The subset types and newtypes with `ghost witness`: compiled code has no default for them.

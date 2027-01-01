@@ -124,6 +124,7 @@ impl<'a> SliceIndex<'a> {
             assertions: Vec::new(),
             parts: None,
             goal_formula: BoogieExpr::Var(flag_name.to_owned()),
+            wp_goal: None,
             resource_limit: self.plan.resource_limit,
             time_limit: self.plan.time_limit,
             revealed: self.plan.revealed.clone(),

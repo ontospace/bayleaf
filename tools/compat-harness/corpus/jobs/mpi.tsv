@@ -1,0 +1,5 @@
+mpi/DafnyMPI	DafnyMPI	--verification-time-limit	90	--standard-libraries	--allow-warnings	src/DafnyMPI/Arrays1D.dfy	src/DafnyMPI/Arrays2D.dfy	src/DafnyMPI/Externs/ExternUtils.dfy	src/DafnyMPI/Externs/MPI.dfy	src/DafnyMPI/Externs/MPIResource.dfy	src/DafnyMPI/Utils.dfy
+mpi/Example	DafnyMPI	--verification-time-limit	90	--standard-libraries	--allow-warnings	src/Example/Example.dfy
+mpi/LinearConvection	DafnyMPI	--verification-time-limit	90	--standard-libraries	--allow-warnings	src/LinearConvection/Parallel.dfy	src/LinearConvection/Sequential.dfy	src/LinearConvection/Spec.dfy
+mpi/Poisson	DafnyMPI	--verification-time-limit	90	--standard-libraries	--allow-warnings	src/Poisson/ParallelBackend.dfy	src/Poisson/Parallel.dfy	src/Poisson/SequentialBackend.dfy	src/Poisson/Sequential.dfy	src/Poisson/Shared.dfy	src/Poisson/Spec.dfy
+mpi/Heat	DafnyMPI	--verification-time-limit	90	--standard-libraries	--allow-warnings	src/Heat/ParallelBackend.dfy	src/Heat/Parallel.dfy	src/Heat/RK4Impl.dfy	src/Heat/SequentialBackend.dfy	src/Heat/Sequential.dfy	src/Heat/Spec.dfy

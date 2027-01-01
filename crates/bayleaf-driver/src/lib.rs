@@ -814,6 +814,7 @@ fn verify_boogie_collecting_logs_with_deps(
         };
         // The queries for the branches of `if *` count as one verification condition.
         let (mut is_counted, mut has_failed) = (false, false);
+        let mut proc_errors = 0_usize;
         for vc_idx in vc_idxs {
             let vc = &vcs[vc_idx];
             if !vc.assertions.first().is_some_and(|a| a.is_path_split) {
@@ -839,40 +840,47 @@ fn verify_boogie_collecting_logs_with_deps(
             let outcome = match res.status {
                 Z3Status::Unsat => LogMemberOutcome::Correct,
                 Z3Status::Sat => {
-                    let mut vc_errors = 0_usize;
-                    // The proof of an `assert` and the code after it can have the same check.
-                    let mut reads_errors = HashSet::new();
-                    for meta in failing.iter().filter_map(|&idx| vc.assertions.get(idx)) {
-                        if meta.is_reads_check() && !reads_errors.insert((meta.span, &meta.message))
+                    if opts.error_limit == 0 || proc_errors < opts.error_limit {
+                        let mut vc_errors = 0_usize;
+                        // The proof of an `assert` and the code after it can have the same check.
+                        let mut reads_errors = HashSet::new();
+                        for meta in failing.iter().filter_map(|&idx| vc.assertions.get(idx)) {
+                            if opts.error_limit > 0 && proc_errors + vc_errors >= opts.error_limit {
+                                break;
+                            }
+                            if meta.is_reads_check()
+                                && !reads_errors.insert((meta.span, &meta.message))
+                            {
+                                continue;
+                            }
+                            vc_errors += 1;
+                            let mut diag = Diagnostic::error(meta.span, meta.message.clone());
+                            if let Some(rel) = meta.related {
+                                let rel_msg = meta
+                                    .related_message
+                                    .as_deref()
+                                    .unwrap_or("this proposition could not be proved");
+                                diag = diag.with_related(rel, rel_msg);
+                            }
+                            for part in &meta.nested {
+                                diag = diag.with_related(*part, NESTED_PART);
+                            }
+                            let modules = &rewritten.program.refining_modules;
+                            let diag = diag.with_refining_module(modules);
+                            write_diagnostic(&diag, sources, opts, &mut diag_out);
+                        }
+                        if vc_errors == 0 {
+                            vc_errors = 1;
+                            let diag = Diagnostic::error(vc.span, "verification failed");
+                            write_diagnostic(&diag, sources, opts, &mut diag_out);
+                        }
+                        proc_errors += vc_errors;
+                        error_count += vc_errors;
+                        if opts.extract_counterexample
+                            && let Some(ce) = &res.counterexample
                         {
-                            continue;
+                            let _ = diag_out.write_all(ce.as_bytes());
                         }
-                        vc_errors += 1;
-                        let mut diag = Diagnostic::error(meta.span, meta.message.clone());
-                        if let Some(rel) = meta.related {
-                            let rel_msg = meta
-                                .related_message
-                                .as_deref()
-                                .unwrap_or("this proposition could not be proved");
-                            diag = diag.with_related(rel, rel_msg);
-                        }
-                        for part in &meta.nested {
-                            diag = diag.with_related(*part, NESTED_PART);
-                        }
-                        let modules = &rewritten.program.refining_modules;
-                        let diag = diag.with_refining_module(modules);
-                        write_diagnostic(&diag, sources, opts, &mut diag_out);
-                    }
-                    if vc_errors == 0 {
-                        vc_errors = 1;
-                        let diag = Diagnostic::error(vc.span, "verification failed");
-                        write_diagnostic(&diag, sources, opts, &mut diag_out);
-                    }
-                    error_count += vc_errors;
-                    if opts.extract_counterexample
-                        && let Some(ce) = &res.counterexample
-                    {
-                        let _ = diag_out.write_all(ce.as_bytes());
                     }
                     LogMemberOutcome::Errors
                 }

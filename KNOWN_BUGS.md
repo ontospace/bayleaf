@@ -2,7 +2,7 @@
 
 `KNOWN_BUGS.md` tracks **open** bugs in upstream Dafny so we can file upstream tickets. Entries are removed once they are fixed upstream.
 
-Every entry below was tested on 2026-12-27 against the pinned upstream Dafny nightly in [`.dafny-version`](.dafny-version) (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) and audited against `dafny-lang/dafny` `origin/master` (`2f03ebe9`) and existing upstream issues. Six entries fixed upstream were removed (five fixed on nightly, plus `match` statement in an iterator fixed on `origin/master` by [#6886](https://github.com/dafny-lang/dafny/pull/6886) / [#6871](https://github.com/dafny-lang/dafny/issues/6871)). The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`), so the five C# entries were verified from `dafny translate cs` output and `origin/master` source.
+Every entry below was tested on 2026-12-27 against the pinned upstream Dafny nightly in [`.dafny-version`](.dafny-version) (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) and audited against `dafny-lang/dafny` `origin/master` (`2f03ebe9`) and existing upstream issues, except the three entries marked `4.11.1+60a6cc8`, which were added and verified on 2026-12-31 against `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc87c54eda7cdecd982ab7fb5ca1f8f7107e`). Six entries fixed upstream were removed (five fixed on nightly, plus `match` statement in an iterator fixed on `origin/master` by [#6886](https://github.com/dafny-lang/dafny/pull/6886) / [#6871](https://github.com/dafny-lang/dafny/issues/6871)). The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`), so the five C# entries were verified from `dafny translate cs` output and `origin/master` source.
 
 | Bug | Kind | bayleaf | Dafny nightly (`4.11.1+97b3bc0`) | Upstream issue |
 | --- | --- | --- | --- | --- |
@@ -14,6 +14,9 @@ Every entry below was tested on 2026-12-27 against the pinned upstream Dafny nig
 | [Loop without `decreases` whose guard mixes types](#loop-without-decreases-whose-guard-mixes-types) | crash | different: verifies | reproduces (internal error, exit 4: Boogie type errors) | not filed (verified valid) |
 | [Quantifier over `field`](#quantifier-over-field) | crash | different: reports a solver error | reproduces (internal error, exit 4: `Cce+UnreachableException`) | not filed (verified valid) |
 | [Refining iterator that adds `yield ensures`](#refining-iterator-that-adds-yield-ensures) | crash | different: accepts | reproduces (internal error, exit 4: `Cce+UnreachableException`) | not filed (verified valid) |
+| [`new int()` in a method body](#new-int-in-a-method-body) | crash | different: reports resolution error (exit 2) | reproduces on `4.11.1+60a6cc8` (exit 1: `System.NullReferenceException` in `PreTypeResolver.ResolveTypeRhs`) | not filed |
+| [`forall` statement with `ensures` inside an iterator](#forall-statement-with-ensures-inside-an-iterator) | crash | different: verifies (`2 verified, 0 errors`, exit 0) | reproduces on `4.11.1+60a6cc8` (internal error, exit 4: `Object reference not set` in `BoogieGenerator.TrForallProof`) | not filed |
+| [Lemma induction hypothesis trigger over bare parameter](#lemma-induction-hypothesis-trigger-over-bare-parameter) | crash | different: verifies (`14 verified, 0 errors` on corpus file, exit 0) | reproduces on `4.11.1+60a6cc8` (internal error, exit 4: Boogie resolution error `a matching pattern must be more than just a variable by itself`) | not filed |
 | [`break` to the label of an `if`](#break-to-the-label-of-an-if) | rejects a correct program | different: compiles and runs | reproduces (JS/Py/Java fail; CS emits `goto after_0;`) | not filed (verified valid) |
 | [Index of an array target after a call](#index-of-an-array-target-after-a-call) | wrong output | same | reproduces (Go/JS/Java print `0 7`; CS run needs .NET 10 SDK) | not filed (verified valid) |
 | [Rust: array target of a call that changes the index](#rust-array-target-of-a-call-that-changes-the-index) | wrong output | same | reproduces (`4 verified, 0 errors`, prints `0 7`) | not filed (verified valid) |
@@ -198,6 +201,48 @@ module B refines A {
 
 - Dafny 4.11.1+97b3bc0: Internal error (exit 4): `Encountered internal compilation exception: Exception of type 'Cce+UnreachableException' was thrown` in `IdentifierExpr.Typecheck`.
 - Correct: No crash. The program verifies, or gets a normal error.
+
+## `new int()` in a method body
+
+```dafny
+method N() { var n := new int(); }
+```
+
+`dafny verify --allow-warnings a.dfy`
+
+- Dafny 4.11.1+60a6cc8: Exit code 1: `Unhandled exception: System.NullReferenceException: Object reference not set to an instance of an object.` in `Microsoft.Dafny.PreTypeResolver.ResolveTypeRhs`. (On the full `iterators/new_members.dfy` fixture, Dafny reports `Unhandled exception: Encountered internal compilation exception: Object reference not set to an instance of an object.` with the same stack trace.)
+- `bayleaf`: Reports `Error: new can be applied only to class types (got int)` (exit 2).
+- Correct: No crash. Reports a normal resolution/type error saying `new` can only be applied to class types.
+
+## `forall` statement with `ensures` inside an iterator
+
+```dafny
+iterator I() { forall z: int ensures z == z {} }
+```
+
+`dafny verify --allow-warnings a.dfy`
+
+- Dafny 4.11.1+60a6cc8: Internal error (exit 4): `Encountered internal compilation exception: Object reference not set to an instance of an object.` / `Error: Internal error occurred during verification: Object reference not set to an instance of an object.` in `Microsoft.Dafny.BoogieGenerator.TrForallProof` (called from `AddIteratorImpl`).
+- `bayleaf`: Verifies cleanly (`Dafny program verifier finished with 2 verified, 0 errors`, exit 0).
+- Correct: No crash. Verifies cleanly.
+
+## Lemma induction hypothesis trigger over bare parameter
+
+```dafny
+function F(s: string): int {
+  if s == "" then 0 else s[|s|-1] as int + F(s[..|s|-1])
+}
+lemma L(a: string, b: string, x: int, y: int)
+  requires x != y && y == F(b) && x == F(a)
+  ensures a[..] != b[..]
+{}
+```
+
+`dafny verify --allow-warnings a.dfy`
+
+- Dafny 4.11.1+60a6cc8: Internal error (exit 4): `Encountered internal compilation exception: Boogie program had 4 resolution errors: a matching pattern must be more than just a variable by itself: $ih#b0#0 / $ih#a0#0`. Reproduced from `DafnyBench` ground-truth file `Dafny-Practice_tmp_tmphnmt4ovh_Pattern Matching.dfy`.
+- `bayleaf`: Verifies cleanly (`Dafny program verifier finished with 14 verified, 0 errors`, exit 0) on the corpus file.
+- Correct: No crash. Generates valid Boogie triggers (or omits the bare-variable pattern).
 
 ## `break` to the label of an `if`
 

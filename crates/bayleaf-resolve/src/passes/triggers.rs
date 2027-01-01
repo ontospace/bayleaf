@@ -1492,6 +1492,46 @@ fn keyword_span(span: Span, len: u32) -> Span {
     )
 }
 
+/// Whether an explicit lemma `{:induction ...}` hypothesis over `binders` has at least one
+/// candidate trigger in `ensures`.
+#[must_use]
+pub fn has_induction_trigger(
+    ctx: &ResolverCtx,
+    binders: &[VarDeclHir],
+    ensures: &[SpecClauseHir],
+    attrs: &[bayleaf_syntax::Attribute],
+) -> bool {
+    if binders.is_empty() || ensures.is_empty() {
+        return true;
+    }
+    let trigger_attrs = TriggerAttrs::new(attrs);
+    if trigger_attrs.no_warning {
+        return true;
+    }
+    let mut pool = Pool::default();
+    let mut builder = Builder {
+        ctx,
+        pool: &mut pool,
+        values: HashMap::default(),
+        parts: Vec::new(),
+        this: None,
+    };
+    let range = builder.range(None);
+    let terms: Vec<&TypedExpr> = ensures.iter().map(|c| &c.expr).collect();
+    let term_ids = builder.build_all(terms);
+    let part = Part {
+        bound: binders.iter().map(|b| b.id).collect(),
+        range,
+        terms: term_ids,
+        candidates: Vec::new(),
+        looping: Vec::new(),
+        has_safe_trigger: false,
+    };
+    pool.find_triggers(vec![part], trigger_attrs, false)
+        .iter()
+        .all(|p| !p.candidates.is_empty())
+}
+
 /// Finds the quantifiers without a trigger. The warnings of one member are in the order of Dafny.
 #[must_use]
 pub fn find_missing_triggers(ctx: &ResolverCtx) -> Vec<Diagnostic> {

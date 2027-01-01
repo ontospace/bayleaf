@@ -1364,7 +1364,95 @@ fn check_ensures_for_each_result(
 }
 
 #[allow(clippy::too_many_lines)]
+fn neutralize_asserts(cmds: &mut [BoogieCmd]) {
+    for cmd in cmds {
+        match cmd {
+            BoogieCmd::Assert(_, _) | BoogieCmd::Goal { .. } => {
+                *cmd = BoogieCmd::Assume(BoogieExpr::BoolLit(true));
+            }
+            BoogieCmd::If {
+                then_cmds,
+                else_cmds,
+                ..
+            } => {
+                neutralize_asserts(then_cmds);
+                neutralize_asserts(else_cmds);
+            }
+            BoogieCmd::Block(inner) | BoogieCmd::LoopScope { body: inner, .. } => {
+                neutralize_asserts(inner);
+            }
+            BoogieCmd::Label(_, inner) => {
+                neutralize_asserts(std::slice::from_mut(inner.as_mut()));
+            }
+            BoogieCmd::Capture(_)
+            | BoogieCmd::Inline(_)
+            | BoogieCmd::Assume(_)
+            | BoogieCmd::TrackedAssume(_, _)
+            | BoogieCmd::Reveal(_)
+            | BoogieCmd::Assign(_)
+            | BoogieCmd::Havoc(_)
+            | BoogieCmd::Return
+            | BoogieCmd::Break(_)
+            | BoogieCmd::Continue(_)
+            | BoogieCmd::ContinueTarget => {}
+        }
+    }
+}
+
+/// Whether `m.body` contains a method call or initializing `new` call. Dafny emits `free call`
+/// inside suppressed methods, so Boogie still reports a `(correctness)` task for them.
+fn method_body_has_call(m: &MethodHir) -> bool {
+    struct CallFinder(bool);
+    impl bayleaf_resolve::visitor::HirVisitor for CallFinder {
+        fn visit_stmt(&mut self, stmt: &TypedStmt) {
+            if self.0 {
+                return;
+            }
+            if matches!(stmt.kind, TypedStmtKind::MethodCall { .. }) {
+                self.0 = true;
+                return;
+            }
+            bayleaf_resolve::visitor::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &TypedExpr) {
+            if self.0 {
+                return;
+            }
+            if matches!(
+                expr.kind,
+                TypedExprKind::NewObject {
+                    ctor_id: Some(_),
+                    ..
+                }
+            ) {
+                self.0 = true;
+                return;
+            }
+            bayleaf_resolve::visitor::walk_expr(self, expr);
+        }
+    }
+    let Some(body) = &m.body else {
+        return false;
+    };
+    let mut finder = CallFinder(false);
+    for stmt in body {
+        bayleaf_resolve::visitor::HirVisitor::visit_stmt(&mut finder, stmt);
+        if finder.0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_lines)]
 pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
+    let suppressed = ctx.is_suppressed_by_verify_only(f.file_id, f.id);
+    // In Dafny, a suppressed function without `ensures` emits no proof obligations at all; a
+    // suppressed function with `ensures` still emits its well-formedness procedure (and checks
+    // non-`{:axiom}` postconditions, while body/reads/requires checks are skipped).
+    if suppressed && f.ensures.is_empty() {
+        return;
+    }
     ctx.fix_type_params(f.enclosing_datatype, &[]);
     ctx.has_call = false;
     // Set only while the postcondition is lowered.
@@ -1729,6 +1817,9 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             ctx.can_call.plain_facts.push(fact.clone());
             body.push(BoogieCmd::Assume(fact));
         }
+        if suppressed {
+            neutralize_asserts(&mut body);
+        }
         let start = body.len();
         ctx.can_call.self_call.clone_from(&own_call);
         for ens in &f.ensures {
@@ -1773,6 +1864,9 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             body.push(BoogieCmd::Assume(e_assume));
         }
         ctx.can_call.self_call = None;
+        if suppressed && f.is_axiom {
+            neutralize_asserts(&mut body[start..]);
+        }
         own_contract.push(start..body.len());
     }
     if f.body.is_none() {
@@ -1788,6 +1882,13 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             &mut body,
         );
         ctx.can_call.self_call = None;
+        if suppressed {
+            if f.is_axiom {
+                neutralize_asserts(&mut body);
+            } else {
+                neutralize_asserts(&mut body[..start]);
+            }
+        }
         own_contract.push(start..body.len());
         // Dafny checks bodyless function postconditions inside `if (*) { ... assume false; }`,
         // so Boogie always counts a `(well-formedness)` task when `ensures` is non-empty.
@@ -1797,7 +1898,12 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     }
     ctx.caller = None;
     ctx.contains_hide = false;
+    let trait_override_start = body.len();
     check_trait_override_function_contracts(ctx, f, &env, &mut body);
+    if suppressed {
+        neutralize_asserts(&mut body[trait_override_start..]);
+        ctx.has_call = true;
+    }
 
     if ctx.has_call || body.iter().any(cmd_has_assert) {
         ensure_reveal_lbl_locals(&body, &mut locals);
@@ -2197,12 +2303,13 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             || !f.reads.is_empty()
             || (f.params.iter()).any(|p| is_default_decreases_ty(ctx, &p.ty)),
         k_param: None,
+        k_is_nat: false,
         body: Some(stmts.clone()),
         file_id: f.file_id,
         is_included: f.is_included,
         span: f.span,
     };
-    lower_method_impl(ctx, &synthetic);
+    lower_method_impl_inner(ctx, &synthetic, true);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3097,8 +3204,12 @@ fn mark_lhs_defass(
 
 #[allow(clippy::too_many_lines)]
 pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
+    lower_method_impl_inner(ctx, m, false);
+}
+
+fn lower_method_impl_inner(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
     ctx.fix_type_params(m.enclosing_datatype, &m.type_params);
-    lower_method_procs(ctx, m);
+    lower_method_procs(ctx, m, skip_wf);
     ctx.release_type_params();
     ctx.caller = None;
     ctx.cur_reads_frames = None;
@@ -3106,7 +3217,8 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
+fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
+    let suppressed = ctx.is_suppressed_by_verify_only(m.file_id, m.id);
     ctx.has_call = false;
     let uses_heap = method_uses_heap(ctx, m.id);
     let mut params = Vec::new();
@@ -3170,10 +3282,12 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             BoogieExpr::int(0),
             BoogieExpr::var(&kv),
         )));
-        pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
-            "ORD#IsNat",
-            vec![BoogieExpr::var(&kv)],
-        )));
+        if m.k_is_nat || m.kind != bayleaf_syntax::MethodKind::GreatestLemma {
+            pre_cmds.push(BoogieCmd::Assume(BoogieExpr::app(
+                "ORD#IsNat",
+                vec![BoogieExpr::var(&kv)],
+            )));
+        }
         let k_ref = TypedExpr {
             kind: TypedExprKind::Local(k_id, "_k".to_owned()),
             ty: Ty::Nat,
@@ -3321,7 +3435,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
     }
     // As in Dafny, a method with a body has a separate procedure for the checks of its
     // specification. The procedure of the body assumes only the `requires` clauses.
-    let mut wf_cmds = m.body.is_some().then(|| pre_cmds.clone());
+    let mut wf_cmds = (!skip_wf && m.body.is_some()).then(|| pre_cmds.clone());
     let spec_cmds = wf_cmds.as_mut().unwrap_or(&mut pre_cmds);
     check_default_values(
         ctx,
@@ -3330,7 +3444,11 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         fuel.as_ref(),
         spec_cmds,
     );
-    check_trait_override_method_requires(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
+    let mut override_cmds =
+        (!suppressed && find_overridden_trait_method(ctx, m).is_some()).then(|| pre_cmds.clone());
+    if let Some(ov) = override_cmds.as_mut() {
+        check_trait_override_method_requires(ctx, m, &env, fuel.as_ref(), ov);
+    }
     let mut seen_reveal_lbls = HashSet::new();
     let mut reads_checks = Vec::new();
     for req in &m.requires {
@@ -3416,8 +3534,33 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
             cmds.push(assume_heap_pred("$IsHeapAnchor", &ctx.cur_heap));
         }
     }
-    check_trait_override_modifies(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
-    check_trait_override_method_contracts(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
+    if let Some(ov) = override_cmds.as_mut() {
+        check_trait_override_modifies(ctx, m, &env, fuel.as_ref(), ov);
+        check_trait_override_method_contracts(ctx, m, &env, fuel.as_ref(), ov);
+    }
+    if let Some(ov_cmds) = override_cmds
+        && ov_cmds.iter().any(cmd_has_assert)
+    {
+        ctx.push_proc(BoogieProc {
+            name: format!("OverrideCheck$${}", m.boogie_name),
+            verbose_name: format!("{} (override check)", m.full_name),
+            member_name: m.full_name.clone(),
+            kind: "override check",
+            file_id: m.file_id,
+            is_included: m.is_included,
+            resource_limit: m.resource_limit,
+            isolate_assertions: m.isolate_assertions,
+            time_limit: m.time_limit,
+            span: m.span,
+            params: params.clone(),
+            locals: locals.clone(),
+            body: ov_cmds,
+            has_call: ctx.has_call,
+            proof_deps: Vec::new(),
+            is_method_or_ctor: false,
+            body_start: m.body_start.unwrap_or(m.span),
+        });
+    }
     check_concurrent_method(ctx, m, &env, fuel.as_ref(), &mut pre_cmds);
 
     ctx.ctor_type_facts = ctor_type_facts(ctx, m);
@@ -3519,7 +3662,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         }
     }
     if let Some(wf_cmds) = wf_cmds {
-        if ctx.has_call || wf_cmds.iter().any(cmd_has_assert) {
+        if !suppressed && (ctx.has_call || wf_cmds.iter().any(cmd_has_assert)) {
             let proc = method_wf_proc(m, &params, &wf_locals, wf_cmds, ctx.has_call);
             ctx.push_proc(proc);
         }
@@ -3627,14 +3770,40 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
                 lower_stmt(&mut pb, s, &mut step_cmds);
             }
             pb.ctx.focal_body_preds = prev_focal;
+            let pos_k = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), BoogieExpr::var(&kv));
+            let (cond, else_cmds) = if is_greatest_lemma && !m.k_is_nat {
+                // Non-`[nat]` greatest lemmas also range over limit ordinals, where
+                // `0 < ORD#Offset(_k)` is false so the step body does not execute,
+                // while the IH holds for all `0 <= $coind_k < _k`.
+                let mut limit_branch = Vec::new();
+                crate::lower::coinduction::emit_coinduction_limit_ih(
+                    pb.ctx,
+                    m,
+                    &k_ref,
+                    uses_heap,
+                    &pb.env,
+                    &mut limit_branch,
+                );
+                let is_limit = BoogieExpr::app("ORD#IsLimit", vec![BoogieExpr::var(&kv)]);
+                (
+                    BoogieExpr::bin(
+                        BBinOp::And,
+                        pos_k.clone(),
+                        BoogieExpr::not(is_limit.clone()),
+                    ),
+                    vec![BoogieCmd::If {
+                        cond: Some(BoogieExpr::bin(BBinOp::And, is_limit, pos_k)),
+                        then_cmds: limit_branch,
+                        else_cmds: Vec::new(),
+                    }],
+                )
+            } else {
+                (pos_k, Vec::new())
+            };
             pre_cmds.push(BoogieCmd::If {
-                cond: Some(BoogieExpr::bin(
-                    BBinOp::Lt,
-                    BoogieExpr::int(0),
-                    BoogieExpr::var(kv),
-                )),
+                cond: Some(cond),
                 then_cmds: step_cmds,
-                else_cmds: Vec::new(),
+                else_cmds,
             });
         } else {
             let mut bound = Vec::new();
@@ -3652,26 +3821,51 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
         if !m.ensures.is_empty() || !m.returns.is_empty() || !pb.ctx.ctor_defass_fields.is_empty() {
             pb.emit_postconditions(m.body_start.unwrap_or(m.span), true, &mut pre_cmds);
         }
-        pb.ctx.push_proc(BoogieProc {
-            name: format!("Impl$${}", m.boogie_name),
-            verbose_name: format!("{} (correctness)", m.full_name),
-            member_name: m.full_name.clone(),
-            kind: "correctness",
-            file_id: m.file_id,
-            is_included: m.is_included,
-            resource_limit: m.resource_limit,
-            isolate_assertions: m.isolate_assertions,
-            time_limit: m.time_limit,
-            span: m.span,
-            params,
-            locals: pb.locals,
-            body: pre_cmds,
-            has_call: pb.ctx.has_call,
-            proof_deps: Vec::new(),
-            is_method_or_ctor: true,
-            body_start: m.body_start.unwrap_or(m.span),
-        });
-    } else if pre_cmds.iter().any(cmd_has_assert) {
+        if suppressed {
+            if method_body_has_call(m) {
+                neutralize_asserts(&mut pre_cmds);
+                pb.ctx.push_proc(BoogieProc {
+                    name: format!("Impl$${}", m.boogie_name),
+                    verbose_name: format!("{} (correctness)", m.full_name),
+                    member_name: m.full_name.clone(),
+                    kind: "correctness",
+                    file_id: m.file_id,
+                    is_included: m.is_included,
+                    resource_limit: m.resource_limit,
+                    isolate_assertions: m.isolate_assertions,
+                    time_limit: m.time_limit,
+                    span: m.span,
+                    params,
+                    locals: pb.locals,
+                    body: pre_cmds,
+                    has_call: true,
+                    proof_deps: Vec::new(),
+                    is_method_or_ctor: true,
+                    body_start: m.body_start.unwrap_or(m.span),
+                });
+            }
+        } else {
+            pb.ctx.push_proc(BoogieProc {
+                name: format!("Impl$${}", m.boogie_name),
+                verbose_name: format!("{} (correctness)", m.full_name),
+                member_name: m.full_name.clone(),
+                kind: "correctness",
+                file_id: m.file_id,
+                is_included: m.is_included,
+                resource_limit: m.resource_limit,
+                isolate_assertions: m.isolate_assertions,
+                time_limit: m.time_limit,
+                span: m.span,
+                params,
+                locals: pb.locals,
+                body: pre_cmds,
+                has_call: pb.ctx.has_call,
+                proof_deps: Vec::new(),
+                is_method_or_ctor: true,
+                body_start: m.body_start.unwrap_or(m.span),
+            });
+        }
+    } else if !suppressed && pre_cmds.iter().any(cmd_has_assert) {
         let has_call = pb.ctx.has_call;
         let proc = method_wf_proc(m, &params, &pb.locals, pre_cmds, has_call);
         pb.ctx.push_proc(proc);

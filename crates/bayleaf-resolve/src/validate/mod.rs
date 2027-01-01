@@ -118,6 +118,17 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
     let nullable_errors = traits::check_nullable_traits(ctx, &meta);
     meta.fail_modules(&nullable_errors);
     diags.extend(nullable_errors);
+    let mut trait_field_errors = Vec::new();
+    traits::check_trait_fields(pending, &meta, &mut trait_field_errors);
+    trait_field_errors.retain(|(span, _)| {
+        let module = pending.module_spans.module_at(*span);
+        !failed_names.contains(&module)
+            && !diags
+                .iter()
+                .any(|(other, _)| pending.module_spans.module_at(*other) == module)
+    });
+    meta.fail_modules(&trait_field_errors);
+    diags.extend(trait_field_errors);
     let termination_errors = termination::validate_termination(ctx, pending);
     meta.fail_modules(&termination_errors);
     diags.extend(termination_errors);

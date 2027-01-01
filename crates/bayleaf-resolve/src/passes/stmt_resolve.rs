@@ -39,7 +39,9 @@ use crate::passes::local_types::{check_value, method_kind, note_array};
 use crate::passes::mismatch::{
     Callee, Target, has_other_arguments, inferred, report, report_value, resolve_value, retarget,
 };
-use crate::passes::warnings::{warn_assert, warn_function, warn_method};
+use crate::passes::warnings::{
+    warn_assert, warn_function, warn_lemma_induction_trigger, warn_method,
+};
 
 pub fn resolve_all_bodies(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &DafnyOptions) {
     ctx.declaration_error_count = ctx.diagnostics.len();
@@ -1339,14 +1341,16 @@ pub fn is_lemma_kind(kind: MethodKind) -> bool {
 }
 
 /// Declares the implicit `_k` of least/greatest predicates and lemmas.
-fn bind_k_param(
+/// Returns the local ID and whether `_k` was explicitly declared as `nat`.
+fn bind_k_param_with_kind(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
     k_type: Option<&TypeExpr>,
-) -> LocalId {
+) -> (LocalId, bool) {
     let ty = k_type.map_or(Ty::Ordinal, |kt| {
         resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, kt)
     });
+    let is_nat = matches!(ty, Ty::Nat);
     let id = ctx.alloc_local();
     scope.insert(
         "_k".to_owned(),
@@ -1357,7 +1361,15 @@ fn bind_k_param(
             is_mutable: false,
         },
     );
-    id
+    (id, is_nat)
+}
+
+fn bind_k_param(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    k_type: Option<&TypeExpr>,
+) -> LocalId {
+    bind_k_param_with_kind(ctx, scope, k_type).0
 }
 
 fn resolve_param_defaults(ctx: &mut ResolverCtx, pending: &PendingUnits) {
@@ -1667,11 +1679,15 @@ fn resolve_method_bodies(
             scope.in_ghost_or_spec = true;
         }
         let m_k_param = matches!(m.kind, MethodKind::LeastLemma | MethodKind::GreatestLemma)
-            .then(|| bind_k_param(ctx, &mut scope, pm.decl.k_type.as_ref()));
+            .then(|| bind_k_param_with_kind(ctx, &mut scope, pm.decl.k_type.as_ref()));
         let warn_shadowing = ctx.enter_shadow_attr(&pm.decl.attrs);
         warn_method(ctx, pm.mod_idx, &pm.decl, &m);
         let (requires, ensures, decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pm.decl.specs, None);
+        if pm.decl.body.is_some() {
+            let name_span = pm.decl.name.as_ref().map_or(pm.decl.span, |n| n.span);
+            warn_lemma_induction_trigger(ctx, &pm.decl.attrs, &m, &ensures, name_span);
+        }
         let has_explicit_reads = pm
             .decl
             .specs
@@ -1692,7 +1708,8 @@ fn resolve_method_bodies(
         scope.in_ghost_or_spec = prev_ghost;
 
         if let Some(target) = ctx.method_mut(pm.id) {
-            target.k_param = m_k_param;
+            target.k_param = m_k_param.map(|(id, _)| id);
+            target.k_is_nat = m_k_param.is_some_and(|(_, is_nat)| is_nat);
             target.requires = requires;
             target.ensures = ensures;
             target.reads = reads;
@@ -2352,12 +2369,14 @@ pub fn resolve_block(
     scope: &mut LocalScope,
     block: &BlockStmt,
 ) -> Vec<TypedStmt> {
+    let saved_assert_labels = scope.assert_labels.clone();
     scope.push_frame();
     let mut out = resolve_stmts(ctx, scope, &block.stmts);
     if !scope.widened_locals.is_empty() {
         apply_widened_local_tys_stmts(&mut out, &scope.widened_locals);
     }
     scope.pop_frame();
+    scope.assert_labels = saved_assert_labels;
     out
 }
 
@@ -4785,6 +4804,7 @@ fn resolve_if_case_stmt(
 ) -> TypedStmt {
     let mut r_cases = Vec::with_capacity(cases.len());
     for (guard_vars, g, b, sp) in cases {
+        let saved_assert_labels = scope.assert_labels.clone();
         // The variables of the guard and the locals of the body share one scope.
         if guard_vars.is_empty() {
             scope.push_frame();
@@ -4793,6 +4813,7 @@ fn resolve_if_case_stmt(
         let rg = resolve_expr(ctx, scope, g, Some(&Ty::Bool));
         let mut rb = resolve_stmts(ctx, scope, b);
         scope.pop_frame();
+        scope.assert_labels = saved_assert_labels;
         let final_g = wrap_guard_vars_branch(ctx, r_binders, rg, &mut rb, *sp);
         r_cases.push((final_g, rb, *sp));
     }
@@ -4942,6 +4963,7 @@ fn resolve_match_stmt(
     let mut r_cases = Vec::with_capacity(cases.len());
     let (errors, mut pattern_errors) = (ctx.diagnostics.len(), Vec::new());
     for c in cases {
+        let saved_assert_labels = scope.assert_labels.clone();
         scope.push_frame();
         let before = ctx.diagnostics.len();
         let cur_scrut_ty = ctx.unifier.resolve(&r_scrut.ty);
@@ -4959,6 +4981,7 @@ fn resolve_match_stmt(
             ctx.drop_case_errors(after);
         }
         scope.pop_frame();
+        scope.assert_labels = saved_assert_labels;
         r_cases.push(TypedMatchCaseStmt {
             pattern: pat,
             body,

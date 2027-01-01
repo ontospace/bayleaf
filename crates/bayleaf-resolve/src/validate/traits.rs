@@ -91,6 +91,29 @@ pub(super) fn check_general_traits(
     }
 }
 
+pub(super) fn check_trait_fields(
+    pending: &PendingUnits,
+    meta: &ValidationMeta,
+    diags: &mut Vec<(Span, String)>,
+) {
+    for pending_decl in &pending.traits {
+        if meta.datatype_rules.is_reference_trait(pending_decl.id) {
+            continue;
+        }
+        for (field, _, is_included) in &pending_decl.fields {
+            if *is_included {
+                continue;
+            }
+            for (name, _) in &field.names {
+                diags.push((
+                    name.span,
+                    "mutable fields are allowed only in reference types (consider declaring the field as a 'const' or declaring the trait with 'extends object')".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
 pub(super) fn validate_traits_and_overrides(
     ctx: &ResolverCtx,
     pending: &PendingUnits,

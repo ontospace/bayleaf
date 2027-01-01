@@ -1,6 +1,6 @@
 # bayleaf
 
-A pure-Rust, drop-in replacement for upstream Dafny nightly (currently pinned to `nightly-2026-12-26-97b3bc0` in [.dafny-version](.dafny-version)) with `#![forbid(unsafe_code)]`. It runs in **Cloudflare Workers and any environment** via WebAssembly (`@ontoapp/bayleaf`), with single-binary native builds (statically bundled Z3 and the pinned Dafny nightly standard library) when supported.
+A pure-Rust, drop-in replacement for upstream Dafny nightly (currently pinned to `nightly-2026-12-28-60a6cc8` in [.dafny-version](.dafny-version)) with `#![forbid(unsafe_code)]`. It runs in **Cloudflare Workers and any environment** via WebAssembly (`@ontoapp/bayleaf`), with single-binary native builds (statically bundled Z3 and the pinned Dafny nightly standard library) when supported.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Playground](https://img.shields.io/badge/playground-try%20in%20browser-10b981.svg)](https://ontospace.github.io/bayleaf/)
@@ -148,6 +148,7 @@ PATH="$PWD/.cache/bayleaf-bin:$PATH" lsc check --backend=dafny path/to/file.ts
 
 ## Capabilities & Upstream Dafny Nightly Parity
 
+- `bayleaf` aims to keep 1:1 parity with the pinned upstream Dafny nightly (exit codes, diagnostics, verification verdicts, and compiled output). However, upstream Dafny is prone to crashing on some inputs (unhandled `.NET` exceptions, `SIGABRT`, or Boogie internal errors); in those cases, `bayleaf` will not crash — it finishes cleanly or reports a normal diagnostic, and records the upstream crash in [KNOWN_BUGS.md](KNOWN_BUGS.md).
 - Defects of pinned upstream Dafny nightly, and how `bayleaf` behaves for each, are in [KNOWN_BUGS.md](KNOWN_BUGS.md).
 - Drop-in CLI (`argv[0]` dispatch when symlinked as `dafny`), modern and legacy `/flag:val` options, exit codes `0..5`, UTF-16 diagnostic spans, and exact upstream Dafny nightly diagnostics and related locations.
 - Full command surface: `verify`, `resolve`, `translate`, `build`, `run`, `test`, `format`, `audit`, `measure-complexity`, `server` (LSP), `doc`, `generate-tests`, `find-dead-code`, and `merge-coverage-reports`.
@@ -155,9 +156,9 @@ PATH="$PWD/.cache/bayleaf-bin:$PATH" lsc check --backend=dafny path/to/file.ts
 - Single-threaded, zero-filesystem WebAssembly build (`@ontoapp/bayleaf` / `bayleaf-wasm`) for Cloudflare Workers (`workerd`), browsers, Bun, and Node, with native binaries when supported.
 - Bundled upstream Dafny nightly standard library `.doo` archives and statically linked in-process Z3 solver on native targets.
 - Code generation across all six Dafny targets: Rust (`rs`), JavaScript (`js`), Python (`py`), Go (`go`), C# (`cs`), and Java (`java`).
-- Verified against the pinned upstream Dafny nightly (`nightly-2026-12-26-97b3bc0`) LitTest suite:
-  - Parse and resolve: `1767/1767` (`100.0%`, `353` negative parse/resolve cases matched, `112` non-standalone/CLI tests skipped)
-  - Verify: `807/807` (`100.0%`, `0` timeouts, `0` SMT-LIB errors, `666` non-verify/error tests skipped)
+- Verified against the pinned upstream Dafny nightly (`nightly-2026-12-28-60a6cc8`) LitTest suite:
+  - Parse and resolve: `1870/1870` (`100.0%`, `368` negative parse/resolve cases matched, `126` non-standalone/CLI tests skipped)
+  - Verify: `869/869` (`100.0%`, `0` timeouts, `0` SMT-LIB errors, `700` non-verify/error tests skipped)
   - Compile and execute: `44/44` on `rs` and `45/45` on `js` (`100.0%`). A test that Dafny refuses for a target passes if `bayleaf` refuses it with the same exit code; for features that Dafny does not support, the first error must also be the same.
   - Mutation soundness: `12/12` broken proofs rejected with exit code `4`, `0` false accepts
 - Release builds use fat LTO (`lto = "fat"`, `codegen-units = 1`) and Profile-Guided Optimization (`just build-pgo`), plus an `Unsat`-only shared-preamble Z3 fast path and bounded pure-Rust prover slicing (explicit `{:rlimit}` VCs always go to Z3).
@@ -234,7 +235,7 @@ flowchart LR
 
 ## Upstream Dafny Sync
 
-`bayleaf` pins its target upstream Dafny nightly release in [.dafny-version](.dafny-version) (`nightly-2026-12-26-97b3bc0`) and includes scripts to check, diff, and pull upstream test suites, `DafnyPrelude.bpl`, and `.doo` archives. See [docs/upstream-sync.md](docs/upstream-sync.md).
+`bayleaf` pins its target upstream Dafny nightly release in [.dafny-version](.dafny-version) (`nightly-2026-12-28-60a6cc8`) and includes scripts to check, diff, and pull upstream test suites, `DafnyPrelude.bpl`, and `.doo` archives. See [docs/upstream-sync.md](docs/upstream-sync.md).
 
 ## License
 

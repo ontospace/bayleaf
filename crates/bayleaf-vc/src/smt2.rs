@@ -78,10 +78,18 @@ const SET_THEORY: &str = "\
 (declare-fun MapSelect (DafnySet DafnyBox) Bool)
 ";
 
+/// `DafnyMultiSet` matches upstream Dafny's uninterpreted `MultiSet` sort so Z3's array theory
+/// does not trigger quadratic `array-ext-ax` splits on `MultiSet#FromSeq(Seq#FromArray(...))`.
+const MULTISET_THEORY: &str = "\
+(declare-sort DafnyMultiSet 0)
+(declare-fun MapSelect (DafnyMultiSet DafnyBox) Int)
+(declare-fun MapStore (DafnyMultiSet DafnyBox Int) DafnyMultiSet)
+(assert (forall ((m DafnyMultiSet) (x DafnyBox) (v Int)) (! (= (MapSelect (MapStore m x v) x) v) :weight 0)))
+(assert (forall ((m DafnyMultiSet) (x DafnyBox) (y DafnyBox) (v Int)) (! (or (= x y) (= (MapSelect (MapStore m x v) y) (MapSelect m y))) :weight 0)))
+";
+
 /// The names of the array functions for the maps that stay arrays.
 const ARRAY_MAPS: &str = "\
-(define-fun MapSelect ((m (Array DafnyBox Int)) (x DafnyBox)) Int (select m x))
-(define-fun MapStore ((m (Array DafnyBox Int)) (x DafnyBox) (v Int)) (Array DafnyBox Int) (store m x v))
 (define-fun MapSelect ((m (Array DafnyBox DafnyBox)) (x DafnyBox)) DafnyBox (select m x))
 (define-fun MapStore ((m (Array DafnyBox DafnyBox)) (x DafnyBox) (v DafnyBox)) (Array DafnyBox DafnyBox) (store m x v))
 ";
@@ -90,15 +98,17 @@ const ARRAY_MAPS: &str = "\
 /// stay without them: an unused axiom or symbol changes the order of the proof search.
 fn insert_map_theories(out: &mut String, start: usize) {
     let uses = |name| out.get(start..).is_some_and(|text| text.contains(name));
-    let (uses_heap, uses_sets, uses_maps) = (
+    let (uses_heap, uses_sets, uses_multisets, uses_maps) = (
         uses("DafnyHeap"),
         uses("DafnySet"),
+        uses("DafnyMultiSet"),
         uses("(Array DafnyBox "),
     );
-    if uses_heap || uses_sets || uses_maps {
+    if uses_heap || uses_sets || uses_multisets || uses_maps {
         let mut prefix = String::with_capacity(
             usize::from(uses_heap) * HEAP_THEORY.len()
                 + usize::from(uses_sets) * SET_THEORY.len()
+                + usize::from(uses_multisets) * MULTISET_THEORY.len()
                 + usize::from(uses_maps) * ARRAY_MAPS.len(),
         );
         if uses_heap {
@@ -106,6 +116,9 @@ fn insert_map_theories(out: &mut String, start: usize) {
         }
         if uses_sets {
             prefix.push_str(SET_THEORY);
+        }
+        if uses_multisets {
+            prefix.push_str(MULTISET_THEORY);
         }
         if uses_maps {
             prefix.push_str(ARRAY_MAPS);
@@ -582,13 +595,12 @@ fn write_batch_plans(out: &mut String, items: &[(&VcPlan, &PrunedDecls<'_>)]) {
     let mut local_sets = Vec::with_capacity(items.len());
     for (k, (plan, _)) in items.iter().enumerate() {
         let prefix = format!("b{k}_");
-        let mut locals: HashSet<&str> =
-            HashSet::with_capacity(plan.dsa_vars.len() + plan.bool_defs.len());
+        let use_wp = plan.wp_goal.is_some() && plan.track_ids.is_empty();
+        let mut locals: HashSet<&str> = HashSet::with_capacity(
+            plan.dsa_vars.len() + if use_wp { 0 } else { plan.bool_defs.len() },
+        );
         for (vname, _) in &plan.dsa_vars {
             locals.insert(vname.as_str());
-        }
-        for (bname, _) in &plan.bool_defs {
-            locals.insert(bname.as_str());
         }
         for (vname, vsort) in &plan.dsa_vars {
             out.push_str("(declare-const ");
@@ -597,18 +609,23 @@ fn write_batch_plans(out: &mut String, items: &[(&VcPlan, &PrunedDecls<'_>)]) {
             write_smt_sort(out, vsort);
             out.push_str(")\n");
         }
-        for (bname, _) in &plan.bool_defs {
-            out.push_str("(declare-const ");
-            write_smt_sym_prefixed(out, &prefix, bname);
-            out.push_str(" Bool)\n");
-        }
-        let mut shadowed = Vec::new();
-        for (bname, bdef) in &plan.bool_defs {
-            out.push_str("(assert (= ");
-            write_smt_sym_prefixed(out, &prefix, bname);
-            out.push(' ');
-            write_smt_expr_prefixed(out, bdef, &prefix, &locals, &mut shadowed);
-            out.push_str("))\n");
+        if !use_wp {
+            for (bname, _) in &plan.bool_defs {
+                locals.insert(bname.as_str());
+            }
+            for (bname, _) in &plan.bool_defs {
+                out.push_str("(declare-const ");
+                write_smt_sym_prefixed(out, &prefix, bname);
+                out.push_str(" Bool)\n");
+            }
+            let mut shadowed = Vec::new();
+            for (bname, bdef) in &plan.bool_defs {
+                out.push_str("(assert (= ");
+                write_smt_sym_prefixed(out, &prefix, bname);
+                out.push(' ');
+                write_smt_expr_prefixed(out, bdef, &prefix, &locals, &mut shadowed);
+                out.push_str("))\n");
+            }
         }
         prefixes.push(prefix);
         local_sets.push(locals);
@@ -616,25 +633,24 @@ fn write_batch_plans(out: &mut String, items: &[(&VcPlan, &PrunedDecls<'_>)]) {
 
     let mut shadowed = Vec::new();
     if items.len() == 1 {
+        let plan = items[0].0;
+        let goal = plan
+            .wp_goal
+            .as_ref()
+            .filter(|_| plan.track_ids.is_empty())
+            .unwrap_or(&plan.goal_formula);
         out.push_str("(assert ");
-        write_smt_expr_prefixed(
-            out,
-            &items[0].0.goal_formula,
-            &prefixes[0],
-            &local_sets[0],
-            &mut shadowed,
-        );
+        write_smt_expr_prefixed(out, goal, &prefixes[0], &local_sets[0], &mut shadowed);
         out.push_str(")\n(check-sat)\n");
     } else {
         for (k, (plan, _)) in items.iter().enumerate() {
+            let goal = plan
+                .wp_goal
+                .as_ref()
+                .filter(|_| plan.track_ids.is_empty())
+                .unwrap_or(&plan.goal_formula);
             let _ = write!(out, "(assert (=> bayleaf_batch_{k} ");
-            write_smt_expr_prefixed(
-                out,
-                &plan.goal_formula,
-                &prefixes[k],
-                &local_sets[k],
-                &mut shadowed,
-            );
+            write_smt_expr_prefixed(out, goal, &prefixes[k], &local_sets[k], &mut shadowed);
             out.push_str("))\n");
         }
         out.push_str("(check-sat)\n");
@@ -660,6 +676,7 @@ pub fn emit_shared_preamble(
     out.push_str(CORE_SORTS_HEADER);
     out.push_str(HEAP_THEORY);
     out.push_str(SET_THEORY);
+    out.push_str(MULTISET_THEORY);
     out.push_str(ARRAY_MAPS);
 
     write_decls(&mut out, &cache.entries(shared_indices.iter().copied()));
@@ -754,6 +771,45 @@ pub fn emit_vc_delta_smt2<S: std::hash::BuildHasher>(
     }
     write_plan_tail(&mut out, plan);
     out
+}
+
+/// Emit the polarity-pure backward WP SMT-LIB2 script for `plan`, when available.
+///
+/// The script is `unsat` iff every assertion in `plan` holds; it omits `bool_defs` and
+/// `bayleaf_fail_*` bi-implications, keeping quantifier polarities pure for Z3.
+#[must_use]
+pub fn emit_wp_smt2_cached(
+    plan: &VcPlan,
+    pruned: &PrunedDecls<'_>,
+    cache: &DeclSmtCache<'_>,
+    opts: &DafnyOptions,
+) -> Option<String> {
+    if !plan.track_ids.is_empty() {
+        return None;
+    }
+    let wp_goal = plan.wp_goal.as_ref()?;
+    let mut out = String::with_capacity(32_768);
+    write_header_options(&mut out, plan, opts);
+    let start = out.len();
+    let decls: Vec<_> = pruned
+        .indices
+        .iter()
+        .zip(&pruned.decls)
+        .map(|(&idx, &decl)| (decl, cache.get(idx)))
+        .collect();
+    write_decls(&mut out, &decls);
+    for (vname, vsort) in &plan.dsa_vars {
+        out.push_str("(declare-const ");
+        write_smt_sym(&mut out, vname);
+        out.push(' ');
+        write_smt_sort(&mut out, vsort);
+        out.push_str(")\n");
+    }
+    out.push_str("(assert ");
+    write_smt_expr(&mut out, wp_goal);
+    out.push_str(")\n(check-sat)\n");
+    insert_map_theories(&mut out, start);
+    Some(out)
 }
 
 #[must_use]
@@ -1017,7 +1073,7 @@ fn write_smt_sort(out: &mut String, sort: &BoogieSort) {
         BoogieSort::LayerType => out.push_str("DafnyLayer"),
         BoogieSort::Seq => out.push_str("DafnySeq"),
         BoogieSort::Set => out.push_str("DafnySet"),
-        BoogieSort::MultiSet => out.push_str("(Array DafnyBox Int)"),
+        BoogieSort::MultiSet => out.push_str("DafnyMultiSet"),
         BoogieSort::Map => out.push_str("DafnyMap"),
         BoogieSort::Datatype => out.push_str("DafnyDt"),
         BoogieSort::Handle => out.push_str("DafnyHandle"),
@@ -1485,6 +1541,7 @@ mod tests {
                 None,
                 BoogieExpr::bin(BBinOp::Eq, BoogieExpr::var("x__0"), BoogieExpr::var("x__0")),
             ),
+            wp_goal: None,
             resource_limit: None,
             time_limit: None,
             revealed: None,
@@ -1500,6 +1557,7 @@ mod tests {
             assertions: Vec::new(),
             parts: None,
             goal_formula: BoogieExpr::var("bayleaf_fail_0"),
+            wp_goal: None,
             resource_limit: None,
             time_limit: None,
             revealed: None,
@@ -1549,6 +1607,7 @@ mod tests {
             assertions: Vec::new(),
             parts: None,
             goal_formula: BoogieExpr::BoolLit(true),
+            wp_goal: None,
             resource_limit: None,
             time_limit: None,
             revealed: None,
@@ -1561,6 +1620,7 @@ mod tests {
             assertions: Vec::new(),
             parts: None,
             goal_formula: BoogieExpr::BoolLit(true),
+            wp_goal: None,
             resource_limit: None,
             time_limit: None,
             revealed: None,

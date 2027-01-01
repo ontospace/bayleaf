@@ -1,6 +1,6 @@
 # Keeping Parity with Upstream Dafny
 
-`bayleaf` tracks and pins the latest upstream `dafny-lang/dafny` **nightly** build identifier in [.dafny-version](../.dafny-version) (format `nightly-YYYY-MM-DD-<shortsha>`, currently `nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) rather than pinning to `4.11.0`. Scripts automate installing the matching oracle binary, checking out upstream `LitTest` suites, and pulling `DafnyPrelude.bpl` and precompiled standard library `.doo` archives so syncing new nightlies stays repeatable.
+`bayleaf` tracks and pins the latest upstream `dafny-lang/dafny` **nightly** build identifier in [.dafny-version](../.dafny-version) (format `nightly-YYYY-MM-DD-<shortsha>`, currently `nightly-2026-12-28-60a6cc8` / `4.11.1+60a6cc8` with Boogie `3.5.8`) rather than pinning to `4.11.0`. Scripts automate installing the matching oracle binary, checking out upstream `LitTest` suites, and pulling `DafnyPrelude.bpl` and precompiled standard library `.doo` archives so syncing new nightlies stays repeatable.
 
 ## Quick Workflow
 
@@ -22,8 +22,8 @@ PATH="$PWD/.dafny-bin/dafny:$PATH" just parity
 To inspect or pull a specific nightly build identifier, tag, or commit instead of the latest nightly:
 
 ```bash
-just upstream-diff nightly-2026-12-26-97b3bc0 --out /tmp/dafny-diff.md
-just sync-dafny nightly-2026-12-26-97b3bc0
+just upstream-diff nightly-2026-12-28-60a6cc8 --out /tmp/dafny-diff.md
+just sync-dafny nightly-2026-12-28-60a6cc8
 just setup-dafny
 PATH="$PWD/.dafny-bin/dafny:$PATH" just parity
 ```
@@ -32,8 +32,9 @@ PATH="$PWD/.dafny-bin/dafny:$PATH" just parity
 
 When `--apply` syncs a nightly identifier, it fetches `DafnyPrelude.bpl` directly at the nightly's commit SHA, extracts `DafnyStandardLibraries*.doo` from the `nightly` GitHub release zip, reads `dafny_version` from `manifest.toml` inside `DafnyStandardLibraries.doo` (or `<VersionPrefix>` from `Source/Directory.Build.props` when `--skip-doo` is passed), and sets:
 
-- `DAFNY_COMPAT_VERSION` in `crates/bayleaf-driver/src/lib.rs` to `<prefix>+<shortsha>` (e.g. `4.11.1+97b3bc0`)
+- `DAFNY_COMPAT_VERSION` in `crates/bayleaf-driver/src/lib.rs` to `<prefix>+<shortsha>` (e.g. `4.11.1+60a6cc8`)
 - `BUNDLED_DAFNY_VERSION` in `crates/bayleaf-syntax/src/doo.rs` to `<prefix>.0` (e.g. `4.11.1.0`)
+- `README.md`, `AGENTS.md`, and `docs/upstream-sync.md` nightly IDs and `<prefix>+<shortsha>` references (verified via `scripts/sync_upstream_dafny.sh --check-docs`)
 - `.dafny-version` to `nightly-YYYY-MM-DD-<shortsha>`
 
 ## Upstream-to-bayleaf Crate Map

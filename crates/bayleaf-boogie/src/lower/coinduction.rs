@@ -272,46 +272,93 @@ pub fn emit_codatatype_eq_decls(ctx: &mut LowerCtx<'_>, dt: &DatatypeHir, dt_use
         uses: uses.clone(),
     });
 
-    // Step axiom (0 < k): C#EqualPrefix($LS($ly), k, a, b) <==> disjunction over ctors
+    // Step axiom (0 < k && !ORD#IsLimit(k)) and limit structural axiom (0 < k && ORD#IsLimit(k)):
+    // C#EqualPrefix($LS($ly), k, a, b) <==> disjunction over ctors. At a positive limit ordinal,
+    // recursive codatatype fields stay at `k` while fuel strictly decreases (`$LS($ly) -> $ly`).
     let k_minus_1 = BoogieExpr::bin(BBinOp::Sub, k.clone(), BoogieExpr::int(1));
-    let mut ctor_disj = Vec::with_capacity(dt.ctors.len());
-    for ctor in &dt.ctors {
-        let disc = format!("is#{}.{}", dt.boogie_name, ctor.name);
-        let mut conj = vec![
-            BoogieExpr::app(&disc, vec![a.clone()]),
-            BoogieExpr::app(&disc, vec![b.clone()]),
-        ];
-        for field in &ctor.params {
-            let dest = super::dt_destructor_name(dt, &field.name);
-            let fa = BoogieExpr::app(&dest, vec![a.clone()]);
-            let fb = BoogieExpr::app(&dest, vec![b.clone()]);
-            let field_eq = if let Ty::Datatype { id: fid, .. } = field.ty.unwrap_subset_base()
-                && let Some(fdt) = ctx.datatypes_by_id.get(fid)
-                && fdt.is_codatatype
-            {
-                BoogieExpr::app(
-                    format!("{}#EqualPrefix", fdt.boogie_name),
-                    vec![ly.clone(), k_minus_1.clone(), fa, fb],
-                )
-            } else {
-                ctx.eq_expr(fa, fb, &field.ty)
-            };
-            conj.push(field_eq);
+    let build_ctor_rhs = |ctx: &mut LowerCtx<'_>, field_k: &BoogieExpr| {
+        let mut ctor_disj = Vec::with_capacity(dt.ctors.len());
+        for ctor in &dt.ctors {
+            let disc = format!("is#{}.{}", dt.boogie_name, ctor.name);
+            let mut conj = vec![
+                BoogieExpr::app(&disc, vec![a.clone()]),
+                BoogieExpr::app(&disc, vec![b.clone()]),
+            ];
+            for field in &ctor.params {
+                let dest = super::dt_destructor_name(dt, &field.name);
+                let fa = BoogieExpr::app(&dest, vec![a.clone()]);
+                let fb = BoogieExpr::app(&dest, vec![b.clone()]);
+                let field_eq = if let Ty::Datatype { id: fid, .. } = field.ty.unwrap_subset_base()
+                    && let Some(fdt) = ctx.datatypes_by_id.get(fid)
+                    && fdt.is_codatatype
+                {
+                    BoogieExpr::app(
+                        format!("{}#EqualPrefix", fdt.boogie_name),
+                        vec![ly.clone(), field_k.clone(), fa, fb],
+                    )
+                } else {
+                    ctx.eq_expr(fa, fb, &field.ty)
+                };
+                conj.push(field_eq);
+            }
+            ctor_disj.push(conjunction(conj));
         }
-        ctor_disj.push(conjunction(conj));
-    }
-    let rhs = ctor_disj
-        .into_iter()
-        .reduce(BoogieExpr::or)
-        .unwrap_or(BoogieExpr::BoolLit(false));
+        ctor_disj
+            .into_iter()
+            .reduce(BoogieExpr::or)
+            .unwrap_or(BoogieExpr::BoolLit(false))
+    };
+    let rhs = build_ctor_rhs(ctx, &k_minus_1);
+    let rhs_at_k = build_ctor_rhs(ctx, &k);
+    let k_pos = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), k.clone());
+    let k_is_lim = BoogieExpr::app("ORD#IsLimit", vec![k.clone()]);
     ctx.decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             ly_k_ab_vars.clone(),
             vec![vec![step_app.clone()]],
             None,
             BoogieExpr::implies(
-                BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), k.clone()),
-                BoogieExpr::bin(BBinOp::Equiv, step_app, rhs),
+                BoogieExpr::and(k_pos.clone(), BoogieExpr::not(k_is_lim.clone())),
+                BoogieExpr::bin(BBinOp::Equiv, step_app.clone(), rhs),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    let m_var = BoogieExpr::var("$m");
+    let eq_m = BoogieExpr::app(
+        &eq_prefix,
+        vec![ly.clone(), m_var.clone(), a.clone(), b.clone()],
+    );
+    let m_bounds = BoogieExpr::and(
+        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), m_var.clone()),
+        BoogieExpr::bin(BBinOp::Lt, m_var, k.clone()),
+    );
+    let limit_rhs = BoogieExpr::forall(
+        vec![("$m".to_owned(), BoogieSort::Int)],
+        vec![vec![eq_m.clone()]],
+        None,
+        BoogieExpr::implies(m_bounds, eq_m),
+    );
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            ly_k_ab_vars.clone(),
+            vec![vec![step_app.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(k_pos.clone(), k_is_lim.clone()),
+                BoogieExpr::bin(BBinOp::Equiv, step_app.clone(), limit_rhs),
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            ly_k_ab_vars.clone(),
+            vec![vec![step_app.clone()]],
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(k_pos, k_is_lim),
+                BoogieExpr::bin(BBinOp::Equiv, step_app, rhs_at_k),
             ),
         ),
         uses: uses.clone(),
@@ -922,6 +969,65 @@ fn collect_focal_walk(
 
 fn is_codatatype_expr(ctx: &LowerCtx<'_>, expr: &TypedExpr) -> bool {
     returns_codatatype_ty(ctx, &expr.ty)
+}
+
+/// Emits the limit-ordinal coinduction hypothesis (`forall 0 <= $coind_k < _k`) for a
+/// non-`[nat]` `greatest lemma`.
+///
+/// Matches upstream Dafny: `{:induction false}` only disables the successor-step auto-IH,
+/// not the limit-ordinal continuity hypothesis, and lemma parameters stay fixed at their
+/// entry values.
+pub fn emit_coinduction_limit_ih<S: std::hash::BuildHasher + Clone>(
+    ctx: &mut LowerCtx<'_>,
+    m: &bayleaf_resolve::MethodHir,
+    k_ref: &TypedExpr,
+    _uses_heap: bool,
+    base_env: &std::collections::HashMap<LocalId, BoogieExpr, S>,
+    out: &mut Vec<crate::ir::ast::BoogieCmd>,
+) {
+    if m.ensures.is_empty()
+        || !m.modifies.is_empty()
+        || m.kind != bayleaf_syntax::MethodKind::GreatestLemma
+    {
+        return;
+    }
+    let coind_k_id = LocalId(9_650_000 + m.id.0);
+    let coind_k_name = "$coind_k".to_owned();
+    let coind_k_var = BoogieExpr::var(&coind_k_name);
+    let coind_k_typed = TypedExpr {
+        kind: TypedExprKind::Local(coind_k_id, coind_k_name.clone()),
+        ty: k_ref.ty.clone(),
+        span: m.span,
+    };
+    let mut ih_env = base_env.clone();
+    ih_env.insert(coind_k_id, coind_k_var.clone());
+    let lz = BoogieExpr::var("$LZ");
+    let outer_k = lower_expr(ctx, k_ref, base_env, Some(lz.clone()));
+    let k_guard = BoogieExpr::and(
+        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), coind_k_var.clone()),
+        BoogieExpr::bin(BBinOp::Lt, coind_k_var, outer_k),
+    );
+    let ens_terms: Vec<BoogieExpr> = m
+        .ensures
+        .iter()
+        .map(|e| {
+            let rw = rewrite_greatest_focal(ctx, &e.expr, &coind_k_typed, true);
+            lower_expr(ctx, &rw, &ih_env, Some(lz.clone()))
+        })
+        .collect();
+    let ens_conj = conjunction(ens_terms);
+    let formula = BoogieExpr::implies(k_guard, ens_conj.clone());
+    let bound: HashSet<String> = std::iter::once(coind_k_name.clone()).collect();
+    let mut triggers = synthesize_boogie_triggers(&ens_conj, &bound);
+    if triggers.is_empty() {
+        triggers = synthesize_boogie_triggers(&formula, &bound);
+    }
+    out.push(crate::ir::ast::BoogieCmd::Assume(BoogieExpr::forall(
+        vec![(coind_k_name, BoogieSort::Int)],
+        triggers,
+        None,
+        formula,
+    )));
 }
 
 /// Emits the automatic coinduction hypothesis (at `_k - 1`, plus optional `_k` with explicit decreases)

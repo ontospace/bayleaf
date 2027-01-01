@@ -1,0 +1,125 @@
+# Pre-existing non-crash corpus diffs vs pinned upstream Dafny nightly (.dafny-version).
+# Burn-down list: zero bayleaf crashes are allowed, and any new diff fails CI.
+# Entries that start matching are reported as [fixed-known-diff] so they can be removed.
+
+# --- dafnybench ---
+AssertivePrograming_tmp_tmpwf43uz0e_DivMode_Unary.dfy
+BPTree-verif_tmp_tmpq1z6xm1d_Utils.dfy
+BelowZero.dfy
+CVS-Projto1_tmp_tmpb1o0bu8z_fact.dfy
+CVS-handout1_tmp_tmptm52no3k_1.dfy
+Clover_convert_map_key.dfy
+Clover_even_list.dfy
+Clover_insert.dfy
+Correctness_tmp_tmpwqvg5q_4_MethodCalls_q1.dfy
+Dafny-Practice_tmp_tmphnmt4ovh_BST.dfy
+Dafny-VMC_tmp_tmpzgqv0i1u_src_Math_Exponential.dfy
+DafnyPrograms_tmp_tmp74_f9k_c_automaton.dfy
+DafnyProjects_tmp_tmp2acw_s4s_CombNK.dfy
+FMSE-2022-2023_tmp_tmp6_x_ba46_Lab1_Lab1.dfy
+FMSE-2022-2023_tmp_tmp6_x_ba46_Lab2_Lab2.dfy
+FMSE-2022-2023_tmp_tmp6_x_ba46_Lab3_Lab3.dfy
+Formal-Verification-Project_tmp_tmp9gmwsmyp_strings3.dfy
+FormalMethods_tmp_tmpvda2r3_o_dafny_Invariants_ex2.dfy
+MFDS_tmp_tmpvvr5y1t9_Assignments_Ass-1-2020-21-Sol-eGela.dfy
+MFES_2021_tmp_tmpuljn8zd9_PracticalClasses_TP3_2_Insertion_Sort.dfy
+Metodos_Formais_tmp_tmpbez22nnn_Aula_2_ex2.dfy
+Metodos_Formais_tmp_tmpql2hwcsh_Invariantes_potencia.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_algorithms and leetcode_examples_relativeOrder.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_algorithms and leetcode_leetcode_BoatsToSavePeople.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_algorithms and leetcode_leetcode_FindPivotIndex.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_algorithms and leetcode_leetcode_stairClimbing.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_algorithms and leetcode_math_pearson.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_from dafny main repo_dafny2_StoreAndRetrieve.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_from dafny main repo_dafny3_CachedContainer.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_from dafny main repo_dafny3_InfiniteTrees.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_from dafny main repo_dafny3_Streams.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_mathematical objects verification_examples_fast_exp.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_mathematical objects verification_examples_library.dfy
+Program-Verification-Dataset_tmp_tmpgbdrlnu__Dafny_verified algorithms_inductive_props.dfy
+SENG2011_tmp_tmpgk5jq85q_ass2_ex5.dfy
+SiLemma_tmp_tmpfxtryv2w_utils.dfy
+Software-building-and-verification-Projects_tmp_tmp5tm1srrn_CVS-projeto_handout2.dfy
+WrappedEther.dfy
+circular-queue-implemetation_tmp_tmpnulfdc9l_Queue.dfy
+dafl_tmp_tmp_r3_8w3y_dafny_examples_dafny0_DividedConstructors.dfy
+dafl_tmp_tmp_r3_8w3y_dafny_examples_dafny0_PrecedenceLinter.dfy
+dafleet_tmp_tmpa2e4kb9v_0001-0050_0003-longest-substring-without-repeating-characters.dfy
+dafleet_tmp_tmpa2e4kb9v_0001-0050_0005-longest-palindromic-substring.dfy
+dafny-exercise_tmp_tmpouftptir_prac1_ex2.dfy
+dafny-exercises_tmp_tmp5mvrowrx_leetcode_26-remove-duplicates-from-sorted-array.dfy
+dafny-language-server_tmp_tmpkir0kenl_Test_dafny3_InductionVsCoinduction.dfy
+dafny-language-server_tmp_tmpkir0kenl_Test_dafny4_git-issue133.dfy
+dafny-language-server_tmp_tmpkir0kenl_Test_dafny4_git-issue67.dfy
+dafny-language-server_tmp_tmpkir0kenl_Test_hofs_SumSum.dfy
+dafny-mini-project_tmp_tmpjxr3wzqh_src_project2a.dfy
+dafny-rope_tmp_tmpl4v_njmy_Rope.dfy
+dafny-sandbox_tmp_tmp3tu2bu8a_Stlc.dfy
+dafny-synthesis_task_id_290.dfy
+dafny-synthesis_task_id_457.dfy
+dafny-synthesis_task_id_566.dfy
+dafny-synthesis_task_id_586.dfy
+dafny_examples_tmp_tmp8qotd4ez_leetcode_0027-remove-element.dfy
+dafny_projects_tmp_tmpjutqwjv4_tutorial_tutorial.dfy
+dafny_tmp_tmp59p638nn_examples_derangement.dfy
+feup-mfes_tmp_tmp6_a1y5a5_examples_SelectionSort.dfy
+formal-methods-in-software-engineering_tmp_tmpe7fjnek6_Labs2_gr2.dfy
+formal-methods-in-software-engineering_tmp_tmpe7fjnek6_Labs4_gr2.dfy
+fv2020-tms_tmp_tmpnp85b47l_modeling_concurrency_safety.dfy
+fv2020-tms_tmp_tmpnp85b47l_simple_tm.dfy
+ironsync-osdi2023_tmp_tmpx80antoe_lib_Marshalling_Math.dfy
+llm-verified-eval_tmp_tmpd2deqn_i_dafny_3.dfy
+protocol-verification-fa2023_tmp_tmpw6hy3mjp_demos_ch03_nim_v3.dfy
+protocol-verification-fa2023_tmp_tmpw6hy3mjp_demos_ch04_invariant_proof.dfy
+protocol-verification-fa2023_tmp_tmpw6hy3mjp_demos_ch04_leader_election.dfy
+protocol-verification-fa2023_tmp_tmpw6hy3mjp_demos_ch04_toy_consensus.dfy
+protocol-verification-fa2023_tmp_tmpw6hy3mjp_exercises_chapter04-invariants_ch03exercise03.dfy
+pucrs-metodos-formais-t1_tmp_tmp7gvq3cw4_fila.dfy
+software-specification-p1_tmp_tmpz9x6mpxb_BoilerPlate_Ex1.dfy
+specTesting_tmp_tmpueam35lx_examples_binary_search_binary_search_specs.dfy
+specTesting_tmp_tmpueam35lx_examples_sort_sort.dfy
+stunning-palm-tree_tmp_tmpr84c2iwh_ch10.dfy
+test-generation-examples_tmp_tmptwyqofrp_IntegerSet_dafny_IntegerSet.dfy
+veri-sparse_tmp_tmp15fywna6_dafny_dspmspv.dfy
+veri-sparse_tmp_tmp15fywna6_dafny_spmv.dfy
+vmware-verification-2023_tmp_tmpoou5u54i_demos_leader_election.dfy
+
+# --- evoting ---
+ev/BaldwinBordaCount/CountVotes.dfy
+ev/BaldwinBordaCount/EliminateLowestCandidate.dfy
+ev/BaldwinBordaCount/GetHighestCandidates.dfy
+ev/BaldwinBordaCount/SortCandidatesHelper.dfy
+ev/SingleTransferableVote/CalculateTotalValue.dfy
+ev/SingleTransferableVote/GetIndices.dfy
+ev/SingleTransferableVote/RemoveCandidate.dfy
+ev/SingleTransferableVote/TransferVotes.dfy
+ev/SingleTransferableVote/UpdateFactors.dfy
+
+# --- humaneval ---
+he/004-mean_absolute_deviation.dfy
+he/006-parse_nested_parens.dfy
+he/012-longest.dfy
+he/020-find_closest_elements.dfy
+he/025-factorize.dfy
+he/026-remove_duplicates.dfy
+he/036-fizz_buzz.dfy
+he/064-vowels_count.dfy
+he/065-circular_shift.dfy
+he/069-search.dfy
+he/073-smallest_change.dfy
+he/075-is_multiply_prime.dfy
+he/076-is_simple_power.dfy
+he/079-decimal_to_binary.dfy
+he/098-count_upper.dfy
+he/107-even_odd_palindrome.dfy
+he/108-count_nums.dfy
+he/111-histogram.dfy
+he/120-maximum.dfy
+he/121-solution.dfy
+he/126-is_sorted.dfy
+he/149-sorted_list_sum.dfy
+he/158-find_max.dfy
+
+# --- mpi ---
+mpi/Example
+mpi/LinearConvection

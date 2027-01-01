@@ -1,0 +1,5 @@
+# Fixtures confirmed to crash pinned upstream Dafny nightly (4.11.1+60a6cc8).
+# bayleaf is still required NOT to crash on these files; only the oracle comparison is skipped.
+# Tracked in KNOWN_BUGS.md.
+crates/bayleaf-driver/tests/fixtures/iterators/new_members.dfy
+crates/bayleaf-driver/tests/fixtures/options/warn/bodies.dfy

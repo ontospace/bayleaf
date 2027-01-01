@@ -159,7 +159,7 @@ pub fn resolve_units(
     } else {
         Vec::new()
     };
-    passes::shadow::finish_warnings(&mut ctx, units, late);
+    passes::shadow::finish_warnings(&mut ctx, units, &pending.module_spans, late);
     let modules = &ctx.program.refining_modules;
     let locate = |diagnostics: Vec<Diagnostic>| -> Vec<Diagnostic> {
         (diagnostics.into_iter())

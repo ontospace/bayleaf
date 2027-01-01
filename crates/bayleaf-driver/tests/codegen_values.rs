@@ -51,7 +51,7 @@ method Main() {
 /// Dafny's Python code loses the value of a trait constant whose name is a Python word.
 #[test]
 fn python_words_as_trait_constants() {
-    let src = r#"trait T { const id: int const len: int const range: int const lambda: int const normal: int const None: int const str: string const self: int const a_b: int const a': int var pass: int const list: seq<int> }
+    let src = r#"trait T extends object { const id: int const len: int const range: int const lambda: int const normal: int const None: int const str: string const self: int const a_b: int const a': int var pass: int const list: seq<int> }
 class C extends T { const global: int constructor () { id := 1; len := 2; range := 3; lambda := 4; normal := 5; None := 6; str := "s"; self := 7; a_b := 8; a' := 9; pass := 10; list := [11]; global := 13; } }
 method Main() { var c := new C(); print c.id, " ", c.len, " ", c.range, " ", c.lambda, " ", c.normal, " ", c.None, " ", c.str, " ", c.self, " ", c.a_b, " ", c.a', " ", c.pass, " ", c.list, " ", c.global, "\n"; }
 "#;

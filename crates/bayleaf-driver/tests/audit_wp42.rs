@@ -145,6 +145,9 @@ if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
             for path in [
                 "crates/bayleaf-driver/src/lib.rs",
                 "crates/bayleaf-syntax/src/doo.rs",
+                "README.md",
+                "AGENTS.md",
+                "docs/upstream-sync.md",
             ] {
                 repo.file(path, &fs::read_to_string(source.join(path)).unwrap());
             }
@@ -184,12 +187,15 @@ if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
         }
 
         /// The files that `--apply` writes.
-        fn state(&self) -> [String; 4] {
+        fn state(&self) -> [String; 7] {
             [
                 ".dafny-version",
                 "crates/bayleaf-boogie/assets/DafnyPrelude.bpl",
                 "crates/bayleaf-driver/src/lib.rs",
                 "crates/bayleaf-syntax/src/doo.rs",
+                "README.md",
+                "AGENTS.md",
+                "docs/upstream-sync.md",
             ]
             .map(|path| fs::read_to_string(self.0.join(path)).unwrap())
         }
@@ -242,11 +248,19 @@ if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("tests at nightly-2026-12-26-97b3bc0")
         );
-        let [version, prelude, driver, doo] = repo.state();
+        let [version, prelude, driver, doo, readme, agents, upstream_sync] = repo.state();
         assert_eq!(version, "nightly-2026-12-26-97b3bc0\n");
         assert_eq!(prelude, "new prelude\n");
         assert!(driver.contains("const DAFNY_COMPAT_VERSION: &str = \"4.11.1+97b3bc0\";"));
         assert!(doo.contains("const BUNDLED_DAFNY_VERSION: &str = \"4.11.1.0\";"));
+        assert!(readme.contains("nightly-2026-12-26-97b3bc0"));
+        assert!(agents.contains("nightly-2026-12-26-97b3bc0"));
+        assert!(agents.contains("4.11.1+97b3bc0"));
+        assert!(upstream_sync.contains("nightly-2026-12-26-97b3bc0"));
+        assert!(upstream_sync.contains("4.11.1+97b3bc0"));
+
+        let check_docs = repo.sync(&["--check-docs"], "nothing", "0");
+        assert!(check_docs.status.success(), "{check_docs:?}");
     }
 
     #[test]
