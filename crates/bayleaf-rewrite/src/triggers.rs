@@ -1529,6 +1529,15 @@ fn collect_trigger_candidates(
             collect_trigger_candidates(left, bound, out);
             collect_trigger_candidates(right, bound, out);
         }
+        TypedExprKind::Binary {
+            op: BinOp::Div | BinOp::Mod,
+            left,
+            right,
+        } if matches!(expr.ty.unwrap_newtype_and_subset_base(), Ty::Int | Ty::Nat) => {
+            push_candidate(expr, bound, out);
+            collect_trigger_candidates(left, bound, out);
+            collect_trigger_candidates(right, bound, out);
+        }
         TypedExprKind::Binary { left, right, .. } => {
             collect_trigger_candidates(left, bound, out);
             collect_trigger_candidates(right, bound, out);
@@ -4140,12 +4149,29 @@ fn select_trigger_groups(
                     && !is_looping_candidate((c, k), candidates, &keys, bound, true)
             });
     let prefer_field_triggers = keep_field_triggers || effective_index_loops;
-    let looping: Vec<bool> = candidates
+    let base_looping: Vec<bool> = candidates
         .iter()
         .zip(&keys)
         .map(|((c, _), k)| {
             !allow_matching_loop
                 && is_looping_candidate((c, k), candidates, &keys, bound, effective_index_loops)
+        })
+        .collect();
+    let looping: Vec<bool> = (0..candidates.len())
+        .map(|i| {
+            let is_div_mod = matches!(
+                candidates[i].0.kind,
+                TypedExprKind::Binary {
+                    op: BinOp::Div | BinOp::Mod,
+                    ..
+                }
+            );
+            base_looping[i]
+                || (!allow_matching_loop
+                    && is_div_mod
+                    && (0..candidates.len()).any(|j| {
+                        base_looping[j] && strictly_contains(&keys[i], &subterms[i], &keys[j])
+                    }))
         })
         .collect();
     let indexed: Vec<(usize, &(TypedExpr, HashSet<LocalId>))> =

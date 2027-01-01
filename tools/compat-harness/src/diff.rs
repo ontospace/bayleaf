@@ -470,6 +470,7 @@ fn write_json_report(path: &Path, records: &[DiffRecord]) -> std::io::Result<()>
         DiffOutcome::BayleafCrash,
         DiffOutcome::ExitDiff,
         DiffOutcome::CountDiff,
+        DiffOutcome::KnownDiff,
         DiffOutcome::UpstreamCrash,
         DiffOutcome::Timeout,
         DiffOutcome::Missing,
@@ -1087,18 +1088,19 @@ fn run_single_tsv_job(
             speedup: None,
         };
     }
+    let job_timeout = effective_job_timeout(&job.args, timeout);
     let b_args = prepare_verify_args(&job.args, cold);
     let d_args = prepare_verify_args(&job.args, false);
 
     let b_start = Instant::now();
-    let b_out = match run_cmd_with_timeout(bayleaf, &b_args, Some(&cwd), timeout) {
+    let b_out = match run_cmd_with_timeout(bayleaf, &b_args, Some(&cwd), job_timeout) {
         Ok(out) => out,
         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
             return DiffRecord {
                 id: job.id.clone(),
                 suite: job.suite.clone(),
                 outcome: DiffOutcome::Timeout,
-                detail: format!("bayleaf timed out after {}s", timeout.as_secs()),
+                detail: format!("bayleaf timed out after {}s", job_timeout.as_secs()),
                 dafny_ms: None,
                 bayleaf_ms: Some(b_start.elapsed().as_secs_f64() * 1000.0),
                 speedup: None,
@@ -1148,14 +1150,14 @@ fn run_single_tsv_job(
     }
 
     let d_start = Instant::now();
-    let d_out = match run_cmd_with_timeout(oracle, &d_args, Some(&cwd), timeout) {
+    let d_out = match run_cmd_with_timeout(oracle, &d_args, Some(&cwd), job_timeout) {
         Ok(out) => out,
         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
             return DiffRecord {
                 id: job.id.clone(),
                 suite: job.suite.clone(),
                 outcome: DiffOutcome::Timeout,
-                detail: format!("oracle timed out after {}s", timeout.as_secs()),
+                detail: format!("oracle timed out after {}s", job_timeout.as_secs()),
                 dafny_ms: Some(d_start.elapsed().as_secs_f64() * 1000.0),
                 bayleaf_ms: Some(bayleaf_ms),
                 speedup: None,
@@ -1675,6 +1677,34 @@ pub fn run_diff_mutate(
     print_diff_summary("diff-mutate", &records, started.elapsed())
 }
 
+fn effective_job_timeout(args: &[String], base: Duration) -> Duration {
+    let mut vtl: u64 = 30;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(rest) = a
+            .strip_prefix("--verification-time-limit:")
+            .or_else(|| a.strip_prefix("--verification-time-limit="))
+            .or_else(|| a.strip_prefix("--time-limit:"))
+            .or_else(|| a.strip_prefix("--time-limit="))
+        {
+            if let Ok(n) = rest.parse::<u64>() {
+                vtl = n;
+            }
+        } else if (a == "--verification-time-limit" || a == "--time-limit")
+            && let Some(next) = args.get(i + 1)
+            && let Ok(n) = next.parse::<u64>()
+        {
+            vtl = n;
+            i += 1;
+        }
+        i += 1;
+    }
+    base.max(Duration::from_secs(
+        vtl.saturating_mul(4).saturating_add(60),
+    ))
+}
+
 fn run_mutant_profile(
     bayleaf: &Path,
     oracle: &Path,
@@ -1689,10 +1719,16 @@ fn run_mutant_profile(
         mutant.source_path, mutant.op, mutant.note, profile_name
     );
     let tmp_s = tmp.to_string_lossy().into_owned();
-    let mut b_args = vec!["verify".to_owned(), "--no-cache".to_owned()];
+    let vtl = (timeout.as_secs() / 2).clamp(5, 15);
+    let vtl_flag = format!("--verification-time-limit:{vtl}");
+    let mut b_args = vec![
+        "verify".to_owned(),
+        "--no-cache".to_owned(),
+        vtl_flag.clone(),
+    ];
     b_args.extend(flags.iter().copied().map(str::to_owned));
     b_args.push(tmp_s.clone());
-    let mut d_args = vec!["verify".to_owned()];
+    let mut d_args = vec!["verify".to_owned(), vtl_flag];
     d_args.extend(flags.iter().copied().map(str::to_owned));
     d_args.push(tmp_s);
 

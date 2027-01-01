@@ -518,7 +518,7 @@ fn extract_time_limit(attrs: &[Attribute], opts: &DafnyOptions) -> Option<u64> {
     if let Some(attr) = attrs.iter().find(|a| a.name == "timeLimitMultiplier")
         && let Some(Expr::IntLit(raw, _)) = attr.args.first()
         && let Ok(mult) = raw.replace('_', "").parse::<u64>()
-        && let Some(base) = opts.verification_time_limit
+        && let Some(base) = opts.effective_verification_time_limit(None)
     {
         return Some(base.saturating_mul(mult));
     }

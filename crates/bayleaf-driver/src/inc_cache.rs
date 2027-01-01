@@ -266,7 +266,7 @@ fn hash_verification_options(h: &mut Sha256, opts: &DafnyOptions) {
         GeneralTraits::Datatype => 1,
         GeneralTraits::Full => 2,
     });
-    hash_opt_u64(h, opts.verification_time_limit);
+    hash_opt_u64(h, opts.effective_verification_time_limit(None));
     hash_opt_u64(h, opts.resource_limit);
     hash_opt_u64(h, opts.random_seed);
     h.update_bool(opts.disable_nonlinear_arithmetic);

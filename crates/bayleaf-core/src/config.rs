@@ -81,6 +81,10 @@ pub struct LogFormatSpec {
     pub log_file_name: Option<PathBuf>,
 }
 
+/// Default per-VC verification time limit in seconds, matching upstream Dafny nightly
+/// (`--verification-time-limit` default of `30`; `0` disables the limit).
+pub const DEFAULT_VERIFICATION_TIME_LIMIT_SECS: u64 = 30;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct DafnyOptions {
@@ -318,6 +322,16 @@ const fn usage_error(message: String) -> CliError {
 }
 
 impl DafnyOptions {
+    /// Effective per-VC verification time limit in seconds (`None` means unlimited, matching
+    /// upstream Dafny's `--verification-time-limit` default of 30s where `0` disables the limit).
+    #[must_use]
+    pub fn effective_verification_time_limit(&self, vc_limit: Option<u64>) -> Option<u64> {
+        let raw = vc_limit
+            .or(self.verification_time_limit)
+            .unwrap_or(DEFAULT_VERIFICATION_TIME_LIMIT_SECS);
+        (raw > 0).then_some(raw)
+    }
+
     /// Dafny matches a substring of the source name. A final dot instead
     /// anchors the preceding text at the end of that name.
     #[must_use]

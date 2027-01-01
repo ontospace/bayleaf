@@ -613,6 +613,18 @@ impl InProcZ3Worker {
         checks: &Checks<'_>,
         extract_counterexample: bool,
     ) -> Z3EvalOutput {
+        self.eval_checks_with_started(smt2, checks, extract_counterexample, Instant::now())
+    }
+
+    /// Like [`Self::eval_checks`], but accounts elapsed time against `started` (so pre-passes
+    /// such as backward WP share the same per-VC time limit).
+    pub fn eval_checks_with_started(
+        &mut self,
+        smt2: &str,
+        checks: &Checks<'_>,
+        extract_counterexample: bool,
+        started: Instant,
+    ) -> Z3EvalOutput {
         let parsed = split_smt2_for_inproc(smt2);
         if !parsed.assumptions.is_empty() {
             return eval_with_unsat_core(&parsed, checks, extract_counterexample);
@@ -626,7 +638,7 @@ impl InProcZ3Worker {
             parsed: &parsed,
             checks,
             parts: None,
-            started: Instant::now(),
+            started,
             solver: Solver::new(),
             loaded: None,
             candidate_flags: Vec::new(),

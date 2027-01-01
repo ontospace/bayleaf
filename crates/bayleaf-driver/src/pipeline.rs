@@ -70,10 +70,13 @@ pub fn load_and_parse(
 
     let mut sources = SourceMap::new();
     let loaded = load_program_with_includes(&mut sources, &opts.inputs, stdin_text, opts);
-    let primary_basename = sources
-        .files()
+    let primary_basename = opts
+        .inputs
         .first()
-        .map_or_else(|| default_basename.to_owned(), SourceFile::basename);
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .or_else(|| sources.files().first().map(SourceFile::basename))
+        .unwrap_or_else(|| default_basename.to_owned());
 
     if !loaded.diagnostics.is_empty() {
         for diag in &loaded.diagnostics {

@@ -104,7 +104,7 @@ impl UnsatCache {
             prefix_key.push('\0');
         }
         prefix_key.push('\0');
-        if let Some(tl) = opts.verification_time_limit {
+        if let Some(tl) = opts.effective_verification_time_limit(None) {
             let _ = write!(prefix_key, "tl={tl};");
         }
         if let Some(rl) = opts.resource_limit {
