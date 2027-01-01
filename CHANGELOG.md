@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-31
+
+- Fixed resolver parity bugs against pinned upstream Dafny nightly (`nightly-2026-12-28-60a6cc8` / `4.11.1+60a6cc8`): mutable `var` fields in non-reference traits, `null` vs non-reference diagnostics, skipped outer-module warning suppression, `set<Node?>` local widening on union while preserving non-null LHS types on `set`/`iset`/`multiset` difference (`SchorrWaite.dfy`), block-scoped assert labels (`reveal`), tuple-destructuring type inference for empty sequences, and explicit lemma `{:induction}` trigger warnings.
+- Fixed verifier parity bugs: avoided duplicate well-formedness procedures for `by method` functions, recursed through `if`/`match` for checked arrow types, defaulted `--error-limit` to `5` per procedure (`0` = unlimited), supported ordinal vs `[nat]` `greatest lemma` limit continuity and two-step codatatype prefix unfolding (`Zip.dfy`), kept `ORD#IsNat` for `least lemma` prefix assumptions (`git-issue-895.dfy`), emitted separate trait override check procedures, added array-element allocation assumptions, and added `Seq#Index` opaque element boxing assumptions (`Bug165.dfy`).
+- Added `--diff-fixtures`, `--diff-tsv`, `--diff-corpus` (with `--known-diffs`, `--strict-diffs`, and `--suites`), and `--diff-mutate` differential/mutation parity modes to `compat-harness`, plus `scripts/setup_dafny_corpus.sh` and pinned 950-job external corpus manifests (`HumanEval-Dafny`, `e-voting`, `DafnyMPI`, `DafnyBench`) wired into `Justfile` and `.github/workflows/compat.yml` with burn-down baselines (`known-fixture-diffs.txt`, `corpus/known-diffs.txt`).
+- Added `--check-docs` version sync enforcement in `scripts/sync_upstream_dafny.sh` (wired into `Justfile`, `compat.yml`, and `upstream-watch.yml`), documented upstream Dafny crash non-replication in `README.md`, and added 3 verified `4.11.1+60a6cc8` upstream crash entries to `KNOWN_BUGS.md`.
+- Sped up verification across the 950-job corpus (`702.0s -> 241.7s` on common matched jobs, `2.90x` faster; `verify-lit` `869/869` in `48.77s` on 4 workers) by retaining `VcPlan::wp_goal` for a bounded polarity-pure backward WP fast path (`10M` rlimit / `2.5s` cap) and migrating `DafnyMultiSet` from Z3 `(Array DafnyBox Int)` to an uninterpreted sort with upstream `MultiSet#UnionOne` and direct `MultiSet#FromSeq` axioms.
+
 ## [0.10.0] - 2026-12-31
 
 - Added `bayleaf smt` subcommand exposing Bayleaf's statically linked Z3 for raw SMT-LIB2 queries (`QF_S`, `QF_LIA`, `QF_LRA`, `QF_LIRA`, `QF_NRA`, `ALL`) with `--timeout`, `--rlimit`, `--seed`, `--stdin`/`-in`/`-`, `--version`, and `-h`/`--help`.

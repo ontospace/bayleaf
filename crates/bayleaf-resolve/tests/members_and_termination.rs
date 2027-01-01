@@ -53,7 +53,7 @@ fn a_class_implements_the_members_of_its_traits() {
 fn a_member_cannot_come_from_two_traits() {
     let decls = "
         trait A { method M() } trait B { method M() { } } trait A1 extends A { method M() { } }
-        trait F { var x: int } trait G { function x(): int { 1 } } ";
+        trait F extends object { var x: int } trait G { function x(): int { 1 } } ";
     for (decl, expected) in [
         ("class C extends A, B { }", Some(("class", "M", "A", "B"))),
         (

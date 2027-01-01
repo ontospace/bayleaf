@@ -79,6 +79,11 @@ jobs:
               f"```bash\n"
               f"just sync-dafny {target} --run-parity\n"
               f"```\n\n"
+              f"After syncing, verify differential parity against the updated oracle:\n\n"
+              f"```bash\n"
+              f"./target/release/compat-harness --diff-fixtures\n"
+              f"./target/release/compat-harness --diff-tsv <jobs.tsv> --base <dir> --out /tmp/diff-tsv.json\n"
+              f"```\n\n"
           )
           body = header + diff_body
           max_len = 60000

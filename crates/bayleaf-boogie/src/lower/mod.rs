@@ -375,6 +375,14 @@ fn has_checked_arrow_type(e: &TypedExpr) -> bool {
         TypedExprKind::Let { body, .. } | TypedExprKind::StmtExpr { expr: body, .. } => {
             body.ty == e.ty && has_checked_arrow_type(body)
         }
+        TypedExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => has_checked_arrow_type(then_branch) && has_checked_arrow_type(else_branch),
+        TypedExprKind::Match { cases, .. } => {
+            !cases.is_empty() && cases.iter().all(|c| has_checked_arrow_type(&c.body))
+        }
         _ => false,
     }
 }
@@ -604,6 +612,20 @@ fn cached_core_theory(unicode_char: bool) -> Vec<BoogieDecl> {
 }
 
 impl<'a> LowerCtx<'a> {
+    /// Whether `id` in `file_id` is suppressed by another member with `@VerifyOnly` / `{:only}`
+    /// in the same file.
+    pub(super) fn is_suppressed_by_verify_only(
+        &self,
+        file_id: bayleaf_core::FileId,
+        id: DefId,
+    ) -> bool {
+        self.prog
+            .program
+            .verify_only_files
+            .contains(&file_id.source())
+            && !self.prog.program.verify_only_defs.contains(&id)
+    }
+
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn new(prog: &'a RewrittenProgram, opts: &'a DafnyOptions) -> Self {
@@ -3802,12 +3824,34 @@ impl<'a> LowerCtx<'a> {
             {
                 let contains = BoogieExpr::app("Seq#Contains", vec![expr.clone(), bx.clone()]);
                 let rt = BoogieExpr::eq(self.box_expr(self.unbox_expr(bx.clone(), elem), elem), bx);
-                Some(BoogieExpr::forall(
+                let by_contains = BoogieExpr::forall(
                     qv,
                     vec![vec![contains.clone()]],
                     None,
                     BoogieExpr::implies(contains, rt),
-                ))
+                );
+                let idx_name = "$idx".to_owned();
+                let idx = BoogieExpr::var(&idx_name);
+                let elem_at = BoogieExpr::app("Seq#Index", vec![expr.clone(), idx.clone()]);
+                let in_bounds = BoogieExpr::and(
+                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), idx.clone()),
+                    BoogieExpr::bin(
+                        BBinOp::Lt,
+                        idx,
+                        BoogieExpr::app("Seq#Length", vec![expr.clone()]),
+                    ),
+                );
+                let rt_idx = BoogieExpr::eq(
+                    self.box_expr(self.unbox_expr(elem_at.clone(), elem), elem),
+                    elem_at.clone(),
+                );
+                let by_index = BoogieExpr::forall(
+                    vec![(idx_name, BoogieSort::Int)],
+                    vec![vec![elem_at]],
+                    None,
+                    BoogieExpr::implies(in_bounds, rt_idx),
+                );
+                Some(BoogieExpr::and(by_contains, by_index))
             }
             _ => None,
         }

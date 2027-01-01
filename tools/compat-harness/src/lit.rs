@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::corpus::{collect_dfy_files, collect_dfy_files_excluding};
+use crate::diff::{VerifySummary, parse_verify_summary};
 use crate::process::{has_flag, run_bayleaf_with_timeout};
 
 #[derive(Default)]
@@ -240,7 +241,28 @@ struct LitVerifyItem {
     suite: &'static str,
     file: PathBuf,
     expects_verify_err: bool,
+    expected_summary: Option<VerifySummary>,
     extra_flags: Vec<String>,
+}
+
+/// Parses exact expected verifier counts from a single-run `.expect` file when unambiguous.
+/// Returns `None` for multi-run `.expect` files or when `out of resource`/`time out` appear.
+fn parse_single_run_expected_summary(expect_text: &str) -> Option<VerifySummary> {
+    if expect_text.contains("out of resource") || expect_text.contains("time out") {
+        return None;
+    }
+    let summary_lines = expect_text
+        .lines()
+        .filter(|l| l.contains("Dafny program verifier finished with "))
+        .count();
+    if summary_lines != 1 {
+        return None;
+    }
+    let summary = parse_verify_summary(expect_text)?;
+    if summary.out_of_resource > 0 || summary.time_out > 0 {
+        return None;
+    }
+    Some(summary)
 }
 
 fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVerifyItem>, usize) {
@@ -306,10 +328,12 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
                 let limit = if expects_verify_err { 5 } else { 300 };
                 extra_flags.push(format!("--verification-time-limit:{limit}"));
             }
+            let expected_summary = parse_single_run_expected_summary(&expect_text);
             items.push(LitVerifyItem {
                 suite,
                 file,
                 expects_verify_err,
+                expected_summary,
                 extra_flags,
             });
         }
@@ -328,6 +352,7 @@ type LitVerifyResults = (
     BTreeMap<String, DirStats>,
     BTreeMap<String, usize>,
     Vec<(String, String)>,
+    Vec<(String, String)>,
 );
 
 fn run_verify_lit_worker(
@@ -335,11 +360,13 @@ fn run_verify_lit_worker(
     root: &Path,
     items: &[LitVerifyItem],
     next_idx: &AtomicUsize,
+    strict_counts: bool,
     results: &Mutex<LitVerifyResults>,
 ) {
     let mut local_dirs: BTreeMap<String, DirStats> = BTreeMap::new();
     let mut local_buckets: BTreeMap<String, usize> = BTreeMap::new();
     let mut local_failures: Vec<(String, String)> = Vec::new();
+    let mut local_count_diffs: Vec<(String, String)> = Vec::new();
     loop {
         let i = next_idx.fetch_add(1, Ordering::Relaxed);
         let Some(item) = items.get(i) else {
@@ -369,14 +396,34 @@ fn run_verify_lit_worker(
                 } else {
                     out.status.success()
                 };
-                (!ok).then(|| {
-                    classify_lit_verify_failure(
+                if !ok {
+                    Some(classify_lit_verify_failure(
                         item.expects_verify_err,
                         code,
                         &out.stdout,
                         &out.stderr,
-                    )
-                })
+                    ))
+                } else if let Some(expected) = item.expected_summary {
+                    let out_s = String::from_utf8_lossy(&out.stdout);
+                    let actual = parse_verify_summary(&out_s);
+                    let count_mismatch = match actual {
+                        Some(act) if act.errors != expected.errors => Some(format!(
+                            "error count mismatch: expected {} ({expected}), got {} ({act})",
+                            expected.errors, act.errors
+                        )),
+                        None => Some(format!(
+                            "error count mismatch: expected {} ({expected}), got no summary",
+                            expected.errors
+                        )),
+                        Some(_) => None,
+                    };
+                    count_mismatch.and_then(|msg| {
+                        local_count_diffs.push((rel.clone(), msg.clone()));
+                        strict_counts.then_some(msg)
+                    })
+                } else {
+                    None
+                }
             }
         };
         let entry = local_dirs.entry(item.suite.to_owned()).or_default();
@@ -398,10 +445,16 @@ fn run_verify_lit_worker(
         *guard.1.entry(b).or_insert(0) += c;
     }
     guard.2.extend(local_failures);
+    guard.3.extend(local_count_diffs);
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> ExitCode {
+pub fn run_verify_lit(
+    bayleaf: &Path,
+    root: &Path,
+    allow_failures: bool,
+    strict_counts: bool,
+) -> ExitCode {
     const SUITES: [&str; 19] = [
         "dafny0",
         "dafny1",
@@ -455,12 +508,16 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| run_verify_lit_worker(bayleaf, root, &items, &next_idx, &results));
+            scope.spawn(|| {
+                run_verify_lit_worker(bayleaf, root, &items, &next_idx, strict_counts, &results);
+            });
         }
     });
 
-    let (by_dir, buckets, mut failures) = results.into_inner().expect("unwrap results");
+    let (by_dir, buckets, mut failures, mut count_diffs) =
+        results.into_inner().expect("unwrap results");
     failures.sort();
+    count_diffs.sort();
     if let Ok(dump_path) = std::env::var("BAYLEAF_VERIFY_LIT_DUMP")
         && !dump_path.trim().is_empty()
     {
@@ -490,6 +547,20 @@ pub fn run_verify_lit(bayleaf: &Path, root: &Path, allow_failures: bool) -> Exit
     println!("Top {} failure buckets:", ranked.len().min(20));
     for (bucket, count) in ranked.into_iter().take(20) {
         println!("  {count:>4}  {bucket}");
+    }
+    if !count_diffs.is_empty() {
+        println!(
+            "Single-run .expect error count mismatches ({}{}):",
+            count_diffs.len(),
+            if strict_counts {
+                ", strict"
+            } else {
+                ", report-only; pass --strict-lit-counts to fail"
+            }
+        );
+        for (rel, msg) in &count_diffs {
+            println!("  {rel} -> {msg}");
+        }
     }
     if !failures.is_empty() {
         println!("All {} failures:", failures.len());
@@ -1198,7 +1269,11 @@ fn push_run_line_flags(trimmed: &str, flags: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{analyze_lit_runs, parse_refresh_exit_code, strip_verifier_banner};
+    use super::{
+        analyze_lit_runs, parse_refresh_exit_code, parse_single_run_expected_summary,
+        strip_verifier_banner,
+    };
+    use crate::diff::VerifySummary;
 
     #[test]
     fn skips_a_test_only_if_upstream_disabled_it_everywhere() {
@@ -1244,5 +1319,40 @@ mod tests {
             ""
         );
         assert_eq!(strip_verifier_banner("hello\n"), "hello\n");
+    }
+
+    #[test]
+    fn parses_single_run_expected_summary_only_when_unambiguous() {
+        assert_eq!(
+            parse_single_run_expected_summary(
+                "file.dfy(1,2): Error: assertion\nDafny program verifier finished with 2 verified, 1 error\n"
+            ),
+            Some(VerifySummary {
+                verified: 2,
+                errors: 1,
+                out_of_resource: 0,
+                time_out: 0,
+            })
+        );
+        // Multi-run expect file is ambiguous
+        assert_eq!(
+            parse_single_run_expected_summary(
+                "Dafny program verifier finished with 1 verified, 0 errors\nDafny program verifier finished with 1 verified, 1 error\n"
+            ),
+            None
+        );
+        // Timeout / resource limit ambiguity is skipped
+        assert_eq!(
+            parse_single_run_expected_summary(
+                "Dafny program verifier finished with 1 verified, 0 errors, 1 out of resource\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_single_run_expected_summary(
+                "Dafny program verifier finished with 1 verified, 0 errors, 1 time out\n"
+            ),
+            None
+        );
     }
 }

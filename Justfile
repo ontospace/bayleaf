@@ -20,6 +20,9 @@ setup-dafny:
 setup-dafny-tests:
     ./scripts/setup_dafny_tests.sh
 
+setup-dafny-corpus:
+    ./scripts/setup_dafny_corpus.sh
+
 upstream-check:
     ./scripts/sync_upstream_dafny.sh --check
 
@@ -29,10 +32,27 @@ upstream-diff *args:
 sync-dafny version *args:
     ./scripts/sync_upstream_dafny.sh --apply {{version}} {{args}}
 
+check-docs:
+    ./scripts/sync_upstream_dafny.sh --check-docs
+
+diff-fixtures *args:
+    cargo build --release --bin bayleaf --bin compat-harness
+    ./target/release/compat-harness --diff-fixtures {{args}}
+
+diff-mutate *args:
+    cargo build --release --bin bayleaf --bin compat-harness
+    ./target/release/compat-harness --diff-mutate {{args}}
+
+diff-corpus *args:
+    cargo build --release --bin bayleaf --bin compat-harness
+    ./target/release/compat-harness --diff-corpus {{args}}
+
 parity:
     cargo build --release --bin bayleaf --bin compat-harness
+    ./scripts/sync_upstream_dafny.sh --check-docs
     ./target/release/compat-harness --smoke-only
     ./target/release/compat-harness --mutation
+    ./target/release/compat-harness --diff-fixtures
     ./target/release/compat-harness --upstream-parse
     ./target/release/compat-harness --comp-lit
     ./target/release/compat-harness --verify-lit

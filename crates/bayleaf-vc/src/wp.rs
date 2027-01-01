@@ -16,6 +16,11 @@ pub struct VcPlan {
     /// The same condition with one flag for each check of the assertions that have more than one.
     pub parts: Option<Box<PartsPlan>>,
     pub goal_formula: BoogieExpr,
+    /// Polarity-pure backward WP refutation formula (`not (let ((ok_...)) ... ok_0)`).
+    /// When `Some`, `bayleaf-smt` tries this first: `unsat` finishes immediately without
+    /// bi-implication trigger blowup, while `sat` falls back to `bool_defs` + `goal_formula`
+    /// to localize exact failing assertions and counterexamples.
+    pub wp_goal: Option<BoogieExpr>,
     pub resource_limit: Option<u64>,
     pub time_limit: Option<u64>,
     /// The definitions that the plan can use. `None` if it can use all.
@@ -355,15 +360,25 @@ fn plans_of_part(
                     &batch,
                 ))
             });
-            let first_checks = batch
+            let first_checks: Vec<(AssertMeta, String)> = batch
                 .into_iter()
                 .filter_map(|goal| Some((goal.checks.into_iter().next()?, goal.flag?)))
                 .collect();
-            plans.push(VcPlan {
-                parts,
-                revealed: revealed.clone(),
-                ..plan_of_flags(&bool_defs, &dsa.vars, first_checks, &all_track_ids)
-            });
+            let wp_goal = if all_track_ids.is_empty() {
+                let target_ids: HashSet<usize> =
+                    first_checks.iter().map(|(meta, _)| meta.id).collect();
+                build_backward_wp(dsa, focus, split_goals, &target_ids)
+            } else {
+                None
+            };
+            let mut plan = plan_of_flags(&bool_defs, &dsa.vars, first_checks, &all_track_ids);
+            if let Some(wp) = &wp_goal {
+                ensure_vars_declared(wp, &dsa.vars, &mut plan.dsa_vars);
+            }
+            plan.parts = parts;
+            plan.revealed.clone_from(&revealed);
+            plan.wp_goal = wp_goal;
+            plans.push(plan);
         }
     }
     plans
@@ -496,12 +511,190 @@ fn build_sliced_plan(
         assertions,
         parts: None,
         goal_formula,
+        wp_goal: None,
         resource_limit: None,
         time_limit: None,
         revealed: None,
         track_ids,
         visible_fn_dep_ids: Vec::new(),
     }
+}
+
+fn ensure_vars_declared(
+    expr: &BoogieExpr,
+    all_dsa_vars: &[(String, BoogieSort)],
+    dsa_vars: &mut Vec<(String, BoogieSort)>,
+) {
+    let mut bound = Vec::new();
+    let mut seen = HashSet::new();
+    collect_expr_vars(expr, &mut bound, &mut seen);
+    if seen.is_empty() {
+        return;
+    }
+    let existing: HashSet<&str> = dsa_vars.iter().map(|(n, _)| n.as_str()).collect();
+    let mut missing = Vec::new();
+    for (name, sort) in all_dsa_vars {
+        if seen.contains(name.as_str()) && !existing.contains(name.as_str()) {
+            missing.push((name.clone(), sort.clone()));
+        }
+    }
+    dsa_vars.extend(missing);
+}
+
+fn wp_and(a: BoogieExpr, b: BoogieExpr) -> BoogieExpr {
+    match (&a, &b) {
+        (BoogieExpr::BoolLit(true), _) => b,
+        (_, BoogieExpr::BoolLit(true)) => a,
+        (BoogieExpr::BoolLit(false), _) | (_, BoogieExpr::BoolLit(false)) => {
+            BoogieExpr::BoolLit(false)
+        }
+        _ => BoogieExpr::and(a, b),
+    }
+}
+
+fn wp_implies(ant: BoogieExpr, cons: BoogieExpr) -> BoogieExpr {
+    match (&ant, &cons) {
+        (BoogieExpr::BoolLit(true), _) => cons,
+        (BoogieExpr::BoolLit(false), _) | (_, BoogieExpr::BoolLit(true)) => {
+            BoogieExpr::BoolLit(true)
+        }
+        _ => BoogieExpr::implies(ant, cons),
+    }
+}
+
+/// Builds a polarity-pure backward WP refutation formula `not (let ... ok_0)`.
+///
+/// Every assumed quantifier stays in strictly positive polarity (universal in the
+/// negated VC) and every asserted quantifier stays in strictly negative polarity
+/// (Skolemized), avoiding the bi-implication trigger blowup of `(= step_k ...)`.
+#[allow(clippy::too_many_lines)]
+fn build_backward_wp(
+    dsa: &DsaResult,
+    focus: Option<&FocusPart>,
+    split_goals: bool,
+    target_ids: &HashSet<usize>,
+) -> Option<BoogieExpr> {
+    type WpEdge<'a> = (usize, &'a [BoogieExpr], &'a [BoogieExpr]);
+    if target_ids.is_empty() {
+        return None;
+    }
+    let in_scope = |bb_id: usize| focus.is_none_or(|part| part.blocks.contains(&bb_id));
+    let mut outgoing: Vec<Vec<WpEdge<'_>>> = vec![Vec::new(); dsa.blocks.len()];
+    for &bb_id in &dsa.topo_order {
+        if !in_scope(bb_id) {
+            continue;
+        }
+        for edge in &dsa.blocks[bb_id].incoming {
+            if in_scope(edge.pred) {
+                outgoing[edge.pred].push((bb_id, edge.guard.as_slice(), edge.phi_eqs.as_slice()));
+            }
+        }
+    }
+
+    let mut block_is_true = vec![true; dsa.blocks.len()];
+    let mut has_binding = vec![false; dsa.blocks.len()];
+    let mut bindings: Vec<(String, BoogieExpr)> = Vec::new();
+    let mut saw_target = false;
+
+    for &bb_id in dsa.topo_order.iter().rev() {
+        if !in_scope(bb_id) {
+            continue;
+        }
+        let is_assumed = focus.is_some_and(|part| part.assumed.contains(&bb_id));
+        let mut wp = BoogieExpr::BoolLit(true);
+        for &(succ, guards, phis) in &outgoing[bb_id] {
+            if block_is_true[succ] {
+                continue;
+            }
+            let cond = guards
+                .iter()
+                .chain(phis.iter())
+                .cloned()
+                .reduce(wp_and)
+                .unwrap_or(BoogieExpr::BoolLit(true));
+            let succ_ok = BoogieExpr::var(format!("bayleaf_wp_ok_{succ}"));
+            wp = wp_and(wp_implies(cond, succ_ok), wp);
+        }
+
+        let blk = &dsa.blocks[bb_id];
+        let mut flat_cmds: Vec<&DsaCmd> = Vec::with_capacity(blk.cmds.len());
+        for cmd in &blk.cmds {
+            match cmd {
+                DsaCmd::Goal(_, parts) if split_goals => flat_cmds.extend(parts.iter()),
+                other => flat_cmds.push(other),
+            }
+        }
+        for cmd in flat_cmds.into_iter().rev() {
+            match cmd {
+                DsaCmd::TrackedAssume(..) => return None,
+                DsaCmd::Assume(e) => {
+                    wp = wp_implies(e.clone(), wp);
+                }
+                DsaCmd::Assert(meta, e) => {
+                    if meta.track_id.is_some() {
+                        return None;
+                    }
+                    let is_wf = meta.kind == "well-formedness";
+                    let is_reads_only = meta.kind == AssertMeta::READS_CHECK_ONLY;
+                    let assume_after = !(is_reads_only || (is_wf && contains_quant(e, false)));
+                    if assume_after {
+                        wp = wp_implies(e.clone(), wp);
+                    }
+                    if !is_assumed && target_ids.contains(&meta.id) {
+                        saw_target = true;
+                        wp = wp_and(e.clone(), wp);
+                    }
+                }
+                DsaCmd::Goal(whole, parts) => {
+                    let mut first_kind: Option<&str> = None;
+                    let mut is_target = false;
+                    for p in parts {
+                        match p {
+                            DsaCmd::Assert(meta, _) => {
+                                if meta.track_id.is_some() {
+                                    return None;
+                                }
+                                first_kind.get_or_insert(meta.kind);
+                                is_target |= target_ids.contains(&meta.id);
+                            }
+                            DsaCmd::Holds(meta) => {
+                                first_kind.get_or_insert(meta.kind);
+                                is_target |= target_ids.contains(&meta.id);
+                            }
+                            DsaCmd::TrackedAssume(..) => return None,
+                            _ => {}
+                        }
+                    }
+                    let is_wf = first_kind == Some("well-formedness");
+                    let is_reads_only = first_kind == Some(AssertMeta::READS_CHECK_ONLY);
+                    let assume_after = !(is_reads_only || (is_wf && contains_quant(whole, false)));
+                    if assume_after {
+                        wp = wp_implies(whole.clone(), wp);
+                    }
+                    if !is_assumed && is_target {
+                        saw_target = true;
+                        wp = wp_and(whole.clone(), wp);
+                    }
+                }
+                DsaCmd::Holds(_) | DsaCmd::Reveal(_) => {}
+            }
+        }
+
+        if wp != BoogieExpr::BoolLit(true) {
+            block_is_true[bb_id] = false;
+            has_binding[bb_id] = true;
+            bindings.push((format!("bayleaf_wp_ok_{bb_id}"), wp));
+        }
+    }
+
+    if !saw_target || !has_binding[0] || bindings.len() > 256 {
+        return None;
+    }
+    let mut body = BoogieExpr::not(BoogieExpr::var("bayleaf_wp_ok_0"));
+    for (name, expr) in bindings.into_iter().rev() {
+        body = BoogieExpr::Let(vec![(name, expr)], Box::new(body));
+    }
+    Some(body)
 }
 
 fn collect_expr_vars<'a>(

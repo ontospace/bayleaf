@@ -555,6 +555,7 @@ mod tests {
             dsa_vars: vec![("x".to_owned(), BoogieSort::Int)],
             bool_defs: Vec::new(),
             goal_formula: goal,
+            wp_goal: None,
             assertions: Vec::new(),
             parts: None,
             time_limit: None,

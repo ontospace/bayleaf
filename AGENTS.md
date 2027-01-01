@@ -1,6 +1,6 @@
 # bayleaf Developer Guide
 
-`bayleaf` is a pure-Rust (`#![forbid(unsafe_code)]`), drop-in replacement for the pinned upstream Dafny nightly in [.dafny-version](.dafny-version) (currently `nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0`), targeting Boogie `3.5.8` semantics with Z3 bundled in-process (vendored `z3` crate). An external Z3 process over pipes is used only with `--solver-path` or `BAYLEAF_Z3_PATH`. See [docs/upstream-sync.md](docs/upstream-sync.md) for pulling upstream `dafny-lang/dafny` nightly updates.
+`bayleaf` is a pure-Rust (`#![forbid(unsafe_code)]`), drop-in replacement for the pinned upstream Dafny nightly in [.dafny-version](.dafny-version) (currently `nightly-2026-12-28-60a6cc8` / `4.11.1+60a6cc8`), targeting Boogie `3.5.8` semantics with Z3 bundled in-process (vendored `z3` crate). An external Z3 process over pipes is used only with `--solver-path` or `BAYLEAF_Z3_PATH`. See [docs/upstream-sync.md](docs/upstream-sync.md) for pulling upstream `dafny-lang/dafny` nightly updates.
 
 ## Hard Rule: 1:1 Parity with Dafny
 
@@ -12,7 +12,7 @@
 
 ## Compatibility Baseline
 
-- **Golden Oracle:** Pinned upstream Dafny nightly (`.dafny-version`, currently `nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0`) + Boogie `3.5.8` + Z3 (`4.12.1` and `4.16.0` bundled in upstream nightly; stdlib `.doo` manifests target `4.16.0`; `5.5.0` local Homebrew parity).
+- **Golden Oracle:** Pinned upstream Dafny nightly (`.dafny-version`, currently `nightly-2026-12-28-60a6cc8` / `4.11.1+60a6cc8`) + Boogie `3.5.8` + Z3 (`4.12.1` and `4.16.0` bundled in upstream nightly; stdlib `.doo` manifests target `4.16.0`; `5.5.0` local Homebrew parity).
 - **Tier 1 (Hard Gate):** CLI flags, all 6 `ExitValue` codes (`0..5`), `--allow-warnings:false` default, UTF-16 `(line,col)` coordinates (0-based diagnostics, 1-based `--log-format`/`--bprint`), summary lines, `--log-format text|csv|trx`, and identical verification verdicts.
 - **Tier 2 (Strict Byte-for-Byte Surface):** Machine-parsed logs, caret snippets, primary parse/resolve/verify diagnostics (excluding cascading post-error recovery noise and Z3 timing/rlimit counts).
 - **Tier 3 (Accelerated Mode):** Warm Z3 worker pool, LPT scheduling, and sound SHA-256 VC cache (`unsat` and deterministic `sat` results). `--fast-smt` is accepted but has no effect.

@@ -6,6 +6,8 @@ set -euo pipefail
 # Subcommands:
 #   --check [--fail-on-update]
 #       Compare .dafny-version against the latest upstream Dafny nightly release.
+#   --check-docs
+#       Verify README.md, AGENTS.md, and docs/upstream-sync.md match .dafny-version.
 #   --diff [target] [--out <path>]
 #       Generate a crate-mapped Markdown report of upstream changes since .dafny-version.
 #   --apply <version|nightly|latest> [--skip-doo] [--run-parity]
@@ -21,6 +23,7 @@ usage() {
     cat <<'EOF'
 Usage:
   scripts/sync_upstream_dafny.sh --check [--fail-on-update]
+  scripts/sync_upstream_dafny.sh --check-docs
   scripts/sync_upstream_dafny.sh --diff [target] [--out <path>]
   scripts/sync_upstream_dafny.sh --apply <version|nightly|latest> [--skip-doo] [--run-parity]
 EOF
@@ -172,6 +175,73 @@ cmd_check() {
         return 2
     fi
     return 0
+}
+
+cmd_check_docs() {
+    if [ "$#" -gt 0 ]; then
+        echo "Unknown option for --check-docs: $1" >&2
+        usage
+        exit 1
+    fi
+
+    local pinned expected_compat="" driver_src="$repo_root/crates/bayleaf-driver/src/lib.rs"
+    pinned="$(pinned_tag)"
+    if [ -f "$driver_src" ]; then
+        expected_compat="$(python3 - "$driver_src" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r'const DAFNY_COMPAT_VERSION: &str = "([^"]+)";', text)
+if m:
+    print(m.group(1))
+PY
+)"
+    fi
+
+    python3 - "$repo_root" "$pinned" "$expected_compat" <<'PY'
+import pathlib, re, sys
+
+repo_root = pathlib.Path(sys.argv[1])
+pinned = sys.argv[2]
+expected_compat = sys.argv[3]
+nightly_re = re.compile(r"nightly-\d{4}-\d{2}-\d{2}-[0-9a-f]{7,40}")
+compat_re = re.compile(r"\d+\.\d+\.\d+\+[0-9a-f]{7,40}")
+
+m_pinned = re.fullmatch(r"nightly-\d{4}-\d{2}-\d{2}-([0-9a-f]{7,40})", pinned)
+pinned_sha = m_pinned.group(1) if m_pinned else ""
+
+docs = ["README.md", "AGENTS.md", "docs/upstream-sync.md"]
+errors = []
+
+for rel in docs:
+    path = repo_root / rel
+    if not path.is_file():
+        errors.append(f"{rel}: missing file")
+        continue
+    text = path.read_text(encoding="utf-8")
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for match in nightly_re.finditer(line):
+            found = match.group(0)
+            if found != pinned:
+                errors.append(f"{rel}:{lineno}: found '{found}', expected '{pinned}'")
+        for match in compat_re.finditer(line):
+            found = match.group(0)
+            if expected_compat:
+                if found != expected_compat:
+                    errors.append(f"{rel}:{lineno}: found '{found}', expected '{expected_compat}'")
+            elif pinned_sha:
+                found_sha = found.split("+", 1)[1]
+                if found_sha != pinned_sha:
+                    errors.append(f"{rel}:{lineno}: found '{found}', expected short SHA '+{pinned_sha}'")
+            else:
+                errors.append(f"{rel}:{lineno}: found nightly compat version '{found}', but .dafny-version is '{pinned}'")
+
+if errors:
+    for err in errors:
+        print(f"Error: {err}", file=sys.stderr)
+    raise SystemExit(1)
+
+print(f"Docs match .dafny-version ({pinned}" + (f" / {expected_compat}" if expected_compat else "") + ").")
+PY
 }
 
 cmd_diff() {
@@ -529,9 +599,13 @@ PY
 
     local driver_src="$repo_root/crates/bayleaf-driver/src/lib.rs"
     local doo_src="$repo_root/crates/bayleaf-syntax/src/doo.rs"
-    python3 - "$compat_ver" "$bundled_ver" "$driver_src" "$doo_src" "$apply_staging" <<'PY'
+    local doc_paths=("README.md" "AGENTS.md" "docs/upstream-sync.md")
+    local doc_staged=("doc_README.md" "doc_AGENTS.md" "doc_upstream_sync.md")
+    python3 - "$compat_ver" "$bundled_ver" "$driver_src" "$doo_src" "$apply_staging" "$is_nightly" "$target" "$repo_root" <<'PY'
 import pathlib, re, sys
-compat_ver, bundled_ver, driver_p, doo_p, staging = sys.argv[1:6]
+compat_ver, bundled_ver, driver_p, doo_p, staging, is_nightly, target, repo_root = sys.argv[1:9]
+staging_p = pathlib.Path(staging)
+repo_p = pathlib.Path(repo_root)
 if not re.fullmatch(r"\d+\.\d+\.\d+(?:\+[0-9a-f]{7,40})?", compat_ver):
     raise SystemExit(f"invalid DAFNY_COMPAT_VERSION: {compat_ver}")
 if not re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", bundled_ver):
@@ -541,14 +615,33 @@ def bump(source_p, decl, value, staged_name):
     source, count = re.subn(
         rf'({decl}: &str = ")[^"]+(";)',
         lambda m: f"{m.group(1)}{value}{m.group(2)}",
-        pathlib.Path(source_p).read_text(),
+        pathlib.Path(source_p).read_text(encoding="utf-8"),
     )
     if count != 1:
         raise SystemExit(f"failed to update {decl.split()[-1]}")
-    (pathlib.Path(staging) / staged_name).write_text(source)
+    (staging_p / staged_name).write_text(source, encoding="utf-8")
 
 bump(driver_p, "const DAFNY_COMPAT_VERSION", compat_ver, "driver_lib.rs")
 bump(doo_p, "pub const BUNDLED_DAFNY_VERSION", bundled_ver, "doo.rs")
+
+if is_nightly == "1":
+    nightly_re = re.compile(r"nightly-\d{4}-\d{2}-\d{2}-[0-9a-f]{7,40}")
+    compat_re = re.compile(r"\d+\.\d+\.\d+\+[0-9a-f]{7,40}")
+    docs = [
+        ("README.md", "doc_README.md"),
+        ("AGENTS.md", "doc_AGENTS.md"),
+        ("docs/upstream-sync.md", "doc_upstream_sync.md"),
+    ]
+    for rel, staged_name in docs:
+        doc_p = repo_p / rel
+        if not doc_p.is_file():
+            raise SystemExit(f"Error: missing doc file {rel}")
+        text = doc_p.read_text(encoding="utf-8")
+        text, n_count = nightly_re.subn(target, text)
+        if n_count < 1:
+            raise SystemExit(f"Error: no nightly identifier found in {rel}")
+        text, _ = compat_re.subn(compat_ver, text)
+        (staging_p / staged_name).write_text(text, encoding="utf-8")
 PY
 
     "$repo_root/scripts/setup_dafny_tests.sh" "$target"
@@ -559,6 +652,12 @@ PY
     done
     cat "$apply_staging/driver_lib.rs" > "$driver_src"
     cat "$apply_staging/doo.rs" > "$doo_src"
+    if [ "$is_nightly" -eq 1 ]; then
+        local idx
+        for idx in "${!doc_paths[@]}"; do
+            cat "$apply_staging/${doc_staged[$idx]}" > "$repo_root/${doc_paths[$idx]}"
+        done
+    fi
     printf '%s\n' "$target" > "$version_file"
 
     echo "Updated workspace assets and version constants to $target ($compat_ver / $bundled_ver)."
@@ -590,6 +689,7 @@ fi
 
 case "$1" in
     --check) shift; cmd_check "$@" ;;
+    --check-docs) shift; cmd_check_docs "$@" ;;
     --diff) shift; cmd_diff "$@" ;;
     --apply) shift; cmd_apply "$@" ;;
     -h|--help) usage ;;

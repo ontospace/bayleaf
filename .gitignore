@@ -17,6 +17,7 @@ Thumbs.db
 .bayleaf-cache/
 .dafny-bin/
 .dafny-tests/
+.dafny-corpus/
 .z3-trace
 
 # Fuzzing build artifacts

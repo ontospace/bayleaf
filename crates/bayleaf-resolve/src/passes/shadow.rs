@@ -13,7 +13,7 @@ use bayleaf_syntax::{
 };
 
 use crate::model::scope::{LocalScope, ResolverCtx};
-use crate::passes::decl_resolve::attr_bool;
+use crate::passes::decl_resolve::{ModuleSpans, attr_bool};
 use crate::passes::redundant_branches::RedundantBranches;
 use crate::passes::warnings::attr_name_span;
 
@@ -114,7 +114,12 @@ pub struct LateWarnings {
 ///
 /// The result in `ctx.warnings` has also the errors, at their places between the warnings.
 #[allow(clippy::too_many_lines)]
-pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWarnings) {
+pub fn finish_warnings(
+    ctx: &mut ResolverCtx,
+    units: &[LoadedUnit],
+    module_spans: &ModuleSpans,
+    late: LateWarnings,
+) {
     let mut order = Order {
         refresh: ctx.type_system_refresh,
         empty_datatypes: late.empty_datatypes,
@@ -260,8 +265,16 @@ pub fn finish_warnings(ctx: &mut ResolverCtx, units: &[LoadedUnit], late: LateWa
         .filter(|error| !late.phases.is_late(error))
         .map(module_of)
         .collect();
-    ranked.retain(|((module, phase, ..), _)| match phase {
-        Phase::Limits | Phase::Exports | Phase::Resolver => true,
+    let is_skipped = |warning: &Diagnostic| {
+        !ctx.skipped_modules.is_empty()
+            && ctx
+                .skipped_modules
+                .contains(&module_spans.module_at(warning.span))
+    };
+    ranked.retain(|((module, phase, ..), warning)| match phase {
+        Phase::Limits | Phase::Exports => true,
+        _ if is_skipped(warning) => false,
+        Phase::Resolver => true,
         Phase::Inference => !unresolved.contains(module),
         _ => !failed.contains(module),
     });

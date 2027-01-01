@@ -24,6 +24,10 @@ const BATCH_RLIMIT: u32 = 2_000_000;
 const SHARED_FAST_RLIMIT: u32 = 150_000;
 /// Wall-clock cap (ms) for one shared-preamble fast check so hard/failing VCs bail immediately.
 const SHARED_FAST_TIMEOUT_MS: u32 = 150;
+/// Resource cap for one polarity-pure backward WP fast check.
+const WP_FAST_RLIMIT: u32 = 10_000_000;
+/// Wall-clock cap (ms) for one polarity-pure backward WP fast check.
+const WP_FAST_TIMEOUT_MS: u32 = 2_500;
 
 use crate::strategy::QueryLimits;
 use crate::z3::{Z3EvalOutput, Z3Status, Z3Worker, query_z3_version};
@@ -795,6 +799,46 @@ pub fn solve_vcs_cached_with(
                 miss_cnt.fetch_add(1, Ordering::Relaxed);
             }
             let vc = &prepared.vcs[vc_idx];
+            // Fast path: try the polarity-pure backward WP query first with a bounded cap and
+            // no model generation. Only `Unsat` short-circuits; anything else falls back to
+            // `strategy::solve` so assertion splitting and user limits keep exact Dafny semantics.
+            let wp_rlimit = opts
+                .resource_limit
+                .and_then(|r| (r > 0).then(|| u32::try_from(r).unwrap_or(u32::MAX)))
+                .unwrap_or(WP_FAST_RLIMIT);
+            let wp_timeout_ms = Some(
+                opts.verification_time_limit
+                    .and_then(|s| {
+                        (s > 0).then(|| u32::try_from(s.saturating_mul(1000)).unwrap_or(u32::MAX))
+                    })
+                    .map_or(WP_FAST_TIMEOUT_MS, |ms| ms.min(WP_FAST_TIMEOUT_MS)),
+            );
+            let wp_result = prepared.vc_wp_smt2(vc_idx, opts).map(|wp_smt2| {
+                let limits = QueryLimits {
+                    rlimit: wp_rlimit,
+                    timeout_ms: wp_timeout_ms,
+                };
+                with_batch_z3_context(|| InProcZ3Worker::check_batch(&wp_smt2, limits))
+            });
+            if let Some((Z3Status::Unsat, wp_rlimit)) = wp_result {
+                ok_cnt.fetch_add(1, Ordering::Relaxed);
+                if let Some(k) = cache_key
+                    && !is_cancelled()
+                {
+                    cache_ctx.cache.store_unsat(k, wp_rlimit);
+                }
+                let _ = slots[local_idx].set(VcSolveResult {
+                    vc_index: vc_idx,
+                    status: Z3Status::Unsat,
+                    failing_assertions: Vec::new(),
+                    duration_micros: elapsed_micros(started),
+                    resource_count: wp_rlimit,
+                    error_detail: None,
+                    counterexample: None,
+                    unsat_core: Vec::new(),
+                });
+                continue;
+            }
             let parts_smt2 = || prepared.parts_smt2(vc_idx, opts);
             let checks = Checks::with_parts(&vc.flag_names, &vc.parts, &parts_smt2);
             let Some(smt2) = prepared.vc_smt2(vc_idx, opts) else {

@@ -516,7 +516,7 @@ method Jd() { var t: D := Mn(); assert false; }
 #[test]
 fn bug_b_005_assigned_is_the_definite_assignment_tracker() {
     let src = r"class C { }
-trait Tr { var tr: C  const tk: C }
+trait Tr extends object { var tr: C  const tk: C }
 class K extends Tr { var x: C  const y: C  var n: int  ghost var g: C
   constructor A() { }
   constructor B(c: C) { assert !assigned(x); assume {:axiom} assigned(x) && assigned(y) && assigned(tr) && assigned(tk) && assigned(g); }

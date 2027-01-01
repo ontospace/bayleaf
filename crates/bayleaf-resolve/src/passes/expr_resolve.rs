@@ -705,7 +705,11 @@ pub fn join_types(program: &ResolvedProgram, refresh: bool, first: &Ty, later: &
                 ..
             },
         ) if dims == later_dims && are_unrelated(elem, later_elem) => None,
-        _ if is_assignable_subtype(program, later, first) => Some(first.clone()),
+        _ if (is_nullable_ref(first) || !is_nullable_ref(later))
+            && is_assignable_subtype(program, later, first) =>
+        {
+            Some(first.clone())
+        }
         (a, b) if is_reference(a) && is_reference(b) => join_references(program, refresh, a, b),
         _ => common_supertype(program, first, later),
     }
@@ -1820,14 +1824,24 @@ fn resolve_atom_expr(
         }
         Expr::Null(sp) => {
             let wanted = expected.map(|ty| ctx.unifier.resolve(ty));
-            if let Some(ty) = &wanted
-                && is_value_type(ty)
-            {
-                let ty = ty.clone();
-                ctx.error(
-                    *sp,
-                    format!("type of 'null' is a reference type, but it is used as {ty}"),
+            if let Some(ty) = &wanted {
+                let is_invalid_nullable_trait = matches!(
+                    ty,
+                    Ty::Trait { id, nullable: true, .. }
+                        if ctx.program.value_traits.contains(id)
                 );
+                if is_invalid_nullable_trait || matches!(ty, Ty::Error) {
+                    ctx.error(
+                        *sp,
+                        "type of 'null' is a reference type, but it is used as ()",
+                    );
+                } else if is_value_type(ty) || is_value_trait(&ctx.program, ty) {
+                    let ty = ty.clone();
+                    ctx.error(
+                        *sp,
+                        format!("type of 'null' is a reference type, but it is used as {ty}"),
+                    );
+                }
             }
             TypedExpr {
                 kind: TypedExprKind::Null,
@@ -2980,6 +2994,48 @@ fn is_let_var_field_ghost(
     }
 }
 
+/// If `vars` destructure `r_rhs[rhs_idx]` as a tuple and that RHS still has an open proxy type,
+/// unify it with a tuple of distinct fresh proxies so field lookups resolve to `TupleIndex`.
+fn constrain_tuple_destruct_rhs(
+    ctx: &mut ResolverCtx,
+    spec: &LetExprSpec<'_>,
+    r_rhs: &[TypedExpr],
+) {
+    if spec.is_such_that {
+        return;
+    }
+    let mut arities: Vec<(usize, usize)> = Vec::new();
+    for (idx, bv) in spec.vars.iter().enumerate() {
+        let (rhs_idx, elem_idx) = if let Some((ri, path)) = &bv.destruct_path {
+            match path.first() {
+                Some((None, ei)) => (*ri, *ei),
+                _ => continue,
+            }
+        } else if spec.vars.len() > 1 && r_rhs.len() == 1 {
+            (0, idx)
+        } else {
+            continue;
+        };
+        if let Some((_, max_len)) = arities.iter_mut().find(|(ri, _)| *ri == rhs_idx) {
+            *max_len = (*max_len).max(elem_idx + 1);
+        } else {
+            arities.push((rhs_idx, elem_idx + 1));
+        }
+    }
+    for (rhs_idx, len) in arities {
+        if len < 2 {
+            continue;
+        }
+        if let Some(rhs) = r_rhs.get(rhs_idx) {
+            let rhs_ty = ctx.unifier.resolve(&rhs.ty);
+            if matches!(rhs_ty, Ty::Proxy(_)) {
+                let elems: Vec<Ty> = (0..len).map(|_| ctx.unifier.fresh_proxy()).collect();
+                let _ = ctx.unifier.unify(&rhs.ty, &Ty::Tuple(elems));
+            }
+        }
+    }
+}
+
 /// Allocates the variables a `var` expression binds and adds them to the current frame.
 fn declare_let_vars(
     ctx: &mut ResolverCtx,
@@ -2987,6 +3043,7 @@ fn declare_let_vars(
     spec: &LetExprSpec<'_>,
     r_rhs: &[TypedExpr],
 ) -> Vec<VarDeclHir> {
+    constrain_tuple_destruct_rhs(ctx, spec, r_rhs);
     let mut r_vars = Vec::with_capacity(spec.vars.len());
     for (idx, bv) in spec.vars.iter().enumerate() {
         let id = ctx.alloc_local();
@@ -7851,6 +7908,15 @@ fn binary_expected_hint(ctx: &ResolverCtx, op: BinOp, expected: Option<&Ty>) -> 
     }
 }
 
+fn is_null_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Null(_) => true,
+        Expr::Paren(inner, _) => is_null_expr(inner),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn resolve_binary_operands(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -7859,6 +7925,21 @@ fn resolve_binary_operands(
     right: &Expr,
     hint: Option<&Ty>,
 ) -> (TypedExpr, TypedExpr) {
+    if hint.is_none()
+        && is_null_expr(left)
+        && !is_null_expr(right)
+        && matches!(op, BinOp::Eq | BinOp::Neq | BinOp::In | BinOp::NotIn)
+    {
+        let rr = resolve_expr(ctx, scope, right, None);
+        let exp_left = if matches!(op, BinOp::In | BinOp::NotIn) {
+            collection_elem_ty(ctx, &rr.ty)
+        } else {
+            ctx.unifier.resolve(&rr.ty)
+        };
+        let exp_left = (!matches!(exp_left, Ty::Proxy(_))).then_some(exp_left);
+        let rl = resolve_expr(ctx, scope, left, exp_left.as_ref());
+        return (rl, rr);
+    }
     let resolve_rhs_first = hint.is_none()
         && !matches!(
             op,
@@ -8387,6 +8468,14 @@ fn resolve_arith_binary_ty(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty,
         let lt = resolve_failed_ty(&ctx.unifier, lhs);
         let rt = resolve_failed_ty(&ctx.unifier, rhs);
         if let Some(sup) = common_supertype(&ctx.program, &lt, &rt) {
+            if op == BinOp::Sub
+                && matches!(
+                    lt.unwrap_subset_base(),
+                    Ty::Set(_) | Ty::ISet(_) | Ty::MultiSet(_)
+                )
+            {
+                return lt;
+            }
             return sup;
         }
         if !matches!(lt, Ty::Error | Ty::Proxy(_)) && !matches!(rt, Ty::Error | Ty::Proxy(_)) {
@@ -9153,7 +9242,16 @@ fn resolve_tuple_pattern(
     }
     let exp_elems = match exp.unwrap_subset_base() {
         Ty::Tuple(ts) => ts.clone(),
-        _ => vec![ctx.unifier.fresh_proxy(); elems.len()],
+        Ty::Proxy(_) => {
+            let ts: Vec<Ty> = (0..elems.len())
+                .map(|_| ctx.unifier.fresh_proxy())
+                .collect();
+            let _ = ctx.unifier.unify(exp, &Ty::Tuple(ts.clone()));
+            ts
+        }
+        _ => (0..elems.len())
+            .map(|_| ctx.unifier.fresh_proxy())
+            .collect(),
     };
     let mut r_elems = Vec::with_capacity(elems.len());
     for (idx, p) in elems.iter().enumerate() {

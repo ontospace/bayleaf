@@ -3989,7 +3989,9 @@ fn emit_const(ctx: &mut LowerCtx<'_>, c: &bayleaf_resolve::ConstHir) {
                 }
             });
         }
-        if !c.is_included || ctx.opts.verify_included_files {
+        if (!c.is_included || ctx.opts.verify_included_files)
+            && !ctx.is_suppressed_by_verify_only(c.file_id, c.id)
+        {
             emit_const_wf_proc(ctx, c, owner_ty.as_ref(), &params, init, &rhs);
         }
     }
@@ -5102,6 +5104,7 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         if f.by_method.is_some()
             && !f.verify_disabled
             && (!f.is_included || ctx.opts.verify_included_files)
+            && !ctx.is_suppressed_by_verify_only(f.file_id, f.id)
         {
             crate::lower::stmt::lower_function_by_method(ctx, f);
         }

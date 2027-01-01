@@ -408,6 +408,8 @@ impl<'a> PreparedVerification<'a> {
             .map(|((_, flag), _)| bayleaf_boogie::BoogieExpr::var(flag))
             .reduce(bayleaf_boogie::BoogieExpr::or)
             .unwrap_or(bayleaf_boogie::BoogieExpr::BoolLit(false));
+        // Keep `plan.wp_goal`: narrowing only replaces assertions backed by a verified
+        // prover certificate, so a `Sat`/`Unknown` WP query falls back to the narrowed script.
         // Force re-emission if a pre-materialized script existed for this VC.
         if let Some(vc) = self.vcs.get_mut(vc_idx) {
             vc.smt2.clear();
@@ -437,6 +439,13 @@ impl<'a> PreparedVerification<'a> {
     pub fn parts_smt2(&self, vc_idx: usize, opts: &DafnyOptions) -> Option<String> {
         let (plan, pruned) = self.parts_and_pruned(vc_idx)?;
         Some(emit_smt2_cached(plan, &pruned, &self.decl_cache, opts))
+    }
+
+    /// The polarity-pure backward WP SMT-LIB2 script of one VC, when available.
+    #[must_use]
+    pub fn vc_wp_smt2(&self, vc_idx: usize, opts: &DafnyOptions) -> Option<String> {
+        let (plan, pruned) = self.plan_and_pruned(vc_idx)?;
+        smt2::emit_wp_smt2_cached(plan, pruned, &self.decl_cache, opts)
     }
 
     /// The standalone SMT-LIB2 script of one VC.
@@ -1430,5 +1439,83 @@ mod tests {
         assert_eq!(generate_vcs(&bpl, &opts, &sm).len(), 2);
         opts.filter_position = vec!["test.dfy:99".to_owned()];
         assert_eq!(generate_vcs(&bpl, &opts, &sm).len(), 0);
+    }
+
+    #[test]
+    fn narrow_proved_assertions_keeps_wp_goal() {
+        let opts = DafnyOptions {
+            no_cache: true,
+            ..DafnyOptions::default()
+        };
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("wp.dfy", false, "a\nb\nc\n".to_owned());
+        let mut bpl = BoogieProgram {
+            decls: bayleaf_boogie::build_core_theory(true),
+            ..BoogieProgram::default()
+        };
+        let make_assert = |id: usize, expr: BoogieExpr| {
+            BoogieCmd::Assert(
+                AssertMeta {
+                    id,
+                    span: Span::new(fid, 1, 2),
+                    related: None,
+                    related_message: None,
+                    nested: Vec::new(),
+                    message: format!("a{id}"),
+                    kind: "assertion violation",
+                    is_split_here: false,
+                    is_path_split: false,
+                    is_focus: false,
+                    is_forced: false,
+                    track_id: None,
+                },
+                expr,
+            )
+        };
+        bpl.procs.push(BoogieProc {
+            name: "Impl$$KeepWp".to_owned(),
+            verbose_name: "KeepWp (correctness)".to_owned(),
+            member_name: "KeepWp".to_owned(),
+            kind: "correctness",
+            file_id: fid,
+            is_included: false,
+            resource_limit: None,
+            isolate_assertions: false,
+            time_limit: None,
+            span: Span::new(fid, 1, 2),
+            params: vec![("x".to_owned(), BoogieSort::Int)],
+            locals: Vec::new(),
+            body: vec![
+                make_assert(0, BoogieExpr::BoolLit(true)),
+                make_assert(
+                    1,
+                    BoogieExpr::bin(
+                        bayleaf_boogie::BBinOp::Le,
+                        BoogieExpr::int(0),
+                        BoogieExpr::var("x"),
+                    ),
+                ),
+            ],
+            has_call: false,
+            proof_deps: Vec::new(),
+            is_method_or_ctor: false,
+            body_start: Span::dummy(),
+        });
+        let mut prepared = prepare_vcs_batched_for_ast(&bpl, &opts, &sm);
+        assert_eq!(prepared.vcs.len(), 1);
+        assert!(
+            prepared
+                .plan_and_pruned(0)
+                .is_some_and(|(p, _)| p.wp_goal.is_some())
+        );
+        prepared.narrow_proved_assertions(0, &[true, false]);
+        assert!(
+            prepared
+                .plan_and_pruned(0)
+                .is_some_and(|(p, _)| p.wp_goal.is_some())
+        );
+        let wp_smt2 = prepared.vc_wp_smt2(0, &opts).expect("expected wp smt2");
+        assert!(wp_smt2.contains("bayleaf_wp_ok_0"));
+        assert!(wp_smt2.contains("(check-sat)"));
     }
 }

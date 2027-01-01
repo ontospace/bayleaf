@@ -85,7 +85,7 @@ method Main() { print A, " ", B, " ", tbl, " ", C0.z, " ", dflt, "\n"; var a := 
 /// BUG-C-028: an assignment to a ghost field of a trait has no code.
 #[test]
 fn bug_c_028_assignment_to_inherited_ghost_field() {
-    let src = r#"trait Tr {
+    let src = r#"trait Tr extends object {
   ghost var g: int
   var h: int
 }
