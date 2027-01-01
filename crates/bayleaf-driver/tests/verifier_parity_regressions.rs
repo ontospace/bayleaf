@@ -320,7 +320,7 @@ fn default_time_limit_is_30s_and_zero_disables_it() {
     );
 
     let zero_opts =
-        parse_cli_args(&["verify", "--verification-time-limit:0", "--stdin"]).expect("parse args");
+        parse_cli_args(["verify", "--verification-time-limit:0", "--stdin"]).expect("parse args");
     assert_eq!(zero_opts.effective_verification_time_limit(None), None);
     assert_eq!(
         zero_opts.effective_verification_time_limit(Some(12)),
@@ -328,7 +328,7 @@ fn default_time_limit_is_30s_and_zero_disables_it() {
     );
 
     let explicit_opts =
-        parse_cli_args(&["verify", "--verification-time-limit:15", "--stdin"]).expect("parse args");
+        parse_cli_args(["verify", "--verification-time-limit:15", "--stdin"]).expect("parse args");
     assert_eq!(
         explicit_opts.effective_verification_time_limit(None),
         Some(15)
@@ -372,7 +372,7 @@ fn let_such_that_in_recursive_fn_deduplicates_skolem_and_skips_unused_fuel() {
         "  else var x :| x in s; x * SetProduct(s - {x})\n",
         "}\n",
     );
-    let opts = parse_cli_args(&["verify", "--allow-warnings", "--no-cache", "--stdin"])
+    let opts = parse_cli_args(["verify", "--allow-warnings", "--no-cache", "--stdin"])
         .expect("parse args");
     let mut sm = bayleaf_core::SourceMap::new();
     let loaded =
@@ -401,7 +401,7 @@ fn let_such_that_in_recursive_fn_deduplicates_skolem_and_skips_unused_fuel() {
 fn prime_mod_quantifier_gets_mod_trigger() {
     let src =
         "ghost predicate prime(n: nat) { n > 1 && (forall nr | 1 < nr < n :: n % nr != 0) }\n";
-    let opts = parse_cli_args(&["verify", "--allow-warnings", "--no-cache", "--stdin"])
+    let opts = parse_cli_args(["verify", "--allow-warnings", "--no-cache", "--stdin"])
         .expect("parse args");
     let mut sm = bayleaf_core::SourceMap::new();
     let loaded =
@@ -436,6 +436,33 @@ fn stdlib_resolve_error_summary_names_user_file_not_doo() {
     );
     assert!(
         !out.contains("detected in DafnyStandardLibraries.doo"),
+        "out={out}"
+    );
+}
+
+#[test]
+fn mod_wrapping_recursive_call_does_not_become_looping_ih_trigger() {
+    let src = concat!(
+        "ghost predicate EVEN(n: nat) { n % 2 == 0 }\n",
+        "ghost function binom(a: nat, b: nat): nat {\n",
+        "  if b == 0 then 1 else if a == 0 then 0 else binom(a-1, b) + binom(a-1, b-1)\n",
+        "}\n",
+        "lemma Lucas_Binary(a: nat, b: nat)\n",
+        "  ensures binom(a, b) % 2 == if EVEN(a) && !EVEN(b) then 0 else binom(a / 2, b / 2) % 2\n",
+        "{\n",
+        "  if a == 0 || b == 0 {} else {\n",
+        "    Lucas_Binary(a - 1, b);\n",
+        "    Lucas_Binary(a - 1, b - 1);\n",
+        "  }\n",
+        "}\n",
+    );
+    let (exit, out) = run(
+        &["verify", "--allow-warnings", "--no-cache", "--stdin"],
+        Some(src),
+    );
+    assert_eq!(exit, ExitValue::Success, "out={out}");
+    assert!(
+        out.contains("Dafny program verifier finished with 4 verified, 0 errors"),
         "out={out}"
     );
 }

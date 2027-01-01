@@ -1701,7 +1701,7 @@ fn effective_job_timeout(args: &[String], base: Duration) -> Duration {
         i += 1;
     }
     base.max(Duration::from_secs(
-        vtl.saturating_mul(2).saturating_add(30),
+        vtl.saturating_mul(4).saturating_add(60),
     ))
 }
 
