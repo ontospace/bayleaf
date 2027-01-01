@@ -607,7 +607,9 @@ pub fn solve_vc_batches(
                 let limits = QueryLimits {
                     rlimit: BATCH_RLIMIT,
                     timeout_ms: opts
-                        .effective_verification_time_limit(plans().next().and_then(|p| p.time_limit))
+                        .effective_verification_time_limit(
+                            plans().next().and_then(|p| p.time_limit),
+                        )
                         .map(|secs| u32::try_from(secs.saturating_mul(1000)).unwrap_or(u32::MAX)),
                 };
                 with_batch_z3_context(|| InProcZ3Worker::check_batch(&smt2, limits))

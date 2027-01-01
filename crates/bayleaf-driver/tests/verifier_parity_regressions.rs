@@ -306,26 +306,38 @@ fn default_time_limit_is_30s_and_zero_disables_it() {
     assert_eq!(DEFAULT_VERIFICATION_TIME_LIMIT_SECS, 30);
 
     let default_opts = DafnyOptions::default();
-    assert_eq!(default_opts.effective_verification_time_limit(None), Some(30));
-    assert_eq!(default_opts.effective_verification_time_limit(Some(7)), Some(7));
-    assert_eq!(default_opts.effective_verification_time_limit(Some(0)), None);
+    assert_eq!(
+        default_opts.effective_verification_time_limit(None),
+        Some(30)
+    );
+    assert_eq!(
+        default_opts.effective_verification_time_limit(Some(7)),
+        Some(7)
+    );
+    assert_eq!(
+        default_opts.effective_verification_time_limit(Some(0)),
+        None
+    );
 
     let zero_opts =
         parse_cli_args(&["verify", "--verification-time-limit:0", "--stdin"]).expect("parse args");
     assert_eq!(zero_opts.effective_verification_time_limit(None), None);
-    assert_eq!(zero_opts.effective_verification_time_limit(Some(12)), Some(12));
+    assert_eq!(
+        zero_opts.effective_verification_time_limit(Some(12)),
+        Some(12)
+    );
 
     let explicit_opts =
         parse_cli_args(&["verify", "--verification-time-limit:15", "--stdin"]).expect("parse args");
-    assert_eq!(explicit_opts.effective_verification_time_limit(None), Some(15));
+    assert_eq!(
+        explicit_opts.effective_verification_time_limit(None),
+        Some(15)
+    );
 }
 
 #[test]
 fn included_dfy_validates_non_reference_trait_reads_clause() {
-    let dir = std::env::temp_dir().join(format!(
-        "bayleaf-frame-include-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("bayleaf-frame-include-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
     let inc = dir.join("base.dfy");
@@ -387,7 +399,8 @@ fn let_such_that_in_recursive_fn_deduplicates_skolem_and_skips_unused_fuel() {
 
 #[test]
 fn prime_mod_quantifier_gets_mod_trigger() {
-    let src = "ghost predicate prime(n: nat) { n > 1 && (forall nr | 1 < nr < n :: n % nr != 0) }\n";
+    let src =
+        "ghost predicate prime(n: nat) { n > 1 && (forall nr | 1 < nr < n :: n % nr != 0) }\n";
     let opts = parse_cli_args(&["verify", "--allow-warnings", "--no-cache", "--stdin"])
         .expect("parse args");
     let mut sm = bayleaf_core::SourceMap::new();
@@ -405,16 +418,16 @@ fn prime_mod_quantifier_gets_mod_trigger() {
 
 #[test]
 fn stdlib_resolve_error_summary_names_user_file_not_doo() {
-    let dir = std::env::temp_dir().join(format!(
-        "bayleaf-stdlib-summary-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("bayleaf-stdlib-summary-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
     let main = dir.join("user_input.dfy");
     std::fs::write(&main, "method M() { var x: int := true; }\n").expect("write main");
     let main_s = main.to_string_lossy().into_owned();
-    let (exit, out) = run(&["verify", "--standard-libraries", "--no-cache", &main_s], None);
+    let (exit, out) = run(
+        &["verify", "--standard-libraries", "--no-cache", &main_s],
+        None,
+    );
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(exit, ExitValue::DafnyError, "out={out}");
     assert!(

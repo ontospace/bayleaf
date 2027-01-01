@@ -104,7 +104,8 @@ pub struct LowerCtx<'a> {
     pub(crate) comp_handles: HashMap<CompCaptureKey, String>,
     pub fn_handles: HashMap<(DefId, String, bool), String>,
     pub seq_gen_handles: HashMap<SeqGenCaptureKey, String>,
-    pub let_st_handles: HashMap<(Vec<LocalId>, Vec<(String, BoogieSort)>, Vec<BoogieSort>), Vec<String>>,
+    pub let_st_handles:
+        HashMap<(Vec<LocalId>, Vec<(String, BoogieSort)>, Vec<BoogieSort>), Vec<String>>,
     pub string_lits: HashMap<Vec<u32>, String>,
     pub seq_lits: HashMap<Vec<SeqLitKey>, String>,
     pub string_lit_id_fn_emitted: bool,

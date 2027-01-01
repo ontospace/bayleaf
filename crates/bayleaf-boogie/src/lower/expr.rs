@@ -6081,7 +6081,9 @@ fn lower_let_such_that<S: BuildHasher + Clone>(
     let cache_key = (
         vars.iter().map(|v| v.id).collect::<Vec<_>>(),
         qvars.clone(),
-        vars.iter().map(|v| ctx.sort_of_ty(&v.ty)).collect::<Vec<_>>(),
+        vars.iter()
+            .map(|v| ctx.sort_of_ty(&v.ty))
+            .collect::<Vec<_>>(),
     );
     let mut caller_calls = Vec::with_capacity(vars.len());
     if let Some(cached_names) = ctx.let_st_handles.get(&cache_key).cloned() {
@@ -6139,14 +6141,7 @@ fn lower_let_such_that<S: BuildHasher + Clone>(
     ctx.heap_in_scope = uses_heap;
     if let Some(pred) = rhs.first() {
         emit_let_such_that_axiom(
-            ctx,
-            vars,
-            pred,
-            &cap_env,
-            &sk_calls,
-            qvars,
-            ax_uses,
-            eff_fuel,
+            ctx, vars, pred, &cap_env, &sk_calls, qvars, ax_uses, eff_fuel,
         );
     }
     ctx.heap_in_scope = prev_heap_in_scope;
