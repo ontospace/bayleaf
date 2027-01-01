@@ -295,6 +295,9 @@ fn parse_wasm_opts(opts_json: &str) -> (DafnyOptions, Vec<String>) {
         opts.unicode_char = b;
         opts.unicode_char_explicit_false = !b;
     }
+    if val.get("arithmetic_solver").and_then(JsonVal::as_u64) == Some(6) {
+        opts.solver_options.push("smt.arith.solver=6".to_owned());
+    }
     if let Some(b) = val.get("standard_libraries").and_then(JsonVal::as_bool) {
         opts.standard_libraries = b;
     }
@@ -882,6 +885,20 @@ pub fn finalize_report(compiled_file: &str, verdicts_tsv: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wasm_project_arithmetic_solver_reaches_the_generated_session() {
+        let files =
+            r#"[{"path":"model.dfy","content":"method Digit(x: int) { assert x % 10 < x; }"}]"#;
+        let requested =
+            compile_project_to_vcs_session(files, "model.dfy", r#"{"arithmetic_solver":6}"#);
+        assert!(
+            requested.contains("(set-option :smt.arith.solver 6)"),
+            "{requested}"
+        );
+        let (default, _) = parse_wasm_opts("{}");
+        assert_eq!(default.solver_options, Vec::<String>::new());
+    }
 
     #[test]
     fn resolves_and_compiles_in_memory_dafny_to_vcs() {

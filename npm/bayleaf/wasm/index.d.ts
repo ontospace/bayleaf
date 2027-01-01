@@ -97,6 +97,7 @@ export type WasmProjectOptions = {
   standard_libraries?: boolean
   timeout_secs?: number
   rlimit?: number
+  arithmetic_solver?: 6
   random_seed?: number
   disable_nonlinear_arithmetic?: boolean
   verify_included_files?: boolean

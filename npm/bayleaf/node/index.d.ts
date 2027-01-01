@@ -3,6 +3,8 @@ export interface VerifyDafnyOptions {
   unicodeChar?: boolean
   /** Dafny --filter-symbol. Match a source name substring, or a suffix if the filter ends in a dot. */
   filterSymbol?: string
+  /** Select Z3 arithmetic solver 6, as with --solver-option=O:smt.arith.solver=6. */
+  arithmeticSolver?: 6
   timeoutSecs?: number
   rlimit?: number
   seed?: number

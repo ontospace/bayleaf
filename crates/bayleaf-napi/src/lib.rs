@@ -46,6 +46,7 @@ struct VerifyRequestOptions {
     seed: Option<u64>,
     unicode_char: Option<bool>,
     filter_symbol: Option<String>,
+    arithmetic_solver: Option<u64>,
     extract_counterexample: bool,
     allow_warnings: bool,
     standard_libraries: bool,
@@ -64,6 +65,13 @@ fn parse_verify_options(
         rlimit: val.get("rlimit").and_then(JsonVal::as_u64),
         seed: val.get("seed").and_then(JsonVal::as_u64),
         unicode_char: val.get("unicodeChar").and_then(JsonVal::as_bool),
+        arithmetic_solver: val
+            .get("arithmeticSolver")
+            .map(|v| match v.as_u64() {
+                Some(6) => Ok(6),
+                _ => Err("arithmeticSolver must be 6".to_owned()),
+            })
+            .transpose()?,
         filter_symbol: val
             .get("filterSymbol")
             .map(|v| {
@@ -111,6 +119,10 @@ fn build_dafny_opts(req: &VerifyRequestOptions, extract_ce: bool) -> DafnyOption
         }],
         ..DafnyOptions::default()
     };
+    if let Some(solver) = req.arithmetic_solver {
+        opts.solver_options
+            .push(format!("smt.arith.solver={solver}"));
+    }
     if let Some(enabled) = req.unicode_char {
         opts.unicode_char = enabled;
         opts.unicode_char_explicit_false = !enabled;

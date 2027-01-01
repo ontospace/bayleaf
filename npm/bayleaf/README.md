@@ -80,6 +80,8 @@ console.log(result.status) // Correct
 
 To select verification obligations within a composed program, pass `filterSymbol`. The verifier still parses and resolves the entire source. For example, `{ filterSymbol: "Primary" }` selects names containing `Primary`. A trailing dot selects a suffix, so `"Primary.Preserve."` selects names ending in `Primary.Preserve`. Inspect `result.members` to check coverage. As with the CLI, a filter that matches no symbols can return zero verified members.
 
+Set `arithmeticSolver: 6` to pass the same Z3 arithmetic option as `--solver-option=O:smt.arith.solver=6`. This applies to the proof and counterexample passes. For a WebAssembly project, set `arithmetic_solver: 6` in the project options. It is useful for integer models with very large constants. Check the outcome of each member because solver resource use can change.
+
 ## Native binaries
 
 For CLI usage, CI, or local development where native binaries are supported, download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) (with statically bundled Z3 and the pinned Dafny nightly standard library) or install via `cargo install bayleaf-cli`.

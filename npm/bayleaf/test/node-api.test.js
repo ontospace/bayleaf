@@ -89,6 +89,34 @@ assert.equal(unfiltered.members.length, 3)
 const malformed = await verifyDafny(modules, { filterSymbol: [1] })
 assert.equal(malformed.status, "Error", JSON.stringify(malformed))
 
+const arithmetic = await verifyDafny(modules, {
+  arithmeticSolver: 6,
+  extractCounterexample: true,
+})
+assert.equal(arithmetic.status, "Errors", JSON.stringify(arithmetic))
+assert.equal(arithmetic.members.length, 3)
+for (const arithmeticSolver of [2, 6.5, "6", null]) {
+  const result = await verifyDafny(modules, { arithmeticSolver })
+  assert.equal(result.status, "Error", JSON.stringify(result))
+}
+
+// Large integer units occur when a caller models a binary64 value as a
+// multiple of the least positive subnormal. Check every member in a batch.
+const unit = 1n << 1074n
+const wide = await verifyDafny(
+  `function Scale(x: int, y: int): int { (x * y) / ${unit} }
+   lemma Exact() ensures Scale(${unit},${unit}) == ${unit} {}
+   lemma Zero() ensures Scale(0,0) == ${unit} {}
+   lemma Product() ensures Scale(${unit},${2n * unit}) == 0 {}
+   lemma Tie() ensures (${unit} + 1) % ${unit} == 0 {}`,
+  { arithmeticSolver: 6, seed: 17 }
+)
+assert.equal(wide.status, "Errors", JSON.stringify(wide))
+for (const name of ["Zero", "Product", "Tie", "Exact"]) {
+  const member = wide.members.find((m) => m.name.split(".").at(-1) === name && m.kind === "correctness")
+  assert.equal(member?.outcome, name === "Exact" ? "Correct" : "Errors", JSON.stringify(wide))
+}
+
 // 4. solveSmt2: QF_LIA sat with model
 const lia = await solveSmt2(
   "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (> x 41))\n(assert (< x 43))\n(check-sat)\n(get-model)\n"
