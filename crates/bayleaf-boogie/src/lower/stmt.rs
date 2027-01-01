@@ -2785,6 +2785,16 @@ impl ProcBuilder<'_, '_> {
             );
             out.push(BoogieCmd::Assert(meta, BoogieExpr::var(dvar)));
         }
+        // At the explicit or implicit `new;`, the receiver is fresh relative
+        // to all allocations in the initialization phase. Marking it earlier
+        // would constrain uninitialized reference fields to the old heap.
+        if let Some(this) = &self.new_object {
+            out.push(BoogieCmd::Assume(BoogieExpr::not(is_allocated(
+                &self.ctx.cur_heap,
+                this,
+            ))));
+            mark_allocated(self.ctx, this, out);
+        }
         let facts = std::mem::take(&mut self.ctx.ctor_type_facts);
         out.extend(facts.into_iter().map(BoogieCmd::Assume));
     }
@@ -3540,33 +3550,6 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
         wf_expr(ctx, measure, &env, fuel.as_ref(), &mut spec_obs);
     }
     emit_wf_cmds(ctx, spec_obs, wf_cmds.as_mut().unwrap_or(&mut pre_cmds));
-    if uses_heap
-        && matches!(m.kind, bayleaf_syntax::MethodKind::Constructor)
-        && let Some(tp) = &m.this_param
-        && ctx.is_ref_ty(&tp.ty)
-    {
-        let t_var = BoogieExpr::var(format!("v_{}", tp.id.0));
-        let allocate = BoogieCmd::Assign(vec![(
-            "$Heap".to_owned(),
-            BoogieExpr::app(
-                "update",
-                vec![
-                    ctx.cur_heap.clone(),
-                    t_var,
-                    BoogieExpr::var("alloc"),
-                    BoogieExpr::app("Box_Bool", vec![BoogieExpr::BoolLit(true)]),
-                ],
-            ),
-        )]);
-        for cmds in [Some(&mut pre_cmds), wf_cmds.as_mut()]
-            .into_iter()
-            .flatten()
-        {
-            cmds.push(allocate.clone());
-            cmds.push(assume_heap_pred("$IsGoodHeap", &ctx.cur_heap));
-            cmds.push(assume_heap_pred("$IsHeapAnchor", &ctx.cur_heap));
-        }
-    }
     if let Some(ov) = override_cmds.as_mut() {
         check_trait_override_modifies(ctx, m, &env, fuel.as_ref(), ov);
         check_trait_override_method_contracts(ctx, m, &env, fuel.as_ref(), ov);
@@ -3754,7 +3737,11 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
         tracked_defass.insert(r.id, tracker);
     }
     let new_object = (m.this_param.as_ref())
-        .filter(|_| matches!(m.kind, bayleaf_syntax::MethodKind::Constructor))
+        .filter(|this| {
+            uses_heap
+                && matches!(m.kind, bayleaf_syntax::MethodKind::Constructor)
+                && ctx.is_ref_ty(&this.ty)
+        })
         .map(|this| BoogieExpr::var(format!("v_{}", this.id.0)));
     let mut pb = ProcBuilder {
         ctx,
@@ -3854,7 +3841,11 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
                 lower_stmt(&mut pb, s, &mut pre_cmds);
             }
         }
-        if !m.ensures.is_empty() || !m.returns.is_empty() || !pb.ctx.ctor_defass_fields.is_empty() {
+        if !m.ensures.is_empty()
+            || !m.returns.is_empty()
+            || !pb.ctx.ctor_defass_fields.is_empty()
+            || pb.new_object.is_some()
+        {
             // Isolation counts the shared exit once. Keep its single check in
             // that mode and when the caller asks for proof dependencies.
             let at = m.body_start.unwrap_or(m.span);
@@ -4306,6 +4297,13 @@ fn fresh_unallocated_ref(
         BoogieExpr::neq(nw_e.clone(), BoogieExpr::var("null")),
         BoogieExpr::not(is_allocated(&pb.ctx.cur_heap, &nw_e)),
     )));
+    if let Some(this) = &pb.new_object {
+        // The receiver must still be available for allocation at `new;`.
+        out.push(BoogieCmd::Assume(BoogieExpr::neq(
+            nw_e.clone(),
+            this.clone(),
+        )));
+    }
     nw_e
 }
 
@@ -4802,16 +4800,25 @@ fn emit_field_write_checks(
     if pb.new_object.as_ref() == Some(lr) {
         return;
     }
-    let meta_null = pb.ctx.alloc_assert(
-        lhs_span,
-        None,
-        "target object could not be proved to be non-null",
-        "well-formedness",
-    );
-    out.push(BoogieCmd::Assert(
-        meta_null,
-        BoogieExpr::neq(lr.clone(), BoogieExpr::var("null")),
-    ));
+    // As on field reads, the method's receiver is non-null by construction.
+    // The frame check still applies to writes through this.
+    let receiver = pb
+        .method
+        .this_param
+        .as_ref()
+        .and_then(|v| pb.env.get(&v.id));
+    if receiver != Some(lr) {
+        let meta_null = pb.ctx.alloc_assert(
+            lhs_span,
+            None,
+            "target object could not be proved to be non-null",
+            "well-formedness",
+        );
+        out.push(BoogieCmd::Assert(
+            meta_null,
+            BoogieExpr::neq(lr.clone(), BoogieExpr::var("null")),
+        ));
+    }
     let mod_cond = obj_modifiable(pb, lr, FrameTarget::Field(field), fuel);
     let meta_mod = pb.ctx.alloc_assert(
         lhs_span,

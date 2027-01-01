@@ -782,10 +782,18 @@ fn verify_boogie_collecting_logs_with_deps(
     }
 
     for proc_decl in report_order::in_text_order(&boogie.procs, &rewritten.program, sources) {
+        // Dafny counts successes for source declarations. We still verify generated
+        // functions, keep their resource logs, and report any failures.
+        let source_checks = usize::from(
+            !rewritten
+                .program
+                .generated_function_spans
+                .contains(&proc_decl.span),
+        );
         let member_name = task_names::dafny_member_name(&rewritten.program, &proc_decl.name);
         diag_out.start_member(&member_name);
         if let Some(&cached_rlim) = tier2_hits.get(&proc_decl.name) {
-            verified_count += 1;
+            verified_count += source_checks;
             log_members.push(build_cached_log_member(
                 proc_decl,
                 member_name,
@@ -801,7 +809,7 @@ fn verify_boogie_collecting_logs_with_deps(
             if (proc_decl.has_call || proc_decl.has_known_check())
                 && proc_matches_filters(proc_decl, opts, sources)
             {
-                verified_count += 1;
+                verified_count += source_checks;
                 log_members.push(build_cached_log_member(
                     proc_decl,
                     member_name,
@@ -969,9 +977,9 @@ fn verify_boogie_collecting_logs_with_deps(
 
             has_failed |= !matches!(outcome, LogMemberOutcome::Correct);
             if has_failed && is_counted {
-                verified_count -= 1;
+                verified_count -= source_checks;
             } else if !has_failed && !is_counted {
-                verified_count += 1;
+                verified_count += source_checks;
             }
             is_counted = !has_failed;
 

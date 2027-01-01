@@ -50,7 +50,20 @@ pub fn sort_failures(failing: &mut [usize], assertions: &[AssertMeta], sources: 
             let is_at_end = ["this invariant could not", "a postcondition could not"]
                 .iter()
                 .any(|text| meta.message.starts_with(text));
-            (at.file.source(), at.start, is_at_end, meta.message.clone())
+            // A direct failure precedes failures inside a called predicate
+            // at the same return position and with the same message.
+            let depth = if meta.is_at_exit() {
+                meta.nested.len()
+            } else {
+                0
+            };
+            (
+                at.file.source(),
+                at.start,
+                is_at_end,
+                meta.message.clone(),
+                depth,
+            )
         })
     });
 }

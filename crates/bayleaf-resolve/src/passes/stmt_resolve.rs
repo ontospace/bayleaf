@@ -904,10 +904,11 @@ fn make_guarded_repr_add(
 }
 
 fn build_autocontracts_repr_maintenance(
-    ctx: &ResolverCtx,
+    ctx: &mut ResolverCtx,
     autocontracts: &HashSet<DefId>,
     owner: DefId,
     this_ty: &Ty,
+    kind: MethodKind,
     span: Span,
 ) -> Vec<TypedStmt> {
     let (this_expr, this_repr) = make_this_and_repr(ctx, this_ty, owner, span);
@@ -972,6 +973,19 @@ fn build_autocontracts_repr_maintenance(
             let cond = wrap_nullable_guard(nullable, f_expr, f_not_in_repr, span);
             out.push(make_guarded_repr_add(&field_lhs, cond, plus_f, span));
         }
+    }
+    if !out.is_empty() {
+        // Generated if statements originate at the declaration. As with a
+        // parsed if, the then block starts at its opening token (constructor
+        // or method). The implicit else uses the declaration's reported name.
+        let width = if kind == MethodKind::Constructor {
+            11
+        } else {
+            6
+        };
+        ctx.program
+            .then_blocks
+            .insert(span, Span::new(span.file, span.start, span.start + width));
     }
     out
 }
@@ -1499,7 +1513,7 @@ fn resolve_function_bodies(
         scope.in_ghost_code = f.is_ghost;
         let warn_shadowing = ctx.enter_shadow_attr(&pf.decl.attrs);
         warn_function(ctx, pf.mod_idx, &pf.decl, &f);
-        let (mut requires, ensures, mut decreases, has_explicit_decreases) =
+        let (mut requires, mut ensures, mut decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pf.decl.specs, Some(&f.return_ty));
         let (mut reads, reads_star, reads_star_star) =
             resolve_reads_clauses(ctx, &mut scope, &pf.decl.specs);
@@ -1525,6 +1539,7 @@ fn resolve_function_bodies(
             reads_star,
             has_explicit_decreases,
             &mut requires,
+            &mut ensures,
             &mut reads,
             &mut decreases,
             &mut body,
@@ -1933,73 +1948,6 @@ fn stmt_is_mutating(stmt: &TypedStmt, read_only: &HashSet<DefId>) -> bool {
     }
 }
 
-fn insert_repr_maintenance_in_block(stmts: &mut Vec<TypedStmt>, maintenance: &[TypedStmt]) {
-    if maintenance.is_empty() {
-        return;
-    }
-    let mut out = Vec::with_capacity(stmts.len());
-    for mut st in std::mem::take(stmts) {
-        match &mut st.kind {
-            TypedStmtKind::Return { .. } => {
-                out.extend(maintenance.iter().cloned());
-                out.push(st);
-            }
-            TypedStmtKind::Block(xs)
-            | TypedStmtKind::Opaque { body: xs, .. }
-            | TypedStmtKind::While { body: Some(xs), .. }
-            | TypedStmtKind::For { body: Some(xs), .. } => {
-                insert_repr_maintenance_in_block(xs, maintenance);
-                out.push(st);
-            }
-            TypedStmtKind::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                insert_repr_maintenance_in_block(then_branch, maintenance);
-                if let Some(eb) = else_branch {
-                    insert_repr_maintenance_in_stmt(eb, maintenance);
-                }
-                out.push(st);
-            }
-            TypedStmtKind::IfCase { cases } => {
-                for (_, body, _) in cases {
-                    insert_repr_maintenance_in_block(body, maintenance);
-                }
-                out.push(st);
-            }
-            TypedStmtKind::Match { cases, .. } => {
-                for c in cases {
-                    insert_repr_maintenance_in_block(&mut c.body, maintenance);
-                }
-                out.push(st);
-            }
-            TypedStmtKind::Label { stmt: inner, .. } => {
-                insert_repr_maintenance_in_stmt(inner, maintenance);
-                out.push(st);
-            }
-            _ => out.push(st),
-        }
-    }
-    *stmts = out;
-}
-
-/// Like `insert_repr_maintenance_in_block` for a single-statement position,
-/// wrapping the result in a block when it grows.
-fn insert_repr_maintenance_in_stmt(stmt: &mut TypedStmt, maintenance: &[TypedStmt]) {
-    let span = stmt.span;
-    let mut stmts = vec![stmt.clone()];
-    insert_repr_maintenance_in_block(&mut stmts, maintenance);
-    if stmts.len() == 1 {
-        *stmt = stmts.remove(0);
-    } else {
-        *stmt = TypedStmt {
-            kind: TypedStmtKind::Block(stmts),
-            span,
-        };
-    }
-}
-
 fn apply_autocontracts_to_methods(
     ctx: &mut ResolverCtx,
     pending: &PendingUnits,
@@ -2057,6 +2005,7 @@ fn apply_autocontracts_to_fn(
     reads_star: bool,
     has_explicit_decreases: bool,
     requires: &mut Vec<SpecClauseHir>,
+    ensures: &mut Vec<SpecClauseHir>,
     reads: &mut Vec<TypedExpr>,
     decreases: &mut Vec<TypedDecreases>,
     body: &mut Option<TypedExpr>,
@@ -2081,13 +2030,28 @@ fn apply_autocontracts_to_fn(
         return;
     };
     if fn_name == "Valid" {
-        if !has_explicit_decreases && decreases.is_empty() {
-            let (_, this_repr) = make_this_and_repr(ctx, this_ty, owner, span);
-            *decreases = vec![TypedDecreases::Expr(this_repr)];
+        if !ctx
+            .function(pf.id)
+            .is_some_and(|f| f.params.is_empty() && f.return_ty == Ty::Bool)
+        {
+            return;
         }
-        if let Some(user_body) = body.take() {
+        // AutoContracts exposes this implication even when the predicate's
+        // definition is hidden. Prove it against the generated body as usual.
+        let (this, repr) = make_this_and_repr(ctx, this_ty, owner, span);
+        let valid = make_valid_call_expr(pf.id, this.clone(), span);
+        let member = make_bin_bool(BinOp::In, this, repr.clone(), span);
+        let post = make_bin_bool(BinOp::Implies, valid, member, span);
+        ensures.insert(0, synth_spec(SpecKind::Ensures, post, span));
+        if !has_explicit_decreases && decreases.is_empty() {
+            *decreases = vec![TypedDecreases::Expr(repr)];
+        }
+        if pf.decl.is_ghost {
             let prefix = build_autocontracts_valid_prefix(ctx, autocontracts, owner, this_ty, span);
-            *body = Some(make_bin_bool(BinOp::And, prefix, user_body, span));
+            *body = Some(match body.take() {
+                Some(user_body) => make_bin_bool(BinOp::And, prefix, user_body, span),
+                None => prefix,
+            });
         }
     } else if fn_name != "Valid'"
         && let Some(valid_id) = find_owner_valid_fn(ctx, owner)
@@ -2095,16 +2059,6 @@ fn apply_autocontracts_to_fn(
         let (this_expr, _) = make_this_and_repr(ctx, this_ty, owner, span);
         let valid_call = make_valid_call_expr(valid_id, this_expr, span);
         requires.insert(0, synth_spec(SpecKind::Requires, valid_call, span));
-    }
-}
-
-fn append_repr_maintenance_to_body(stmts: &mut Vec<TypedStmt>, maintenance: &[TypedStmt]) {
-    insert_repr_maintenance_in_block(stmts, maintenance);
-    if !matches!(
-        stmts.last().map(|s| &s.kind),
-        Some(TypedStmtKind::Return { .. })
-    ) {
-        stmts.extend(maintenance.iter().cloned());
     }
 }
 
@@ -2118,6 +2072,31 @@ fn make_fresh_clause(expr: TypedExpr, span: Span) -> SpecClauseHir {
         span,
     };
     synth_spec(SpecKind::Ensures, fresh, span)
+}
+
+/// The generated constructor assignment `Repr := {this}`.
+fn initialize_repr(this_expr: TypedExpr, owner: DefId, repr_ty: Ty, span: Span) -> TypedStmt {
+    TypedStmt {
+        kind: TypedStmtKind::Assign {
+            lhs: vec![TypedAssignLhs::Field {
+                receiver: Box::new(this_expr.clone()),
+                owner: Some(owner),
+                const_id: None,
+                field: "Repr".to_owned(),
+                ty: repr_ty.clone(),
+                span,
+            }],
+            rhs: vec![TypedAssignRhs::Expr(TypedExpr {
+                kind: TypedExprKind::SetDisplay {
+                    is_iset: false,
+                    elems: vec![this_expr],
+                },
+                ty: repr_ty,
+                span,
+            })],
+        },
+        span,
+    }
 }
 
 fn apply_autocontracts_to_one_method(
@@ -2155,38 +2134,36 @@ fn apply_autocontracts_to_one_method(
     let valid_call = make_valid_call_expr(valid_id, this_expr.clone(), span);
     let valid_req_clause = synth_spec(SpecKind::Requires, valid_call.clone(), span);
     let valid_ens_clause = synth_spec(SpecKind::Ensures, valid_call, span);
-    let maintenance =
-        build_autocontracts_repr_maintenance(ctx, autocontracts, owner, &this_tp.ty, span);
+    let maintenance = if m.kind == MethodKind::Constructor
+        || (!read_only.contains(&pm.id) && m.modifies.is_empty())
+    {
+        build_autocontracts_repr_maintenance(ctx, autocontracts, owner, &this_tp.ty, m.kind, span)
+    } else {
+        Vec::new()
+    };
 
     if m.kind == MethodKind::Constructor {
         let fresh_repr = make_fresh_clause(this_repr.clone(), span);
-        let init_repr = TypedStmt {
-            kind: TypedStmtKind::Assign {
-                lhs: vec![TypedAssignLhs::Field {
-                    receiver: Box::new(this_expr.clone()),
-                    owner: Some(owner),
-                    const_id: None,
-                    field: "Repr".to_owned(),
-                    ty: this_repr.ty.clone(),
-                    span,
-                }],
-                rhs: vec![TypedAssignRhs::Expr(TypedExpr {
-                    kind: TypedExprKind::SetDisplay {
-                        is_iset: false,
-                        elems: vec![this_expr],
-                    },
-                    ty: this_repr.ty,
-                    span,
-                })],
-            },
-            span,
-        };
+        let init_repr = initialize_repr(this_expr, owner, this_repr.ty, span);
         if let Some(target) = ctx.method_mut(pm.id) {
-            target.ensures.push(valid_ens_clause);
-            target.ensures.push(fresh_repr);
+            // Dafny checks user postconditions in a state satisfying Valid().
+            // In particular, a later postcondition can index a non-empty array.
+            target.ensures.insert(0, valid_ens_clause);
+            target.ensures.insert(1, fresh_repr);
             if let Some(stmts) = &mut target.body {
-                append_repr_maintenance_to_body(stmts, &maintenance);
-                stmts.insert(0, init_repr);
+                // DividedBlockStmt.AppendStmt adds the ghost writes to the
+                // post-allocation part, even when the source omits `new;`.
+                if !stmts
+                    .iter()
+                    .any(|s| matches!(s.kind, TypedStmtKind::ConstructorDivider))
+                {
+                    stmts.push(TypedStmt {
+                        kind: TypedStmtKind::ConstructorDivider,
+                        span: Span::new(span.file, span.end.saturating_sub(1), span.end),
+                    });
+                }
+                stmts.push(init_repr);
+                stmts.extend(maintenance);
             }
         }
     } else {
@@ -2209,13 +2186,18 @@ fn apply_autocontracts_to_one_method(
         if let Some(target) = ctx.method_mut(pm.id) {
             target.requires.insert(0, valid_req_clause);
             if !read_only.contains(&pm.id) {
+                target.ensures.insert(0, valid_ens_clause);
+                target.ensures.insert(1, fresh_new_repr);
+                // AutoContractsRewriter only adds ghost updates when it also
+                // supplies the frame. With an explicit frame the user must
+                // maintain Repr, even when assigning a fresh reference.
                 if target.modifies.is_empty() {
                     target.modifies = vec![this_repr];
-                }
-                target.ensures.push(valid_ens_clause);
-                target.ensures.push(fresh_new_repr);
-                if let Some(stmts) = &mut target.body {
-                    append_repr_maintenance_to_body(stmts, &maintenance);
+                    if let Some(stmts) = &mut target.body {
+                        // A return exits before these statements. It must prove
+                        // the same postconditions with the Repr it leaves behind.
+                        stmts.extend(maintenance);
+                    }
                 }
             }
         }

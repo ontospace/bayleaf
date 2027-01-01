@@ -731,6 +731,7 @@ fn register_class(
     );
     if needs_synthetic_valid(&c.attrs, c.is_refining, &c.members) {
         let valid_fn = synthetic_valid_fn(c.span);
+        ctx.program.generated_function_spans.insert(valid_fn.span);
         register_function(
             ctx,
             &valid_fn,
@@ -835,6 +836,7 @@ fn register_trait(
     );
     if needs_synthetic_valid(&t.attrs, t.is_refining, &t.members) {
         let valid_fn = synthetic_valid_fn(t.span);
+        ctx.program.generated_function_spans.insert(valid_fn.span);
         register_function(
             ctx,
             &valid_fn,
