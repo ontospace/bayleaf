@@ -11,7 +11,9 @@ use bayleaf_core::{
     parse_json,
 };
 use bayleaf_driver::{DAFNY_COMPAT_VERSION, DEEP_NESTING_STACK_BYTES, allow_deep_nesting};
-use bayleaf_smt::{RawSmtOptions, SolverVerdict, eval_raw_smt2, inproc_z3_version};
+use bayleaf_smt::{
+    CancelToken, RawSmtOptions, SolverVerdict, eval_raw_smt2, inproc_z3_version, with_cancel_token,
+};
 use napi::Task;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -134,6 +136,7 @@ fn run_verify_pass(
     source: String,
     req: &VerifyRequestOptions,
     extract_ce: bool,
+    token: Option<CancelToken>,
 ) -> (ExitValue, String) {
     let opts = build_dafny_opts(req, extract_ce);
     let handle = std::thread::Builder::new()
@@ -141,9 +144,17 @@ fn run_verify_pass(
         .stack_size(DEEP_NESTING_STACK_BYTES)
         .spawn(move || {
             allow_deep_nesting();
-            let mut out = Vec::new();
-            let exit = bayleaf_driver::run_with_options(&opts, Some(source), &mut out);
-            (exit, String::from_utf8_lossy(&out).into_owned())
+            let verify = || {
+                let mut out = Vec::new();
+                let exit = bayleaf_driver::run_with_options(&opts, Some(source), &mut out);
+                (exit, String::from_utf8_lossy(&out).into_owned())
+            };
+            // The driver starts on this larger stack, not the libuv thread.
+            // Its solver pool inherits the token from the thread that calls it.
+            if let Some(token) = token {
+                return with_cancel_token(&token, verify);
+            }
+            verify()
         });
     match handle.map(std::thread::JoinHandle::join) {
         Ok(Ok(res)) => res,
@@ -230,9 +241,24 @@ fn strip_json_log_from_reason(stdout: &str) -> String {
     lines.join("\n")
 }
 
-fn execute_verify_dafny(source: &str, opts_json: Option<&str>) -> String {
+fn execute_verify_dafny(
+    source: &str,
+    opts_json: Option<&str>,
+    token: Option<&CancelToken>,
+) -> String {
     let started = Instant::now();
     let solver_ver = inproc_z3_version();
+    let cancelled = || token.is_some_and(CancelToken::is_cancelled);
+    let incomplete = || {
+        format!(
+            "{{\"ok\":false,\"status\":\"Inconclusive\",\"members\":[],\"counterexample\":null,\"reason\":\"cancelled\",\"assertionCount\":0,\"durationMs\":{:.3},\"solverVersion\":{}}}",
+            duration_ms(started.elapsed()),
+            json_string(&solver_ver),
+        )
+    };
+    if cancelled() {
+        return incomplete();
+    }
     let req = match parse_verify_options(opts_json) {
         Ok(r) => r,
         Err(msg) => {
@@ -245,14 +271,20 @@ fn execute_verify_dafny(source: &str, opts_json: Option<&str>) -> String {
         }
     };
 
-    let (mut exit, mut stdout) = run_verify_pass(source.to_owned(), &req, false);
+    let (mut exit, mut stdout) = run_verify_pass(source.to_owned(), &req, false, token.cloned());
+    if cancelled() {
+        return incomplete();
+    }
     let mut json_line = extract_json_log_line(&stdout).map(str::to_owned);
     let mut status_summary = json_line.as_deref().map(summarize_members);
 
     if req.extract_counterexample
         && matches!(status_summary.as_ref(), Some((st, _, _)) if st == "Errors")
     {
-        let (ce_exit, ce_stdout) = run_verify_pass(source.to_owned(), &req, true);
+        let (ce_exit, ce_stdout) = run_verify_pass(source.to_owned(), &req, true, token.cloned());
+        if cancelled() {
+            return incomplete();
+        }
         exit = ce_exit;
         stdout = ce_stdout;
         json_line = extract_json_log_line(&stdout).map(str::to_owned);
@@ -334,6 +366,7 @@ fn execute_solve_smt2(smt2: &str, opts_json: Option<&str>) -> String {
 pub struct VerifyDafnyTask {
     source: String,
     opts_json: Option<String>,
+    token: Option<CancelToken>,
 }
 
 impl Task for VerifyDafnyTask {
@@ -344,6 +377,7 @@ impl Task for VerifyDafnyTask {
         Ok(execute_verify_dafny(
             &self.source,
             self.opts_json.as_deref(),
+            self.token.as_ref(),
         ))
     }
 
@@ -355,6 +389,7 @@ impl Task for VerifyDafnyTask {
 pub struct SolveSmt2Task {
     smt2: String,
     opts_json: Option<String>,
+    token: Option<CancelToken>,
 }
 
 impl Task for SolveSmt2Task {
@@ -362,7 +397,11 @@ impl Task for SolveSmt2Task {
     type JsValue = String;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        Ok(execute_solve_smt2(&self.smt2, self.opts_json.as_deref()))
+        let solve = || execute_solve_smt2(&self.smt2, self.opts_json.as_deref());
+        Ok(self
+            .token
+            .as_ref()
+            .map_or_else(solve, |token| with_cancel_token(token, solve)))
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -374,14 +413,68 @@ impl Task for SolveSmt2Task {
 #[napi]
 #[must_use]
 pub fn verify_dafny(source: String, opts_json: Option<String>) -> AsyncTask<VerifyDafnyTask> {
-    AsyncTask::new(VerifyDafnyTask { source, opts_json })
+    AsyncTask::new(VerifyDafnyTask {
+        source,
+        opts_json,
+        token: None,
+    })
 }
 
 /// Solve a raw SMT-LIB2 query in-process using bundled Z3 and return a JSON result string.
 #[napi]
 #[must_use]
 pub fn solve_smt2(smt2: String, opts_json: Option<String>) -> AsyncTask<SolveSmt2Task> {
-    AsyncTask::new(SolveSmt2Task { smt2, opts_json })
+    AsyncTask::new(SolveSmt2Task {
+        smt2,
+        opts_json,
+        token: None,
+    })
+}
+
+/// A JS-owned cancellation handle. Each queued task holds its own reference to
+/// the token, so collecting the JS object cannot invalidate a running solve.
+#[napi]
+#[derive(Default)]
+pub struct SolveCancellation {
+    token: CancelToken,
+}
+
+#[napi]
+impl SolveCancellation {
+    #[napi(constructor)]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[napi]
+    pub fn cancel(&self) {
+        self.token.cancel();
+    }
+
+    #[napi]
+    #[must_use]
+    pub fn verify_dafny(
+        &self,
+        source: String,
+        opts_json: Option<String>,
+    ) -> AsyncTask<VerifyDafnyTask> {
+        AsyncTask::new(VerifyDafnyTask {
+            source,
+            opts_json,
+            token: Some(self.token.clone()),
+        })
+    }
+
+    #[napi]
+    #[must_use]
+    pub fn solve_smt2(&self, smt2: String, opts_json: Option<String>) -> AsyncTask<SolveSmt2Task> {
+        AsyncTask::new(SolveSmt2Task {
+            smt2,
+            opts_json,
+            token: Some(self.token.clone()),
+        })
+    }
 }
 
 /// Return the bundled Z3 version string.

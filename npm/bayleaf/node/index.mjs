@@ -181,18 +181,44 @@ export function isNativeAddonAvailable() {
   return resolveExistingAddonPath() !== null
 }
 
-export async function verifyDafny(source, opts) {
+async function runNative(method, source, opts) {
   const addon = await ensureAddon()
-  const optsJson = opts ? JSON.stringify(opts) : undefined
-  const raw = await addon.verifyDafny(source, optsJson)
-  return JSON.parse(raw)
+  const { signal, ...settings } = opts ?? {}
+  const optsJson = opts ? JSON.stringify(settings) : undefined
+  if (signal == null) {
+    return JSON.parse(await addon[method](source, optsJson))
+  }
+
+  const cancelled = (durationMs) => ({
+    ...(method === "verifyDafny"
+      ? { ok: false, status: "Inconclusive", members: [], counterexample: null, assertionCount: 0 }
+      : { status: "unknown", model: null }),
+    reason: "cancelled",
+    durationMs,
+    solverVersion: addon.z3Version(),
+  })
+  if (signal.aborted) return cancelled(0)
+  if (typeof addon.SolveCancellation?.prototype?.[method] !== "function") {
+    throw new Error(`${method} cancellation requires a matching Bayleaf native addon`)
+  }
+  const request = new addon.SolveCancellation()
+  const cancel = () => request.cancel()
+  signal.addEventListener("abort", cancel, { once: true })
+  try {
+    const result = JSON.parse(await request[method](source, optsJson))
+    // The signal can arrive after the worker finishes but before JS gets the result.
+    return signal.aborted ? cancelled(result.durationMs) : result
+  } finally {
+    signal.removeEventListener("abort", cancel)
+  }
 }
 
-export async function solveSmt2(smt2, opts) {
-  const addon = await ensureAddon()
-  const optsJson = opts ? JSON.stringify(opts) : undefined
-  const raw = await addon.solveSmt2(smt2, optsJson)
-  return JSON.parse(raw)
+export function verifyDafny(source, opts) {
+  return runNative("verifyDafny", source, opts)
+}
+
+export function solveSmt2(smt2, opts) {
+  return runNative("solveSmt2", smt2, opts)
 }
 
 export function z3Version() {

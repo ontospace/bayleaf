@@ -82,6 +82,23 @@ To select verification obligations within a composed program, pass `filterSymbol
 
 Set `arithmeticSolver: 6` to pass the same Z3 arithmetic option as `--solver-option=O:smt.arith.solver=6`. This applies to the proof and counterexample passes. For a WebAssembly project, set `arithmetic_solver: 6` in the project options. It is useful for integer models with very large constants. Check the outcome of each member because solver resource use can change.
 
+### Cancelling a native query
+
+Pass an `AbortSignal` to `solveSmt2` or `verifyDafny` from `@ontoapp/bayleaf/node` to stop a queued or running query in Node or Bun.
+
+```ts
+import { solveSmt2 } from "@ontoapp/bayleaf/node"
+
+const controller = new AbortController()
+const pending = solveSmt2(query, { signal: controller.signal, timeoutMs: 30_000 })
+controller.abort()
+const result = await pending
+```
+
+Cancellation sets `reason` to `"cancelled"`. A cancelled `solveSmt2` call returns `status: "unknown"` and `model: null`. A cancelled `verifyDafny` call returns `ok: false` and `status: "Inconclusive"` with no member results or counterexample.
+
+Z3 interruption is cooperative. The promise settles when the native task returns. If you need a hard deadline, run the task in a separate process. A native addon that predates cancellation rejects requests with a live signal before starting the query.
+
 ## Native binaries
 
 For CLI usage, CI, or local development where native binaries are supported, download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) (with statically bundled Z3 and the pinned Dafny nightly standard library) or install via `cargo install bayleaf-cli`.

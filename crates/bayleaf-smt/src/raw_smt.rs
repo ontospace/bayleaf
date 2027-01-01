@@ -6,11 +6,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
 use z3::ast::{Ast, Dynamic};
 use z3::{Config, FuncDecl, FuncInterp, Interp, Model, Params, SatResult, Solver};
 
 use crate::SolverVerdict;
+use crate::cancel::{current_token, interruptible_until, is_cancelled, with_inherited_token};
 
 /// Optional CLI overrides for [`eval_raw_smt2`].
 ///
@@ -43,14 +45,30 @@ struct ParsedRawSmt {
     body: String,
 }
 
+fn incomplete(reason: &str) -> RawSmtOutput {
+    RawSmtOutput {
+        verdict: SolverVerdict::Unknown,
+        stdout: "unknown\n".to_owned(),
+        model: None,
+        reason_unknown: Some(reason.to_owned()),
+    }
+}
+
 /// Evaluate a raw SMT-LIB2 query using Bayleaf's bundled in-process Z3.
+/// A cancelled query returns `unknown` without a model, even if the answer was ready.
 ///
 /// # Errors
 /// Returns an SMT-LIB2 error message if the input has malformed syntax,
 /// invalid parameters, or Z3 fails to parse/load the assertions.
 pub fn eval_raw_smt2(input: &str, opts: &RawSmtOptions) -> Result<RawSmtOutput, String> {
+    if is_cancelled() {
+        return Ok(incomplete("cancelled"));
+    }
     let parsed = parse_raw_smt2(input)?;
-    let timeout_ms = opts.timeout_ms.or(parsed.timeout_ms);
+    let timeout_ms = opts
+        .timeout_ms
+        .or(parsed.timeout_ms)
+        .map(|ms| u32::try_from(ms).unwrap_or(u32::MAX));
     let rlimit = opts.rlimit.or(parsed.rlimit);
     let seed = opts.seed.or(parsed.seed);
     let logic = parsed.logic;
@@ -63,7 +81,10 @@ pub fn eval_raw_smt2(input: &str, opts: &RawSmtOptions) -> Result<RawSmtOutput, 
     cfg.set_bool_param_value("auto_config", true);
     cfg.set_bool_param_value("type_check", true);
 
-    z3::with_z3_config(&cfg, move || {
+    let solve = move || {
+        if is_cancelled() {
+            return Ok(incomplete("cancelled"));
+        }
         let solver = match logic.as_deref() {
             Some(l) if !l.eq_ignore_ascii_case("ALL") => {
                 Solver::new_for_logic(l).unwrap_or_default()
@@ -84,7 +105,7 @@ pub fn eval_raw_smt2(input: &str, opts: &RawSmtOptions) -> Result<RawSmtOutput, 
         params.set_bool("smt.delay_units", false);
         params.set_f64("smt.qi.eager_threshold", 10.0);
         if let Some(ms) = timeout_ms {
-            params.set_u32("timeout", u32::try_from(ms).unwrap_or(u32::MAX));
+            params.set_u32("timeout", ms);
         }
         if let Some(rl) = rlimit {
             params.set_u32("rlimit", u32::try_from(rl).unwrap_or(u32::MAX));
@@ -115,38 +136,72 @@ pub fn eval_raw_smt2(input: &str, opts: &RawSmtOptions) -> Result<RawSmtOutput, 
             ));
         }
 
-        match solver.check() {
-            SatResult::Unsat => Ok(RawSmtOutput {
-                verdict: SolverVerdict::Unsat,
-                stdout: "unsat\n".to_owned(),
-                model: None,
-                reason_unknown: None,
-            }),
-            SatResult::Sat => {
-                let model = if want_model {
-                    solver.get_model().map(|m| format_smt2_model(&m))
-                } else {
-                    None
-                };
-                let mut stdout = String::from("sat\n");
-                if let Some(ref rendered) = model {
-                    stdout.push_str(rendered);
-                }
-                Ok(RawSmtOutput {
-                    verdict: SolverVerdict::Sat,
-                    stdout,
-                    model,
-                    reason_unknown: None,
-                })
-            }
-            SatResult::Unknown => Ok(RawSmtOutput {
-                verdict: SolverVerdict::Unknown,
-                stdout: "unknown\n".to_owned(),
-                model: None,
-                reason_unknown: solver.get_reason_unknown(),
-            }),
+        Ok(check_raw(&solver, timeout_ms, want_model))
+    };
+
+    // The Z3 context runs on its own thread. Restore the caller's token there
+    // and cover cancellation racing the return of a model or an error.
+    let token = current_token();
+    let result = z3::with_z3_config(&cfg, move || with_inherited_token(token.as_ref(), solve));
+    if is_cancelled() {
+        Ok(incomplete("cancelled"))
+    } else {
+        result
+    }
+}
+
+fn check_raw(solver: &Solver, timeout_ms: Option<u32>, want_model: bool) -> RawSmtOutput {
+    // The solver timeout is cooperative. Repeat interrupts when Z3 misses
+    // the first one during setup or moves on to another internal check.
+    let deadline = timeout_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| Instant::now() + Duration::from_millis(u64::from(ms)));
+    let result = interruptible_until(deadline, || {
+        if is_cancelled() {
+            SatResult::Unknown
+        } else {
+            solver.check()
         }
-    })
+    });
+    if is_cancelled() {
+        return incomplete("cancelled");
+    }
+    match result {
+        SatResult::Unsat => RawSmtOutput {
+            verdict: SolverVerdict::Unsat,
+            stdout: "unsat\n".to_owned(),
+            model: None,
+            reason_unknown: None,
+        },
+        SatResult::Sat => {
+            let model = if want_model {
+                solver.get_model().map(|m| format_smt2_model(&m))
+            } else {
+                None
+            };
+            let mut stdout = String::from("sat\n");
+            if let Some(ref rendered) = model {
+                stdout.push_str(rendered);
+            }
+            RawSmtOutput {
+                verdict: SolverVerdict::Sat,
+                stdout,
+                model,
+                reason_unknown: None,
+            }
+        }
+        // Z3 may call a deadline interrupt "canceled". A completed SAT or
+        // UNSAT answer remains valid even if joining the watcher took time.
+        SatResult::Unknown if deadline.is_some_and(|end| Instant::now() >= end) => {
+            incomplete("timeout")
+        }
+        SatResult::Unknown => RawSmtOutput {
+            verdict: SolverVerdict::Unknown,
+            stdout: "unknown\n".to_owned(),
+            model: None,
+            reason_unknown: solver.get_reason_unknown(),
+        },
+    }
 }
 
 fn escape_smt_string(s: &str) -> String {

@@ -157,5 +157,7 @@ const unsat = await solveSmt2(
 assert.equal(unsat.status, "unsat", JSON.stringify(unsat))
 assert.equal(unsat.model, null)
 
+await import("./node-cancellation.test.js")
+
 const runtime = typeof Bun !== "undefined" ? `bun ${Bun.version}` : `node ${process.version}`
 console.log(`node-api.test.js (${runtime}): PASS`)

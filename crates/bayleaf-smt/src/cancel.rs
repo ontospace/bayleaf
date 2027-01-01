@@ -1,12 +1,12 @@
 //! Cooperative cancellation of a solve from another thread.
 //!
 //! A token is ambient: [`with_cancel_token`] installs it for the current thread and the solver
-//! pool passes it on to its workers. Without a token, nothing here runs.
+//! pool passes it on to its workers. Raw queries can also set a per-check deadline.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use z3::Context;
 
@@ -46,24 +46,45 @@ impl CancelToken {
         self.0.changed.notify_all();
     }
 
-    /// Block until `done` is signalled, calling `interrupt` repeatedly once cancelled.
+    /// Block until `done`, interrupting repeatedly after cancellation or the local deadline.
     ///
     /// Z3 forgets an interrupt that arrives between two checks, or while a check sets up its
     /// resource limit, so a single call is not enough.
-    fn interrupt_until_done(&self, done: &AtomicBool, interrupt: impl Fn()) {
+    fn interrupt_until_done(
+        &self,
+        done: &AtomicBool,
+        deadline: Option<Instant>,
+        interrupt: impl Fn(),
+    ) {
         let running = |(): &mut ()| !done.load(Ordering::SeqCst);
+        let waiting = |unit: &mut ()| running(unit) && !self.is_cancelled();
         let guard = self.0.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut guard = self
-            .0
-            .changed
-            .wait_while(guard, |unit| running(unit) && !self.is_cancelled())
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = if let Some(end) = deadline {
+            self.0
+                .changed
+                .wait_timeout_while(
+                    guard,
+                    end.saturating_duration_since(Instant::now()),
+                    waiting,
+                )
+                .unwrap_or_else(PoisonError::into_inner)
+                .0
+        } else {
+            self.0
+                .changed
+                .wait_while(guard, waiting)
+                .unwrap_or_else(PoisonError::into_inner)
+        };
         while running(&mut guard) {
+            // An interrupt can enter native code. Keep cancel() nonblocking
+            // for callers such as the JavaScript event loop.
+            drop(guard);
             interrupt();
+            let lock = self.0.lock.lock().unwrap_or_else(PoisonError::into_inner);
             guard = self
                 .0
                 .changed
-                .wait_timeout_while(guard, INTERRUPT_INTERVAL, running)
+                .wait_timeout_while(lock, INTERRUPT_INTERVAL, running)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -117,7 +138,12 @@ impl Drop for Finished<'_> {
 
 /// Run `f` on the current Z3 context and interrupt that context on cancellation.
 pub(crate) fn interruptible<R>(f: impl FnOnce() -> R) -> R {
-    let Some(token) = current_token() else {
+    interruptible_until(None, f)
+}
+
+/// A check's deadline must not cancel another check sharing its caller's token.
+pub(crate) fn interruptible_until<R>(deadline: Option<Instant>, f: impl FnOnce() -> R) -> R {
+    let Some(token) = current_token().or_else(|| deadline.map(|_| CancelToken::default())) else {
         return f();
     };
     let context = Context::thread_local();
@@ -126,7 +152,7 @@ pub(crate) fn interruptible<R>(f: impl FnOnce() -> R) -> R {
     std::thread::scope(|scope| {
         // Without a watcher the current check runs to its limit, but no later one starts.
         let _ = std::thread::Builder::new().spawn_scoped(scope, || {
-            token.interrupt_until_done(&done, || handle.interrupt());
+            token.interrupt_until_done(&done, deadline, || handle.interrupt());
         });
         let _finished = Finished {
             token: &token,
@@ -141,7 +167,6 @@ mod tests {
     use std::fmt::Write as _;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{OnceLock, mpsc};
-    use std::time::Instant;
 
     use bayleaf_core::{DafnyOptions, Span};
     use bayleaf_vc::VerificationCondition;
@@ -152,6 +177,7 @@ mod tests {
     use crate::inproc::with_dafny_z3_context;
     use crate::pool::run_vc_worker;
     use crate::z3::Z3Status;
+    use crate::{RawSmtOptions, SolverVerdict, eval_raw_smt2};
 
     /// `n + 1` pigeons in `n` holes: unsatisfiable, but far out of reach of a CDCL search.
     fn pigeonhole_smt2(n: usize) -> String {
@@ -201,6 +227,78 @@ mod tests {
         });
         assert!(elapsed < CHECK_LIMIT / 2, "cancel took {elapsed:?}");
         result
+    }
+
+    #[test]
+    fn raw_query_cancellation_interrupts_the_current_z3_context() {
+        let smt2 = pigeonhole_smt2(14);
+        let opts = RawSmtOptions {
+            timeout_ms: Some(u64::try_from(CHECK_LIMIT.as_millis()).expect("limit fits")),
+            ..RawSmtOptions::default()
+        };
+        let result = cancel_during(|started| {
+            started();
+            eval_raw_smt2(&smt2, &opts).expect("valid SMT")
+        });
+        assert_eq!(result.verdict, SolverVerdict::Unknown);
+        assert_eq!(result.reason_unknown.as_deref(), Some("cancelled"));
+        assert_eq!(result.stdout, "unknown\n");
+        assert!(result.model.is_none());
+    }
+
+    #[test]
+    fn raw_query_cancellation_discards_even_an_immediate_answer() {
+        let token = CancelToken::default();
+        token.cancel();
+        for (query, verdict) in [
+            ("(assert false)(check-sat)", SolverVerdict::Unsat),
+            ("(assert true)(check-sat)(get-model)", SolverVerdict::Sat),
+        ] {
+            let solve = || eval_raw_smt2(query, &RawSmtOptions::default()).expect("valid SMT");
+            let result = with_cancel_token(&token, solve);
+            assert_eq!(result.verdict, SolverVerdict::Unknown);
+            assert_eq!(result.reason_unknown.as_deref(), Some("cancelled"));
+            assert!(result.model.is_none());
+            assert_eq!(solve().verdict, verdict);
+        }
+    }
+
+    #[test]
+    fn raw_query_timeout_is_local_to_one_check() {
+        let token = CancelToken::default();
+        with_cancel_token(&token, || {
+            let opts = RawSmtOptions::default();
+            let smt2 = format!("(set-option :timeout 50)\n{}", pigeonhole_smt2(14));
+            let result = eval_raw_smt2(&smt2, &opts).expect("valid SMT");
+            assert_eq!(result.verdict, SolverVerdict::Unknown);
+            assert_eq!(result.reason_unknown.as_deref(), Some("timeout"));
+            assert!(!is_cancelled());
+            let next = eval_raw_smt2("(assert false)(check-sat)", &opts).expect("valid SMT");
+            assert_eq!(next.verdict, SolverVerdict::Unsat);
+        });
+    }
+
+    // The short deadline belongs only to our watcher. Give Z3 a much longer
+    // timeout to show that a second internal check gets interrupted as well.
+    #[test]
+    fn deadline_interrupts_checks_even_without_a_caller_token() {
+        let solver = Solver::new();
+        let mut params = Params::new();
+        params.set_u32(
+            "timeout",
+            u32::try_from(CHECK_LIMIT.as_millis()).expect("limit fits"),
+        );
+        solver.set_params(&params).expect("set time limit");
+        solver
+            .load_smtlib2(pigeonhole_smt2(14).replace("(check-sat)\n", ""))
+            .expect("load");
+        let start = Instant::now();
+        let answers = interruptible_until(Some(start + Duration::from_millis(100)), || {
+            [solver.check(), solver.check()]
+        });
+        assert_eq!(answers, [SatResult::Unknown; 2]);
+        assert!(start.elapsed() < CHECK_LIMIT / 2);
+        assert!(!is_cancelled());
     }
 
     /// The attempts after the first one could each use the full time limit.
