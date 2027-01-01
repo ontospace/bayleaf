@@ -243,7 +243,7 @@ fn fmt_cmd(out: &mut String, cmd: &BoogieCmd, indent: usize) {
             let _ = writeln!(
                 out,
                 "{pad}assert {{:msg \"{}\"}} {};",
-                escape_boogie_str(&meta.message),
+                escape_boogie_str(meta.diagnostic_message()),
                 fmt_expr(expr)
             );
         }

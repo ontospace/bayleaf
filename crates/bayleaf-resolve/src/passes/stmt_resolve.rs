@@ -133,6 +133,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &
         let mut ctor_requires = Vec::new();
         for spec in &it.decl.specs {
             if let SpecClause::Requires {
+                attrs,
                 is_free,
                 is_yield: false,
                 label,
@@ -145,6 +146,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &
                 let re = resolve_expr(ctx, &mut ctor_scope, expr, Some(&Ty::Bool));
                 ctor_scope.in_requires = false;
                 ctor_requires.push(SpecClauseHir {
+                    error_message: custom_error(attrs),
                     kind: SpecKind::Requires,
                     is_free: *is_free,
                     label: label.as_ref().map(|i| i.name.clone()),
@@ -320,6 +322,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &
         for spec in &it.decl.specs {
             match spec {
                 SpecClause::Requires {
+                    attrs,
                     is_free,
                     is_yield: true,
                     label,
@@ -331,6 +334,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &
                     let re = resolve_expr(ctx, &mut mn_scope, expr, Some(&Ty::Bool));
                     mn_scope.in_requires = false;
                     mn_requires.push(SpecClauseHir {
+                        error_message: custom_error(attrs),
                         kind: SpecKind::Requires,
                         is_free: *is_free,
                         label: label.as_ref().map(|i| i.name.clone()),
@@ -339,6 +343,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &
                     });
                 }
                 SpecClause::Ensures {
+                    attrs,
                     is_free,
                     is_yield,
                     expr,
@@ -348,6 +353,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &
                     let re = resolve_expr(ctx, &mut mn_scope, expr, Some(&Ty::Bool));
                     if *is_yield {
                         yield_ensures_raw.push(SpecClauseHir {
+                            error_message: custom_error(attrs),
                             kind: SpecKind::Ensures,
                             is_free: *is_free,
                             label: None,
@@ -361,6 +367,7 @@ fn resolve_iterator_specs(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &
                         not_more.clone()
                     };
                     mn_ensures.push(SpecClauseHir {
+                        error_message: custom_error(attrs),
                         kind: SpecKind::Ensures,
                         is_free: *is_free,
                         label: None,
@@ -690,6 +697,7 @@ fn make_valid_call_expr(valid_id: DefId, receiver: TypedExpr, span: Span) -> Typ
 /// A non-free, unlabeled clause synthesized by the resolver.
 fn synth_spec(kind: SpecKind, expr: TypedExpr, span: Span) -> SpecClauseHir {
     SpecClauseHir {
+        error_message: None,
         kind,
         is_free: false,
         label: None,
@@ -2183,6 +2191,7 @@ pub fn resolve_specs(
     for sp in specs {
         match sp {
             SpecClause::Requires {
+                attrs,
                 is_free,
                 label,
                 expr,
@@ -2197,6 +2206,7 @@ pub fn resolve_specs(
                     scope.assert_labels.insert(l.name.clone());
                 }
                 requires.push(SpecClauseHir {
+                    error_message: custom_error(attrs),
                     kind: SpecKind::Requires,
                     is_free: *is_free,
                     label: label.as_ref().map(|i| i.name.clone()),
@@ -2205,6 +2215,7 @@ pub fn resolve_specs(
                 });
             }
             SpecClause::Ensures {
+                attrs,
                 is_free,
                 expr,
                 span,
@@ -2212,6 +2223,7 @@ pub fn resolve_specs(
             } => {
                 let re = resolve_expr(ctx, scope, expr, Some(&Ty::Bool));
                 ensures.push(SpecClauseHir {
+                    error_message: custom_error(attrs),
                     kind: SpecKind::Ensures,
                     is_free: *is_free,
                     label: None,
@@ -2234,6 +2246,7 @@ pub fn resolve_specs(
             SpecClause::Invariant { expr, .. } => {
                 let re = resolve_expr(ctx, scope, expr, Some(&Ty::Bool));
                 ensures.push(SpecClauseHir {
+                    error_message: None,
                     kind: SpecKind::Invariant,
                     is_free: false,
                     label: None,
@@ -2457,6 +2470,7 @@ fn resolve_with_proof(
         is_calc_step: false,
         is_contradiction: false,
         from_by_block: false,
+        error_message: None,
     };
     let proof = TypedStmt {
         kind,
@@ -4998,6 +5012,14 @@ fn resolve_match_stmt(
     }
 }
 
+fn custom_error(attrs: &[Attribute]) -> Option<String> {
+    attrs
+        .iter()
+        .rev()
+        .find(|a| a.name == "error")
+        .and_then(|a| a.error_message.clone())
+}
+
 fn resolve_assert_stmt(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -5029,6 +5051,7 @@ fn resolve_assert_stmt(
             is_calc_step: false,
             is_contradiction,
             from_by_block: false,
+            error_message: custom_error(attrs),
         },
         span,
     }
@@ -5841,6 +5864,7 @@ fn append_bind_check_stmts(
                 is_calc_step: false,
                 is_contradiction: false,
                 from_by_block: false,
+                error_message: None,
             },
             ExpectKind::Assume => TypedStmtKind::Assume {
                 expr: ok_expr,

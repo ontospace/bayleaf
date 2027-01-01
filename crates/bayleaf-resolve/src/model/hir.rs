@@ -235,6 +235,7 @@ pub struct ConstHir {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecClauseHir {
+    pub error_message: Option<String>,
     pub kind: SpecKind,
     pub is_free: bool,
     pub label: Option<String>,
@@ -1036,6 +1037,7 @@ pub enum TypedStmtKind {
         is_contradiction: bool,
         /// The proof check emitted for an `assert ... by { ... }` statement.
         from_by_block: bool,
+        error_message: Option<String>,
     },
     Assume {
         expr: TypedExpr,

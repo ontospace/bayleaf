@@ -779,6 +779,7 @@ fn common_naming_and_method_compiled_edge_cases() {
         params: Vec::new(),
         returns: Vec::new(),
         requires: vec![bayleaf_resolve::hir::SpecClauseHir {
+            error_message: None,
             kind: bayleaf_resolve::hir::SpecKind::Requires,
             is_free: false,
             label: None,

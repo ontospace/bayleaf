@@ -10,6 +10,8 @@ pub struct Ident {
 pub struct Attribute {
     pub name: String,
     pub is_at_attr: bool,
+    /// First string argument of a Dafny error attribute, with its original escapes.
+    pub error_message: Option<String>,
     pub args: Vec<Expr>,
     pub span: Span,
 }

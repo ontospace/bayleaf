@@ -14,6 +14,9 @@ use crate::lower::expr::{expr_any, lower_assert_expr};
 /// One part of a proposition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalPart {
+    /// The message belongs to the individual clause, including after
+    /// specialization and splitting of function preconditions.
+    pub error_message: Option<String>,
     pub at: Span,
     /// The parts of predicate bodies that `at` calls, from the outer to the inner.
     pub nested: Vec<Span>,
@@ -75,6 +78,15 @@ pub(super) fn push_goal(
 }
 
 impl Goal {
+    pub fn with_error(mut self, message: Option<&str>) -> Self {
+        if let Some(text) = message {
+            for part in &mut self.parts {
+                part.error_message = Some(text.to_owned());
+            }
+        }
+        self
+    }
+
     /// Adds an obligation for each part. The part is a related location if `error` has a position.
     pub fn emit(
         self,
@@ -101,6 +113,13 @@ impl GoalPart {
     ) {
         let (at, related) = error.at.map_or((self.at, None), |at| (at, Some(self.at)));
         let mut meta = ctx.alloc_assert(at, related, error.message, error.kind);
+        if self.error_message.is_some() {
+            if meta.related.is_some() {
+                meta.related_message = self.error_message;
+            } else {
+                meta.error_message = self.error_message;
+            }
+        }
         meta.nested = self.nested;
         change(&mut meta);
         out.push(BoogieCmd::Assert(meta, self.cond));
@@ -306,6 +325,7 @@ impl Splitter<'_, '_> {
             _ => expr.span,
         };
         out.push(GoalPart {
+            error_message: None,
             at,
             nested: Vec::new(),
             cond,
@@ -387,7 +407,11 @@ pub(super) fn precondition_parts(
     for requires in &callee.requires {
         let check = lower_assert_expr(ctx, &requires.expr, &env, None);
         whole = whole.map(|prior| BoogieExpr::and(prior, check.clone()));
-        parts.extend(split_goal(ctx, &requires.expr, check).parts);
+        parts.extend(
+            split_goal(ctx, &requires.expr, check)
+                .with_error(requires.error_message.as_deref())
+                .parts,
+        );
     }
     ctx.active_type_param_tags = caller_tags;
     ctx.active_type_param_tys = caller_tys;

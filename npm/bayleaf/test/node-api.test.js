@@ -51,6 +51,25 @@ assert.equal(seqSub.ok, false, JSON.stringify(seqSub))
 assert.equal(seqSub.status, "Error", JSON.stringify(seqSub))
 assert.ok(seqSub.reason?.includes("arguments to -"), JSON.stringify(seqSub))
 
+// Keep the original assertion text on both branches, including assert-by.
+const custom = await verifyDafny(
+  'method Custom(x: int) { assert {:error "check both"} x > 0 && x < 0 by {} }'
+)
+assert.equal(custom.status, "Errors", JSON.stringify(custom))
+assert.deepEqual(
+  custom.members.flatMap((m) => m.assertions.filter((a) => a.failed).map((a) => a.message)),
+  ["check both", "check both"]
+)
+
+const contracts = await verifyDafny(
+  'method Both(x: int) ensures {:error "check both"} x > 0 && x < 0 {}'
+)
+assert.equal(contracts.status, "Errors", JSON.stringify(contracts))
+assert.deepEqual(
+  contracts.members.flatMap((m) => m.assertions.filter((a) => a.failed).map((a) => a.related_message)),
+  ["check both", "check both"]
+)
+
 // Match the driver's distinguishes_utf16_vs_unicode_scalar_strings regression.
 // Neither an explicit option nor the counterexample pass may affect later calls.
 const emojiLen = 'lemma EmojiLen() ensures |"😀"| == 2 {}'

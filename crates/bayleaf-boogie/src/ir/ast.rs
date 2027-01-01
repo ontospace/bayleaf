@@ -194,6 +194,8 @@ pub struct AssertMeta {
     pub span: Span,
     pub related: Option<Span>,
     pub related_message: Option<String>,
+    /// A source diagnostic. Never use this string to classify or simplify a VC.
+    pub error_message: Option<String>,
     /// More locations below `related`: the parts of predicate bodies that do not hold.
     pub nested: Vec<Span>,
     pub message: String,
@@ -209,6 +211,11 @@ pub struct AssertMeta {
 }
 
 impl AssertMeta {
+    #[must_use]
+    pub fn diagnostic_message(&self) -> &str {
+        self.error_message.as_deref().unwrap_or(&self.message)
+    }
+
     /// The kind of a check that a value has a type.
     pub const TYPE_CHECK: &'static str = "type check";
     /// The kind of a check of the `reads` clause.

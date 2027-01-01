@@ -344,6 +344,7 @@ mod tests {
             span: Span::dummy(),
             related: None,
             related_message: None,
+            error_message: None,
             nested: Vec::new(),
             message: format!("a{id}"),
             kind: "assertion",

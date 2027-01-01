@@ -91,7 +91,10 @@ pub fn parse_file(
     tokens: &[Token],
     opts: &DafnyOptions,
 ) -> (Program, Vec<Diagnostic>) {
-    let (mut program, diagnostics) = parse(tokens, opts);
+    let mut parser = Parser::new(tokens, ParserOptions::from_dafny(opts));
+    parser.source = sources.get(file).map(|file| file.text.as_str());
+    let mut program = parser.parse_program();
+    let diagnostics = parser.diagnostics;
     let mut reported_tokens = std::mem::take(&mut program.reported_tokens);
     // The parser gives the exact position of its own errors.
     let is_error = |d: &&Diagnostic| d.severity == Severity::Error;
@@ -105,6 +108,7 @@ pub fn parse_file(
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Parser<'a> {
     pub(crate) tokens: &'a [Token],
+    source: Option<&'a str>,
     pub(crate) pos: usize,
     pub(crate) depth: usize,
     /// The number of enclosing operators and prefixes that a loop parsed.
@@ -125,6 +129,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn new(tokens: &'a [Token], opts: ParserOptions) -> Self {
         Self {
             tokens,
+            source: None,
             pos: 0,
             depth: 0,
             chain: 0,
@@ -392,8 +397,22 @@ impl<'a> Parser<'a> {
             let end = self.expect(&TokenKind::RBrace);
             let span = start.merge(end);
             self.reported_tokens.record(span, name_span);
+            // Dafny prints the spelling between the quotes, not the decoded string.
+            // Keep the normal argument intact for all other uses of the AST.
+            let error_message = match (name.as_str(), args.first()) {
+                ("error", Some(Expr::StringLit(text, _, loc))) => {
+                    let spelling = self
+                        .source
+                        .and_then(|source| source.get(loc.start as usize..loc.end as usize))
+                        .and_then(|s| s.strip_prefix("@\"").or_else(|| s.strip_prefix('"')))
+                        .and_then(|s| s.strip_suffix('"'));
+                    Some(spelling.unwrap_or(text).to_owned())
+                }
+                _ => None,
+            };
             attrs.push(Attribute {
                 name,
+                error_message,
                 is_at_attr: false,
                 args,
                 span,
@@ -420,6 +439,7 @@ impl<'a> Parser<'a> {
                     attrs.push(Attribute {
                         name,
                         is_at_attr: true,
+                        error_message: None,
                         args,
                         span,
                     });

@@ -7534,6 +7534,7 @@ pub fn emit_wf_cmds(
                 let mut parts = Vec::with_capacity(goal.parts.len() + 1);
                 for part in goal.parts {
                     let mut meta = ctx.alloc_assert(part.at, None, message, "well-formedness");
+                    meta.error_message = part.error_message;
                     meta.nested = part.nested;
                     parts.push(crate::ir::ast::BoogieCmd::Assert(meta, part.cond));
                 }
@@ -8125,11 +8126,16 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
             };
             out.push(WfItem::Assume(assume_lc));
         }
-        TypedStmtKind::Assert { expr: e, label, .. } => {
+        TypedStmtKind::Assert {
+            expr: e,
+            label,
+            error_message,
+            ..
+        } => {
             wf_condition_in_stmt(ctx, e, env, current_fn, fuel, out);
             let assert_lc = lower_assert_expr(ctx, e, env, None);
             let assume_lc = lower_expr(ctx, e, env, None);
-            let mut goal = split_goal(ctx, e, assert_lc);
+            let mut goal = split_goal(ctx, e, assert_lc).with_error(error_message.as_deref());
             for part in &mut goal.parts {
                 if !goal.is_split {
                     part.at = stmt.span;

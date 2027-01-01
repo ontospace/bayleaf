@@ -133,6 +133,7 @@ impl Prober<'_> {
             span: Span::dummy(),
             related: None,
             related_message: None,
+            error_message: None,
             nested: Vec::new(),
             message: String::new(),
             kind: "reachability",

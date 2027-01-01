@@ -3391,6 +3391,7 @@ pub(crate) fn build_destruct_bindings(
                     is_calc_step: false,
                     is_contradiction: false,
                     from_by_block: false,
+                    error_message: None,
                 },
                 span: bv.span,
             });

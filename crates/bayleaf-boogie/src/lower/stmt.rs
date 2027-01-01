@@ -1837,7 +1837,8 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             ctx.ensures_rec_scc = None;
             let e_assume = lower_expr(ctx, &replaced, &ens_env, ls_lz.clone());
             if !ens.span.is_copy() {
-                let goal = split_goal(ctx, &ens.expr, e_assert);
+                let goal =
+                    split_goal(ctx, &ens.expr, e_assert).with_error(ens.error_message.as_deref());
                 let mut parts = Vec::with_capacity(results.len() * goal.parts.len());
                 for result in &results {
                     let error = GoalError {
@@ -2234,6 +2235,7 @@ fn by_method_postcondition(
         &f.return_ty,
     );
     SpecClauseHir {
+        error_message: None,
         kind: SpecKind::Ensures,
         is_free: false,
         label: None,
@@ -2930,6 +2932,10 @@ impl ProcBuilder<'_, '_> {
                         ind_idx,
                         sp: at,
                         related: Some(ens_span),
+                        error_message: goal
+                            .parts
+                            .first()
+                            .and_then(|part| part.error_message.as_deref()),
                         msg: "a postcondition could not be proved on this return path",
                         kind: "postcondition violation",
                         emit_wf: false,
@@ -3629,7 +3635,10 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
                 }
                 _ => None,
             };
-            ensures_list.push((split_goal(ctx, &ens.expr, lowered), ind_quant));
+            ensures_list.push((
+                split_goal(ctx, &ens.expr, lowered).with_error(ens.error_message.as_deref()),
+                ind_quant,
+            ));
         }
     }
 
@@ -7330,7 +7339,7 @@ fn assert_call_requires(
                 "precondition violation"
             },
         };
-        let goal = split_goal(ctx, &req.expr, cond);
+        let goal = split_goal(ctx, &req.expr, cond).with_error(req.error_message.as_deref());
         let req_count = callee.requires.len();
         let req_tid = ctx.track_proof_deps.then(|| {
             ctx.alloc_proof_dep(
@@ -7999,6 +8008,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             is_calc_step,
             is_contradiction,
             from_by_block,
+            error_message,
             ..
         } => {
             lower_stmt_assert(
@@ -8010,6 +8020,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                 *is_calc_step,
                 *is_contradiction,
                 *from_by_block,
+                error_message.as_deref(),
                 sp,
                 fuel.as_ref(),
                 out,
@@ -8148,6 +8159,7 @@ fn lower_stmt_assert(
     is_calc_step: bool,
     is_contradiction: bool,
     from_by_block: bool,
+    error_message: Option<&str>,
     sp: Span,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
@@ -8178,6 +8190,7 @@ fn lower_stmt_assert(
                 ind_idx,
                 sp: expr.span,
                 related: None,
+                error_message,
                 msg: "assertion might not hold",
                 kind: "assertion violation",
                 emit_wf: true,
@@ -8222,6 +8235,7 @@ fn lower_stmt_assert(
         )
     });
     goal.emit(pb.ctx, &error, out, |meta| {
+        meta.error_message = error_message.map(str::to_owned);
         meta.related = refined;
         meta.related_message = refined.map(|_| "refined proposition".to_owned());
         meta.is_split_here = is_split_here;
@@ -8809,6 +8823,7 @@ struct QuantInductionTarget<'a> {
     ind_idx: usize,
     sp: Span,
     related: Option<Span>,
+    error_message: Option<&'a str>,
     msg: &'static str,
     kind: &'static str,
     emit_wf: bool,
@@ -8830,6 +8845,7 @@ fn lower_assert_forall_induction(
         ind_idx,
         sp,
         related,
+        error_message,
         msg,
         kind,
         emit_wf,
@@ -8945,7 +8961,14 @@ fn lower_assert_forall_induction(
     }
 
     let sk_goal = lower_expr(pb.ctx, body, &sk_env, fuel.cloned());
-    let meta = pb.ctx.alloc_assert(sp, related, msg, kind);
+    let mut meta = pb.ctx.alloc_assert(sp, related, msg, kind);
+    if let Some(text) = error_message {
+        if related.is_some() {
+            meta.related_message = Some(text.to_owned());
+        } else {
+            meta.error_message = Some(text.to_owned());
+        }
+    }
     then_cmds.push(BoogieCmd::Assert(meta, sk_goal));
     then_cmds.push(BoogieCmd::Assume(BoogieExpr::BoolLit(false)));
 

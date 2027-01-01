@@ -81,6 +81,7 @@ fn assert_stmt(expr: TypedExpr, span: Span) -> TypedStmt {
             is_calc_step: false,
             is_contradiction: false,
             from_by_block: false,
+            error_message: None,
         },
         span,
     }
@@ -988,6 +989,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             let mut all_invs = Vec::new();
             if let Some(b) = bounds_inv {
                 all_invs.push(SpecClauseHir {
+                    error_message: None,
                     kind: SpecKind::Invariant,
                     is_free: false,
                     label: None,
@@ -1131,6 +1133,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             label,
             expr: inner,
             by_block,
+            error_message,
             is_contradiction,
             ..
         } => {
@@ -1151,6 +1154,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         is_calc_step: false,
                         is_contradiction: *is_contradiction,
                         from_by_block: true,
+                        error_message: error_message.clone(),
                     },
                     span: sp,
                 });
@@ -1172,6 +1176,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                         is_calc_step: false,
                         is_contradiction: *is_contradiction,
                         from_by_block: true,
+                        error_message: error_message.clone(),
                     };
                 }
                 *stmt = TypedStmt {

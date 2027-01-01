@@ -79,7 +79,7 @@ macro_rules! respan_struct {
 }
 
 respan_struct!(Ident { span } keep { name });
-respan_struct!(Attribute { args, span } keep { name, is_at_attr });
+respan_struct!(Attribute { args, span } keep { name, is_at_attr, error_message });
 respan_struct!(ModuleDecl { attrs, name, refines, decls, span } keep { is_abstract, is_replaceable, is_replaces });
 respan_struct!(ImportDecl { attrs, local_name, target, export_sets, span } keep { opened, is_abstract });
 respan_struct!(ExportDecl { attrs, name, extends, provides, reveals, span } keep { is_refining });

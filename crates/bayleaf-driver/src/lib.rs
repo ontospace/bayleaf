@@ -854,7 +854,7 @@ fn verify_boogie_collecting_logs_with_deps(
                                 continue;
                             }
                             vc_errors += 1;
-                            let mut diag = Diagnostic::error(meta.span, meta.message.clone());
+                            let mut diag = Diagnostic::error(meta.span, meta.diagnostic_message());
                             if let Some(rel) = meta.related {
                                 let rel_msg = meta
                                     .related_message
@@ -1003,7 +1003,7 @@ const NESTED_PART: &str = "this proposition could not be proved";
 
 fn format_assert_desc(a: &AssertMeta, sources: &SourceMap) -> String {
     sources.get(a.span.file).map_or_else(
-        || a.message.clone(),
+        || a.diagnostic_message().to_owned(),
         |f| {
             let lc = f.line_col(sources.reported(a.span).start);
             format!(
@@ -1011,7 +1011,7 @@ fn format_assert_desc(a: &AssertMeta, sources: &SourceMap) -> String {
                 f.basename(),
                 lc.line,
                 lc.col_one_based,
-                a.message
+                a.diagnostic_message()
             )
         },
     )
@@ -1066,7 +1066,7 @@ fn log_assertion_detail(
         file: sp.file,
         line: sp.line,
         column: sp.column,
-        message: a.message.clone(),
+        message: a.diagnostic_message().to_owned(),
         failed,
         related: a.related.and_then(to_log_span),
         related_message: a.related_message.clone(),

@@ -392,6 +392,7 @@ impl<'a> HashCtx<'a> {
         self.h.update_u8(tag);
         self.h.update_bool(s.is_free);
         self.opt_str(s.label.as_deref());
+        self.opt_str(s.error_message.as_deref());
         self.hash_expr(&s.expr);
     }
 
@@ -1081,6 +1082,7 @@ impl<'a> HashCtx<'a> {
                 is_calc_step: _,
                 is_contradiction,
                 from_by_block,
+                error_message,
             } => {
                 self.h.update_u8(12);
                 self.opt_str(label.as_deref());
@@ -1090,6 +1092,7 @@ impl<'a> HashCtx<'a> {
                 self.h.update_bool(*is_focus);
                 self.h.update_bool(*is_contradiction);
                 self.h.update_bool(*from_by_block);
+                self.opt_str(error_message.as_deref());
             }
             TypedStmtKind::Assume {
                 expr,

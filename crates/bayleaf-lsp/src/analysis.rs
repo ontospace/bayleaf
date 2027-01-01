@@ -423,7 +423,7 @@ pub fn verify_resolved(
                 res.failing_assertions
                     .iter()
                     .filter_map(|&idx| vc.assertions.get(idx))
-                    .map(|meta| Diagnostic::error(meta.span, meta.message.clone())),
+                    .map(|meta| Diagnostic::error(meta.span, meta.diagnostic_message())),
             );
         }
     }
@@ -562,6 +562,13 @@ mod tests {
         assert!(!set.is_current());
         let reloaded = run_front_end(&uncached(), &dir.uri("main.dfy"), text, Some(set));
         assert!(matches!(reloaded.outcome, FrontEndOutcome::Rejected(_)));
+    }
+
+    #[test]
+    fn editor_reports_the_source_assertion_message() {
+        let src = r#"method Check(x: int) { assert {:error "expected zero"} x == 0; }"#;
+        let results = verify(&uncached(), "file:///tmp/bayleaf_custom.dfy", src);
+        assert_eq!(results, [(0, 23, "expected zero".to_owned())]);
     }
 
     #[test]

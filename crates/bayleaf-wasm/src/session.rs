@@ -491,7 +491,7 @@ impl Writer<'_> {
                 "{{\"id\":{},\"span\":{},\"message\":{},\"related\":{},\"related_message\":{}}}",
                 a.id,
                 self.span(a.span),
-                json_string(&a.message),
+                json_string(a.diagnostic_message()),
                 a.related.map_or_else(null, |r| self.span(r)),
                 a.related_message.as_deref().map_or_else(null, json_string)
             )

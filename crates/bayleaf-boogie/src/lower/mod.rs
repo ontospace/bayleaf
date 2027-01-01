@@ -853,6 +853,7 @@ impl<'a> LowerCtx<'a> {
             span,
             related,
             related_message,
+            error_message: None,
             nested: Vec::new(),
             message,
             kind,

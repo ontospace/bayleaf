@@ -3388,6 +3388,7 @@ fn write_stmt_key(out: &mut String, stmt: &TypedStmt, binders: &mut Vec<LocalId>
             is_calc_step: _,
             is_contradiction: _,
             from_by_block: _,
+            error_message: _,
         } => {
             let _ = write!(out, "assert({label:?},{is_split_here},{is_focus},");
             write_expr_key(out, expr, binders);

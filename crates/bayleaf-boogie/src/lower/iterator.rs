@@ -265,7 +265,9 @@ pub(super) fn lower_yield(
                 message: "possible violation of yield-ensures condition",
                 kind: "yield-ensures violation",
             };
-            split_goal(pb.ctx, &ens.expr, cond).emit(pb.ctx, &error, out, |_| {});
+            split_goal(pb.ctx, &ens.expr, cond)
+                .with_error(ens.error_message.as_deref())
+                .emit(pb.ctx, &error, out, |_| {});
             let known = lower_expr(pb.ctx, &ens.expr, &pb.env, fuel);
             out.push(BoogieCmd::Assume(known));
         }
@@ -839,8 +841,10 @@ fn lower_body(
     with_iter_heap(pb, |pb| {
         for ens in &pb.method.ensures {
             let cond = lower_assert_expr(pb.ctx, &ens.expr, &pb.env, Some(default_fuel()));
-            pb.ensures_list
-                .push((split_goal(pb.ctx, &ens.expr, cond), None));
+            pb.ensures_list.push((
+                split_goal(pb.ctx, &ens.expr, cond).with_error(ens.error_message.as_deref()),
+                None,
+            ));
         }
     });
     if !pb.ensures_list.is_empty() {
