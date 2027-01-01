@@ -1570,7 +1570,7 @@ impl Parser<'_> {
 
     /// `NewArray`: the dimensions, and an initializer or a display of the elements.
     fn parse_new_array(&mut self, parts: &mut NewParts, start: Span) {
-        self.advance(); // [
+        let dimension_start = self.advance().span; // [
         if self.at_expr() {
             parts.dims = self.parse_optional_exprs();
             self.expect(&TokenKind::RBracket);
@@ -1597,7 +1597,13 @@ impl Parser<'_> {
         }
         let elems = self.parse_optional_exprs();
         self.expect(&TokenKind::RBracket);
-        parts.init = Some(Expr::SeqDisplay(elems, start));
+        // Dafny locates the implicit dimension at the opening bracket of [].
+        let origin = if parts.dims.is_empty() {
+            dimension_start
+        } else {
+            start
+        };
+        parts.init = Some(Expr::SeqDisplay(elems, origin));
     }
 
     /// `{...}`, `iset{...}`, `multiset{...}`, or `multiset(e)`

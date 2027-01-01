@@ -4479,6 +4479,23 @@ fn lower_rhs_with_alloc(
             dims,
             init,
         } => {
+            // For new T[] [a, b], Dafny supplies a literal dimension of 2.
+            // Run it through the same checks as an explicit dimension.
+            let inferred = if dims.is_empty()
+                && let Some(display) = init
+                && let TypedExprKind::SeqDisplay(values) = &display.kind
+            {
+                Some(TypedExpr {
+                    kind: TypedExprKind::IntLit(values.len().to_string()),
+                    ty: Ty::Int,
+                    span: display.span,
+                })
+            } else {
+                None
+            };
+            let dims = inferred
+                .as_ref()
+                .map_or(dims.as_slice(), std::slice::from_ref);
             let mut dim_exprs = Vec::with_capacity(dims.len());
             for d in dims {
                 pb.emit_wf(d, out);
@@ -4495,12 +4512,23 @@ fn lower_rhs_with_alloc(
                 ));
                 dim_exprs.push(ld);
             }
-            // The display alone gives the length of `new int[] [1, 2]`.
-            if let Some(TypedExprKind::SeqDisplay(elems)) = init.as_ref().map(|init| &init.kind)
-                && dims.is_empty()
+            if let ([dim], [size], Some(display)) = (dims, dim_exprs.as_slice(), init)
+                && let TypedExprKind::SeqDisplay(values) = &display.kind
             {
-                let len = i64::try_from(elems.len()).unwrap_or(i64::MAX);
-                dim_exprs.push(BoogieExpr::int(len));
+                let count = values.len();
+                let meta = pb.ctx.alloc_assert(
+                    dim.span,
+                    None,
+                    format!("given array size must agree with the number of expressions in the initializing display ({count})"),
+                    "well-formedness",
+                );
+                out.push(BoogieCmd::Assert(
+                    meta,
+                    BoogieExpr::eq(size.clone(), BoogieExpr::IntLit(count.to_string())),
+                ));
+                for elem in values {
+                    pb.emit_wf(elem, out);
+                }
             }
             if init.is_none()
                 && (pb.ctx.opts.enforce_determinism || !pb.ctx.is_auto_init_ty(elem_ty))
@@ -4543,28 +4571,6 @@ fn lower_rhs_with_alloc(
                 if dim_exprs.len() == 1
                     && let TypedExprKind::SeqDisplay(es) = &init_e.kind
                 {
-                    for elem in es {
-                        pb.emit_wf(elem, out);
-                    }
-                    let arr_len = dim_exprs[0].clone();
-                    let meta = pb.ctx.alloc_assert(
-                        init_e.span,
-                        None,
-                        format!(
-                            "number of initializing elements ({}) must equal array length",
-                            es.len()
-                        ),
-                        "well-formedness",
-                    );
-                    if !dims.is_empty() {
-                        out.push(BoogieCmd::Assert(
-                            meta,
-                            BoogieExpr::eq(
-                                arr_len,
-                                BoogieExpr::int(i64::try_from(es.len()).unwrap_or(i64::MAX)),
-                            ),
-                        ));
-                    }
                     for (k, el) in es.iter().enumerate() {
                         let le = lower_expr(pb.ctx, el, &pb.env, fuel.clone());
                         assert_value_type(pb, el, &le, elem_ty, out);
