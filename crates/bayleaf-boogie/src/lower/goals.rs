@@ -336,7 +336,7 @@ pub(super) fn precondition_parts(
     owner_args: &[Ty],
     type_args: &[Ty],
     call_args: &[BoogieExpr],
-) -> Vec<GoalPart> {
+) -> (Option<BoogieExpr>, Vec<GoalPart>) {
     let this = callee.this_param.as_ref().filter(|_| !callee.is_static);
     let params = this.into_iter().chain(&callee.params);
     let first = call_args.len() - params.clone().count();
@@ -370,9 +370,23 @@ pub(super) fn precondition_parts(
         ctx.cur_this = env.get(&this.id).cloned();
         ctx.cur_this_sort = Some(ctx.sort_of_ty(&this.ty));
     }
+    // Inline the instantiated precondition only if its bound variable
+    // domain changed. Keep every implicit parameter guard from #pre.
+    let specialize = !type_args.is_empty() && callee.requires.iter().any(|req| {
+        expr_any(&req.expr, &mut |e| matches!(&e.kind,
+            TypedExprKind::Quantifier { binders, .. } if binders.iter().any(|b|
+                matches!(&b.ty, Ty::TypeParam { id, .. } if ctx.active_type_param_tys.contains_key(id)))))
+    });
+    let mut whole = specialize.then(|| {
+        this.into_iter()
+            .chain(&callee.params)
+            .filter_map(|p| ctx.type_constraint(env.get(&p.id)?, &p.ty))
+            .fold(BoogieExpr::BoolLit(true), BoogieExpr::and)
+    });
     let mut parts = Vec::new();
     for requires in &callee.requires {
         let check = lower_assert_expr(ctx, &requires.expr, &env, None);
+        whole = whole.map(|prior| BoogieExpr::and(prior, check.clone()));
         parts.extend(split_goal(ctx, &requires.expr, check).parts);
     }
     ctx.active_type_param_tags = caller_tags;
@@ -384,8 +398,9 @@ pub(super) fn precondition_parts(
             let cond = std::mem::replace(&mut part.cond, BoogieExpr::BoolLit(true));
             part.cond = BoogieExpr::Let(binds.clone(), Box::new(cond));
         }
+        whole = whole.map(|cond| BoogieExpr::Let(binds, Box::new(cond)));
     }
-    parts
+    (whole, parts)
 }
 
 /// One of the expressions that can be the result of a function body. Dafny checks a postcondition

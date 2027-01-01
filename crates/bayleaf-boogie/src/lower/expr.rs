@@ -1312,6 +1312,50 @@ pub(crate) fn lower_triggers<S: BuildHasher + Clone>(
     lowered
 }
 
+fn lower_quantifier_domain<S: BuildHasher>(
+    ctx: &LowerCtx<'_>,
+    binders: &[VarDeclHir],
+    q_env: &mut HashMap<LocalId, BoogieExpr, S>,
+) -> (Vec<(String, BoogieSort)>, Option<BoogieExpr>) {
+    let mut qvars = Vec::with_capacity(binders.len());
+    let mut binder_constraints = Vec::new();
+    for b in binders {
+        let bname = format!("q_{}", b.id.0);
+        // A generic body uses boxes, but the quantifier at a call ranges
+        // over the actual argument type. Quantifying over arbitrary boxes
+        // admits values the instantiated function can never receive.
+        let actual = match &b.ty {
+            Ty::TypeParam { id, .. } => ctx.active_type_param_tys.get(id),
+            _ => None,
+        };
+        let ty = actual.unwrap_or(&b.ty);
+        let bsort = ctx.sort_of_ty(ty);
+        let bv = BoogieExpr::var(&bname);
+        if let Some(tc) = ctx.type_constraint(&bv, ty) {
+            binder_constraints.push(tc);
+        }
+        if let Some(ag) = LowerCtx::quant_binder_type_guard(&bv, ty) {
+            binder_constraints.push(ag);
+        }
+        if ctx.heap_in_scope
+            && let Some(ac) = ctx.binder_alloc_constraint(&bv, ty, &ctx.cur_heap)
+        {
+            binder_constraints.push(ac);
+        }
+        let value = if actual.is_some() {
+            ctx.box_expr(bv, ty)
+        } else {
+            bv
+        };
+        q_env.insert(b.id, value);
+        qvars.push((bname, bsort));
+    }
+    (
+        qvars,
+        binder_constraints.into_iter().reduce(BoogieExpr::and),
+    )
+}
+
 fn lower_quantifier<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -1330,26 +1374,7 @@ fn lower_quantifier<S: BuildHasher + Clone>(
         return BoogieExpr::BoolLit(true);
     };
     let mut q_env = env.clone();
-    let mut qvars = Vec::with_capacity(binders.len());
-    let mut binder_constraints = Vec::new();
-    for b in binders {
-        let bname = format!("q_{}", b.id.0);
-        let bsort = ctx.sort_of_ty(&b.ty);
-        let bv = BoogieExpr::var(&bname);
-        if let Some(tc) = ctx.type_constraint(&bv, &b.ty) {
-            binder_constraints.push(tc);
-        }
-        if let Some(ag) = LowerCtx::quant_binder_type_guard(&bv, &b.ty) {
-            binder_constraints.push(ag);
-        }
-        if ctx.heap_in_scope
-            && let Some(ac) = ctx.binder_alloc_constraint(&bv, &b.ty, &ctx.cur_heap)
-        {
-            binder_constraints.push(ac);
-        }
-        q_env.insert(b.id, bv);
-        qvars.push((bname, bsort));
-    }
+    let (qvars, binder_guard) = lower_quantifier_domain(ctx, binders, &mut q_env);
     let q_fuel = if ctx.def_rec_scc.is_none() && fuel.is_some() {
         Some(one_fuel())
     } else {
@@ -1363,7 +1388,7 @@ fn lower_quantifier<S: BuildHasher + Clone>(
             QuantKind::Exists => BoogieExpr::and(lr, full_body),
         };
     }
-    if let Some(guard) = binder_constraints.into_iter().reduce(BoogieExpr::and) {
+    if let Some(guard) = binder_guard {
         full_body = match kind {
             QuantKind::Forall => BoogieExpr::implies(guard, full_body),
             QuantKind::Exists => BoogieExpr::and(guard, full_body),
@@ -2101,26 +2126,7 @@ fn lower_assert_forall<S: BuildHasher + Clone>(
     assert_fuel: &BoogieExpr,
 ) -> BoogieExpr {
     let mut q_env = env.clone();
-    let mut qvars = Vec::with_capacity(binders.len());
-    let mut binder_constraints = Vec::new();
-    for b in binders {
-        let bname = format!("q_{}", b.id.0);
-        let bsort = ctx.sort_of_ty(&b.ty);
-        let bv = BoogieExpr::var(&bname);
-        if let Some(tc) = ctx.type_constraint(&bv, &b.ty) {
-            binder_constraints.push(tc);
-        }
-        if let Some(ag) = LowerCtx::quant_binder_type_guard(&bv, &b.ty) {
-            binder_constraints.push(ag);
-        }
-        if ctx.heap_in_scope
-            && let Some(ac) = ctx.binder_alloc_constraint(&bv, &b.ty, &ctx.cur_heap)
-        {
-            binder_constraints.push(ac);
-        }
-        q_env.insert(b.id, bv);
-        qvars.push((bname, bsort));
-    }
+    let (qvars, binder_guard) = lower_quantifier_domain(ctx, binders, &mut q_env);
     let mut full_body = lower_assert_expr_inner(ctx, body, &q_env, assert_fuel, None);
     if let Some(r) = range {
         let range_fuel = if ctx.def_rec_scc.is_none() {
@@ -2131,7 +2137,7 @@ fn lower_assert_forall<S: BuildHasher + Clone>(
         let lr = lower_expr(ctx, r, &q_env, range_fuel);
         full_body = BoogieExpr::implies(lr, full_body);
     }
-    if let Some(guard) = binder_constraints.into_iter().reduce(BoogieExpr::and) {
+    if let Some(guard) = binder_guard {
         full_body = BoogieExpr::implies(guard, full_body);
     }
     let l_triggers = lower_triggers(ctx, triggers, &q_env, Some(assert_fuel));
@@ -7119,8 +7125,11 @@ fn lower_int_mul(lhs: BoogieExpr, rhs: BoogieExpr, in_lit_unroll: bool) -> Boogi
     }
 }
 
+// Use the same prelude functions for literal and symbolic divisors. A
+// ground term such as Div(30, 5) is a trigger for a quantified Div(30, k).
+// Rewriting only the ground term to SMT div loses the supplied witness.
 fn lower_int_div(lhs: BoogieExpr, rhs: BoogieExpr, in_lit_unroll: bool) -> BoogieExpr {
-    if in_lit_unroll || is_int_lit_expr(&rhs) {
+    if in_lit_unroll {
         BoogieExpr::bin(BBinOp::Div, lhs, rhs)
     } else {
         BoogieExpr::app("Div", vec![lhs, rhs])
@@ -7128,7 +7137,7 @@ fn lower_int_div(lhs: BoogieExpr, rhs: BoogieExpr, in_lit_unroll: bool) -> Boogi
 }
 
 fn lower_int_mod(lhs: BoogieExpr, rhs: BoogieExpr, in_lit_unroll: bool) -> BoogieExpr {
-    if in_lit_unroll || is_int_lit_expr(&rhs) {
+    if in_lit_unroll {
         BoogieExpr::bin(BBinOp::Mod, lhs, rhs)
     } else {
         BoogieExpr::app("Mod", vec![lhs, rhs])
@@ -8618,8 +8627,17 @@ fn wf_connective<S: BuildHasher + Clone>(
     if op == BinOp::Or {
         lowered.expr = BoogieExpr::not(lowered.expr);
     }
+    // The first operand has to be well typed before evaluation can reach
+    // the second. Keep this fact inside the current branch: closing each
+    // check over a quantifier separately would otherwise lose the guard.
+    let mut when_reached = lowered.expr.clone();
+    for item in &out[start..] {
+        if let WfItem::AssertType(_, _, valid) = item {
+            when_reached = BoogieExpr::and(valid.clone(), when_reached);
+        }
+    }
     let start = out.len();
-    wf_expr_guarded(ctx, second, env, current_fn, fuel, Some(&lowered.expr), out);
+    wf_expr_guarded(ctx, second, env, current_fn, fuel, Some(&when_reached), out);
     mark_branch(out, start);
     if op == BinOp::Or
         && let BoogieExpr::Unary(BUnOp::Not, inner) = lowered.expr
@@ -10069,8 +10087,11 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
         ));
     }
     if !callee.requires.is_empty() {
-        let whole = BoogieExpr::app(format!("{}#pre", callee.boogie_name), call_args.clone());
-        let mut parts = precondition_parts(ctx, callee, owner_args, type_args, &call_args);
+        let (specialized, mut parts) =
+            precondition_parts(ctx, callee, owner_args, type_args, &call_args);
+        let whole = specialized.unwrap_or_else(|| {
+            BoogieExpr::app(format!("{}#pre", callee.boogie_name), call_args.clone())
+        });
         for part in &mut parts {
             part.nested.insert(0, part.at);
             part.at = sp;
