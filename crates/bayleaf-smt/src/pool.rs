@@ -606,11 +606,8 @@ pub fn solve_vc_batches(
             } else {
                 let limits = QueryLimits {
                     rlimit: BATCH_RLIMIT,
-                    timeout_ms: plans()
-                        .next()
-                        .and_then(|plan| plan.time_limit)
-                        .or(opts.verification_time_limit)
-                        .filter(|&secs| secs > 0)
+                    timeout_ms: opts
+                        .effective_verification_time_limit(plans().next().and_then(|p| p.time_limit))
                         .map(|secs| u32::try_from(secs.saturating_mul(1000)).unwrap_or(u32::MAX)),
                 };
                 with_batch_z3_context(|| InProcZ3Worker::check_batch(&smt2, limits))
@@ -705,9 +702,7 @@ pub fn solve_vcs_cached_with(
                             continue;
                         };
                         let timeout_ms = Some(
-                            plan.time_limit
-                                .or(opts.verification_time_limit)
-                                .filter(|&s| s > 0)
+                            opts.effective_verification_time_limit(plan.time_limit)
                                 .map_or(SHARED_FAST_TIMEOUT_MS, |s| {
                                     u32::try_from(s.saturating_mul(1000))
                                         .unwrap_or(u32::MAX)
@@ -807,11 +802,12 @@ pub fn solve_vcs_cached_with(
                 .and_then(|r| (r > 0).then(|| u32::try_from(r).unwrap_or(u32::MAX)))
                 .unwrap_or(WP_FAST_RLIMIT);
             let wp_timeout_ms = Some(
-                opts.verification_time_limit
-                    .and_then(|s| {
-                        (s > 0).then(|| u32::try_from(s.saturating_mul(1000)).unwrap_or(u32::MAX))
-                    })
-                    .map_or(WP_FAST_TIMEOUT_MS, |ms| ms.min(WP_FAST_TIMEOUT_MS)),
+                opts.effective_verification_time_limit(plan.time_limit)
+                    .map_or(WP_FAST_TIMEOUT_MS, |s| {
+                        u32::try_from(s.saturating_mul(1000))
+                            .unwrap_or(u32::MAX)
+                            .min(WP_FAST_TIMEOUT_MS)
+                    }),
             );
             let wp_result = prepared.vc_wp_smt2(vc_idx, opts).map(|wp_smt2| {
                 let limits = QueryLimits {
@@ -847,7 +843,7 @@ pub fn solve_vcs_cached_with(
             };
             let extract_ce = opts.extract_counterexample;
             let eval = with_dafny_z3_context(|| {
-                InProcZ3Worker::new().eval_checks(&smt2, &checks, extract_ce)
+                InProcZ3Worker::new().eval_checks_with_started(&smt2, &checks, extract_ce, started)
             });
             ok_cnt.fetch_add(1, Ordering::Relaxed);
             if let Some(k) = cache_key

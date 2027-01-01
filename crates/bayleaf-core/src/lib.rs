@@ -12,9 +12,9 @@ pub mod regex;
 pub mod span;
 
 pub use config::{
-    AuditReportFormat, Command, DafnyOptions, FunctionSyntax, GeneralTraits, LogFormatKind,
-    LogFormatSpec, Progress, QuantifierSyntax, normalize_flag_name, parse_cli_args,
-    parse_function_syntax, parse_quantifier_syntax,
+    AuditReportFormat, Command, DEFAULT_VERIFICATION_TIME_LIMIT_SECS, DafnyOptions, FunctionSyntax,
+    GeneralTraits, LogFormatKind, LogFormatSpec, Progress, QuantifierSyntax, normalize_flag_name,
+    parse_cli_args, parse_function_syntax, parse_quantifier_syntax,
 };
 pub use diagnostic::{
     Diagnostic, RelatedLocation, Severity, format_parse_error_summary,

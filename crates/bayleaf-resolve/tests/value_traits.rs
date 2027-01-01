@@ -35,16 +35,16 @@ fn a_value_of_such_a_trait_is_not_an_object() {
             (
                 "trait T { method M() modifies this { } function F(): int reads this { 1 } }",
                 &[
-                    "1,30: a modifies-clause expression must denote an object, a single field location like o`x or a`[i] of type (object, field)  (with `--referrers`), or a set/iset/multiset/seq of objects or single field locations (with `--referrers`) (instead got T)",
-                    "1,63: a reads-clause expression must denote an object, a single field location like o`x or a`[i] of type (object, field)  (with `--referrers`), a set/iset/multiset/seq of objects or single field locations (with `--referrers`), or a function to a set/iset/multiset/seq of objects or single field locations (with `--referrers`) (instead got T)",
+                    "1,30: a modifies clause can only refer to reference types (consider declaring the trait 'T' with 'extends object')",
+                    "1,63: a reads clause can only refer to reference types (consider declaring the trait 'T' with 'extends object')",
                 ],
             ),
             (
                 "trait T { } method M(t: T, s: set<T>) modifies t { } method N(t: T, s: set<T>) modifies s { } function F(t: T): int reads t { 1 }",
                 &[
-                    "1,47: a modifies-clause expression must denote an object, a single field location like o`x or a`[i] of type (object, field)  (with `--referrers`), or a set/iset/multiset/seq of objects or single field locations (with `--referrers`) (instead got T)",
-                    "1,88: a modifies-clause expression must denote an object, a single field location like o`x or a`[i] of type (object, field)  (with `--referrers`), or a set/iset/multiset/seq of objects or single field locations (with `--referrers`) (instead got set<T>)",
-                    "1,122: a reads-clause expression must denote an object, a single field location like o`x or a`[i] of type (object, field)  (with `--referrers`), a set/iset/multiset/seq of objects or single field locations (with `--referrers`), or a function to a set/iset/multiset/seq of objects or single field locations (with `--referrers`) (instead got T)",
+                    "1,47: a modifies clause can only refer to reference types (consider declaring the trait 'T' with 'extends object')",
+                    "1,88: a modifies clause can only refer to reference types (consider declaring the trait 'T' with 'extends object')",
+                    "1,122: a reads clause can only refer to reference types (consider declaring the trait 'T' with 'extends object')",
                 ],
             ),
             (

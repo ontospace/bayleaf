@@ -886,7 +886,9 @@ fn verify_boogie_collecting_logs_with_deps(
                 }
                 Z3Status::TimedOut => {
                     timeout_count += 1;
-                    let secs = vc.time_limit.or(opts.verification_time_limit).unwrap_or(30);
+                    let secs = opts
+                        .effective_verification_time_limit(vc.time_limit)
+                        .unwrap_or(bayleaf_core::DEFAULT_VERIFICATION_TIME_LIMIT_SECS);
                     let msg = format!(
                         "Verification of '{}' timed out after {secs} seconds. (the limit can be increased using --verification-time-limit)",
                         vc.member_name

@@ -6045,10 +6045,25 @@ fn lower_let_such_that<S: BuildHasher + Clone>(
     } else {
         None
     };
-    if fuel
-        .as_ref()
-        .is_some_and(|f| boogie_expr_mentions_var(f, "$ly"))
-    {
+    let pred_uses_fuel = rhs.iter().any(|r| {
+        expr_any(r, &mut |e| match &e.kind {
+            TypedExprKind::FunctionCall { func, prefix_k, .. } => {
+                prefix_k.is_some()
+                    || ctx.functions_by_id.get(func).is_some_and(|f| {
+                        f.is_recursive
+                            || matches!(
+                                f.kind,
+                                bayleaf_syntax::FunctionKind::GreatestPredicate
+                                    | bayleaf_syntax::FunctionKind::LeastPredicate
+                            )
+                    })
+            }
+            TypedExprKind::PrefixEq { .. } => true,
+            _ => false,
+        })
+    });
+    let eff_fuel = fuel.as_ref().filter(|_| pred_uses_fuel);
+    if eff_fuel.is_some_and(|f| boogie_expr_mentions_var(f, "$ly")) {
         qvars.push(("$ly".to_owned(), BoogieSort::LayerType));
         fargs.push(BoogieExpr::var("$ly"));
     }
@@ -6057,11 +6072,39 @@ fn lower_let_such_that<S: BuildHasher + Clone>(
     qvars.extend(old_heaps.params.iter().cloned());
     fargs.extend(old_heaps.args.iter().cloned());
 
+    let cache_key = (
+        vars.iter().map(|v| v.id).collect::<Vec<_>>(),
+        qvars.clone(),
+        vars.iter().map(|v| ctx.sort_of_ty(&v.ty)).collect::<Vec<_>>(),
+    );
+    let mut caller_calls = Vec::with_capacity(vars.len());
+    if let Some(cached_names) = ctx.let_st_handles.get(&cache_key).cloned() {
+        for sk_name in &cached_names {
+            if qvars.is_empty() {
+                caller_calls.push(BoogieExpr::var(sk_name));
+            } else {
+                caller_calls.push(BoogieExpr::app(sk_name, fargs.clone()));
+            }
+        }
+        old_heaps.restore(ctx);
+        if let Some(pt) = prev_this {
+            ctx.cur_this = Some(pt);
+        }
+        if let Some(ph) = prev_heap {
+            ctx.cur_heap = ph;
+        }
+        let mut inner_env = env.clone();
+        for (v, call) in vars.iter().zip(caller_calls) {
+            inner_env.insert(v.id, call);
+        }
+        return lower_expr(ctx, body, &inner_env, fuel);
+    }
+
     let sk_names: Vec<String> = (0..vars.len()).map(|_| ctx.fresh_var("LetST")).collect();
+    ctx.let_st_handles.insert(cache_key, sk_names.clone());
     let ax_uses = sk_names.clone();
 
     let mut sk_calls = Vec::with_capacity(vars.len());
-    let mut caller_calls = Vec::with_capacity(vars.len());
     for (sk_name, v) in sk_names.iter().zip(vars.iter()) {
         let ret_sort = ctx.sort_of_ty(&v.ty);
         if qvars.is_empty() {
@@ -6097,7 +6140,7 @@ fn lower_let_such_that<S: BuildHasher + Clone>(
             &sk_calls,
             qvars,
             ax_uses,
-            fuel.as_ref(),
+            eff_fuel,
         );
     }
     ctx.heap_in_scope = prev_heap_in_scope;

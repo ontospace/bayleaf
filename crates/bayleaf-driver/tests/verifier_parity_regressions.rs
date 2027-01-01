@@ -299,3 +299,130 @@ fn greatest_lemma_two_step_codatatype_unfold_at_limit_ordinal() {
         "out={out}"
     );
 }
+
+#[test]
+fn default_time_limit_is_30s_and_zero_disables_it() {
+    use bayleaf_core::{DEFAULT_VERIFICATION_TIME_LIMIT_SECS, DafnyOptions};
+    assert_eq!(DEFAULT_VERIFICATION_TIME_LIMIT_SECS, 30);
+
+    let default_opts = DafnyOptions::default();
+    assert_eq!(default_opts.effective_verification_time_limit(None), Some(30));
+    assert_eq!(default_opts.effective_verification_time_limit(Some(7)), Some(7));
+    assert_eq!(default_opts.effective_verification_time_limit(Some(0)), None);
+
+    let zero_opts =
+        parse_cli_args(&["verify", "--verification-time-limit:0", "--stdin"]).expect("parse args");
+    assert_eq!(zero_opts.effective_verification_time_limit(None), None);
+    assert_eq!(zero_opts.effective_verification_time_limit(Some(12)), Some(12));
+
+    let explicit_opts =
+        parse_cli_args(&["verify", "--verification-time-limit:15", "--stdin"]).expect("parse args");
+    assert_eq!(explicit_opts.effective_verification_time_limit(None), Some(15));
+}
+
+#[test]
+fn included_dfy_validates_non_reference_trait_reads_clause() {
+    let dir = std::env::temp_dir().join(format!(
+        "bayleaf-frame-include-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let inc = dir.join("base.dfy");
+    let main = dir.join("main.dfy");
+    std::fs::write(
+        &inc,
+        "trait T {\n  ghost predicate Valid() reads this { true }\n}\n",
+    )
+    .expect("write inc");
+    std::fs::write(&main, "include \"base.dfy\"\nmethod M() {}\n").expect("write main");
+    let main_s = main.to_string_lossy().into_owned();
+    let (exit, out) = run(&["verify", "--no-cache", &main_s], None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(exit, ExitValue::DafnyError, "out={out}");
+    assert!(
+        out.contains(
+            "a reads clause can only refer to reference types (consider declaring the trait 'T' with 'extends object')"
+        ),
+        "out={out}"
+    );
+    assert!(
+        out.contains("1 resolution/type errors detected in main.dfy"),
+        "out={out}"
+    );
+}
+
+#[test]
+fn let_such_that_in_recursive_fn_deduplicates_skolem_and_skips_unused_fuel() {
+    let src = concat!(
+        "ghost function SetProduct(s: set<int>): int {\n",
+        "  if s == {} then 1\n",
+        "  else var x :| x in s; x * SetProduct(s - {x})\n",
+        "}\n",
+    );
+    let opts = parse_cli_args(&["verify", "--allow-warnings", "--no-cache", "--stdin"])
+        .expect("parse args");
+    let mut sm = bayleaf_core::SourceMap::new();
+    let loaded =
+        bayleaf_syntax::load_program_with_includes(&mut sm, &[], Some(src.to_owned()), &opts);
+    let resolved = bayleaf_resolve::resolve_units(&loaded.units, &opts).expect("resolve");
+    let rewritten = bayleaf_rewrite::rewrite_program(&resolved, &opts);
+    let bpl = bayleaf_boogie::translate_to_boogie(&rewritten, &opts);
+    let text = bayleaf_boogie::format_boogie_program(&bpl);
+    let let_st_decls: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("function LetST_"))
+        .collect();
+    assert_eq!(
+        let_st_decls.len(),
+        1,
+        "expected exactly one deduplicated LetST symbol, got: {let_st_decls:?}"
+    );
+    assert!(
+        !let_st_decls[0].contains("$ly"),
+        "pure `x in s` witness must not capture $ly: {}",
+        let_st_decls[0]
+    );
+}
+
+#[test]
+fn prime_mod_quantifier_gets_mod_trigger() {
+    let src = "ghost predicate prime(n: nat) { n > 1 && (forall nr | 1 < nr < n :: n % nr != 0) }\n";
+    let opts = parse_cli_args(&["verify", "--allow-warnings", "--no-cache", "--stdin"])
+        .expect("parse args");
+    let mut sm = bayleaf_core::SourceMap::new();
+    let loaded =
+        bayleaf_syntax::load_program_with_includes(&mut sm, &[], Some(src.to_owned()), &opts);
+    let resolved = bayleaf_resolve::resolve_units(&loaded.units, &opts).expect("resolve");
+    let rewritten = bayleaf_rewrite::rewrite_program(&resolved, &opts);
+    let bpl = bayleaf_boogie::translate_to_boogie(&rewritten, &opts);
+    let text = bayleaf_boogie::format_boogie_program(&bpl);
+    assert!(
+        text.contains("{ Mod("),
+        "expected Mod auto-trigger in prime predicate axiom, got:\n{text}"
+    );
+}
+
+#[test]
+fn stdlib_resolve_error_summary_names_user_file_not_doo() {
+    let dir = std::env::temp_dir().join(format!(
+        "bayleaf-stdlib-summary-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let main = dir.join("user_input.dfy");
+    std::fs::write(&main, "method M() { var x: int := true; }\n").expect("write main");
+    let main_s = main.to_string_lossy().into_owned();
+    let (exit, out) = run(&["verify", "--standard-libraries", "--no-cache", &main_s], None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(exit, ExitValue::DafnyError, "out={out}");
+    assert!(
+        out.contains("resolution/type errors detected in user_input.dfy"),
+        "out={out}"
+    );
+    assert!(
+        !out.contains("detected in DafnyStandardLibraries.doo"),
+        "out={out}"
+    );
+}

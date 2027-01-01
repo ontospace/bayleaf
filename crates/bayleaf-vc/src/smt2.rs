@@ -326,7 +326,7 @@ fn write_header_options_inner(
         out.push_str("(set-option :smt.arith.nl false)\n");
     }
 
-    if let Some(secs) = plan.time_limit.or(opts.verification_time_limit) {
+    if let Some(secs) = opts.effective_verification_time_limit(plan.time_limit) {
         let ms = secs.saturating_mul(1000);
         let _ = writeln!(out, "(set-option :timeout {ms})");
     }

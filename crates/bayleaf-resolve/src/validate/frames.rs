@@ -10,21 +10,22 @@ use crate::model::types::{DefId, Ty};
 use crate::passes::decl_resolve::PendingUnits;
 
 use super::bounds::frame_span;
-use super::meta::{ValidationMeta, is_inc};
+use super::meta::ValidationMeta;
 use crate::model::visitor::{HirVisitor, walk_expr, walk_stmt};
 
 pub(super) fn validate_frames(
     ctx: &ResolverCtx,
-    pending: &PendingUnits,
+    _pending: &PendingUnits,
     meta: &ValidationMeta,
 ) -> Vec<(Span, String)> {
+    let is_lib = |span: Span| ctx.library_files.contains(&span.file.source());
     let mut check = FrameCheck {
         ctx,
         meta,
         diags: Vec::new(),
     };
     for function in &ctx.program.functions {
-        if is_inc(pending, function.span) {
+        if is_lib(function.span) {
             continue;
         }
         check.frame(Frame::Reads, &function.reads);
@@ -34,14 +35,14 @@ pub(super) fn validate_frames(
         function.body.iter().for_each(|b| check.visit_expr(b));
     }
     for constant in &ctx.program.consts {
-        if !is_inc(pending, constant.span) {
+        if !is_lib(constant.span) {
             constant.init.iter().for_each(|i| check.visit_expr(i));
         }
     }
     let iterators = || ctx.program.classes.iter().filter(|c| c.is_iterator);
     let iterator_methods: HashSet<DefId> = iterators().flat_map(|c| c.methods.clone()).collect();
     for method in &ctx.program.methods {
-        if is_inc(pending, method.span) {
+        if is_lib(method.span) {
             continue;
         }
         check.frame(Frame::Reads, &method.reads);
@@ -56,7 +57,7 @@ pub(super) fn validate_frames(
         body.for_each(|s| check.visit_stmt(s));
     }
     for class in iterators() {
-        if !is_inc(pending, class.span) {
+        if !is_lib(class.span) {
             check.iterator_frame(Frame::Reads, &class.iterator_reads);
             check.iterator_frame(Frame::Modifies, &class.iterator_modifies);
             let body = class.iterator_body.iter().flatten();
@@ -160,6 +161,20 @@ impl FrameCheck<'_> {
             if is_valid {
                 continue;
             }
+            if let Some(trait_name) = self.non_reference_trait_name(frame, &expr.ty) {
+                let kind = match frame {
+                    Frame::Reads => "a reads clause",
+                    Frame::Modifies => "a modifies clause",
+                    Frame::Unchanged => "an unchanged expression",
+                };
+                self.diags.push((
+                    position(self.ctx, expr),
+                    format!(
+                        "{kind} can only refer to reference types (consider declaring the trait '{trait_name}' with 'extends object')"
+                    ),
+                ));
+                continue;
+            }
             let (clause, function) = match frame {
                 Frame::Reads => ("a reads-clause", true),
                 Frame::Modifies => ("a modifies-clause", false),
@@ -232,6 +247,39 @@ impl FrameCheck<'_> {
                 ),
             ));
         }
+    }
+
+    fn non_reference_trait_name(&self, frame: Frame, ty: &Ty) -> Option<String> {
+        let base = ty.unwrap_newtype_and_subset_base();
+        let target = match base {
+            Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) | Ty::Seq(elem) => elem,
+            Ty::Arrow { ret, .. } if frame == Frame::Reads => {
+                match ret.unwrap_newtype_and_subset_base() {
+                    Ty::Set(elem) | Ty::ISet(elem) | Ty::MultiSet(elem) | Ty::Seq(elem) => elem,
+                    _ => return None,
+                }
+            }
+            _ => base,
+        };
+        let target = target.unwrap_newtype_and_subset_base();
+        let target = if self.ctx.referrers
+            && let Ty::Tuple(parts) = target
+            && let [object, field] = parts.as_slice()
+            && matches!(
+                field.unwrap_newtype_and_subset_base(),
+                Ty::Field | Ty::Proxy(_) | Ty::Error
+            ) {
+            object.unwrap_newtype_and_subset_base()
+        } else {
+            target
+        };
+        if let Ty::Trait { id, .. } = target
+            && !self.meta.datatype_rules.is_reference_trait(*id)
+            && let Some(t) = self.ctx.trait_decl(*id)
+        {
+            return Some(t.name.clone());
+        }
+        None
     }
 
     fn is_location_or_collection(&self, ty: &Ty) -> bool {

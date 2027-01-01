@@ -1529,6 +1529,15 @@ fn collect_trigger_candidates(
             collect_trigger_candidates(left, bound, out);
             collect_trigger_candidates(right, bound, out);
         }
+        TypedExprKind::Binary {
+            op: BinOp::Div | BinOp::Mod,
+            left,
+            right,
+        } if matches!(expr.ty.unwrap_newtype_and_subset_base(), Ty::Int | Ty::Nat) => {
+            push_candidate(expr, bound, out);
+            collect_trigger_candidates(left, bound, out);
+            collect_trigger_candidates(right, bound, out);
+        }
         TypedExprKind::Binary { left, right, .. } => {
             collect_trigger_candidates(left, bound, out);
             collect_trigger_candidates(right, bound, out);
