@@ -106,12 +106,12 @@ fn with_z3_context_models<R: Send + Sync>(models: bool, f: impl FnOnce() -> R + 
 }
 
 #[derive(Debug)]
-struct ParsedSmt2<'a> {
-    options: Vec<(&'a str, &'a str)>,
-    body: Cow<'a, str>,
+pub(super) struct ParsedSmt2<'a> {
+    pub(super) options: Vec<(&'a str, &'a str)>,
+    pub(super) body: Cow<'a, str>,
     assumptions: Vec<&'a str>,
-    timeout_ms: u64,
-    rlimit: u64,
+    pub(super) timeout_ms: u64,
+    pub(super) rlimit: u64,
 }
 
 fn parse_option_line(trimmed: &str) -> Option<(&str, &str)> {
@@ -153,7 +153,7 @@ fn record_option<'a>(
     }
 }
 
-fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
+pub(super) fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
     let mut options = Vec::new();
     let mut timeout_ms = 0_u64;
     let mut rlimit = 0_u64;
@@ -230,12 +230,12 @@ fn parse_named_assumption_line(trimmed: &str) -> Option<&str> {
 }
 
 /// Set both limits each time, because a solver keeps the parameters of its previous check.
-fn set_limits(params: &mut Params, limits: QueryLimits) {
+pub(super) fn set_limits(params: &mut Params, limits: QueryLimits) {
     params.set_u32("timeout", limits.timeout_ms.unwrap_or(u32::MAX));
     params.set_u32("rlimit", limits.rlimit);
 }
 
-fn build_solver_params(options: &[(&str, &str)]) -> Params {
+pub(super) fn build_solver_params(options: &[(&str, &str)]) -> Params {
     let mut params = Params::new();
     params.set_u32("solver2_unknown", 0);
     if options.is_empty() {
@@ -342,7 +342,7 @@ fn extract_model_counterexample(solver: &Solver) -> Option<String> {
 }
 
 /// Run one check and return its answer and the resources that it used.
-fn check_counted(solver: &Solver) -> (Answer, u64) {
+pub(super) fn check_counted(solver: &Solver) -> (Answer, u64) {
     let before = read_rlimit_count(solver);
     let answer = match checked(solver) {
         SatResult::Unsat => Answer::Unsat,
@@ -955,6 +955,10 @@ impl InProcVc<'_> {
 }
 
 impl Backend for InProcVc<'_> {
+    fn model_limit(&self) -> usize {
+        self.checks.model_limit
+    }
+
     fn check(&mut self, query: Query, limits: QueryLimits) -> (Answer, u64) {
         self.try_check(query, limits)
             .unwrap_or_else(|detail| (Answer::Failed(detail), 0))

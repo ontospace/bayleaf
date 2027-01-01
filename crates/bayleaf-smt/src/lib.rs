@@ -3,6 +3,7 @@ pub mod cancel;
 pub mod checks;
 pub mod cleanup;
 pub mod inproc;
+mod inproc_order;
 pub mod pool;
 pub mod prepared;
 pub mod raw_smt;
@@ -15,6 +16,7 @@ pub use cache::resolve_cache_root;
 pub use cancel::{CancelToken, with_cancel_token};
 pub use cleanup::clean_stale_cache_entries;
 pub use inproc::inproc_z3_version;
+pub use inproc_order::limited_failures;
 pub use pool::{
     BatchSolveResult, CachedSolveOutcome, SolveReport, WORKER_STACK_BYTES, active_z3_version,
     can_use_ast_path, lookup_structural_vc_cache, parallel_map_with, solve_vc_batches,

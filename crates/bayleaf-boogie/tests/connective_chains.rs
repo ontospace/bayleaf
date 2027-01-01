@@ -54,6 +54,22 @@ fn can_call_chains_lower_to_the_golden_text() {
     );
 }
 
+#[test]
+fn collection_comparisons_use_the_values_inside_literal_markers() {
+    let actual = lower(
+        r"predicate Compare(s: seq<int>, t: set<int>, b: multiset<int>, m: map<int,int>, k: int)
+{
+  s != [] && {} == t && b == multiset{} && map[] != m && k == 0
+}",
+    );
+    for kind in ["Seq", "Set", "MultiSet", "Map"] {
+        assert!(actual.contains(&format!("{kind}#Equal(")), "{actual}");
+        assert!(actual.contains(&format!("{kind}#Empty")), "{actual}");
+        assert!(!actual.contains(&format!("Lit{kind}(")), "{actual}");
+    }
+    assert!(actual.contains("== LitInt(0)"), "{actual}");
+}
+
 const LONG_CHAIN: usize = 1500;
 
 fn long_chain(op: &str, operand: impl Fn(usize) -> String) -> String {

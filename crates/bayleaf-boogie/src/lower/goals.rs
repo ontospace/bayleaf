@@ -319,10 +319,24 @@ impl Splitter<'_, '_> {
 
     /// Keeps `expr` in one piece. Dafny then only changes how far recursive functions unfold.
     fn whole(&self, expr: &TypedExpr, cond: BoogieExpr, out: &mut Vec<GoalPart>) -> bool {
+        // The Boogie expression for a Boolean goal cancels pairs of leading
+        // negations. Use its origin while preserving the entire condition.
+        let mut inner = expr;
+        let mut negated = false;
+        while let TypedExprKind::Unary {
+            op: UnOp::Not,
+            expr: operand,
+        } = &inner.kind
+            && matches!(inner.ty.unwrap_subset_base(), Ty::Bool)
+        {
+            negated = !negated;
+            inner = operand;
+        }
+        let origin = if negated { expr } else { inner };
         // Dafny reports the call of a function value at the function.
-        let at = match &expr.kind {
+        let at = match &origin.kind {
             TypedExprKind::Apply { callee, .. } => callee.span,
-            _ => expr.span,
+            _ => origin.span,
         };
         out.push(GoalPart {
             error_message: None,

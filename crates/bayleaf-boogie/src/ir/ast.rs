@@ -358,7 +358,7 @@ pub(crate) enum Check {
 
 impl BoogieCmd {
     /// Calls `visit` for this command and for each command in it.
-    fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Self)) {
+    pub(crate) fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Self)) {
         visit(self);
         match self {
             Self::If {

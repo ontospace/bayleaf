@@ -162,7 +162,7 @@ fn bug_d_034_warnings_of_parser_and_resolver_are_published() {
     let dir = TempDir::new("d034");
     let path = dir.write("a.dfy", "");
     let semicolon = "deprecated style: a semi-colon is not needed here";
-    let assume = "assume statement has no {:axiom} annotation";
+    let assume = "program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})";
 
     // Warnings alone, then warnings with a failed assertion, then a program without either.
     let messages = session(

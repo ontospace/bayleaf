@@ -422,6 +422,10 @@ impl PipeVc<'_> {
 }
 
 impl Backend for PipeVc<'_> {
+    fn model_limit(&self) -> usize {
+        self.checks.model_limit
+    }
+
     fn check(&mut self, query: Query, limits: QueryLimits) -> (Answer, u64) {
         self.try_check(query, limits)
             .unwrap_or_else(|detail| (Answer::Failed(detail), 0))

@@ -4,7 +4,10 @@ pub mod focus;
 pub mod prune;
 pub mod reveal;
 pub mod smt2;
+mod smt2_order;
+mod smt2_witness;
 pub mod wp;
+mod wp_guards;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -392,7 +395,7 @@ impl<'a> PreparedVerification<'a> {
             return;
         }
         for (name, expr) in &mut plan.bool_defs {
-            if proved_flags.contains(name) {
+            if proved_flags.contains(name) && !smt2_order::already_false(expr) {
                 *expr = bayleaf_boogie::BoogieExpr::BoolLit(false);
             }
         }
@@ -442,6 +445,22 @@ impl<'a> PreparedVerification<'a> {
     pub fn vc_wp_smt2(&self, vc_idx: usize, opts: &DafnyOptions) -> Option<String> {
         let (plan, pruned) = self.plan_and_pruned(vc_idx)?;
         smt2::emit_wp_smt2_cached(plan, pruned, &self.decl_cache, opts)
+    }
+
+    /// A control-flow label query for ordering errors of an already failed condition.
+    #[must_use]
+    pub fn diagnostic_smt2(
+        &self,
+        vc_idx: usize,
+        opts: &DafnyOptions,
+    ) -> Option<(String, Vec<i64>)> {
+        let (plan, pruned) = self.plan_and_pruned(vc_idx)?;
+        if plan.parts.is_some() {
+            let (parts, decls) = self.parts_and_pruned(vc_idx)?;
+            smt2_order::emit(parts, &decls, &self.decl_cache, opts)
+        } else {
+            smt2_order::emit(plan, pruned, &self.decl_cache, opts)
+        }
     }
 
     /// The standalone SMT-LIB2 script of one VC.
@@ -843,7 +862,9 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
             decl_cache,
         );
     }
-    if !allow_batching && !retain_ast_plans {
+    let order_errors =
+        opts.error_limit > 0 && division == Division::Parts && !opts.needs_unsat_cores();
+    if !allow_batching && !retain_ast_plans && !order_errors {
         let vcs = generate_vcs(boogie, opts, sources);
         return PreparedVerification::unbatched(
             &boogie.decls,
@@ -874,7 +895,13 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
     if vcs.len() < 2 || !allow_batching {
         if !skip_eager_smt2 {
             for idx in 0..vcs.len() {
-                vcs[idx].smt2 = emit_smt2_cached(&plans[idx].0, &plans[idx].1, &decl_cache, opts);
+                let (plan, pruned) = &plans[idx];
+                vcs[idx].smt2 = emit_smt2_cached(plan, pruned, &decl_cache, opts);
+                if let Some(parts) = &plan.parts {
+                    let parts = parts.plan();
+                    let pruned = prune_decls_with_index(&boogie.decls, &trigger_index, parts);
+                    vcs[idx].parts.smt2 = emit_smt2_cached(parts, &pruned, &decl_cache, opts);
+                }
             }
         }
         return PreparedVerification::unbatched(

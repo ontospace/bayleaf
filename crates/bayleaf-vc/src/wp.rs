@@ -8,6 +8,8 @@ use crate::dsa::{DsaCmd, DsaResult};
 use crate::focus::{FocusPart, first_blocks, focus_parts};
 use crate::reveal::{FirstBranch, RevealedState, revealed_at_assertions};
 
+use crate::wp_guards as guards;
+
 #[derive(Debug, Clone)]
 pub struct VcPlan {
     pub bool_defs: Vec<(String, BoogieExpr)>,
@@ -138,6 +140,8 @@ impl PartsPlan {
 
 /// An assertion of a condition with the checks that Dafny makes for it.
 struct Goal {
+    block: usize,
+    quantified_invariant: bool,
     checks: Vec<AssertMeta>,
     /// `None` for a check that is the literal `true` and is not kept as a dummy goal.
     flag: Option<String>,
@@ -228,6 +232,8 @@ fn definitions(
                             flag
                         });
                         goals.push(Goal {
+                            block: bb_id,
+                            quantified_invariant: false,
                             checks: vec![meta.clone()],
                             flag,
                         });
@@ -236,6 +242,9 @@ fn definitions(
                 }
                 DsaCmd::Reveal(_) => continue,
             };
+            // Retain original flags, locations, and procedure accounting even
+            // when conjunction elimination proves the check.
+            let condition = guards::reduce(assumed);
             if let Some(first) = checks.first() {
                 let is_wf = first.kind == "well-formedness";
                 let is_reads_only = first.kind == AssertMeta::READS_CHECK_ONLY;
@@ -244,16 +253,22 @@ fn definitions(
                     let negated = if let Some(tid) = &first.track_id {
                         all_track_ids.push(tid.clone());
                         has_open_check = true;
-                        BoogieExpr::implies(BoogieExpr::var(tid), BoogieExpr::not(assumed.clone()))
+                        BoogieExpr::implies(
+                            BoogieExpr::var(tid),
+                            BoogieExpr::not(condition.clone()),
+                        )
                     } else {
                         has_open_check |= *assumed != BoogieExpr::BoolLit(true);
-                        BoogieExpr::not(assumed.clone())
+                        BoogieExpr::not(condition.clone())
                     };
                     bool_defs.push((
                         flag.clone(),
                         BoogieExpr::and(BoogieExpr::var(&cur_reach), negated),
                     ));
                     goals.push(Goal {
+                        block: bb_id,
+                        quantified_invariant: first.kind == AssertMeta::INVARIANT
+                            && contains_quant(assumed, false),
                         checks,
                         flag: Some(flag),
                     });
@@ -262,16 +277,16 @@ fn definitions(
                     continue;
                 }
             }
-            if tracked_assume_id.is_none() && *assumed == BoogieExpr::BoolLit(true) {
+            if tracked_assume_id.is_none() && *condition == BoogieExpr::BoolLit(true) {
                 continue;
             }
             let next_r = format!("step_{step_counter}");
             step_counter += 1;
             let step_fact = tracked_assume_id.map_or_else(
-                || assumed.clone(),
+                || condition.clone(),
                 |tid| {
                     all_track_ids.push(tid.to_owned());
-                    BoogieExpr::implies(BoogieExpr::var(tid), assumed.clone())
+                    BoogieExpr::implies(BoogieExpr::var(tid), condition.clone())
                 },
             );
             let flattened = flatten_step_fact(&step_fact, &next_r, &mut bool_defs);
@@ -348,10 +363,23 @@ fn plans_of_part(
             continue;
         }
         let batches: Vec<Vec<Goal>> = match division {
+            Division::Parts
+                if focus.is_none()
+                    && all_track_ids.is_empty()
+                    && group.iter().any(|goal| goal.quantified_invariant) =>
+            {
+                loop_blocks(dsa, group)
+            }
             Division::Parts | Division::Assertions => vec![group],
             Division::AssertionsOfParts => group.into_iter().map(|g| vec![g]).collect(),
         };
-        for batch in batches {
+        for (index, mut batch) in batches.into_iter().enumerate() {
+            if index != 0 && division == Division::Parts {
+                // Several path queries still constitute one verification task.
+                if let Some(first) = batch.first_mut().and_then(|goal| goal.checks.first_mut()) {
+                    first.is_path_split = true;
+                }
+            }
             let parts = (batch.iter().any(|goal| goal.checks.len() > 1)).then(|| {
                 Box::new(PartsPlan::new(
                     Arc::clone(dsa),
@@ -382,6 +410,38 @@ fn plans_of_part(
         }
     }
     plans
+}
+
+/// Separate entry, loop-body blocks leading to an induction check, and exit.
+/// Keep unrelated blocks together. The dependency slicer preserves every
+/// incoming path to each check, including earlier assertion assumptions.
+fn loop_blocks(dsa: &DsaResult, group: Vec<Goal>) -> Vec<Vec<Goal>> {
+    let mut invariant = vec![false; dsa.blocks.len()];
+    for goal in &group {
+        invariant[goal.block] |= goal.quantified_invariant;
+    }
+    let mut reaches = invariant.clone();
+    for &id in dsa.topo_order.iter().rev() {
+        if dsa.blocks[id].outgoing.iter().any(|&to| reaches[to]) {
+            reaches[id] = true;
+        }
+    }
+    let mut entered = false;
+    let mut previous = None;
+    let mut batches: Vec<Vec<Goal>> = Vec::new();
+    for goal in group {
+        entered |= invariant[goal.block];
+        let block = (entered && reaches[goal.block]).then_some(goal.block);
+        if let Some(last) = batches.last_mut()
+            && previous == block
+        {
+            last.push(goal);
+        } else {
+            batches.push(vec![goal]);
+        }
+        previous = block;
+    }
+    batches
 }
 
 /// The plan that asks if one of `assertions` can fail.
@@ -628,7 +688,7 @@ fn build_backward_wp(
             match cmd {
                 DsaCmd::TrackedAssume(..) => return None,
                 DsaCmd::Assume(e) => {
-                    wp = wp_implies(e.clone(), wp);
+                    wp = wp_implies(guards::reduce(e).clone(), wp);
                 }
                 DsaCmd::Assert(meta, e) => {
                     if meta.track_id.is_some() {
@@ -637,12 +697,13 @@ fn build_backward_wp(
                     let is_wf = meta.kind == "well-formedness";
                     let is_reads_only = meta.kind == AssertMeta::READS_CHECK_ONLY;
                     let assume_after = !(is_reads_only || (is_wf && contains_quant(e, false)));
-                    if assume_after {
-                        wp = wp_implies(e.clone(), wp);
-                    }
+                    // A && (A ==> continuation) is A && continuation.
+                    // Emit the assumption only for a non-target assertion.
                     if !is_assumed && target_ids.contains(&meta.id) {
                         saw_target = true;
-                        wp = wp_and(e.clone(), wp);
+                        wp = wp_and(guards::reduce(e).clone(), wp);
+                    } else if assume_after {
+                        wp = wp_implies(guards::reduce(e).clone(), wp);
                     }
                 }
                 DsaCmd::Goal(whole, parts) => {
@@ -668,12 +729,11 @@ fn build_backward_wp(
                     let is_wf = first_kind == Some("well-formedness");
                     let is_reads_only = first_kind == Some(AssertMeta::READS_CHECK_ONLY);
                     let assume_after = !(is_reads_only || (is_wf && contains_quant(whole, false)));
-                    if assume_after {
-                        wp = wp_implies(whole.clone(), wp);
-                    }
                     if !is_assumed && is_target {
                         saw_target = true;
-                        wp = wp_and(whole.clone(), wp);
+                        wp = wp_and(guards::reduce(whole).clone(), wp);
+                    } else if assume_after {
+                        wp = wp_implies(guards::reduce(whole).clone(), wp);
                     }
                 }
                 DsaCmd::Holds(_) | DsaCmd::Reveal(_) => {}

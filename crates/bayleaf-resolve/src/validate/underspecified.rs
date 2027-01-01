@@ -4,6 +4,8 @@
 //! open type variable is not sufficient for an error. [`Uses`] first collects the type variables
 //! that occur in a position that can determine a type, and those never give an error.
 
+use super::constructor_variables;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -34,6 +36,7 @@ pub fn underspecified_types(ctx: &ResolverCtx, pending: &PendingUnits) -> Vec<(S
         unifier: &ctx.unifier,
         determined: HashSet::new(),
         open_cache: RefCell::new(FastHashMap::default()),
+        open_constructors: HashSet::new(),
     };
     uses.visit_program();
     let mut checker = Checker {
@@ -77,6 +80,13 @@ pub fn underspecified_types(ctx: &ResolverCtx, pending: &PendingUnits) -> Vec<(S
             checker.visit_stmt(stmt);
         }
     }
+    // Prefer the declaration diagnostic when a comparison shares its
+    // unresolved type arguments with a variable.
+    checker.errors.extend(constructor_variables::errors(
+        ctx,
+        uses.open_constructors,
+        checker.reported,
+    ));
     checker.errors
 }
 
@@ -89,17 +99,6 @@ struct Checker<'a> {
     /// The type variables with an error.
     reported: HashSet<u32>,
     errors: Vec<(Span, String)>,
-}
-
-/// The type variables of a type. A number has a default type.
-fn open_variables(unifier: &TypeUnifier, ty: &Ty) -> HashSet<u32> {
-    let mut open = HashSet::new();
-    if !unifier.is_open(ty) {
-        return open;
-    }
-    unifier.resolve(ty).collect_proxy_ids(&mut open);
-    open.retain(|id| !unifier.is_numeric_proxy(*id));
-    open
 }
 
 fn mentions(ty: &Ty, param: u32) -> bool {
@@ -121,6 +120,7 @@ struct Uses<'a> {
     unifier: &'a TypeUnifier,
     determined: HashSet<u32>,
     open_cache: RefCell<FastHashMap<u32, bool>>,
+    open_constructors: HashSet<Span>,
 }
 
 impl Uses<'_> {
@@ -149,7 +149,7 @@ impl Uses<'_> {
         if !self.is_open_cached(ty) {
             return HashSet::new();
         }
-        open_variables(self.unifier, ty)
+        self.unifier.open_variables(ty)
     }
 
     fn visit_program(&mut self) {
@@ -217,7 +217,7 @@ impl Uses<'_> {
 
     fn determine(&mut self, ty: &Ty) {
         if self.is_open_cached(ty) {
-            self.determined.extend(open_variables(self.unifier, ty));
+            self.determined.extend(self.unifier.open_variables(ty));
         }
     }
 
@@ -267,11 +267,11 @@ impl Uses<'_> {
         let mut known = HashSet::new();
         for ty in type_args {
             if self.is_open_cached(ty) {
-                known.extend(open_variables(self.unifier, ty));
+                known.extend(self.unifier.open_variables(ty));
             }
         }
         for ty in results {
-            if self.is_open_cached(ty) && !open_variables(self.unifier, ty).is_subset(&known) {
+            if self.is_open_cached(ty) && !self.unifier.open_variables(ty).is_subset(&known) {
                 self.determine(ty);
             }
         }
@@ -292,6 +292,22 @@ impl Uses<'_> {
                 _ => self.visit_expr(expr),
             },
             TypedExprKind::MapDisplay { entries, .. } if entries.is_empty() => {}
+            TypedExprKind::Binary {
+                op: BinOp::Sub,
+                left,
+                right,
+            } if matches!(
+                self.unifier
+                    .resolve(&left.ty)
+                    .unwrap_newtype_and_subset_base(),
+                Ty::Map(..) | Ty::IMap(..)
+            ) =>
+            {
+                // Removing keys supplies no information about the range of a
+                // map. In particular, `map[] - keys` still has a free value type.
+                self.value(left, &expr.ty);
+                self.neutral(right);
+            }
             TypedExprKind::Tuple(elems) => match self.unifier.resolve(&expr.ty) {
                 Ty::Tuple(types) if types.len() == elems.len() => {
                     elems
@@ -395,9 +411,43 @@ fn local_types(lhs: &[TypedAssignLhs]) -> Option<Vec<&Ty>> {
 
 impl HirVisitor for Uses<'_> {
     fn visit_expr(&mut self, expr: &TypedExpr) {
+        // Equality can determine constructor arguments by unification. Rank
+        // comparisons cannot. Record only the operands still open after solving.
+        let mut operand = |e: &TypedExpr| {
+            if matches!(e.kind, TypedExprKind::DatatypeCtor { .. }) && self.is_open_cached(&e.ty) {
+                self.open_constructors.insert(e.span);
+            }
+        };
+        match &expr.kind {
+            TypedExprKind::Binary {
+                op: BinOp::Lt | BinOp::Gt | BinOp::Eq | BinOp::Neq,
+                left,
+                right,
+            } => {
+                operand(left);
+                operand(right);
+            }
+            TypedExprKind::ChainedRel { first, ops } => {
+                operand(first);
+                for (_, next) in ops {
+                    operand(next);
+                }
+            }
+            _ => {}
+        }
         self.determine(&expr.ty);
         match &expr.kind {
             TypedExprKind::Cardinality(operand) => return self.neutral(operand),
+            TypedExprKind::Binary {
+                op: BinOp::Lt | BinOp::Gt,
+                left,
+                right,
+            } if matches!(left.ty, Ty::Datatype { .. })
+                || matches!(right.ty, Ty::Datatype { .. }) =>
+            {
+                self.neutral(left);
+                return self.neutral(right);
+            }
             TypedExprKind::Binary {
                 op: BinOp::Eq | BinOp::Neq,
                 left,
@@ -496,7 +546,7 @@ impl HirVisitor for Uses<'_> {
 impl Checker<'_> {
     /// The type variables of a type that nothing determines.
     fn open(&self, ty: &Ty) -> HashSet<u32> {
-        let mut open = open_variables(self.unifier, ty);
+        let mut open = self.unifier.open_variables(ty);
         if !open.is_disjoint(&self.determined) {
             open.clear();
         }

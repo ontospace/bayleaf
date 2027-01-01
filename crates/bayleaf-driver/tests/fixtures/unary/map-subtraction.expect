@@ -1,0 +1,31 @@
+map-subtraction.dfy(3,21): Error: map subtraction expects right-hand operand to have type set<int> (instead got iset<int>)
+  |
+3 |     var never := m - other;
+  |                      ^^^^^
+
+map-subtraction.dfy(8,17): Error: map subtraction expects right-hand operand to have type set<int> (instead got imap<int, bool>)
+  |
+8 |     var d := m - (im);
+  |                  ^
+
+map-subtraction.dfy(5,15): Error: element type of set expected to be bool (got int)
+  |
+5 |   var a := m - wrong;
+  |                ^^^^^
+
+map-subtraction.dfy(6,16): Error: element type of set expected to be bool (got int)
+  |
+6 |   var k := im - {false};
+  |                 ^
+
+map-subtraction.dfy(3,21): Error: map subtraction expects right-hand operand to have type set<int> (instead got iset<int>)
+  |
+3 |     var never := m - other;
+  |                      ^^^^^
+
+map-subtraction.dfy(8,17): Error: map subtraction expects right-hand operand to have type set<int> (instead got imap<int, bool>)
+  |
+8 |     var d := m - (im);
+  |                  ^
+
+6 resolution/type errors detected in map-subtraction.dfy

@@ -1,40 +1,40 @@
 audit auditor/refined.dfy --reads-clauses-on-methods
 refined.dfy(12,59): Warning: deprecated style: a semi-colon is not needed here
-refined.dfy(2,62): Warning: assume statement has no {:axiom} annotation
-refined.dfy(7,95): Warning: assume statement has no {:axiom} annotation
-refined.dfy(8,30): Warning: assume statement has no {:axiom} annotation
+refined.dfy(2,62): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
+refined.dfy(7,95): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
+refined.dfy(8,30): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 refined.dfy(2,44): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
 refined.dfy(3,7): Related location: refining module
-refined.dfy(2,62): Warning: assume statement has no {:axiom} annotation
+refined.dfy(2,62): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 refined.dfy(3,7): Related location: refining module
 refined.dfy(4,41): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
-refined.dfy(4,104): Warning: assume statement has no {:axiom} annotation
+refined.dfy(4,104): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 refined.dfy(4,129): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
-refined.dfy(4,178): Warning: assume statement has no {:axiom} annotation
+refined.dfy(4,178): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 refined.dfy(5,52): Warning: when a function is imported, meaning it has no body and an {:extern} annotation, Dafny can not guarantee that its implementation satisfies its post-conditions (its ensures clauses and outputs that are subset types). To silence this warning, please add an {:axiom} attribute or use the option '--allow-external-contracts'.
 refined.dfy(5,117): Warning: when a method is imported, meaning it has no body and an {:extern} annotation, Dafny can not guarantee that its implementation satisfies its post-conditions (its ensures clauses and outputs that are subset types). To silence this warning, please add an {:axiom} attribute or use the option '--allow-external-contracts'.
-refined.dfy(7,49): Warning: assume statement has no {:axiom} annotation
-refined.dfy(7,64): Warning: assume statement has no {:axiom} annotation
-refined.dfy(9,48): Warning: assume statement has no {:axiom} annotation
+refined.dfy(7,49): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
+refined.dfy(7,64): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
+refined.dfy(9,48): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 refined.dfy(4,41): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
 refined.dfy(4,129): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
 inc.dfy(1,77): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
 inc.dfy(1,77): Warning: Members with @VerifyOnly temporarily disable the verification of other members in the entire file
-refined.dfy(18,17): Warning: assume statement has no {:axiom} annotation
+refined.dfy(18,17): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 refined.dfy(12,93): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions
 refined.dfy(12,114): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions
-refined.dfy(12,132): Warning: assume statement has no {:axiom} annotation
-refined.dfy(13,38): Warning: assume statement has no {:axiom} annotation
+refined.dfy(12,132): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
+refined.dfy(13,38): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 refined.dfy(14,23): Warning: The {:verify false} attribute should only be used during development. Consider using a bodyless method together with the {:axiom} attribute instead
-refined.dfy(14,30): Warning: assume statement has no {:axiom} annotation
+refined.dfy(14,30): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 refined.dfy(15,22): Warning: This ensures clause is part of a bodyless method. Add the {:axiom} attribute to it or the enclosing method to suppress this warning
-refined.dfy(15,50): Warning: assume statement has no {:axiom} annotation
-refined.dfy(16,34): Warning: assume statement has no {:axiom} annotation
-refined.dfy(17,23): Warning: assume statement has no {:axiom} annotation
-refined.dfy(17,23): Warning: assume statement has no {:axiom} annotation
+refined.dfy(15,50): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
+refined.dfy(16,34): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
+refined.dfy(17,23): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
+refined.dfy(17,23): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 refined.dfy(12,27): Warning: this forall statement has no body
 refined.dfy(12,61): Warning: this loop has no body
-refined.dfy(16,34): Warning: assume statement has no {:axiom} annotation
+refined.dfy(16,34): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 refined.dfy(2,62): Warning: P: Definition has `assume` statement in body. Possible mitigation: Replace with `assert` and prove or add `{:axiom}`.
 refined.dfy(2,94): Warning: Q: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.
 refined.dfy(3,40): Warning: LA: Declaration has explicit `{:axiom}` attribute. Possible mitigation: Provide a proof or test.

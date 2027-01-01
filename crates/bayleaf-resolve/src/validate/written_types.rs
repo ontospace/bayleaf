@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use bayleaf_core::Span;
 
 use crate::model::scope::{ResolverCtx, TypeDef, WrittenType};
-use crate::model::types::{DefId, Ty};
+use crate::model::types::{DefId, Ty, deep_base_type};
 use crate::passes::decl_resolve::PendingUnits;
 
 /// A type with its synonyms and positions.
@@ -242,6 +242,53 @@ impl WrittenTypes {
             shape = rhs;
         }
         shape
+    }
+
+    /// When inferring a component, Dafny expands the raw right side of a
+    /// synonym before substituting the caller's printable arguments. Thus
+    /// `type Row = seq<Key>` erases the name `Key`, but `Row<Key>` with
+    /// `type Row<T> = seq<T>` retains it.
+    pub(super) fn pretype_components(&self, mut shape: Shape) -> Shape {
+        while let Some((id, _)) = &shape.def
+            && let Some((params, rhs)) = self.right_sides.get(id)
+            && params.len() == shape.args.len()
+        {
+            let mapping: Vec<_> = params.iter().copied().zip(shape.args).collect();
+            shape = if matches!(shape.ty, Ty::Subset { id: subset, .. } if subset == *id) {
+                rhs.substitute(&mapping)
+            } else {
+                Shape::inferred(&rhs.ty, &|_| rhs.origin).substitute(&mapping)
+            };
+        }
+        shape
+    }
+
+    /// Convert a pre-type back to a type. A transparent synonym retains
+    /// its original right side with the inferred type arguments. A subset
+    /// or a built-in collection contributes its unconstrained pre-type.
+    pub(super) fn binder_type(&self, shape: &Shape) -> Ty {
+        if let Some((id, _)) = &shape.def
+            && let Some((params, rhs)) = self.right_sides.get(id)
+        {
+            let args = shape.args.iter().map(|arg| self.binder_type(arg));
+            let mapping: Vec<_> = params.iter().copied().zip(args).collect();
+            return if matches!(shape.ty, Ty::Subset { id: subset, .. } if subset == *id) {
+                deep_base_type(&rhs.ty).substitute_params(&mapping)
+            } else {
+                rhs.ty.substitute_params(&mapping)
+            };
+        }
+        match &shape.ty {
+            Ty::Nat => Ty::Int,
+            ty @ Ty::Newtype { .. } => ty.clone(),
+            ty => {
+                let mut args = shape.args.iter();
+                ty.map_children(&mut |child| {
+                    args.next()
+                        .map_or_else(|| child.clone(), |arg| self.binder_type(arg))
+                })
+            }
+        }
     }
 
     /// The right side of the synonym or subset type `shape`, with its arguments.

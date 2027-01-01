@@ -1,0 +1,12 @@
+map-witness.dfy(1,5): Error: cannot find witness that shows type is inhabited (only tried map[]); try giving a hint through a 'witness' or 'ghost witness' clause, or use 'witness *' to treat as a possibly empty type
+  |
+1 | type Bad = x: map<int, bool> | 1 in x
+  |      ^^^
+
+map-witness.dfy(2,5): Error: cannot find witness that shows type is inhabited (only tried {}); try giving a hint through a 'witness' or 'ghost witness' clause, or use 'witness *' to treat as a possibly empty type
+  |
+2 | type AlsoBad = x: set<int> | 1 in x
+  |      ^^^^^^^
+
+
+Dafny program verifier finished with 0 verified, 2 errors

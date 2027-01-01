@@ -1,0 +1,7 @@
+unary-fp.dfy(6,12): Error: fp64 negation requires that operands are not NaN
+  |
+6 |   var a := -x;
+  |             ^
+
+
+Dafny program verifier finished with 2 verified, 1 error

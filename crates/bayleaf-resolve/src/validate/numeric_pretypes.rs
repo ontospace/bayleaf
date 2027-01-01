@@ -41,6 +41,12 @@ pub(super) enum PreType {
 type Bound = (PreType, PreType);
 
 #[derive(Default)]
+pub(super) struct NatSynonyms {
+    pub(super) checks: HashSet<Span>,
+    pub(super) binders: HashMap<LocalId, Ty>,
+}
+
+#[derive(Default)]
 pub(super) struct NumericPretypes {
     types: Vec<Option<Head>>,
     bounds: Vec<Bound>,
@@ -48,6 +54,7 @@ pub(super) struct NumericPretypes {
     defaults: Vec<PreType>,
     values: HashMap<Span, PreType>,
     locals: HashMap<LocalId, PreType>,
+    implicit_binders: HashSet<LocalId>,
     checks: Vec<(Span, PreType)>,
 }
 
@@ -76,6 +83,14 @@ impl NumericPretypes {
             let ty = head.map_or_else(|| self.proxy(), PreType::Fixed);
             self.locals.insert(id, ty);
         }
+    }
+
+    pub(super) fn note_binder(&mut self, id: LocalId) {
+        self.implicit_binders.insert(id);
+    }
+
+    pub(super) fn is_binder(&self, id: LocalId) -> bool {
+        self.implicit_binders.contains(&id)
     }
 
     pub(super) fn assign(&mut self, id: LocalId, expr: &TypedExpr) {
@@ -110,7 +125,7 @@ impl NumericPretypes {
         }
     }
 
-    pub(super) fn expression(&mut self, expr: &TypedExpr, head: Head) {
+    pub(super) fn expression(&mut self, expr: &TypedExpr, head: Head, signed: bool) {
         if let TypedExprKind::Binary { op, left, right } = &expr.kind {
             self.compare(*op, left, right);
         } else if let TypedExprKind::ChainedRel { first, ops } = &expr.kind {
@@ -130,7 +145,8 @@ impl NumericPretypes {
             TypedExprKind::IntLit(_) | TypedExprKind::Cardinality(_) => {
                 let ty = self.proxy();
                 self.defaults.push(ty);
-                check = true;
+                // A signed literal has one check on the complete value.
+                check = !signed;
                 ty
             }
             TypedExprKind::Unary {
@@ -237,7 +253,7 @@ impl NumericPretypes {
         changed
     }
 
-    pub(super) fn finish(mut self, checks: &mut HashSet<Span>) {
+    pub(super) fn finish(mut self, synonyms: &mut NatSynonyms) {
         while self.apply_bounds() | self.apply_guards() {}
         for ty in std::mem::take(&mut self.defaults) {
             if let PreType::Proxy(id) = ty {
@@ -245,10 +261,15 @@ impl NumericPretypes {
             }
         }
         while self.apply_bounds() | self.apply_guards() {}
-        checks.extend(
+        synonyms.checks.extend(
             self.checks.iter().filter_map(|(span, ty)| {
                 (self.head(*ty) == Some(Head::NatSynonym)).then_some(*span)
             }),
         );
+        for &id in &self.implicit_binders {
+            if self.locals.get(&id).and_then(|ty| self.head(*ty)) == Some(Head::NatSynonym) {
+                synonyms.binders.insert(id, Ty::Nat);
+            }
+        }
     }
 }

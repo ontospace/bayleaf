@@ -76,3 +76,25 @@ fn a_quantified_conversion_does_not_supply_a_fact_to_the_next_check() {
         .collect();
     assert_eq!(positions, ["4,35", "5,13"], "{output}");
 }
+
+#[test]
+fn multiset_counts_do_not_inherit_the_element_synonym() {
+    let source = r"type Label = nat
+lemma EqualCount(b:multiset<Label>, k:Label)
+  requires b[k] == 1
+{
+  assert k in b;
+}
+method BelowZero(b: multiset<Label>, k: Label)
+  requires b[k] - 1 < 0
+{}
+method Value(s: seq<Label>)
+  requires |s| > 0
+  requires s[0] - 1 < 0
+{}
+";
+    let (exit, output) = verify(source, &[]);
+    assert_eq!(exit, ExitValue::VerificationError, "{output}");
+    assert!(output.contains("(12,16): Error: result of operation could not be proved to satisfy subset type constraint for 'nat'"), "{output}");
+    assert!(output.contains("1 verified, 1 error"), "{output}");
+}

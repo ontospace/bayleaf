@@ -351,7 +351,10 @@ pub fn build_core_theory(unicode_char: bool) -> Vec<BoogieDecl> {
     // Higher-order Apply#N declarations (pruned when unused)
     for arity in 0..=6 {
         let name = format!("Apply#{arity}");
-        let mut params = vec![("h".to_owned(), BoogieSort::Handle)];
+        let mut params = vec![
+            ("heap".to_owned(), BoogieSort::Heap),
+            ("h".to_owned(), BoogieSort::Handle),
+        ];
         for i in 0..arity {
             params.push((format!("a{i}"), BoogieSort::Box));
         }
@@ -468,7 +471,24 @@ fn add_fp_theory(d: &mut Vec<BoogieDecl>) {
     });
 }
 
+const BOX_SORT: &str = "BoxSort";
+
+pub(crate) fn box_sort_guard(b: BoogieExpr, tag: &str) -> BoogieExpr {
+    BoogieExpr::eq(
+        BoogieExpr::app("Box#Sort", vec![b]),
+        BoogieExpr::var(format!("Box#Sort.{tag}")),
+    )
+}
+
 fn add_boxing_theory(d: &mut Vec<BoogieDecl>) {
+    d.push(BoogieDecl::Sort(BOX_SORT.to_owned()));
+    d.push(BoogieDecl::Function {
+        name: "Box#Sort".to_owned(),
+        params: vec![("b".to_owned(), BoogieSort::Box)],
+        ret: BoogieSort::Named(BOX_SORT.to_owned()),
+        body: None,
+        uses: Vec::new(),
+    });
     for (tag, sort) in [
         ("Int", BoogieSort::Int),
         ("Bool", BoogieSort::Bool),
@@ -484,46 +504,73 @@ fn add_boxing_theory(d: &mut Vec<BoogieDecl>) {
         ("Handle", BoogieSort::Handle),
         ("Ref", BoogieSort::Ref),
     ] {
-        let box_fn = format!("Box_{tag}");
-        let unbox_fn = format!("Unbox_{tag}");
-        let uses = vec![box_fn.clone(), unbox_fn.clone()];
-        d.push(BoogieDecl::Function {
-            name: box_fn.clone(),
-            params: vec![("x".to_owned(), sort.clone())],
-            ret: BoogieSort::Box,
-            body: None,
-            uses: uses.clone(),
-        });
-        d.push(BoogieDecl::Function {
-            name: unbox_fn.clone(),
-            params: vec![("b".to_owned(), BoogieSort::Box)],
-            ret: sort.clone(),
-            body: None,
-            uses: uses.clone(),
-        });
-        let x = BoogieExpr::var("x");
-        let bx = BoogieExpr::app(&box_fn, vec![x.clone()]);
-        d.push(BoogieDecl::Axiom {
-            expr: BoogieExpr::forall(
-                vec![("x".to_owned(), sort)],
-                vec![vec![bx.clone()]],
-                Some(3),
-                BoogieExpr::eq(BoogieExpr::app(&unbox_fn, vec![bx]), x),
+        add_box_pair(d, tag, sort, Some(3));
+    }
+}
+
+/// Each representation sort embeds into the shared box sort. An arbitrary box
+/// can only be reboxed at its own sort. Without the guard the Boolean inverse
+/// would imply there are at most two boxes, including all boxed integers.
+pub(crate) fn add_box_pair(
+    d: &mut Vec<BoogieDecl>,
+    tag: &str,
+    sort: BoogieSort,
+    weight: Option<i32>,
+) {
+    let box_fn = format!("Box_{tag}");
+    let unbox_fn = format!("Unbox_{tag}");
+    let mut uses = vec![box_fn.clone(), unbox_fn.clone()];
+    if let BoogieSort::Named(name) = &sort {
+        uses.push(name.clone());
+    }
+    d.push(BoogieDecl::Const {
+        name: format!("Box#Sort.{tag}"),
+        sort: BoogieSort::Named(BOX_SORT.to_owned()),
+        unique: true,
+        uses: uses.clone(),
+    });
+    d.push(BoogieDecl::Function {
+        name: box_fn.clone(),
+        params: vec![("x".to_owned(), sort.clone())],
+        ret: BoogieSort::Box,
+        body: None,
+        uses: uses.clone(),
+    });
+    d.push(BoogieDecl::Function {
+        name: unbox_fn.clone(),
+        params: vec![("b".to_owned(), BoogieSort::Box)],
+        ret: sort.clone(),
+        body: None,
+        uses: uses.clone(),
+    });
+    let x = BoogieExpr::var("x");
+    let bx = BoogieExpr::app(&box_fn, vec![x.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("x".to_owned(), sort)],
+            vec![vec![bx.clone()]],
+            weight,
+            BoogieExpr::and(
+                BoogieExpr::eq(BoogieExpr::app(&unbox_fn, vec![bx.clone()]), x),
+                box_sort_guard(bx, tag),
             ),
-            uses: uses.clone(),
-        });
-        let b = BoogieExpr::var("b");
-        let ub = BoogieExpr::app(&unbox_fn, vec![b.clone()]);
-        d.push(BoogieDecl::Axiom {
-            expr: BoogieExpr::forall(
-                vec![("b".to_owned(), BoogieSort::Box)],
-                vec![vec![ub.clone()]],
-                None,
+        ),
+        uses: uses.clone(),
+    });
+    let b = BoogieExpr::var("b");
+    let ub = BoogieExpr::app(&unbox_fn, vec![b.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("b".to_owned(), BoogieSort::Box)],
+            vec![vec![ub.clone()]],
+            None,
+            BoogieExpr::implies(
+                box_sort_guard(b.clone(), tag),
                 BoogieExpr::eq(BoogieExpr::app(&box_fn, vec![ub]), b),
             ),
-            uses,
-        });
-    }
+        ),
+        uses,
+    });
 }
 
 fn add_dt_rank_theory(d: &mut Vec<BoogieDecl>) {
@@ -1734,13 +1781,9 @@ fn add_set_theory(decls: &mut Vec<BoogieDecl>) {
         ),
         uses: uses.clone(),
     });
-    decls.push(BoogieDecl::Axiom {
-        expr: BoogieExpr::eq(
-            card(BoogieExpr::app("Set#Empty", Vec::new())),
-            BoogieExpr::int(0),
-        ),
-        uses: uses.clone(),
-    });
+    // The cardinality axiom below already gives |{}| == 0. A ground
+    // instance here would fire cardinality triggers even in VCs with no
+    // cardinality, e.g. after identifying a difference with the empty set.
     let vy = BoogieExpr::var("y");
     let uone = BoogieExpr::app("Set#UnionOne", vec![va.clone(), vx.clone()]);
     decls.push(BoogieDecl::Axiom {
@@ -1975,26 +2018,7 @@ fn add_set_theory(decls: &mut Vec<BoogieDecl>) {
             None,
             BoogieExpr::implies(
                 mem(vb.clone(), vy.clone()),
-                BoogieExpr::not(mem(diff.clone(), vy.clone())),
-            ),
-        ),
-        uses: uses.clone(),
-    });
-    decls.push(BoogieDecl::Axiom {
-        expr: BoogieExpr::forall(
-            vec![
-                ("a".to_owned(), BoogieSort::Set),
-                ("b".to_owned(), BoogieSort::Set),
-                ("y".to_owned(), BoogieSort::Box),
-            ],
-            vec![vec![diff.clone(), mem(va.clone(), vy.clone())]],
-            None,
-            BoogieExpr::implies(
-                BoogieExpr::and(
-                    mem(va.clone(), vy.clone()),
-                    BoogieExpr::not(mem(vb.clone(), vy.clone())),
-                ),
-                mem(diff.clone(), vy),
+                BoogieExpr::not(mem(diff.clone(), vy)),
             ),
         ),
         uses: uses.clone(),
@@ -3539,8 +3563,38 @@ fn add_map_theory(decls: &mut Vec<BoogieDecl>) {
         ),
         uses: uses.clone(),
     });
-    // Map#Values membership
+    // As in DafnyPrelude.bpl, observing the value set of a nonempty
+    // map supplies an element. The membership axiom alone would need
+    // a concrete value in the query before it could instantiate.
     let vals = BoogieExpr::app("Map#Values", vec![vm.clone()]);
+    decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("m".to_owned(), BoogieSort::Map)],
+            // Dafny's $Is(m, TMap(K, V)) also produces $Is(Map#Values(m), TSet(V)).
+            // Bayleaf checks element types through Map#Elements. Keep the
+            // instantiation when all explicit uses of Values are under a binder.
+            vec![
+                vec![vals.clone()],
+                vec![BoogieExpr::app("$IsMap", vec![vm.clone()])],
+            ],
+            None,
+            BoogieExpr::or(
+                BoogieExpr::eq(vm.clone(), BoogieExpr::app("Map#Empty", Vec::new())),
+                BoogieExpr::Quant {
+                    is_forall: false,
+                    vars: vec![("v".to_owned(), BoogieSort::Box)],
+                    triggers: Vec::new(),
+                    weight: None,
+                    body: Box::new(BoogieExpr::Select(
+                        Box::new(vals.clone()),
+                        Box::new(vv.clone()),
+                    )),
+                },
+            ),
+        ),
+        uses: uses.clone(),
+    });
+    // Map#Values membership
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![
@@ -3729,18 +3783,37 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         body: None,
         uses: uses.clone(),
     });
+    // Heap-independent arrow applications use the same well-formed heap.
+    d.push(BoogieDecl::Const {
+        name: "$OneHeap".to_owned(),
+        sort: BoogieSort::Heap,
+        unique: false,
+        uses: vec!["$OneHeap".to_owned()],
+    });
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::app("$IsGoodHeap", vec![BoogieExpr::var("$OneHeap")]),
+        uses: vec!["$OneHeap".to_owned()],
+    });
 
+    // DafnyPrelude.bpl gives $HeapSucc for well-formed updates. A good
+    // heap alone does not imply that it succeeds itself.
     let h = BoogieExpr::var("h");
-    let good_h = BoogieExpr::app("$IsGoodHeap", vec![h.clone()]);
+    let r = BoogieExpr::var("r");
+    let f = BoogieExpr::var("f");
+    let x = BoogieExpr::var("x");
+    let upd = BoogieExpr::app("update", vec![h.clone(), r, f, x.clone()]);
+    let good_upd = BoogieExpr::app("$IsGoodHeap", vec![upd.clone()]);
     d.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
-            vec![("h".to_owned(), BoogieSort::Heap)],
-            vec![vec![good_h.clone()]],
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("r".to_owned(), BoogieSort::Ref),
+                ("f".to_owned(), BoogieSort::Field),
+                ("x".to_owned(), BoogieSort::Box),
+            ],
+            vec![vec![upd.clone()]],
             None,
-            BoogieExpr::implies(
-                good_h,
-                BoogieExpr::app("$HeapSucc", vec![h.clone(), h.clone()]),
-            ),
+            BoogieExpr::implies(good_upd, BoogieExpr::app("$HeapSucc", vec![h.clone(), upd])),
         ),
         uses: uses.clone(),
     });
@@ -3760,65 +3833,42 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
             vec![vec![sab.clone(), sbc.clone()]],
             None,
             BoogieExpr::implies(
-                BoogieExpr::and(sab, sbc),
-                BoogieExpr::app("$HeapSucc", vec![ha, hc]),
+                BoogieExpr::neq(ha.clone(), hc.clone()),
+                BoogieExpr::implies(
+                    BoogieExpr::and(sab, sbc),
+                    BoogieExpr::app("$HeapSucc", vec![ha, hc]),
+                ),
             ),
         ),
         uses: uses.clone(),
     });
 
-    let r = BoogieExpr::var("r");
-    let f = BoogieExpr::var("f");
-    let x = BoogieExpr::var("x");
-    let upd = BoogieExpr::app("update", vec![h.clone(), r, f, x.clone()]);
-    let good_upd = BoogieExpr::app("$IsGoodHeap", vec![upd.clone()]);
-    d.push(BoogieDecl::Axiom {
-        expr: BoogieExpr::forall(
-            vec![
-                ("h".to_owned(), BoogieSort::Heap),
-                ("r".to_owned(), BoogieSort::Ref),
-                ("f".to_owned(), BoogieSort::Field),
-                ("x".to_owned(), BoogieSort::Box),
-            ],
-            vec![vec![good_upd.clone()]],
-            None,
-            BoogieExpr::implies(good_upd, BoogieExpr::app("$HeapSucc", vec![h.clone(), upd])),
-        ),
-        uses: uses.clone(),
-    });
-
+    // First instantiate the heap pair, then the object when its allocation
+    // bit is read in the successor heap.
     let hk = BoogieExpr::var("k");
     let vo = BoogieExpr::var("o");
     let alloc_c = BoogieExpr::var("alloc");
-    let read_alloc_k_sel = BoogieExpr::Select(
-        Box::new(BoogieExpr::Select(
-            Box::new(hk.clone()),
-            Box::new(vo.clone()),
-        )),
-        Box::new(alloc_c.clone()),
-    );
     let succ_hk = BoogieExpr::app("$HeapSucc", vec![h.clone(), hk.clone()]);
-    let is_alloc_h = BoogieExpr::app(
-        "Unbox_Bool",
-        vec![BoogieExpr::app(
-            "read",
-            vec![h.clone(), vo.clone(), alloc_c.clone()],
-        )],
-    );
-    let is_alloc_k = BoogieExpr::app(
-        "Unbox_Bool",
-        vec![BoogieExpr::app("read", vec![hk, vo, alloc_c])],
+    let read_alloc_h = BoogieExpr::app("read", vec![h.clone(), vo.clone(), alloc_c.clone()]);
+    let read_alloc_k = BoogieExpr::app("read", vec![hk, vo, alloc_c]);
+    let preserves_alloc = BoogieExpr::forall(
+        vec![("o".to_owned(), BoogieSort::Ref)],
+        vec![vec![read_alloc_k.clone()]],
+        None,
+        BoogieExpr::implies(
+            BoogieExpr::app("Unbox_Bool", vec![read_alloc_h]),
+            BoogieExpr::app("Unbox_Bool", vec![read_alloc_k]),
+        ),
     );
     d.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![
                 ("h".to_owned(), BoogieSort::Heap),
                 ("k".to_owned(), BoogieSort::Heap),
-                ("o".to_owned(), BoogieSort::Ref),
             ],
-            vec![vec![succ_hk.clone(), read_alloc_k_sel]],
+            vec![vec![succ_hk.clone()]],
             None,
-            BoogieExpr::implies(succ_hk, BoogieExpr::implies(is_alloc_h, is_alloc_k)),
+            BoogieExpr::implies(succ_hk, preserves_alloc),
         ),
         uses: uses.clone(),
     });

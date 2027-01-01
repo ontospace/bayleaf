@@ -9,10 +9,10 @@ use bayleaf_syntax::{
 
 use crate::model::datatypes::reference_traits;
 use crate::model::hir::{
-    FieldHir, NEXT_STMT_PROOF, REVEAL_ALL, ResolvedProgram, SpecClauseHir, SpecKind, SubsetTypeHir,
-    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedCalcLine, TypedDecreases, TypedExpr,
-    TypedExprKind, TypedMatchCaseStmt, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness,
-    VarDeclHir,
+    AssertOnly, FieldHir, MethodHir, NEXT_STMT_PROOF, REVEAL_ALL, ResolvedProgram, SpecClauseHir,
+    SpecKind, SubsetTypeHir, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedCalcLine,
+    TypedDecreases, TypedExpr, TypedExprKind, TypedMatchCaseStmt, TypedStmt, TypedStmtKind,
+    TypedVarInit, TypedWitness, VarDeclHir,
 };
 use crate::model::scope::{
     DeferredMemberCheck, FirstType, LocalBinding, LocalScope, ResolverCtx, TypeDef, ValueDef,
@@ -1656,6 +1656,56 @@ fn generalize_fn_signature_proxies(ctx: &mut ResolverCtx, fid: DefId) {
     }
 }
 
+/// The variables named by an induction attribute are a subsequence of the
+/// formals. Resolve them once so the warning and the proof use the same IDs.
+fn resolve_lemma_induction(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    decl: &bayleaf_syntax::MethodDecl,
+    m: &MethodHir,
+    requires: &[SpecClauseHir],
+    ensures: &[SpecClauseHir],
+) -> Vec<LocalId> {
+    let Some(attr) = decl.attrs.iter().find(|a| a.name == "induction") else {
+        return Vec::new();
+    };
+    if !m.is_ghost || !m.returns.is_empty() || attr.args.is_empty() {
+        return Vec::new();
+    }
+    let mut params = m.params.iter();
+    let mut binders = Vec::new();
+    for arg in &attr.args {
+        let Expr::Ident(name) = arg else {
+            return Vec::new();
+        };
+        let Some(param) = params.find(|p| p.name == name.name) else {
+            return Vec::new();
+        };
+        binders.push(param.id);
+    }
+    if has_attr(&decl.attrs, "inductionTrigger") {
+        let groups = decl
+            .attrs
+            .iter()
+            .filter(|a| a.name == "inductionTrigger" && !a.args.is_empty())
+            .map(|a| {
+                a.args
+                    .iter()
+                    .map(|e| resolve_expr(ctx, scope, e, None))
+                    .collect()
+            })
+            .collect();
+        ctx.program.induction_triggers.insert(m.id, groups);
+    } else if !super::triggers::has_induction_trigger(ctx, &binders, requires, ensures) {
+        ctx.program.induction_triggers.insert(m.id, Vec::new());
+        if !has_attr(&decl.attrs, "nowarn") {
+            let span = decl.name.as_ref().map_or(decl.span, |n| n.span);
+            warn_lemma_induction_trigger(ctx, span);
+        }
+    }
+    binders
+}
+
 fn resolve_method_bodies(
     ctx: &mut ResolverCtx,
     pending: &PendingUnits,
@@ -1692,10 +1742,11 @@ fn resolve_method_bodies(
         warn_method(ctx, pm.mod_idx, &pm.decl, &m);
         let (requires, ensures, decreases, has_explicit_decreases) =
             resolve_specs(ctx, &mut scope, &pm.decl.specs, None);
-        if pm.decl.body.is_some() {
-            let name_span = pm.decl.name.as_ref().map_or(pm.decl.span, |n| n.span);
-            warn_lemma_induction_trigger(ctx, &pm.decl.attrs, &m, &ensures, name_span);
-        }
+        let induction_vars = if pm.decl.body.is_some() && opts.induction_mode != Some(0) {
+            resolve_lemma_induction(ctx, &mut scope, &pm.decl, &m, &requires, &ensures)
+        } else {
+            Vec::new()
+        };
         let has_explicit_reads = pm
             .decl
             .specs
@@ -1716,6 +1767,7 @@ fn resolve_method_bodies(
         scope.in_ghost_or_spec = prev_ghost;
 
         if let Some(target) = ctx.method_mut(pm.id) {
+            target.induction_vars = induction_vars;
             target.k_param = m_k_param.map(|(id, _)| id);
             target.k_is_nat = m_k_param.is_some_and(|(_, is_nat)| is_nat);
             target.requires = requires;
@@ -2238,15 +2290,19 @@ pub fn resolve_specs(
                         DecreasesItem::Star(s) => decreases.push(TypedDecreases::Star(*s)),
                         DecreasesItem::Expr(e) => {
                             let re = resolve_expr(ctx, scope, e, None);
+                            if let Expr::Paren(_, span) = e {
+                                let open = Span::new(span.file, span.start, span.start + 1);
+                                ctx.program.decreases_tokens.insert(re.span, open);
+                            }
                             decreases.push(TypedDecreases::Expr(re));
                         }
                     }
                 }
             }
-            SpecClause::Invariant { expr, .. } => {
+            SpecClause::Invariant { attrs, expr, .. } => {
                 let re = resolve_expr(ctx, scope, expr, Some(&Ty::Bool));
                 ensures.push(SpecClauseHir {
-                    error_message: None,
+                    error_message: custom_error(attrs),
                     kind: SpecKind::Invariant,
                     is_free: false,
                     label: None,
@@ -3390,7 +3446,7 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
                 #[allow(clippy::literal_string_with_formatting_args)]
                 ctx.warning(
                     super::warnings::keyword(*span, "assume"),
-                    "assume statement has no {:axiom} annotation",
+                    "program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})",
                 );
             }
             let prev_ghost = scope.in_ghost_or_spec;
@@ -4795,6 +4851,10 @@ fn resolve_if_stmt(
     let r_cond = cond.map(|c| resolve_expr(ctx, scope, c, Some(&Ty::Bool)));
     crate::passes::expr_resolve::flush_deferred_in_bounds(ctx, in_start);
     let mut r_then = resolve_block(ctx, scope, then_branch);
+    let block = then_branch.span;
+    ctx.program
+        .then_blocks
+        .insert(span, Span::new(block.file, block.start, block.start + 1));
     if !r_binders.is_empty() {
         scope.pop_frame();
     }
@@ -5032,6 +5092,19 @@ fn resolve_assert_stmt(
     let prev_ghost = scope.in_ghost_or_spec;
     scope.in_ghost_or_spec = true;
     warn_assert(ctx, attrs, expr, span);
+    if let Some(only) = attrs.iter().rev().find(|a| a.name == "only") {
+        let selection = match only.args.as_slice() {
+            [Expr::StringLit(text, ..)] => match text.trim_matches('"') {
+                "before" => AssertOnly::Before,
+                "after" => AssertOnly::After,
+                _ => AssertOnly::Single,
+            },
+            _ => AssertOnly::Single,
+        };
+        ctx.program
+            .assert_only
+            .insert((span.file, span.start), (span, selection));
+    }
     let is_split_here = attrs.iter().any(|a| a.name == "split_here");
     let is_focus = attrs.iter().any(|a| a.name == "focus");
     let is_contradiction = attrs.iter().any(|a| a.name == "contradiction");

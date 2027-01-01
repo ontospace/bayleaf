@@ -1,25 +1,59 @@
-//! Checks of the operand types of shifts, bitwise operators and equalities.
+//! Operator requirements after operand inference.
+
+use super::subtraction;
 
 use bayleaf_core::Span;
-use bayleaf_syntax::BinOp;
+use bayleaf_syntax::{BinOp, UnOp};
 
 use crate::model::hir::ResolvedProgram;
 use crate::model::scope::{OperandCheck, ResolverCtx};
 use crate::model::types::Ty;
 use crate::passes::expr_resolve::{is_assignable_subtype, resolve_failed_ty};
 use crate::passes::local_types::{deep_base_type, is_reference, needs_downcast};
-use crate::passes::mismatch::{has_other_arguments, nullable};
+use crate::passes::mismatch::{has_other_arguments, inferred, nullable};
 
-/// Reports the operands that are no bitvectors. A number without another type is an `int` now.
+/// All uses of a number have contributed their types by now. In particular,
+/// `!1` can acquire a bitvector type from a later use of its result.
 pub fn check_deferred_operands(ctx: &mut ResolverCtx) {
-    for check in std::mem::take(&mut ctx.deferred_operands) {
-        let OperandCheck {
-            op,
-            left,
-            right,
-            is_open,
-            span,
-        } = check;
+    let checks = std::mem::take(&mut ctx.deferred_operands);
+    let maps = subtraction::infer(ctx, &checks);
+    // A free variable used by `!` defaults to bool only after all bounds
+    // have been collected. Every operator sharing this variable sees it.
+    for check in &checks {
+        if let OperandCheck::Unary {
+            op: UnOp::Not,
+            operand,
+            ..
+        } = check
+            && matches!(resolve_failed_ty(&ctx.unifier, operand), Ty::Proxy(_))
+        {
+            ctx.unifier.unify(operand, &Ty::Bool);
+        }
+    }
+    for check in checks {
+        let (op, left, right, is_open, span) = match check {
+            OperandCheck::Subtraction { .. } => continue,
+            OperandCheck::Unary { op, operand, span } => {
+                check_unary(ctx, op, &operand, span);
+                continue;
+            }
+            OperandCheck::Arithmetic { op, result, span } => {
+                check_arithmetic(ctx, op, &result, span);
+                continue;
+            }
+            OperandCheck::Literal { kind, target, span } => {
+                let target = inferred(&resolve_failed_ty(&ctx.unifier, &target));
+                ctx.error(span, format!("{kind} used as if it had type {target}"));
+                continue;
+            }
+            OperandCheck::Binary {
+                op,
+                left,
+                right,
+                is_open,
+                span,
+            } => (op, left, right, is_open, span),
+        };
         if matches!(op, BinOp::Eq | BinOp::Neq) {
             let left = resolve_failed_ty(&ctx.unifier, &left);
             let right = resolve_failed_ty(&ctx.unifier, &right);
@@ -78,6 +112,66 @@ pub fn check_deferred_operands(ctx: &mut ResolverCtx) {
             );
         }
     }
+    for map in maps {
+        map.confirm(ctx);
+    }
+}
+
+fn numeric_or_bitvector(base: &Ty) -> bool {
+    matches!(
+        base,
+        Ty::Int | Ty::Nat | Ty::Real | Ty::Fp32 | Ty::Fp64 | Ty::BitVec(_)
+    )
+}
+
+pub(super) fn check_unary(ctx: &mut ResolverCtx, op: UnOp, operand: &Ty, span: Span) {
+    let ty = resolve_failed_ty(&ctx.unifier, operand);
+    let base = ty.unwrap_ghost().unwrap_newtype_and_subset_base();
+    let message = match op {
+        _ if matches!(base, Ty::Error) => return,
+        UnOp::Neg if numeric_or_bitvector(base) => return,
+        UnOp::Neg if ctx.type_system_refresh => {
+            "type of unary - must be of a numeric or bitvector type"
+        }
+        UnOp::Neg => "the argument of a unary minus must have numeric or bitvector type",
+        UnOp::Not | UnOp::BitNot if matches!(base, Ty::BitVec(_)) => return,
+        UnOp::Not if matches!(base, Ty::Bool) => return,
+        UnOp::Not | UnOp::BitNot => {
+            "logical/bitwise negation expects a boolean or bitvector argument"
+        }
+    };
+    ctx.error(span, format!("{message} (instead got {ty})"));
+}
+
+/// Type unification checks that the arguments agree. The common type must
+/// also support the operator, even if context fixed it during error recovery.
+fn check_arithmetic(ctx: &mut ResolverCtx, op: BinOp, result: &Ty, span: Span) {
+    let ty = resolve_failed_ty(&ctx.unifier, result);
+    let base = ty.unwrap_ghost().unwrap_newtype_and_subset_base();
+    if matches!(
+        base,
+        Ty::Error | Ty::Proxy(_) | Ty::Int | Ty::Nat | Ty::BitVec(_)
+    ) || op != BinOp::Mod && numeric_or_bitvector(base)
+    {
+        return;
+    }
+    let set = matches!(base, Ty::Set(_) | Ty::ISet(_) | Ty::MultiSet(_));
+    let additive = set || matches!(base, Ty::Map(..) | Ty::IMap(..) | Ty::Ordinal | Ty::Char);
+    let message = match op {
+        BinOp::Add if !additive && !matches!(base, Ty::Seq(_)) => format!(
+            "type of + must be of a numeric type, a bitvector type, ORDINAL, char, a sequence type, or a set-like or map-like type (instead got {ty})"
+        ),
+        BinOp::Sub if !additive => format!(
+            "type of - must be of a numeric type, a bitvector type, ORDINAL, char, or a set-like or map-like type (instead got {ty})"
+        ),
+        BinOp::Mul if !set => format!(
+            "type of * must be of a numeric type, bitvector type, or a set-like type (instead got {ty})"
+        ),
+        BinOp::Div => format!("arguments to / must be numeric or bitvector types (got {ty})"),
+        BinOp::Mod => format!("type of % must be integer-numeric or bitvector types (got {ty})"),
+        _ => return,
+    };
+    ctx.error(span, message);
 }
 
 /// Reports a value of type `left` that cannot be an element of a value of type `right`.

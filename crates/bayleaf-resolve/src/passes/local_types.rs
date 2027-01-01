@@ -15,6 +15,7 @@ use crate::model::hir::{
     TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use crate::model::scope::{FinalLocal, LocalBinding, LocalScope, ResolverCtx};
+pub use crate::model::types::deep_base_type;
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::model::unify::UnifierCheckpoint;
 use crate::model::visitor::{HirVisitor, walk_assign_lhs, walk_expr, walk_stmt};
@@ -991,7 +992,14 @@ pub fn join_display_elements(ctx: &ResolverCtx, display: &mut TypedExpr) {
             joined = Some(match joined {
                 None => own,
                 Some(joined) => {
-                    let wider = join_parts(ctx, &joined, &own)?;
+                    // A display has to admit the read effects and preconditions of
+                    // each function, even when the first element fixes its signature.
+                    let mut wider = join_parts(ctx, &joined, &own)?;
+                    if let (Ty::Arrow { kind, .. }, Ty::Arrow { kind: next, .. }) =
+                        (&mut wider, &own)
+                    {
+                        *kind = more_general_arrow(*kind, *next);
+                    }
                     with_nulls_of(&wider, &own)
                 }
             });
@@ -1971,16 +1979,6 @@ pub fn is_open_object(ctx: &ResolverCtx, value: &TypedExpr) -> bool {
         && !ctx.typed_objects.contains(&value.span)
         && given.peek().is_some()
         && given.all(|(_, value)| is_open(value) || uses_only(LocalId(u32::MAX), value, &mut false))
-}
-
-/// The type without the constraints of all its parts.
-#[must_use]
-pub fn deep_base_type(ty: &Ty) -> Ty {
-    match ty {
-        Ty::Nat => Ty::Int,
-        Ty::Subset { base, .. } => deep_base_type(base),
-        _ => ty.map_children(&mut deep_base_type),
-    }
 }
 
 /// The common type of two values without an expected type.

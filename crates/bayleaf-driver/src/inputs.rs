@@ -1,12 +1,13 @@
 //! The project file and the checks of the input files, before a command starts.
 
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use bayleaf_core::options::option_kind;
 use bayleaf_core::{
     Command, DafnyOptions, Diagnostic, ExitValue, SourceFile, SourceMap, Span, is_dafny_option,
 };
+use bayleaf_syntax::loader::full_path;
 use bayleaf_syntax::{
     expand_project_includes, load_project_config, read_source_text, source_files_in,
 };
@@ -183,7 +184,7 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 
 /// Does Dafny report all errors of the inputs of the command? The other commands use its older
 /// code, which stops at the first error and has other messages.
-const fn uses_new_pipeline(command: Command) -> bool {
+pub const fn uses_new_pipeline(command: Command) -> bool {
     matches!(
         command,
         Command::Resolve | Command::Verify | Command::MeasureComplexity
@@ -380,20 +381,6 @@ pub fn print_path(path: &Path, opts: &DafnyOptions) -> String {
 
 fn current_folder() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
-}
-
-fn full_path(path: &Path) -> PathBuf {
-    let mut full = PathBuf::new();
-    for part in current_folder().join(path).components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                full.pop();
-            }
-            other => full.push(other),
-        }
-    }
-    full
 }
 
 /// The path from the current folder.

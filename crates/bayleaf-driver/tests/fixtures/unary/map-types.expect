@@ -1,0 +1,21 @@
+map-types.dfy(3,20): Error: map subtraction expects right-hand operand to have type set<int> (instead got map<int, bool>)
+  |
+3 |   var mapArg := d - d;
+  |                     ^
+
+map-types.dfy(2,18): Error: map subtraction expects right-hand operand to have type set<int> (instead got seq<int>)
+  |
+2 |   var list := d - [1, 2];
+  |                   ^
+
+map-types.dfy(2,18): Error: map subtraction expects right-hand operand to have type set<int> (instead got seq<int>)
+  |
+2 |   var list := d - [1, 2];
+  |                   ^
+
+map-types.dfy(3,20): Error: map subtraction expects right-hand operand to have type set<int> (instead got map<int, bool>)
+  |
+3 |   var mapArg := d - d;
+  |                     ^
+
+4 resolution/type errors detected in map-types.dfy

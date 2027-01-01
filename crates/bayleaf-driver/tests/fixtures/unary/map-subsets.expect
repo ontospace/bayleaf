@@ -1,0 +1,7 @@
+map-subsets.dfy(8,23): Error: result of operation could not be proved to satisfy newtype constraint for 'Required'
+  |
+8 |   var cleared := table - keys;
+  |                        ^
+
+
+Dafny program verifier finished with 1 verified, 1 error

@@ -1,0 +1,12 @@
+map-domains.dfy(18,16): Error: element could not be proved to be in domain
+   |
+18 |   var r := m - d[n];
+   |                 ^
+
+map-domains.dfy(22,2): Error: assertion could not be proved
+   |
+22 |   assert 0 in r;
+   |   ^^^^^^
+
+
+Dafny program verifier finished with 3 verified, 2 errors

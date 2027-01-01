@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::model::types::{DefId, Ty};
+use crate::model::types::{DefId, Ty, deep_base_type};
 
 /// Union-find type unification engine matching Dafny's legacy `TypeProxy` semantics.
 #[derive(Debug, Default, Clone)]
@@ -197,6 +197,18 @@ impl TypeUnifier {
             .any(|(id, bound)| bound.is_none() && !self.is_numeric_proxy(id))
     }
 
+    /// The type variables of a type. A number has a default type.
+    #[must_use]
+    pub(crate) fn open_variables(&self, ty: &Ty) -> HashSet<u32> {
+        let mut open = HashSet::new();
+        if !self.is_open(ty) {
+            return open;
+        }
+        self.resolve(ty).collect_proxy_ids(&mut open);
+        open.retain(|id| !self.is_numeric_proxy(*id));
+        open
+    }
+
     /// Whether `ty` has a type variable without a type, which is not for a number.
     #[must_use]
     pub fn is_open(&self, ty: &Ty) -> bool {
@@ -278,9 +290,12 @@ impl TypeUnifier {
         }
         if self.bound_proxies.contains(&id) {
             match resolved_target.unwrap_subset_base() {
-                Ty::Nat => return self.set_binding(id, Ty::Int),
                 Ty::Proxy(other) => self.mark_bound(*other),
-                base => return self.set_binding(id, base.clone()),
+                base @ Ty::Newtype { .. } => return self.set_binding(id, base.clone()),
+                // A pre-type forgets subset constraints on the arguments
+                // too. In particular, a use against seq<nat> does not
+                // exclude negative entries from an implicit binder.
+                base => return self.set_binding(id, deep_base_type(base)),
             }
         }
         self.set_binding(id, resolved_target)
@@ -634,6 +649,17 @@ mod tests {
 
     fn seq(ty: &Ty) -> Ty {
         Ty::Seq(Box::new(ty.clone()))
+    }
+
+    #[test]
+    fn an_inferred_domain_erases_nested_constraints() {
+        let mut u = TypeUnifier::default();
+        let binder = u.fresh_bound_proxy();
+        let ordinary = u.fresh_proxy();
+        assert!(u.unify(&binder, &seq(&seq(&Ty::Nat))));
+        assert!(u.unify(&ordinary, &seq(&seq(&Ty::Nat))));
+        assert_eq!(u.resolve(&binder), seq(&seq(&Ty::Int)));
+        assert_eq!(u.resolve(&ordinary), seq(&seq(&Ty::Nat)));
     }
 
     /// Changes old bindings, old numeric marks and new proxies.

@@ -1,0 +1,7 @@
+witness-right.dfy(7,4): Error: assertion could not be proved
+  |
+7 |     assert forall j :: 0 <= j < |values| ==> values[j] <= 1;
+  |     ^^^^^^
+
+
+Dafny program verifier finished with 0 verified, 1 error

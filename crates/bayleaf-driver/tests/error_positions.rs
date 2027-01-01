@@ -64,6 +64,22 @@ fn errors_of_propositions_in_parentheses() {
 }
 
 #[test]
+fn synthesized_checks_identify_the_source_operation() {
+    let source = "method C(n: int) { calc { 0; <= n; <= n + 1; } }
+method F(n: int) { forall i: int {:nowarn} | i > 0 ensures i > n { } }
+method Make(n: int) { var a := seq(n, i => 0); }";
+    assert_eq!(
+        verify(source, &["--show-snippets:false"]),
+        "<stdin>(1,32): Error: the calculation step between the previous line and this line could not be proved
+<stdin>(2,61): Error: possible violation of postcondition of forall statement
+<stdin>(3,35): Error: sequence size could not be proved to be non-negative
+
+Dafny program verifier finished with 0 verified, 3 errors
+"
+    );
+}
+
+#[test]
 fn errors_of_constructor_values_and_parts_of_propositions() {
     same_as_dafny("constructors");
 }

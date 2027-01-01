@@ -704,8 +704,8 @@ fn verify_boogie_collecting_logs_with_deps(
                 ProverOutcome::None
             }
         });
-    let vcs = prepared.vcs;
-    retry_timed_out_large_vcs_isolated(boogie, &vcs, &mut report.results, opts);
+    let vcs = prepared.vcs.as_slice();
+    retry_timed_out_large_vcs_isolated(boogie, vcs, &mut report.results, opts);
 
     // Persist newly solved deterministic Correct procs into Tier 2.
     if let Some(ref mcache) = member_cache
@@ -795,7 +795,7 @@ fn verify_boogie_collecting_logs_with_deps(
             ));
             continue;
         }
-        let Some(vc_idxs) = dirty_by_proc.remove(proc_decl.name.as_str()) else {
+        let Some(mut vc_idxs) = dirty_by_proc.remove(proc_decl.name.as_str()) else {
             // Boogie also counts a procedure that has a call or an assertion, but nothing to prove.
             // Dafny does not write each assertion of ours, so only the known case is here.
             if (proc_decl.has_call || proc_decl.has_known_check())
@@ -812,11 +812,28 @@ fn verify_boogie_collecting_logs_with_deps(
             }
             continue;
         };
-        // The queries for the branches of `if *` count as one verification condition.
+        // Each isolated assertion is a separate Dafny verification task.
+        // Report those tasks in source order, even when an expression's
+        // well-formedness checks ran before its enclosing assertion.
+        if vc_idxs.iter().all(|&idx| vcs[idx].isolated) {
+            vc_idxs.sort_by_key(|&idx| {
+                let at = sources.reported(task_location(&vcs[idx]));
+                (at.file.source(), at.start)
+            });
+        }
+        // Branches of `if *` and blocks of a quantified loop can use
+        // several queries for one verification task.
         let (mut is_counted, mut has_failed) = (false, false);
         let mut proc_errors = 0_usize;
-        for vc_idx in vc_idxs {
+        let mut task_diags = Vec::new();
+        let mut examples = Vec::new();
+        let mut tasks = vc_idxs.into_iter().peekable();
+        while let Some(vc_idx) = tasks.next() {
             let vc = &vcs[vc_idx];
+            if vc.isolated {
+                // The error limit applies to each verification task.
+                proc_errors = 0;
+            }
             if !vc.assertions.first().is_some_and(|a| a.is_path_split) {
                 (is_counted, has_failed) = (false, false);
             }
@@ -835,16 +852,29 @@ fn verify_boogie_collecting_logs_with_deps(
                 res.failing_assertions.clone()
             };
             report_order::sort_failures(&mut failing, &vc.assertions, sources);
-            report_order::one_return_path(&mut failing, &vc.assertions, sources);
+            report_order::one_return_path(
+                &mut failing,
+                &vc.assertions,
+                sources,
+                &rewritten.program,
+            );
 
             let outcome = match res.status {
                 Z3Status::Unsat => LogMemberOutcome::Correct,
                 Z3Status::Sat => {
                     if opts.error_limit == 0 || proc_errors < opts.error_limit {
                         let mut vc_errors = 0_usize;
+                        let selected = bayleaf_smt::limited_failures(
+                            &prepared,
+                            opts,
+                            res,
+                            &failing,
+                            opts.error_limit.saturating_sub(proc_errors),
+                        );
+                        let displayed = selected.as_deref().unwrap_or(&failing);
                         // The proof of an `assert` and the code after it can have the same check.
                         let mut reads_errors = HashSet::new();
-                        for meta in failing.iter().filter_map(|&idx| vc.assertions.get(idx)) {
+                        for meta in displayed.iter().filter_map(|&idx| vc.assertions.get(idx)) {
                             if opts.error_limit > 0 && proc_errors + vc_errors >= opts.error_limit {
                                 break;
                             }
@@ -861,55 +891,48 @@ fn verify_boogie_collecting_logs_with_deps(
                                     .as_deref()
                                     .unwrap_or("this proposition could not be proved");
                                 diag = diag.with_related(rel, rel_msg);
+                            } else if meta.kind == AssertMeta::INVARIANT {
+                                let reason = meta
+                                    .related_message
+                                    .as_deref()
+                                    .unwrap_or("loop invariant violation");
+                                diag.message.push_str("\n Related message: ");
+                                diag.message.push_str(reason);
                             }
                             for part in &meta.nested {
                                 diag = diag.with_related(*part, NESTED_PART);
                             }
                             let modules = &rewritten.program.refining_modules;
                             let diag = diag.with_refining_module(modules);
-                            write_diagnostic(&diag, sources, opts, &mut diag_out);
+                            task_diags.push(diag);
                         }
                         if vc_errors == 0 {
                             vc_errors = 1;
                             let diag = Diagnostic::error(vc.span, "verification failed");
-                            write_diagnostic(&diag, sources, opts, &mut diag_out);
+                            task_diags.push(diag);
                         }
                         proc_errors += vc_errors;
                         error_count += vc_errors;
                         if opts.extract_counterexample
                             && let Some(ce) = &res.counterexample
                         {
-                            let _ = diag_out.write_all(ce.as_bytes());
+                            examples.push(ce);
                         }
                     }
                     LogMemberOutcome::Errors
                 }
                 Z3Status::TimedOut => {
                     timeout_count += 1;
-                    let secs = opts
-                        .effective_verification_time_limit(vc.time_limit)
-                        .unwrap_or(bayleaf_core::DEFAULT_VERIFICATION_TIME_LIMIT_SECS);
-                    let msg = format!(
-                        "Verification of '{}' timed out after {secs} seconds. (the limit can be increased using --verification-time-limit)",
-                        vc.member_name
-                    );
-                    write_diagnostic(
-                        &Diagnostic::error(vc.span, msg),
-                        sources,
-                        opts,
-                        &mut diag_out,
-                    );
+                    // VerifyCommand reports the elapsed whole seconds of this run.
+                    let secs = res.duration_micros / 1_000_000;
+                    let msg = timeout_message(&vc.member_name, secs, vc.assertions.len());
+                    task_diags.push(Diagnostic::error(task_location(vc), msg));
                     LogMemberOutcome::TimedOut
                 }
                 Z3Status::OutOfResource => {
                     out_of_resource_count += 1;
                     let msg = format!("Verification out of resource ({})", vc.member_name);
-                    write_diagnostic(
-                        &Diagnostic::error(vc.span, msg),
-                        sources,
-                        opts,
-                        &mut diag_out,
-                    );
+                    task_diags.push(Diagnostic::error(task_location(vc), msg));
                     LogMemberOutcome::OutOfResource
                 }
                 Z3Status::Unknown => {
@@ -918,15 +941,31 @@ fn verify_boogie_collecting_logs_with_deps(
                         .error_detail
                         .clone()
                         .unwrap_or_else(|| "Verification inconclusive".to_owned());
-                    write_diagnostic(
-                        &Diagnostic::error(vc.span, msg),
-                        sources,
-                        opts,
-                        &mut diag_out,
-                    );
+                    task_diags.push(Diagnostic::error(task_location(vc), msg));
                     LogMemberOutcome::Inconclusive
                 }
             };
+
+            // Keep diagnostic order stable across solver partitions. Sort
+            // only the selected errors of a single task, leaving related
+            // locations and counterexamples attached to that task.
+            if !tasks
+                .peek()
+                .is_some_and(|&idx| vcs[idx].assertions.first().is_some_and(|a| a.is_path_split))
+            {
+                task_diags.sort_by_key(|diag| {
+                    let at = sources.reported(diag.span);
+                    (at.file.source(), at.start)
+                });
+                for diag in &task_diags {
+                    write_diagnostic(diag, sources, opts, &mut diag_out);
+                }
+                task_diags.clear();
+                for example in &examples {
+                    let _ = diag_out.write_all(example.as_bytes());
+                }
+                examples.clear();
+            }
 
             has_failed |= !matches!(outcome, LogMemberOutcome::Correct);
             if has_failed && is_counted {
@@ -970,7 +1009,7 @@ fn verify_boogie_collecting_logs_with_deps(
         dep_warned = proof_dependencies::report_proof_dependencies(
             &rewritten.program,
             boogie,
-            &vcs,
+            vcs,
             &report.results,
             units,
             sources,
@@ -1000,6 +1039,29 @@ fn verify_boogie_collecting_logs_with_deps(
 
 /// What Dafny says at the part of a predicate body that does not hold.
 const NESTED_PART: &str = "this proposition could not be proved";
+
+fn task_location(vc: &VerificationCondition) -> Span {
+    if let [assertion] = vc.assertions.as_slice()
+        && vc.isolated
+    {
+        assertion.span
+    } else {
+        vc.span
+    }
+}
+
+fn timeout_message(name: &str, secs: u64, assertion_count: usize) -> String {
+    let hint = if assertion_count > 1 {
+        format!(
+            "; consider adding @IsolateAssertions to '{name}' to verify its assertions individually"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "Verification of '{name}' timed out after {secs} seconds. (the limit can be increased using --verification-time-limit{hint})"
+    )
+}
 
 fn format_assert_desc(a: &AssertMeta, sources: &SourceMap) -> String {
     sources.get(a.span.file).map_or_else(
@@ -1208,5 +1270,24 @@ fn retry_timed_out_large_vcs_isolated(
             res.status = err_status;
             res.error_detail = err_detail;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timeout_message;
+
+    #[test]
+    fn timeout_suggests_isolation_only_for_multiple_assertions() {
+        let base = "Verification of 'Example' timed out after 7 seconds. (the limit can be increased using --verification-time-limit";
+        for count in [0, 1] {
+            assert_eq!(timeout_message("Example", 7, count), format!("{base})"));
+        }
+        assert_eq!(
+            timeout_message("Example", 7, 2),
+            format!(
+                "{base}; consider adding @IsolateAssertions to 'Example' to verify its assertions individually)"
+            )
+        );
     }
 }

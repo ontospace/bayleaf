@@ -322,3 +322,57 @@ ghost predicate Q8(n: nat) { n == 0 || (Q8(n) && Q7(n) == 1) }
 }
 
 const REQUIRES: &[usize] = &[1, 3, 4];
+
+/// The pinned verifier emits the bound and strict descent as independent
+/// assertions. A single call can violate either or both on different paths.
+#[test]
+fn recursive_call_bounds_have_their_own_clauses() {
+    let source = r"method Bad(n: nat)
+  decreases -n
+{
+  if n > 0 { Bad(n-1); }
+}
+";
+    let out = run(source);
+    assert!(
+        out.contains("(4,16): Error: decreases expression must be bounded below by 0"),
+        "{out}"
+    );
+    assert!(
+        out.contains("(2,12): Related location: this decreases clause was not satisfied"),
+        "{out}"
+    );
+    assert!(out.contains("0 verified, 1 error"), "{out}");
+
+    let out = run("function F(n: int): int decreases 0, -n { if n != 0 then F(n-1) else 0 }");
+    assert!(
+        out.contains("decreases expression at index 1 must be bounded below by 0"),
+        "{out}"
+    );
+    assert!(
+        out.contains("decreases clause could not be proved to decrease"),
+        "{out}"
+    );
+    assert!(out.contains("0 verified, 2 errors"), "{out}");
+
+    for (source, at) in [
+        ("method A(amount: int) { A(amount-1); }", "(1,9)"),
+        ("method A(n: int) decreases (n * 2) { A(n-1); }", "(1,27)"),
+    ] {
+        let out = run(source);
+        assert!(
+            out.contains(&format!(
+                "{at}: Related location: this decreases clause was not satisfied"
+            )),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn earlier_decrease_discharges_a_later_unbounded_component() {
+    let out = run("method M(n: int) decreases n, -n { if n > 1 { M(n-1); } }");
+    assert!(out.contains("1 verified, 0 errors"), "{out}");
+    let out = run("function F(n: int): int decreases n { if n <= 0 then 0 else F(n-1) }");
+    assert!(out.contains("1 verified, 0 errors"), "{out}");
+}

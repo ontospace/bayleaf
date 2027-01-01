@@ -84,9 +84,16 @@ impl MemberDepHashes {
             def_names: &def_names,
         };
 
+        // A partial proof cannot be reused for a whole member. The span-free digest
+        // intentionally has no token positions, so it cannot describe an `{:only}` range.
+        let cacheable = |id, span: bayleaf_core::Span| {
+            prog.assertion_selections(span).next().is_none()
+                && (!prog.verify_only_files.contains(&span.file.source())
+                    || prog.verify_only_defs.contains(&id))
+        };
         let mut by_boogie_name = HashMap::with_capacity(needed.len());
         for f in &prog.functions {
-            if !needed.contains(&f.boogie_name) {
+            if !needed.contains(&f.boogie_name) || !cacheable(f.id, f.span) {
                 continue;
             }
             if let Some((_, summary)) = graph.functions.get(&f.id) {
@@ -95,7 +102,7 @@ impl MemberDepHashes {
             }
         }
         for m in &prog.methods {
-            if !needed.contains(&m.boogie_name) {
+            if !needed.contains(&m.boogie_name) || !cacheable(m.id, m.span) {
                 continue;
             }
             if let Some(summary) = graph.methods.get(&m.id) {
@@ -1106,6 +1113,7 @@ impl<'a> HashCtx<'a> {
                     bayleaf_resolve::AssumeOrigin::User => 0,
                     bayleaf_resolve::AssumeOrigin::AssumedAssert => 1,
                     bayleaf_resolve::AssumeOrigin::Synthetic => 2,
+                    bayleaf_resolve::AssumeOrigin::NamedInduction => 3,
                 });
             }
             TypedStmtKind::AssumeWf { expr } => {

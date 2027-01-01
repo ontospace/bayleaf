@@ -277,10 +277,10 @@ impl CanCallSymbols {
             return;
         }
         // `seq(n, f)` contains the call `f(i)` for each index `i`.
-        if let ("Seq#FromHandle", [len, init]) = (name, args) {
+        if let ("Seq#FromHandle", [heap, len, init]) = (name, args) {
             let index = "$seqinit_i".to_owned();
             let boxed = BoogieExpr::app("Box_Int", vec![BoogieExpr::var(&index)]);
-            let call = vec![init.clone(), boxed];
+            let call = vec![heap.clone(), init.clone(), boxed];
             let fact = BoogieExpr::implies(
                 index_in_range(BoogieExpr::var(&index), len.clone()),
                 BoogieExpr::app("Requires#1", call.clone()),

@@ -1,0 +1,8 @@
+append-bad.dfy(8,14): Error: this invariant could not be proved to be maintained by the loop
+ Related message: loop invariant violation
+  |
+8 |     invariant forall j :: 0 <= j < i ==> ys[j] <= xs[j]
+  |               ^^^^^^
+
+
+Dafny program verifier finished with 0 verified, 1 error

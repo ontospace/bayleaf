@@ -215,7 +215,7 @@ method Arguments(f: Mid -> int) {
 /// The type of a choice between functions.
 #[test]
 fn conditional_function_keeps_the_types_of_its_branches() {
-    check(
+    let (exit, out) = verify(
         r"function Nat(x: nat): nat { x }
 function Int(x: int): int { x }
 function Abs(x: int): int { if x < 0 then -x else x }
@@ -234,6 +234,14 @@ method M(b: bool, g: int -> int, nn: nat -> nat, np: nat --> nat, f: int --> int
 }
 ",
     );
+    // Dafny reports the obligation at each failing branch, Nat and Part.
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert_eq!(error_lines(&out), [13, 13], "{out}");
+    for col in [34, 43] {
+        assert!(out.contains(&format!(
+            "<stdin>(13,{col}): Error: value does not satisfy the subset constraints of 'nat --> int' (possible cause: it may have read effects)"
+        )), "{out}");
+    }
 }
 
 /// The parameter types whose values bayleaf can describe in full.

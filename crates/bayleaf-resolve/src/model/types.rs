@@ -3,6 +3,16 @@ use std::fmt;
 
 use bayleaf_syntax::ArrowKind;
 
+/// The type without the constraints of all its parts.
+#[must_use]
+pub fn deep_base_type(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Nat => Ty::Int,
+        Ty::Subset { base, .. } => deep_base_type(base),
+        _ => ty.map_children(&mut deep_base_type),
+    }
+}
+
 /// Stable definition identifier assigned by [`bayleaf_resolve`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DefId(pub u32);

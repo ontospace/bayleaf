@@ -196,7 +196,8 @@ impl UnsatCache {
                     .unwrap_or(0);
                 Some(CachedVcVerdict::Unsat { resource_count })
             }
-            "sat" if allow_sat => {
+            // Older "sat" entries could contain only the first five models.
+            "sat-v2" if allow_sat => {
                 let rlimit = lines.next()?.trim().parse::<u64>().ok()?;
                 let flags_line = lines.next().unwrap_or("").trim();
                 let failing_assertions = if flags_line.is_empty() {
@@ -226,7 +227,7 @@ impl UnsatCache {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        self.write_entry(key, &format!("sat\n{resource_count}\n{flags}\n"));
+        self.write_entry(key, &format!("sat-v2\n{resource_count}\n{flags}\n"));
     }
 
     fn write_entry(&self, key: &str, payload: &str) {

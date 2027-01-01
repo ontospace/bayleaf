@@ -152,7 +152,7 @@ ref_mismatched_assert	assert template does not match inherited statement
 c_assign_such_that_forbidden	assign-such-that statement forbidden by the --enforce-determinism option
 ref_invalid_assignment_rhs	assignment RHS in refinement method is not allowed to affect previously defined state
 r_assignment_forbidden_in_context	assignment to § is not allowed in this context, because §
-r_assume_statement_without_axiom	assume statement has no {:axiom} annotation
+r_assume_statement_without_axiom	program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 ref_mismatched_assume	assume template does not match inherited statement
 r_assumption_var_must_be_in_method	assumption variable can only be declared in a method
 r_assumption_var_must_be_ghost	assumption variable must be ghost

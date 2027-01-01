@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use bayleaf_boogie::ir::ast::BoogieCmd;
+use bayleaf_boogie::ir::ast::{BoogieCmd, BoogieExpr};
 use bayleaf_boogie::translate_to_boogie;
 use bayleaf_core::{DafnyOptions, SourceMap};
 use bayleaf_resolve::resolve_units;
@@ -135,6 +135,26 @@ fn assert_only_does_not_activate_member_verify_only() {
         &opts,
     );
     assert_eq!(proc_names(&program), vec!["A", "B"]);
+    let body = &program
+        .procs
+        .iter()
+        .find(|p| p.member_name == "A")
+        .expect("A")
+        .body;
+    assert!(
+        body.iter()
+            .any(|cmd| matches!(cmd, BoogieCmd::Assert(_, BoogieExpr::BoolLit(true))))
+    );
+    assert!(
+        body.iter()
+            .any(|cmd| matches!(cmd, BoogieCmd::Assume(BoogieExpr::BoolLit(false))))
+    );
+    assert_eq!(
+        body.iter()
+            .filter(|cmd| cmd_has_assert_or_goal(cmd))
+            .count(),
+        1
+    );
 }
 
 #[test]

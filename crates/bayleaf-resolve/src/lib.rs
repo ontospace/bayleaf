@@ -135,7 +135,9 @@ pub fn resolve_units(
     let triggers = if opts.manual_triggers {
         Vec::new()
     } else {
-        passes::triggers::find_missing_triggers(&ctx)
+        let (warnings, missing) = passes::triggers::trigger_diagnostics(&ctx);
+        ctx.program.missing_choice_triggers = missing;
+        warnings
     };
     let late = passes::shadow::LateWarnings {
         triggers,
@@ -251,6 +253,9 @@ fn finalize_program_types(ctx: &mut ResolverCtx) {
     }
     for m in &mut ctx.program.methods {
         let fin = Finalizer::keeping_param_proxies(unifier, late_consts, widened, &m.params);
+        if let Some(groups) = ctx.program.induction_triggers.get_mut(&m.id) {
+            fin.exprs(groups.iter_mut().flatten());
+        }
         fin.params(&mut m.params);
         fin.vars(&mut m.returns);
         fin.exprs(

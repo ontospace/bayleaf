@@ -14,12 +14,12 @@ use crate::model::hir::{
     TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, TypedWitness, VarDeclHir,
 };
 use crate::model::scope::{ResolverCtx, TypeDef};
-use crate::model::types::{DefId, LocalId, Ty};
+use crate::model::types::{DefId, LocalId, Ty, deep_base_type};
 use crate::passes::decl_resolve::{PendingIterator, PendingUnits};
 
 use super::ghost::{GhostFacts, assign_lhs_is_ghost, expr_references_ghost, stmts_are_erased};
 use super::meta::{ParamBounds, TypeCharReq, ValidationMeta, is_inc};
-use super::numeric_pretypes::{Head as NumericHead, NumericPretypes};
+use super::numeric_pretypes::{Head as NumericHead, NatSynonyms, NumericPretypes};
 use super::types::{
     contains_no_references_in_mod, supports_auto_init_in_mod, supports_equality_except,
     supports_equality_operator, supports_nonempty_in_mod,
@@ -61,7 +61,7 @@ pub(super) fn check_type_args(
     meta: &ValidationMeta,
     ghost: &GhostFacts,
     skipped: &HashSet<usize>,
-) -> (Vec<TypeArgError>, HashSet<Span>) {
+) -> (Vec<TypeArgError>, NatSynonyms) {
     let mut check = TypeArgCheck::new(ctx, pending, meta, ghost);
     for (module, decl) in declarations(ctx, pending) {
         if !skipped.contains(&module) {
@@ -99,7 +99,7 @@ pub(super) fn check_type_args(
         dependent.extend(more);
     }
     check.errors.retain(|e| !dependent.contains(&e.module));
-    (check.errors, check.nat_synonym_checks)
+    (check.errors, check.nat_synonyms)
 }
 
 enum Decl<'a> {
@@ -254,7 +254,7 @@ struct TypeArgCheck<'a> {
     /// Whether there are type arguments that a `Ty` does not have: those of synonyms and newtypes.
     has_hidden_args: bool,
     numeric_pretypes: Option<NumericPretypes>,
-    nat_synonym_checks: HashSet<Span>,
+    nat_synonyms: NatSynonyms,
     module: usize,
     errors: Vec<TypeArgError>,
 }
@@ -315,9 +315,9 @@ impl<'a> TypeArgCheck<'a> {
                 && ctx
                     .written_types
                     .iter()
-                    .any(|ty| ty.ty == Ty::Nat && ty.def.is_some()))
+                    .any(|ty| ty.def.is_some() && deep_base_type(&ty.ty) != ty.ty))
             .then(NumericPretypes::default),
-            nat_synonym_checks: HashSet::new(),
+            nat_synonyms: NatSynonyms::default(),
             is_scan: false,
             may_fail: false,
             names,
@@ -655,7 +655,7 @@ impl<'a> TypeArgCheck<'a> {
         self.is_first_pass = true;
         visit(self);
         if let Some(pretypes) = self.numeric_pretypes.as_mut() {
-            std::mem::take(pretypes).finish(&mut self.nat_synonym_checks);
+            std::mem::take(pretypes).finish(&mut self.nat_synonyms);
         }
         self.is_first_pass = false;
         if check_types {
@@ -1423,10 +1423,60 @@ impl<'a> TypeArgCheck<'a> {
 
     fn expect_numeric(&mut self, shape: &Shape, value: &TypedExpr) {
         if self.is_first_pass
-            && NumericPretypes::applies(&shape.ty)
             && let Some(pretypes) = self.numeric_pretypes.as_mut()
         {
-            pretypes.expect(NumericHead::from_shape(shape), value);
+            if NumericPretypes::applies(&value.ty) {
+                pretypes.expect(NumericHead::from_shape(shape), value);
+            } else if let TypedExprKind::Local(id, _) = value.kind
+                && pretypes.is_binder(id)
+                && !self.nat_synonyms.binders.contains_key(&id)
+                && deep_base_type(&shape.ty) == value.ty
+            {
+                self.nat_synonyms
+                    .binders
+                    .insert(id, self.meta.written.binder_type(shape));
+                self.locals.insert(id, shape.clone());
+            }
+        }
+    }
+
+    /// A key, element or arrow parameter can constrain an implicit binder
+    /// before the type of another formal argument that uses the same binder.
+    fn component_bound(&mut self, expr: &TypedExpr) {
+        let ctx = self.ctx;
+        let constrained = |key: &TypedExpr| {
+            NumericPretypes::applies(&key.ty)
+                || matches!(key.kind, TypedExprKind::Local(id, _) if ctx.open_vars.contains_key(&id))
+        };
+        let (key, collection) = match &expr.kind {
+            TypedExprKind::Apply { callee, args, .. } if args.iter().any(constrained) => {
+                let arrow = self.components(callee);
+                for (arg, param) in args.iter().zip(&arrow.args) {
+                    if constrained(arg) {
+                        self.expect_numeric(param, arg);
+                    }
+                }
+                return;
+            }
+            TypedExprKind::Binary {
+                op: BinOp::In | BinOp::NotIn,
+                left,
+                right,
+            } => (&**left, &**right),
+            TypedExprKind::Index { receiver, indices }
+                if matches!(
+                    receiver.ty.unwrap_subset_base(),
+                    Ty::Map(..) | Ty::IMap(..) | Ty::MultiSet(_)
+                ) && indices.len() == 1 =>
+            {
+                (&indices[0], &**receiver)
+            }
+            _ => return,
+        };
+        if constrained(key)
+            && let Some(element) = self.element(collection, 0)
+        {
+            self.expect_numeric(&element, key);
         }
     }
 
@@ -1590,9 +1640,25 @@ impl<'a> TypeArgCheck<'a> {
             .unwrap_or_else(|| self.unwritten(&expr.ty, expr.span))
     }
 
+    fn components(&self, receiver: &TypedExpr) -> Shape {
+        let shape = if let TypedExprKind::Local(id, _) = receiver.kind
+            && self.nat_synonyms.binders.contains_key(&id)
+            && let Some(origin) = self.locals.get(&id)
+        {
+            origin.clone()
+        } else {
+            self.infer(receiver)
+        };
+        if self.ctx.type_system_refresh {
+            self.meta.written.pretype_components(shape)
+        } else {
+            self.meta.written.expand(&shape)
+        }
+    }
+
     /// The argument `index` of the collection or tuple type of `receiver`.
     fn element(&self, receiver: &TypedExpr, index: usize) -> Option<Shape> {
-        let receiver = self.meta.written.expand(&self.infer(receiver));
+        let receiver = self.components(receiver);
         (receiver.args.into_iter().nth(index)).filter(|_| receiver.def.is_none())
     }
 
@@ -1776,10 +1842,14 @@ impl<'a> TypeArgCheck<'a> {
                 element(receiver, *index).map(|e| self.solved(e))
             }
             TypedExprKind::Index { receiver, .. } => {
-                let index = usize::from(matches!(
-                    receiver.ty.unwrap_newtype_and_subset_base(),
-                    Ty::Map(..) | Ty::IMap(..)
-                ));
+                let index = match receiver.ty.unwrap_newtype_and_subset_base() {
+                    // A multiset lookup returns the multiplicity, never the
+                    // key. In particular a synonym of nat on the element type
+                    // does not constrain arithmetic on the count.
+                    Ty::MultiSet(_) => return built_in(Vec::new()),
+                    Ty::Map(..) | Ty::IMap(..) => 1,
+                    _ => 0,
+                };
                 element(receiver, index).map(|e| self.solved(e))
             }
             TypedExprKind::Slice { receiver, .. }
@@ -1812,7 +1882,7 @@ impl<'a> TypeArgCheck<'a> {
                 self.joined(&bodies, &expr.ty)
             }
             TypedExprKind::Apply { callee, .. } => {
-                let callee = self.meta.written.expand(&self.infer(callee));
+                let callee = self.components(callee);
                 callee.args.into_iter().next_back()
             }
             TypedExprKind::Lambda { params, body, .. } => {
@@ -2199,7 +2269,8 @@ impl<'a> TypeArgCheck<'a> {
             if let Some(param) = params.get(index)
                 && self.is_first_pass
                 && self.numeric_pretypes.is_some()
-                && NumericPretypes::applies(&param.ty)
+                && (NumericPretypes::applies(&param.ty)
+                    || matches!(arg.kind, TypedExprKind::Local(..)))
             {
                 self.expect_numeric(&self.written_at(param.span, &param.ty), arg);
             }
@@ -2469,6 +2540,7 @@ impl HirVisitor for TypeArgCheck<'_> {
         }
         self.visit_expr_parts(expr);
         if self.is_first_pass && self.numeric_pretypes.is_some() {
+            self.component_bound(expr);
             let head = if NumericPretypes::applies(&expr.ty)
                 && matches!(
                     expr.kind,
@@ -2481,12 +2553,15 @@ impl HirVisitor for TypeArgCheck<'_> {
                         | TypedExprKind::Index { .. }
                         | TypedExprKind::TupleIndex { .. }
                 ) {
-                NumericHead::from_shape(&self.infer(expr))
+                self.origin_of(expr)
+                    .as_ref()
+                    .map_or(NumericHead::Int, NumericHead::from_shape)
             } else {
                 NumericHead::Int
             };
             if let Some(pretypes) = self.numeric_pretypes.as_mut() {
-                pretypes.expression(expr, head);
+                let signed = self.ctx.program.signed_integers.contains(&expr.span);
+                pretypes.expression(expr, head, signed);
             }
         }
     }
@@ -2657,6 +2732,12 @@ impl TypeArgCheck<'_> {
                 }
                 for var in vars {
                     self.check_var(var, false);
+                    if self.is_first_pass
+                        && self.ctx.open_vars.contains_key(&var.id)
+                        && let Some(pretypes) = self.numeric_pretypes.as_mut()
+                    {
+                        pretypes.note_binder(var.id);
+                    }
                 }
                 walk_expr(self, expr);
             }

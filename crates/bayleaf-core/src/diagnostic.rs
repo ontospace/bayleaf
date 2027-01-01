@@ -166,7 +166,9 @@ fn render_location(
         "{path}({},{ }): {label}: {message}",
         start_lc.line, start_lc.col_zero_based
     );
-    if !show_snippets {
+    // Each related location can refer to a different source. A file
+    // included from standard input still has its own source lines.
+    if !show_snippets || (file.is_stdin && sources.stdin_consumed) {
         return;
     }
     let line_str = file.line_text(start_lc.line);
@@ -230,7 +232,8 @@ pub fn format_verify_summary_full(
     let mut out =
         format!("\nDafny program verifier finished with {verified} verified, {errors} {err_word}");
     if timeouts > 0 {
-        let _ = write!(out, ", {timeouts} time out");
+        let plural = if timeouts == 1 { "" } else { "s" };
+        let _ = write!(out, ", {timeouts} time out{plural}");
     }
     if out_of_resource > 0 {
         let _ = write!(out, ", {out_of_resource} out of resource");
@@ -273,6 +276,10 @@ mod tests {
         assert_eq!(
             format_verify_summary_full(1, 0, 1, 0),
             "\nDafny program verifier finished with 1 verified, 0 errors, 1 time out\n"
+        );
+        assert_eq!(
+            format_verify_summary_full(3, 2, 2, 0),
+            "\nDafny program verifier finished with 3 verified, 2 errors, 2 time outs\n"
         );
         assert_eq!(
             format_verify_summary_full(16, 0, 0, 2),

@@ -272,9 +272,9 @@ fn nodes(ctx: &ResolverCtx, head: &Head, parts: &[TypedPattern]) -> Vec<Shape> {
 }
 
 /// The digits of an integer literal in base 10, without `_` and zeros at the start.
-fn integer(text: &str) -> String {
+pub(crate) fn integer(text: &str) -> String {
     let text = text.replace('_', "");
-    let Some(hex) = text.strip_prefix("0x") else {
+    let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) else {
         let digits = text.trim_start_matches('0');
         return if digits.is_empty() { "0" } else { digits }.to_owned();
     };

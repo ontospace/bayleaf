@@ -1478,7 +1478,7 @@ fn numbers_and_nulls() {
         (
             "method M() { var x: int := 1.0; }",
             &[(24, "RHS (of type real) not assignable to LHS (of type int)")],
-            &[(27, "real literal used as if it had type int")],
+            &[(27, "decimal literal used as if it had type int")],
         ),
         (
             "function H(x: real): real { x } method M() { var x := 1.0; var y := H(x); var z: R := x; }",

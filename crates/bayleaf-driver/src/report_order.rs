@@ -58,28 +58,61 @@ pub fn sort_failures(failing: &mut [usize], assertions: &[AssertMeta], sources: 
 /// Keeps one error for each postcondition: a procedure has one end in Boogie, where each
 /// postcondition fails for one of the return paths. The paths are at different positions. A
 /// `return {:isolate}` has its own end.
-pub fn one_return_path(failing: &mut Vec<usize>, assertions: &[AssertMeta], sources: &SourceMap) {
-    let is_isolated = |at: Span| {
-        let text =
-            (sources.get(at.file)).and_then(|f| f.text.get(at.start as usize..at.end as usize));
-        text.is_some_and(|text| text.starts_with("return") && text.contains("{:isolate"))
+pub fn one_return_path(
+    failing: &mut Vec<usize>,
+    assertions: &[AssertMeta],
+    sources: &SourceMap,
+    program: &ResolvedProgram,
+) {
+    if failing.len() < 2 {
+        return;
+    }
+    let return_text = |at: Span| {
+        sources
+            .get(at.file)
+            .and_then(|f| f.text.get(at.start as usize..at.end as usize))
+            .filter(|s| s.starts_with("return"))
     };
+    // An else-if chain shares its closing brace. Only a lexically
+    // nested conditional introduces another scope.
+    let depth = |at: Span| {
+        let scopes = program
+            .then_blocks
+            .keys()
+            .filter(|branch| {
+                branch.file == at.file && (branch.start..branch.end).contains(&at.start)
+            })
+            .map(|branch| branch.end)
+            .collect::<std::collections::HashSet<_>>();
+        scopes.len() + usize::from(return_text(at).is_some())
+    };
+    let is_shared = |meta: &&AssertMeta| {
+        meta.is_at_exit() && !return_text(meta.span).is_some_and(|s| s.contains("{:isolate"))
+    };
+    let same_goal = |a: &AssertMeta, b: &AssertMeta| {
+        (a.related, &a.nested, &a.message) == (b.related, &b.nested, &b.message)
+    };
+    // Among the failing exits prefer the path with fewer branches and
+    // transfers. Break ties in reverse source order, preserving the
+    // original diagnostic order for all the selected obligations.
     let mut paths: Vec<&AssertMeta> = Vec::new();
-    failing.reverse();
-    failing.retain(|&idx| {
-        let Some(meta) = assertions.get(idx) else {
-            return true;
+    for &idx in failing.iter().rev() {
+        let Some(meta) = assertions.get(idx).filter(is_shared) else {
+            continue;
         };
-        if meta.kind != "postcondition violation" || is_isolated(meta.span) {
-            return true;
+        if let Some(best) = paths.iter_mut().find(|m| same_goal(m, meta)) {
+            if depth(meta.span) < depth(best.span) {
+                *best = meta;
+            }
+        } else {
+            paths.push(meta);
         }
-        let other = paths.iter().find(|other| {
-            (other.related, &other.nested, &other.message)
-                == (meta.related, &meta.nested, &meta.message)
-        });
-        let is_kept = other.is_none_or(|other| other.span == meta.span);
-        paths.push(meta);
-        is_kept
+    }
+    failing.retain(|&idx| {
+        assertions.get(idx).filter(is_shared).is_none_or(|meta| {
+            paths
+                .iter()
+                .any(|other| same_goal(other, meta) && other.span == meta.span)
+        })
     });
-    failing.reverse();
 }

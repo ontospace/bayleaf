@@ -48,9 +48,17 @@ pub(crate) fn inject_lemma_induction_with_id(
         {
             continue;
         }
+        if !m.induction_vars.is_empty() {
+            let patterns = prog.induction_triggers.get(&m.id).map(Vec::as_slice);
+            if let Some(ih) = named_induction(m, patterns, next_id)
+                && let Some(body) = &mut m.body
+            {
+                body.insert(0, ih);
+            }
+            continue;
+        }
         let body_empty = m.body.as_ref().is_some_and(Vec::is_empty);
         if !body_empty
-            && m.induction_vars.is_empty()
             && m.body.as_ref().is_some_and(|b| {
                 stmts_call_self_or_scc(b, m.id, m.scc_id, &method_scc)
                     && !stmts_has_empty_if_branch(b)
@@ -79,7 +87,7 @@ pub(crate) fn inject_lemma_induction_with_id(
                 &mut rec_arg_locals,
             );
         }
-        if !force_all && !has_rec_call && m.induction_vars.is_empty() {
+        if !force_all && !has_rec_call {
             continue;
         }
         if let Some(ih) = build_induction_assumption(
@@ -1095,18 +1103,9 @@ fn select_induction_param_and_lt(
         }
     }
     let idx = m
-        .induction_vars
+        .params
         .iter()
-        .find_map(|id| {
-            m.params
-                .iter()
-                .position(|p| p.id == *id && is_inductive_ty(&p.ty))
-        })
-        .or_else(|| {
-            m.params
-                .iter()
-                .position(|p| is_inductive_ty(&p.ty) && prefix_k_locals.contains(&p.id))
-        })
+        .position(|p| is_inductive_ty(&p.ty) && prefix_k_locals.contains(&p.id))
         .or_else(|| {
             m.params
                 .iter()
@@ -1272,6 +1271,73 @@ fn build_metric_decreases_lt(
     }
 }
 
+/// A named induction varies exactly the selected arguments. The decreases
+/// clause orders those calls but does not choose which arguments can change.
+fn named_induction(
+    m: &MethodHir,
+    patterns: Option<&[Vec<TypedExpr>]>,
+    next_id: &mut u32,
+) -> Option<TypedStmt> {
+    let mut binders = Vec::new();
+    let mut sub_map = HashMap::new();
+    for id in &m.induction_vars {
+        let p = m.params.iter().find(|p| p.id == *id)?;
+        let var = ghost_var(
+            LocalId(*next_id),
+            format!("_ind_{}", p.name),
+            p.ty.clone(),
+            m.span,
+        );
+        *next_id = next_id.saturating_add(1);
+        sub_map.insert(*id, local_ref(&var, m.span));
+        binders.push(var);
+    }
+    let instantiate = |e: &TypedExpr| subst_locals_with_this(e, &sub_map, None);
+    let range = m
+        .requires
+        .iter()
+        .map(|req| instantiate(&req.expr))
+        .reduce(and_expr)
+        .map(Box::new);
+    let goal = m
+        .ensures
+        .iter()
+        .map(|ens| instantiate(&ens.expr))
+        .reduce(and_expr)?;
+    let triggers = patterns
+        .unwrap_or_default()
+        .iter()
+        .map(|terms| terms.iter().map(instantiate).collect())
+        .collect();
+    // Keep the quantifier intact for trigger selection. Boogie adds the
+    // recursive call's decreases guard and its conditional canCall facts.
+    let expr = TypedExpr {
+        kind: TypedExprKind::Quantifier {
+            kind: QuantKind::Forall,
+            binders,
+            range,
+            body: Box::new(goal),
+            triggers,
+            has_induction: false,
+            induction_disabled: false,
+            no_split: true,
+            allow_matching_loop: false,
+            no_matching_loop_rewrite: true,
+            no_auto_triggers: patterns.is_some(),
+        },
+        ty: Ty::Bool,
+        span: m.span,
+    };
+    Some(TypedStmt {
+        kind: TypedStmtKind::Assume {
+            expr,
+            assume_wf: false,
+            origin: bayleaf_resolve::AssumeOrigin::NamedInduction,
+        },
+        span: m.span,
+    })
+}
+
 fn build_multi_param_induction_assumption(
     m: &MethodHir,
     param: &VarDeclHir,
@@ -1283,13 +1349,12 @@ fn build_multi_param_induction_assumption(
     let mut binders = Vec::with_capacity(m.params.len());
     let mut sub_map = HashMap::new();
     let quantify_only_lex = lex_indices.len() >= 2
-        && (!m.induction_vars.is_empty()
-            || lex_indices.iter().any(|&i| {
-                matches!(
-                    m.params[i].ty.unwrap_subset_base(),
-                    Ty::Set(_) | Ty::MultiSet(_) | Ty::Bool | Ty::Map(..)
-                )
-            }));
+        && lex_indices.iter().any(|&i| {
+            matches!(
+                m.params[i].ty.unwrap_subset_base(),
+                Ty::Set(_) | Ty::MultiSet(_) | Ty::Bool | Ty::Map(..)
+            )
+        });
     for (i, p) in m.params.iter().enumerate() {
         if quantify_only_lex && !lex_indices.contains(&i) {
             continue;
@@ -1378,11 +1443,7 @@ fn should_use_multi_param_induction(
     rec_arg_locals: &HashSet<LocalId>,
     force_all: bool,
 ) -> bool {
-    if m.induction_vars.len() >= 2 {
-        return true;
-    }
-    m.induction_vars.is_empty()
-        && m.params.len() > 1
+    m.params.len() > 1
         && (m
             .requires
             .iter()
@@ -1453,24 +1514,6 @@ fn lex_induction_indices(
     if m.has_explicit_decreases {
         return Vec::new();
     }
-    if m.induction_vars.len() >= 2 {
-        let mut indices = Vec::new();
-        for id in &m.induction_vars {
-            if let Some(i) = m
-                .params
-                .iter()
-                .position(|p| p.id == *id && is_inductive_ty(&p.ty))
-                && !indices.contains(&i)
-            {
-                indices.push(i);
-            }
-        }
-        indices.truncate(3);
-        return indices;
-    }
-    if !m.induction_vars.is_empty() {
-        return Vec::new();
-    }
     let mut indices = Vec::new();
     for (i, p) in m.params.iter().enumerate() {
         if is_inductive_ty(&p.ty) && prefix_k_locals.contains(&p.id) {
@@ -1497,15 +1540,6 @@ fn collect_single_ind_triggers(
 ) -> Vec<Vec<TypedExpr>> {
     let mut triggers = Vec::new();
     let mut seen_triggers = HashSet::new();
-    if matches!(prime_ref.ty.unwrap_subset_base(), Ty::Seq(_)) {
-        let seq_len = TypedExpr {
-            kind: TypedExprKind::Cardinality(Box::new(prime_ref.clone())),
-            ty: Ty::Nat,
-            span: prime_ref.span,
-        };
-        seen_triggers.insert(canonical_expr_key(&seq_len));
-        triggers.push(vec![seq_len]);
-    }
     let mut inner_bound = HashSet::new();
     collect_rec_call_triggers(
         conj,
@@ -1523,7 +1557,39 @@ fn collect_single_ind_triggers(
         &mut seen_triggers,
         &mut triggers,
     );
+    if matches!(prime_ref.ty.unwrap_subset_base(), Ty::Seq(_)) {
+        // Only use |s| if it occurs in the contract. If the same contract
+        // mentions |f(s)|, the |s| pattern would also match that new term
+        // and generate |f(f(s))|, and so on.
+        let mut direct = false;
+        let mut expanded = false;
+        for expr in [conj, goal] {
+            sequence_lengths(expr, prime_id, &mut direct, &mut expanded);
+        }
+        if direct && (!expanded || triggers.is_empty()) {
+            triggers.push(vec![TypedExpr {
+                kind: TypedExprKind::Cardinality(Box::new(prime_ref.clone())),
+                ty: Ty::Nat,
+                span: prime_ref.span,
+            }]);
+        }
+    }
     triggers
+}
+
+fn sequence_lengths(expr: &TypedExpr, target: LocalId, direct: &mut bool, expanded: &mut bool) {
+    if let TypedExprKind::Cardinality(receiver) = &expr.kind
+        && matches!(receiver.ty.unwrap_subset_base(), Ty::Seq(_))
+    {
+        if matches!(receiver.kind, TypedExprKind::Local(id, _) if id == target) {
+            *direct = true;
+        } else if mentions_local(receiver, target) {
+            *expanded = true;
+        }
+    }
+    for_each_child(expr, &mut |child| {
+        sequence_lengths(child, target, direct, expanded);
+    });
 }
 
 fn build_induction_assumption(
@@ -1840,14 +1906,6 @@ fn build_decreases_lt(smaller: &TypedExpr, larger: &TypedExpr, ty: &Ty) -> Optio
             let lt = compare(BinOp::Lt, smaller.clone(), larger.clone());
             Some(and_expr(non_neg, lt))
         }
-        Ty::Seq(_) => {
-            let len = |e: &TypedExpr| TypedExpr {
-                kind: TypedExprKind::Cardinality(Box::new(e.clone())),
-                ty: Ty::Nat,
-                span: sp,
-            };
-            Some(compare(BinOp::Lt, len(smaller), len(larger)))
-        }
         Ty::Set(_) | Ty::MultiSet(_) => Some(compare(BinOp::Lt, smaller.clone(), larger.clone())),
         Ty::Bool => Some(and_expr(
             TypedExpr {
@@ -1871,7 +1929,11 @@ fn build_decreases_lt(smaller: &TypedExpr, larger: &TypedExpr, ty: &Ty) -> Optio
             };
             Some(compare(BinOp::Lt, keys(smaller), keys(larger)))
         }
-        Ty::Datatype { .. } => Some(compare(BinOp::DecreasesTo, larger.clone(), smaller.clone())),
+        // Structural induction follows the same rank relation as a recursive
+        // call. An explicit decreases |s| is already an integer measure.
+        Ty::Seq(_) | Ty::Datatype { .. } => {
+            Some(compare(BinOp::DecreasesTo, larger.clone(), smaller.clone()))
+        }
         _ => None,
     }
 }

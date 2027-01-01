@@ -116,9 +116,12 @@ impl HirVisitor for ExprValidator<'_> {
                 if let Ty::BitVec(width) = expr.ty.unwrap_newtype_and_subset_base()
                     && !bv_literal_fits(s, *width)
                 {
+                    let literal = crate::passes::redundant_branches::integer(s);
                     self.diags.push((
                         expr.span,
-                        format!("literal '{s}' out of range for bv{width}"),
+                        format!(
+                            "literal ({literal}) is too large for the bitvector type bv{width}"
+                        ),
                     ));
                 }
             }

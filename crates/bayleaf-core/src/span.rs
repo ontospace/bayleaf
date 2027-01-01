@@ -215,7 +215,15 @@ impl SourceFile {
         if use_basename {
             return self.basename();
         }
-        self.path.to_string_lossy().into_owned()
+        // Dafny's GetRelativeFilename shortens paths under the working directory.
+        let path = if self.path.is_absolute()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            self.path.strip_prefix(cwd).unwrap_or(&self.path)
+        } else {
+            &self.path
+        };
+        path.to_string_lossy().replace('\\', "/")
     }
 
     #[must_use]
@@ -278,12 +286,19 @@ impl SourceFile {
 #[derive(Debug, Default, Clone)]
 pub struct SourceMap {
     files: Vec<SourceFile>,
+    pub(crate) stdin_consumed: bool,
 }
 
 impl SourceMap {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// As in Dafny, the parser consumes the standard input stream. A caller
+    /// that supplies an in-memory source can still read it for diagnostics.
+    pub fn mark_stdin_consumed(&mut self) {
+        self.stdin_consumed = true;
     }
 
     pub fn add_file(&mut self, path: impl AsRef<Path>, is_stdin: bool, text: String) -> FileId {

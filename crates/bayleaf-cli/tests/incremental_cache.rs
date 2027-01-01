@@ -146,7 +146,7 @@ fn tier1_replays_parser_and_resolver_warnings_with_the_exit_code() {
     let case = TempCase::new("warnings");
     // Each program has a warning of the parser; the others are of the resolver.
     let semicolon = "Warning: deprecated style: a semi-colon is not needed here";
-    let assume = "Warning: assume statement has no {:axiom} annotation";
+    let assume = "Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})";
     case.write("lib.dfy", "method L(x: int)\n  requires x == 1;\n{ }\n");
     let main = case.write(
         "main.dfy",
@@ -446,6 +446,60 @@ method M2(s: B, p: C) returns (n: A) ensures n == |s| + p.0 { n := |s| + p.0; }
             parse_profile_u64(&err2, "inc_misses"),
             Some(0),
             "iter={i} err={err2}"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn a_filtered_success_cannot_verify_the_unfiltered_member() {
+    let case = TempCase::new("only");
+    let file = case.write(
+        "only.dfy",
+        "method M(x: int) requires x >= 1 { assert {:only} x >= 0; assert false; }",
+    );
+    let (code, out, _) = verify_file(&case, &file, &["--allow-warnings"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("1 verified, 0 errors"), "{out}");
+
+    fs::write(
+        &file,
+        "method M(x: int) requires x >= 1 { assert x >= 0; assert false; }",
+    )
+    .expect("remove filter");
+    let (code, out, err) = verify_file(&case, &file, &["--allow-warnings"]);
+    assert_eq!(code, 4, "{out}");
+    assert_eq!(parse_profile_u64(&err, "inc_hits"), Some(0), "{err}");
+    assert!(out.contains("0 verified, 1 error"), "{out}");
+}
+
+#[test]
+fn diagnostics_use_the_input_path_in_each_working_directory() {
+    let case = TempCase::new("paths");
+    let file = case.write("sub/only.dfy", "method M() { assume true; }");
+    let file = fs::canonicalize(file).expect("absolute path as seen by the child");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&file, case.dir.join("alias.dfy")).expect("symlink");
+    for (cwd, input, shown) in [
+        (case.dir.as_path(), file.as_path(), "sub/only.dfy"),
+        (file.parent().expect("parent"), file.as_path(), "only.dfy"),
+        #[cfg(unix)]
+        (case.dir.as_path(), Path::new("./alias.dfy"), "alias.dfy"),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_bayleaf"))
+            .current_dir(cwd)
+            .args(["verify", "--allow-warnings", "--show-snippets:false"])
+            .arg(input)
+            .env("BAYLEAF_CACHE_DIR", &case.cache_dir)
+            .output()
+            .expect("run bayleaf");
+        let out = String::from_utf8(result.stdout).expect("stdout");
+        assert!(result.status.success(), "{out}");
+        assert!(
+            out.starts_with(&format!(
+                "{shown}(1,13): Warning: program contains an assume statement"
+            )),
+            "{out}"
         );
     }
 }

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{Diagnostic, FastHashMap, FastHashSet, FileId, Span};
-use bayleaf_syntax::{BinOp, ExportDecl};
+use bayleaf_syntax::{BinOp, ExportDecl, UnOp};
 
 use crate::model::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, OpaqueTypeHir,
@@ -192,15 +192,39 @@ pub struct Mismatch {
     pub is_literal: bool,
 }
 
-/// The operands of a shift or of a bitwise operator.
+/// Type requirements that must wait for constraints from the enclosing expression
+/// and later uses of inferred variables. Keep these in resolution order.
 #[derive(Debug)]
-pub struct OperandCheck {
-    pub op: BinOp,
-    pub left: Ty,
-    pub right: Ty,
-    /// A type of an operand is not final.
-    pub is_open: bool,
-    pub span: Span,
+pub enum OperandCheck {
+    Binary {
+        op: BinOp,
+        left: Ty,
+        right: Ty,
+        /// A type of an operand is not final.
+        is_open: bool,
+        span: Span,
+    },
+    Unary {
+        op: UnOp,
+        operand: Ty,
+        span: Span,
+    },
+    Arithmetic {
+        op: BinOp,
+        result: Ty,
+        span: Span,
+    },
+    Subtraction {
+        left: Ty,
+        right: Ty,
+        operator: Span,
+        argument: Span,
+    },
+    Literal {
+        kind: String,
+        target: Ty,
+        span: Span,
+    },
 }
 
 /// The attributes of a quantifier that change the search for its triggers.
@@ -273,7 +297,7 @@ pub struct ResolverCtx {
     /// The `new` expressions with type arguments for the class.
     pub typed_objects: HashSet<Span>,
     pub deferred_in_bounds: Vec<(Ty, Ty, Span)>,
-    /// Operands that must be bitvectors or integers when all types are known.
+    /// Requirements on operands once their types are known.
     pub deferred_operands: Vec<OperandCheck>,
     pub mismatches: Vec<Mismatch>,
     /// The position of `:=`, by the position of the statement.

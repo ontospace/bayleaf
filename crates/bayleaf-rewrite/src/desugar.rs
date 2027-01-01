@@ -25,6 +25,7 @@ type LemmaEnsuresEntry = (
 
 struct DesugarCtx<'a> {
     datatypes: &'a [DatatypeHir],
+    inferred_binder_types: &'a HashMap<LocalId, Ty>,
     codatatypes: HashSet<DefId>,
     greatest_preds: HashSet<DefId>,
     lemma_ensures: HashMap<DefId, LemmaEnsuresEntry>,
@@ -70,7 +71,7 @@ fn bool_lit(value: bool, span: Span) -> TypedExpr {
     }
 }
 
-fn assert_stmt(expr: TypedExpr, span: Span) -> TypedStmt {
+fn assert_stmt(expr: TypedExpr, span: Span, error_message: Option<&str>) -> TypedStmt {
     TypedStmt {
         kind: TypedStmtKind::Assert {
             label: None,
@@ -81,7 +82,7 @@ fn assert_stmt(expr: TypedExpr, span: Span) -> TypedStmt {
             is_calc_step: false,
             is_contradiction: false,
             from_by_block: false,
-            error_message: None,
+            error_message: error_message.map(str::to_owned),
         },
         span,
     }
@@ -153,6 +154,7 @@ pub(crate) fn desugar_program_with_id(prog: &mut ResolvedProgram, next_temp_id: 
         .collect();
     let mut ctx = DesugarCtx {
         datatypes: &datatypes,
+        inferred_binder_types: &prog.inferred_binder_types,
         codatatypes,
         greatest_preds,
         lemma_ensures,
@@ -269,6 +271,11 @@ pub(crate) fn desugar_program_with_id(prog: &mut ResolvedProgram, next_temp_id: 
 }
 
 fn desugar_var_decl(ctx: &mut DesugarCtx<'_>, v: &mut VarDeclHir) {
+    // Use the scope of the inferred pre-type for both the quantified
+    // proposition and the well-formedness of expressions in its body.
+    if let Some(ty) = ctx.inferred_binder_types.get(&v.id) {
+        v.ty.clone_from(ty);
+    }
     if let Some(def) = &mut v.default {
         desugar_expr(ctx, def);
     }
@@ -310,6 +317,11 @@ fn desugar_assign_lhs(ctx: &mut DesugarCtx<'_>, lhs: &mut TypedAssignLhs) {
 fn desugar_expr(ctx: &mut DesugarCtx<'_>, expr: &mut TypedExpr) {
     let sp = expr.span;
     match &mut expr.kind {
+        TypedExprKind::Local(id, _) => {
+            if let Some(ty) = ctx.inferred_binder_types.get(id) {
+                expr.ty.clone_from(ty);
+            }
+        }
         TypedExprKind::ChainedRel { first, ops } => {
             desugar_expr(ctx, first);
             for (_, r) in ops.iter_mut() {
@@ -909,7 +921,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     (end_e.clone(), start.clone())
                 };
                 let in_order = bin(BinOp::Le, left, right, Ty::Bool, end_e.span);
-                block_stmts.push(assert_stmt(in_order, end_e.span));
+                block_stmts.push(assert_stmt(in_order, end_e.span, None));
             }
             block_stmts.push(TypedStmt {
                 kind: TypedStmtKind::VarDecl {
@@ -1078,7 +1090,7 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
             let exhaustive = !cases.is_empty()
                 && match_is_syntactically_exhaustive(&scrutinee.ty, &case_pats, ctx.datatypes);
             let mut chain: Option<TypedStmt> =
-                (!exhaustive).then(|| assert_stmt(bool_lit(false, sp), sp));
+                (!exhaustive).then(|| assert_stmt(bool_lit(false, sp), sp, None));
             for c in cases.iter().rev() {
                 let (cond, bindings) = compile_pattern(&tmp_ref, &c.pattern, ctx.datatypes);
                 let mut branch_stmts = Vec::new();
@@ -1255,7 +1267,13 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     )
                 };
                 check_branch.extend(lines[idx].hints.iter().flatten().cloned());
-                let mut step = assert_stmt(step_expr, lines[idx + 1].span);
+                let mut step = assert_stmt(
+                    step_expr,
+                    lines[idx + 1].span,
+                    Some(
+                        "the calculation step between the previous line and this line could not be proved",
+                    ),
+                );
                 if let TypedStmtKind::Assert { is_calc_step, .. } = &mut step.kind {
                     *is_calc_step = true;
                 }
@@ -1359,7 +1377,11 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 for ens in &effective_ensures {
                     // Without a body, only the well-formedness of the conclusion is checked.
                     check_branch.push(if body.is_some() {
-                        assert_stmt(ens.clone(), ens.span)
+                        assert_stmt(
+                            ens.clone(),
+                            ens.span,
+                            Some("possible violation of postcondition of forall statement"),
+                        )
                     } else {
                         assume_stmt(ens.clone(), ens.span)
                     });

@@ -66,15 +66,29 @@ pub fn load_and_parse(
 ) -> Result<LoadedProgram, ExitValue> {
     validate_options(opts, stdout)?;
 
+    let streamed = opts.stdin && stdin_override.is_none();
     let stdin_text = read_stdin_if_requested(opts, stdin_override, stdout)?;
 
     let mut sources = SourceMap::new();
+    if streamed {
+        sources.mark_stdin_consumed();
+    }
     let loaded = load_program_with_includes(&mut sources, &opts.inputs, stdin_text, opts);
     let primary_basename = opts
         .inputs
         .first()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
+        .or_else(|| {
+            // The newer Dafny commands name a project without file inputs
+            // after the current directory. Individual locations say <stdin>.
+            if streamed && crate::inputs::uses_new_pipeline(opts.command) {
+                let dir = std::env::current_dir().ok()?;
+                Some(dir.file_name()?.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
         .or_else(|| sources.files().first().map(SourceFile::basename))
         .unwrap_or_else(|| default_basename.to_owned());
 

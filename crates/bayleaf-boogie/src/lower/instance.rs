@@ -28,6 +28,11 @@ pub(super) fn type_arg_of(obj: BoogieExpr, idx: usize) -> BoogieExpr {
     BoogieExpr::app(TYPE_ARG, vec![obj, BoogieExpr::int(idx)])
 }
 
+/// Arrays use negative dynamic type identifiers, one per dimension count.
+pub(super) fn array_dtype(dims: usize) -> i64 {
+    -i64::try_from(dims).unwrap_or(1)
+}
+
 fn non_null(expr: &BoogieExpr) -> BoogieExpr {
     BoogieExpr::neq(expr.clone(), BoogieExpr::var("null"))
 }
@@ -176,10 +181,9 @@ impl LowerCtx<'_> {
     fn dynamic_type_is(&self, expr: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
         let (dtype, args) = match ty {
             Ty::Class { id, args, .. } => (i64::from(id.0), args.as_slice()),
-            Ty::Array { dims, elem, .. } => (
-                -i64::try_from(*dims).unwrap_or(1),
-                std::slice::from_ref(elem.as_ref()),
-            ),
+            Ty::Array { dims, elem, .. } => {
+                (array_dtype(*dims), std::slice::from_ref(elem.as_ref()))
+            }
             Ty::Trait { id, args, .. } => return self.trait_condition(expr, *id, args, ty),
             _ => return None,
         };
@@ -293,14 +297,14 @@ impl LowerCtx<'_> {
     }
 
     /// `value` was taken out of a box. The box must hold a value of that sort.
-    fn unboxed_from(&self, value: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+    pub(super) fn unboxed_from(&self, value: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
         let BoogieExpr::App(func, args) = value else {
             return None;
         };
         let [inner] = args.as_slice() else {
             return None;
         };
-        func.starts_with("Unbox_")
+        (func.strip_prefix("Unbox_")? == self.box_suffix(ty)?)
             .then(|| BoogieExpr::eq(self.box_expr(value.clone(), ty), inner.clone()))
     }
 

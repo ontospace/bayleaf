@@ -1592,7 +1592,7 @@ impl Parser<'_> {
             None
         };
         let span = start.merge(self.prev_span());
-        self.reported_tokens.record(span, name.span);
+        self.reported_tokens.record_range(span, name.span);
         Param {
             attrs,
             is_ghost: mods.ghost_span.is_some(),

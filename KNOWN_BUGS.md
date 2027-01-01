@@ -2,7 +2,7 @@
 
 `KNOWN_BUGS.md` tracks **open** bugs in upstream Dafny so we can file upstream tickets. Entries are removed once they are fixed upstream.
 
-Except for the wide-integer case dated 2027-01-01, each entry below was tested on 2026-12-27 against the pinned upstream Dafny nightly in [`.dafny-version`](.dafny-version) (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) and audited against `dafny-lang/dafny` `origin/master` (`2f03ebe9`) and existing upstream issues, except the three entries marked `4.11.1+60a6cc8`, which were added and verified on 2026-12-31 against `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc87c54eda7cdecd982ab7fb5ca1f8f7107e`). Six entries fixed upstream were removed (five fixed on nightly, plus `match` statement in an iterator fixed on `origin/master` by [#6886](https://github.com/dafny-lang/dafny/pull/6886) / [#6871](https://github.com/dafny-lang/dafny/issues/6871)). The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`), so the five C# entries were verified from `dafny translate cs` output and `origin/master` source.
+Except for the cases dated 2027-01-01, each entry below was tested on 2026-12-27 against the pinned upstream Dafny nightly in [`.dafny-version`](.dafny-version) (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) and audited against `dafny-lang/dafny` `origin/master` (`2f03ebe9`) and existing upstream issues, except the three entries marked `4.11.1+60a6cc8`, which were added and verified on 2026-12-31 against `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc87c54eda7cdecd982ab7fb5ca1f8f7107e`). Six entries fixed upstream were removed (five fixed on nightly, plus `match` statement in an iterator fixed on `origin/master` by [#6886](https://github.com/dafny-lang/dafny/pull/6886) / [#6871](https://github.com/dafny-lang/dafny/issues/6871)). The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`), so the five C# entries were verified from `dafny translate cs` output and `origin/master` source.
 
 | Bug | Kind | bayleaf | Dafny nightly (`4.11.1+97b3bc0`) | Upstream issue |
 | --- | --- | --- | --- | --- |
@@ -12,6 +12,7 @@ Except for the wide-integer case dated 2027-01-01, each entry below was tested o
 | [Precondition of a two-state call at a label](#precondition-of-a-two-state-call-at-a-label) | unsound | different: rejects at precondition | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
 | [Body of a refining iterator](#body-of-a-refining-iterator) | unsound | `verify` same; `run` different: runs the program | reproduces (`verify`: `2 verified, 0 errors`; `run`: fails assertion) | not filed (verified valid) |
 | [Call of a method with `requires false` and an empty result type](#call-of-a-method-with-requires-false-and-an-empty-result-type) | unsound | different: rejects | reproduces (`1 verified, 0 errors`) | not filed (verified valid) |
+| [Map subtraction with inferred operands](#map-subtraction-with-inferred-operands) | crash | reports a type error at the right operand (exit 2) | invalid Boogie call to `Map#Subtract` on `4.11.1+60a6cc8` (exit 4) | not filed |
 | [Loop without `decreases` whose guard mixes types](#loop-without-decreases-whose-guard-mixes-types) | crash | different: verifies | reproduces (internal error, exit 4: Boogie type errors) | not filed (verified valid) |
 | [Quantifier over `field`](#quantifier-over-field) | crash | different: reports a solver error | reproduces (internal error, exit 4: `Cce+UnreachableException`) | not filed (verified valid) |
 | [Refining iterator that adds `yield ensures`](#refining-iterator-that-adds-yield-ensures) | crash | different: accepts | reproduces (internal error, exit 4: `Cce+UnreachableException`) | not filed (verified valid) |
@@ -171,6 +172,53 @@ method Test() {
 
 - Dafny 4.11.1+97b3bc0: No errors (`1 verified, 0 errors`), so `assert false` is proved without a proof of the precondition of `Get`.
 - Correct: An error: the precondition of `Get` does not hold.
+
+## Map subtraction with inferred operands
+
+**Observed 2027-01-01** with `nightly-2026-12-28-60a6cc8`. Run the two examples separately in [the fixture directory](crates/bayleaf-driver/tests/fixtures/unary/).
+
+In [`map-open.dfy`](crates/bayleaf-driver/tests/fixtures/unary/map-open.dfy) the right operand has a declared map type.
+
+```dafny
+method Remove(m: map<int, bool>) {
+  var left;
+  var rest := left - m;
+}
+```
+
+In [`map-late.dfy`](crates/bayleaf-driver/tests/fixtures/unary/map-late.dfy) the assignment after the subtraction determines the right operand's type.
+
+```dafny
+method Remove(m: map<int, bool>) {
+  var left, right;
+  var rest := left - right;
+  right := m;
+}
+```
+
+```sh
+for file in map-open.dfy map-late.dfy; do
+  dafny verify --use-basename-for-filename --bprint "$file.dafny.bpl" "$file"
+  bayleaf verify --no-cache --use-basename-for-filename "$file"
+done
+```
+
+Dafny exits with code 4 for each file. Both runs give the following output, with the stack trace and source excerpt omitted.
+
+```text
+Encountered internal compilation exception: Boogie program had 1 type errors:
+Microsoft.Dafny.SourceOrigin: invalid type for argument 1 in application of Map#Subtract: Map (expected: Set)
+Dafny program verifier finished with 0 verified, 0 errors
+```
+
+Bayleaf exits with code 2 for each file. Inference and the final operator check each reject the same operand. The first diagnostic from each run appears below. The tests compare the complete logs for [the declared operand](crates/bayleaf-driver/tests/fixtures/unary/map-open.expect) and [the inferred operand](crates/bayleaf-driver/tests/fixtures/unary/map-late.expect).
+
+```text
+map-open.dfy(3,21): Error: map subtraction expects right-hand operand to have type set<int> (instead got map<int, bool>)
+map-late.dfy(3,21): Error: map subtraction expects right-hand operand to have type set<int> (instead got map<int, bool>)
+```
+
+The emitted Boogie calls are `Map#Subtract(left#0, m#0)` and `Map#Subtract(left#0, right#0)`. Both pass a map where the function requires a finite set of keys. The source also reads uninitialized locals. The verifier must reject the invalid operand before it sends a malformed program to Boogie. In [the control](crates/bayleaf-driver/tests/fixtures/unary/map-initialized.dfy) a map and a set initialize the locals before subtraction. Both verifiers prove the resulting domain assertion with `1 verified, 0 errors`.
 
 ## Loop without `decreases` whose guard mixes types
 

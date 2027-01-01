@@ -20,8 +20,8 @@ use crate::z3::Z3Status;
 pub const WHOLE_RLIMIT: u64 = 30_000_000;
 /// Resource cap for the attempt on the whole VC in incremental mode.
 const INCREMENTAL_RLIMIT: u64 = 10_000_000;
-/// The number of errors after which Boogie stops the search for more errors in one VC.
-const ERROR_LIMIT: usize = 5;
+/// The default limit for callers that request model flags directly.
+pub const ERROR_LIMIT: usize = 5;
 /// Highest resource cap for one query over several assertions during the split.
 const RANGE_RLIMIT: u64 = 500_000;
 /// Lowest value of that cap. When the search for the whole VC ended, a query over a part of it
@@ -43,7 +43,7 @@ const DEEP_RLIMIT: u64 = 30_000_000;
 /// The same cap when the search for the whole VC ended without a proof.
 const RETRY_RLIMIT: u64 = 4_000_000;
 /// Total resources for one VC when the user gives no limit. This stops a search that diverges.
-const CEILING_RLIMIT: u64 = 200_000_000;
+pub const CEILING_RLIMIT: u64 = 200_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Query {
@@ -101,6 +101,10 @@ pub trait Backend {
     fn check(&mut self, query: Query, limits: QueryLimits) -> (Answer, u64);
     /// The assertions or parts in `asked` that fail in the model of the last query over all of them.
     fn model_flags(&mut self, asked: Range<usize>) -> Vec<usize>;
+    /// The driver applies the user limit after choosing and sorting the diagnostics.
+    fn model_limit(&self) -> usize {
+        ERROR_LIMIT
+    }
     /// Candidate failing assertions captured from a partial/incomplete model, if available.
     fn candidate_model_flags(&mut self, _asked: Range<usize>) -> Vec<usize> {
         Vec::new()
@@ -531,7 +535,7 @@ impl<B: Backend> Run<'_, B> {
                         ..Outcome::whole_refuted(self.as_assertions(failing, flag_count))
                     };
                 }
-                if failing.len() >= ERROR_LIMIT {
+                if failing.len() >= self.backend.model_limit() {
                     break Answer::Unsat;
                 }
                 self.backend.exclude(&found);

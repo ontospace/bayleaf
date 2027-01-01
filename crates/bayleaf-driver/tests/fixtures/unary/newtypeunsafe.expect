@@ -1,0 +1,7 @@
+newtypeunsafe.dfy(3,28): Error: result of operation could not be proved to satisfy newtype constraint for 'M'
+  |
+3 |   if 0 in keys { var y := m - keys; }
+  |                             ^
+
+
+Dafny program verifier finished with 1 verified, 1 error

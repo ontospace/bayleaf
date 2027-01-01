@@ -957,6 +957,8 @@ pub enum AssumeOrigin {
     User,
     AssumedAssert,
     Synthetic,
+    /// A recursive lemma call. Lowering must restrict this quantifier to smaller calls.
+    NamedInduction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1122,6 +1124,14 @@ pub struct LoopFrame {
     pub heap: bool,
 }
 
+/// The part of a member selected by an assertion with `{:only}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssertOnly {
+    Single,
+    Before,
+    After,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ResolvedProgram {
     pub datatypes: Vec<DatatypeHir>,
@@ -1133,6 +1143,12 @@ pub struct ResolvedProgram {
     pub consts: Vec<ConstHir>,
     pub functions: Vec<FunctionHir>,
     pub methods: Vec<MethodHir>,
+    /// Predicates whose :| existence checks should report a failed trigger search.
+    pub missing_choice_triggers: std::collections::HashSet<Span>,
+    /// Overrides for lemma induction. An empty list means that the induction hypothesis
+    /// must be emitted without patterns, even when normal quantifier rewriting could
+    /// introduce new bound variables to obtain one.
+    pub induction_triggers: std::collections::HashMap<DefId, Vec<Vec<TypedExpr>>>,
     pub type_param_bounds: std::collections::HashMap<u32, Vec<Ty>>,
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
     /// The traits whose values are not all references. They are not subtypes of `object`.
@@ -1169,6 +1185,9 @@ pub struct ResolvedProgram {
     pub verify_only_files: std::collections::HashSet<FileId>,
     /// Members (`method`, `function`, or `const`) annotated with `@VerifyOnly` or `{:only}`.
     pub verify_only_defs: std::collections::HashSet<DefId>,
+    /// Source assertions in lexical order, including the original span of an `assert … by`
+    /// before its proof is rewritten into a separate branch.
+    pub assert_only: std::collections::BTreeMap<(FileId, u32), (Span, AssertOnly)>,
     /// The ghost variables, also those that are ghost only because of the code around them.
     pub ghost_locals: std::collections::HashSet<LocalId>,
     /// The subset types and newtypes with `ghost witness`: compiled code has no default for them.
@@ -1179,6 +1198,16 @@ pub struct ResolvedProgram {
     pub type_system_refresh: bool,
     /// Integer expressions whose pre-type retained a transparent synonym of `nat`.
     pub nat_synonym_checks: std::collections::HashSet<Span>,
+    /// Opening brace of the then block. The typed body only retains its statements.
+    pub then_blocks: std::collections::HashMap<Span, Span>,
+    /// Domains reconstructed from printable pre-types of implicit binders.
+    pub inferred_binder_types: std::collections::HashMap<LocalId, Ty>,
+    /// Integer tokens that are part of a signed literal. In `-(1)`, the
+    /// literal is instead the right operand of the subtraction `0 - 1`.
+    pub signed_integers: std::collections::HashSet<Span>,
+    /// A minus directly on a decimal is part of the floating-point literal.
+    /// Parenthesized operands such as `-(1.0)` are ordinary negations.
+    pub signed_decimals: std::collections::HashSet<Span>,
     /// The `modify` statements and loops in compiled methods that are ghost: they can change only
     /// ghost fields.
     pub ghost_frames: std::collections::HashSet<Span>,
@@ -1194,6 +1223,9 @@ pub struct ResolvedProgram {
     pub by_method_calls: std::collections::HashSet<Span>,
     /// The token at which Dafny reports a call, for the span of each call statement and `new`.
     pub call_tokens: std::collections::HashMap<Span, Span>,
+    /// The opening parenthesis of a grouped measure. The resolved inner
+    /// expression keeps its own span for well-formedness checks.
+    pub decreases_tokens: std::collections::HashMap<Span, Span>,
     /// The components with more than one node have the numbers below this one.
     pub mutual_scc_count: usize,
     /// The components with a node that is not a function. A call in them is not co-recursive.
@@ -1203,6 +1235,15 @@ pub struct ResolvedProgram {
     pub warnings: Vec<bayleaf_core::Diagnostic>,
     pub next_local_id: u32,
     pub next_def_id: u32,
+}
+
+impl ResolvedProgram {
+    /// The `{:only}` statements of a member, in source order.
+    pub fn assertion_selections(&self, member: Span) -> impl Iterator<Item = (Span, AssertOnly)> {
+        self.assert_only
+            .range((member.file, member.start)..(member.file, member.end))
+            .map(|(_, &site)| site)
+    }
 }
 
 /// The declaration with this ID. The program has most declarations in the order of their IDs.

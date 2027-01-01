@@ -963,7 +963,7 @@ method Inc(x: int) returns (y: int)
             "bare_assume={bare_assume}"
         );
         assert!(
-            bare_assume.contains("assume statement has no {:axiom} annotation"),
+            bare_assume.contains("program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})"),
             "bare_assume={bare_assume}"
         );
 

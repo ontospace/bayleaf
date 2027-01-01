@@ -2,8 +2,8 @@ pub mod desugar;
 pub mod induction;
 pub mod triggers;
 
-use bayleaf_core::DafnyOptions;
-use bayleaf_resolve::ResolvedProgram;
+use bayleaf_core::{DafnyOptions, FastHashMap};
+use bayleaf_resolve::{LocalId, ResolvedProgram, TypedExpr, TypedExprKind};
 
 use crate::desugar::desugar_program_with_id;
 use crate::induction::inject_lemma_induction_with_id;
@@ -13,6 +13,34 @@ use crate::triggers::rewrite_quantifiers_and_triggers_with_id;
 #[derive(Debug, Default, Clone)]
 pub struct RewrittenProgram {
     pub program: ResolvedProgram,
+    /// The body before arithmetic terms were lifted into trigger variables,
+    /// indexed by the first fresh variable of each affected quantifier.
+    pub unlifted_bodies: FastHashMap<LocalId, OriginalQuantifier>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OriginalQuantifier {
+    pub body: TypedExpr,
+    pub before_split: Option<Box<TypedExpr>>,
+}
+
+impl RewrittenProgram {
+    /// Restore the whole quantifier when checking a split proposition. A
+    /// shared guard is evaluated once, before the first consequent.
+    #[must_use]
+    pub fn before_split(&self, expr: &TypedExpr) -> Option<&TypedExpr> {
+        match &expr.kind {
+            TypedExprKind::Binary { left, right, .. }
+                if left.span == expr.span && right.span == expr.span =>
+            {
+                self.before_split(left).or_else(|| self.before_split(right))
+            }
+            TypedExprKind::Quantifier { binders, .. } => binders
+                .iter()
+                .find_map(|var| self.unlifted_bodies.get(&var.id)?.before_split.as_deref()),
+            _ => None,
+        }
+    }
 }
 
 /// Apply post-resolution rewrites (chained rels, match flattening, `for` desugaring,
@@ -36,14 +64,17 @@ pub fn rewrite_program_owned(
         opts.induction_mode,
         &mut next_local_id,
     );
-    rewrite_quantifiers_and_triggers_with_id(
+    let unlifted_bodies = rewrite_quantifiers_and_triggers_with_id(
         &mut rewritten,
         opts.manual_triggers,
         opts.verify_included_files,
         &mut next_local_id,
     );
     rewritten.next_local_id = next_local_id;
-    RewrittenProgram { program: rewritten }
+    RewrittenProgram {
+        program: rewritten,
+        unlifted_bodies,
+    }
 }
 
 #[cfg(test)]

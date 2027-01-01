@@ -6,9 +6,9 @@ use std::rc::Rc;
 use bayleaf_core::Span;
 use bayleaf_resolve::visitor::{function_contains_hide, method_contains_hide};
 use bayleaf_resolve::{
-    ClassHir, DefId, FunctionHir, LocalId, MethodHir, NEXT_STMT_PROOF, SpecClauseHir, SpecKind, Ty,
-    TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr, TypedExprKind,
-    TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+    AssertOnly, ClassHir, DefId, FunctionHir, LocalId, MethodHir, NEXT_STMT_PROOF, SpecClauseHir,
+    SpecKind, Ty, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr,
+    TypedExprKind, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use bayleaf_syntax::BinOp;
 
@@ -19,20 +19,24 @@ use crate::ir::ast::{
 use crate::ir::proof_dep::ProofDepKind;
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
-    WfItem, array_dim_length_fn, array_index_field, close_wf_items, emit_wf_cmds,
+    TerminationSite, WfItem, array_dim_length_fn, array_index_field, close_wf_items, emit_wf_cmds,
     forget_reads_checks, lower_assert_expr, lower_expr, lower_fact_expr, lower_frame_expr,
     mark_branch, obj_in_lowered_frames, postpone_reads_checks, wf_expr,
     wf_expr_with_callee_decreases, wf_precondition,
 };
-use crate::lower::goals::{Goal, GoalError, GoalPart, body_results, push_goal, split_goal};
+use crate::lower::goals::{
+    BodyResult, Goal, GoalError, GoalPart, body_results, push_goal, split_goal,
+};
 use crate::lower::loop_measure::{
-    MeasureStep, guess_loop_measure, measure_at_most, measure_bounds, measure_decreases,
-    measure_of_call, measure_of_override, sequence_rank_fact, with_rank_fact,
+    MeasureStep, call_checks, guess_loop_measure, measure_at_most, measure_bounds,
+    measure_decreases, measure_of_call, measure_of_override, sequence_rank_fact,
 };
 use crate::lower::reads::{ReadsFrame, check_callee_frame};
 
 #[path = "iterator.rs"]
 mod iterator;
+#[path = "loop_invariants.rs"]
+mod loop_invariants;
 
 pub use iterator::lower_iterator;
 
@@ -70,7 +74,7 @@ fn expr_full_span(expr: &TypedExpr) -> Span {
     }
 }
 
-fn quantifier_fuel(ctx: &LowerCtx<'_>, fuel: Option<&BoogieExpr>) -> Option<BoogieExpr> {
+pub(super) fn quantifier_fuel(ctx: &LowerCtx<'_>, fuel: Option<&BoogieExpr>) -> Option<BoogieExpr> {
     if ctx.def_rec_scc.is_none() && fuel.is_some() {
         Some(BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]))
     } else {
@@ -286,9 +290,6 @@ fn assume_var_constraints(
     cmds.extend((ctx.arrow_facts(var_expr, ty).into_iter()).map(BoogieCmd::Assume));
     if let Some(ag) = ctx.assumption_only_type_guard(var_expr, ty) {
         cmds.push(BoogieCmd::Assume(ag));
-    }
-    if let Some(rt) = ctx.box_roundtrip_assumption(var_expr, ty) {
-        cmds.push(BoogieCmd::Assume(rt));
     }
 }
 
@@ -1314,19 +1315,6 @@ pub fn build_lex_decreases(
     measure_of_call(ctx, (new_decs, new_tys), (old_decs, old_tys))
 }
 
-/// The condition that a call terminates: `build_lex_decreases`, with the facts that it can need.
-#[must_use]
-pub fn call_terminates(
-    ctx: &LowerCtx<'_>,
-    new_decs: &[BoogieExpr],
-    new_tys: &[Ty],
-    old_decs: &[BoogieExpr],
-    old_tys: &[Ty],
-) -> BoogieExpr {
-    let term = build_lex_decreases(ctx, new_decs, new_tys, old_decs, old_tys);
-    with_rank_fact(new_tys, old_tys, term)
-}
-
 /// An `ensures` clause of `f` in which a local variable, also returned, stands for the result.
 fn ensures_of_result(f: &FunctionHir, clause: &TypedExpr) -> (TypedExpr, LocalId) {
     let result_id = f
@@ -1738,7 +1726,11 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         ctx.skips_reads_checks = false;
 
         ctx.in_ghost_wf = f.is_ghost;
-        let fuel = f.is_recursive.then(|| BoogieExpr::var("$LZ"));
+        // The body is checked at the ordinary assumption layer. Only the
+        // definition axiom itself consumes a layer on recursive calls.
+        let fuel = f
+            .is_recursive
+            .then(|| BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]));
         let mut obs = Vec::new();
         ctx.set_caller_part(CallerPart::FunctionBody);
         wf_expr_with_callee_decreases(
@@ -1785,14 +1777,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         body.extend(fact.map(BoogieCmd::Assume));
         if let Some(tc) = ctx.result_constraint(&result_expr, fbody, &f.return_ty) {
             let message = ctx.type_check_message(&ctx.own_type(fbody), &f.return_ty);
-            let mut parts = Vec::with_capacity(results.len());
-            for result in &results {
-                let meta =
-                    ctx.alloc_assert(result.at, None, message.clone(), AssertMeta::TYPE_CHECK);
-                let check = result.when_reached(tc.clone());
-                parts.push(BoogieCmd::Assert(meta, check));
-            }
-            push_goal(ctx, tc, parts, &mut body);
+            check_result_paths(ctx, &results, tc, &message, &mut body);
         }
 
         let self_var_id = f
@@ -1832,9 +1817,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                 f.this_param.is_some(),
                 self_var_id,
             );
-            ctx.ensures_rec_scc = f.is_recursive.then_some((f.scc_id, f.id));
             let e_assert = lower_assert_expr(ctx, &replaced, &ens_env, Some(default_fuel()));
-            ctx.ensures_rec_scc = None;
             let e_assume = lower_expr(ctx, &replaced, &ens_env, ls_lz.clone());
             if !ens.span.is_copy() {
                 let goal =
@@ -1909,7 +1892,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     if ctx.has_call || body.iter().any(cmd_has_assert) {
         ensure_reveal_lbl_locals(&body, &mut locals);
         ctx.can_call.own_contract = own_call.map(|call| (call, own_contract));
-        ctx.push_proc(BoogieProc {
+        ctx.push_member_proc(BoogieProc {
             name: format!("CheckWellformed$${}", f.boogie_name),
             verbose_name: format!("{} (well-formedness)", f.full_name),
             member_name: f.full_name.clone(),
@@ -2878,6 +2861,52 @@ impl ProcBuilder<'_, '_> {
         }
     }
 
+    /// A terminal branch falls through at the start of that branch. Check the
+    /// same postconditions on each incoming path before joining their states,
+    /// so that the solver identifies the failing return. An absent else arm
+    /// falls through at the if token. Explicit returns already have checks.
+    fn emit_fallthrough(
+        &mut self,
+        last: Option<&TypedStmt>,
+        mut at: Span,
+        out: &mut Vec<BoogieCmd>,
+    ) {
+        if matches!(out.last(), Some(BoogieCmd::Return)) {
+            return;
+        }
+        if let Some(stmt) = last {
+            match &stmt.kind {
+                TypedStmtKind::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } if let Some(&open) = self.ctx.prog.program.then_blocks.get(&stmt.span)
+                    && let Some(BoogieCmd::If {
+                        then_cmds,
+                        else_cmds,
+                        ..
+                    }) = out.last_mut() =>
+                {
+                    self.emit_fallthrough(then_branch.last(), open, then_cmds);
+                    let mut other = else_branch.as_deref();
+                    let start = other.map_or(stmt.span, |s| s.span);
+                    if let Some(TypedStmt {
+                        kind: TypedStmtKind::Block(body),
+                        ..
+                    }) = other
+                    {
+                        other = body.last();
+                    }
+                    self.emit_fallthrough(other, start, else_cmds);
+                    return;
+                }
+                TypedStmtKind::While { .. } => at = stmt.span,
+                _ => {}
+            }
+        }
+        self.emit_postconditions(at, true, out);
+    }
+
     /// Checks the postconditions at a `return`, or at the end of the body with `is_end`.
     #[allow(clippy::too_many_lines)]
     fn emit_postconditions(&mut self, return_span: Span, is_end: bool, out: &mut Vec<BoogieCmd>) {
@@ -3547,7 +3576,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
     if let Some(ov_cmds) = override_cmds
         && ov_cmds.iter().any(cmd_has_assert)
     {
-        ctx.push_proc(BoogieProc {
+        ctx.push_member_proc(BoogieProc {
             name: format!("OverrideCheck$${}", m.boogie_name),
             verbose_name: format!("{} (override check)", m.full_name),
             member_name: m.full_name.clone(),
@@ -3673,7 +3702,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
     if let Some(wf_cmds) = wf_cmds {
         if !suppressed && (ctx.has_call || wf_cmds.iter().any(cmd_has_assert)) {
             let proc = method_wf_proc(m, &params, &wf_locals, wf_cmds, ctx.has_call);
-            ctx.push_proc(proc);
+            ctx.push_member_proc(proc);
         }
         ctx.has_call = false;
     }
@@ -3828,12 +3857,31 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
             }
         }
         if !m.ensures.is_empty() || !m.returns.is_empty() || !pb.ctx.ctor_defass_fields.is_empty() {
-            pb.emit_postconditions(m.body_start.unwrap_or(m.span), true, &mut pre_cmds);
+            // Isolation counts the shared exit once. Keep its single check in
+            // that mode and when the caller asks for proof dependencies.
+            let at = m.body_start.unwrap_or(m.span);
+            if !m.ensures.is_empty()
+                && !is_prefix_lemma
+                && !m.isolate_assertions
+                && !pb.ctx.opts.isolate_assertions
+                && !pb.ctx.track_proof_deps
+                && pb.ctx.reachability.is_none()
+                && stmts.last().is_some_and(|s| {
+                    matches!(
+                        s.kind,
+                        TypedStmtKind::If { .. } | TypedStmtKind::While { .. }
+                    )
+                })
+            {
+                pb.emit_fallthrough(stmts.last(), at, &mut pre_cmds);
+            } else {
+                pb.emit_postconditions(at, true, &mut pre_cmds);
+            }
         }
         if suppressed {
             if method_body_has_call(m) {
                 neutralize_asserts(&mut pre_cmds);
-                pb.ctx.push_proc(BoogieProc {
+                pb.ctx.push_member_proc(BoogieProc {
                     name: format!("Impl$${}", m.boogie_name),
                     verbose_name: format!("{} (correctness)", m.full_name),
                     member_name: m.full_name.clone(),
@@ -3854,7 +3902,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
                 });
             }
         } else {
-            pb.ctx.push_proc(BoogieProc {
+            pb.ctx.push_member_proc(BoogieProc {
                 name: format!("Impl$${}", m.boogie_name),
                 verbose_name: format!("{} (correctness)", m.full_name),
                 member_name: m.full_name.clone(),
@@ -3877,7 +3925,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
     } else if !suppressed && pre_cmds.iter().any(cmd_has_assert) {
         let has_call = pb.ctx.has_call;
         let proc = method_wf_proc(m, &params, &pb.locals, pre_cmds, has_call);
-        pb.ctx.push_proc(proc);
+        pb.ctx.push_member_proc(proc);
     }
     ctx.cur_this = None;
     ctx.cur_this_sort = None;
@@ -3920,7 +3968,9 @@ fn method_wf_proc(
 fn assume_wf_item(item: &WfItem) -> Option<BoogieCmd> {
     match item {
         WfItem::Assert(_, _, fact)
+        | WfItem::Assigned(_, _, fact)
         | WfItem::AssertType(_, _, fact)
+        | WfItem::Termination(_, fact)
         | WfItem::Forced(_, _, fact)
         | WfItem::Goal(Goal { whole: fact, .. }, ..)
         | WfItem::Assume(fact)
@@ -4301,33 +4351,6 @@ fn mark_allocated(ctx: &LowerCtx<'_>, obj: &BoogieExpr, out: &mut Vec<BoogieCmd>
     out.push(assume_heap_pred("$IsHeapAnchor", &ctx.cur_heap));
 }
 
-/// Fills `arr` with `value`, an expression over the bound index `$i` in `0..len`.
-fn assume_array_elements(
-    heap: &BoogieExpr,
-    arr: &BoogieExpr,
-    len: BoogieExpr,
-    value: BoogieExpr,
-) -> BoogieCmd {
-    let idx_v = BoogieExpr::var("$i");
-    let sel = BoogieExpr::Select(
-        Box::new(BoogieExpr::Select(
-            Box::new(heap.clone()),
-            Box::new(arr.clone()),
-        )),
-        Box::new(BoogieExpr::app("IndexField", vec![idx_v.clone()])),
-    );
-    let bounds = BoogieExpr::and(
-        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), idx_v.clone()),
-        BoogieExpr::bin(BBinOp::Lt, idx_v, len),
-    );
-    BoogieCmd::Assume(BoogieExpr::forall(
-        vec![("$i".to_owned(), BoogieSort::Int)],
-        vec![vec![sel.clone()]],
-        None,
-        BoogieExpr::implies(bounds, BoogieExpr::eq(sel, value)),
-    ))
-}
-
 #[allow(clippy::too_many_lines)]
 fn lower_rhs_with_alloc(
     pb: &mut ProcBuilder<'_, '_>,
@@ -4502,7 +4525,7 @@ fn lower_rhs_with_alloc(
                 out.push(BoogieCmd::Assert(meta, empty_cond));
             }
             let nw_e = fresh_unallocated_ref(pb, "nw_arr", out);
-            let dtype = -i64::try_from(dim_exprs.len()).unwrap_or(1);
+            let dtype = super::instance::array_dtype(dim_exprs.len());
             assume_dynamic_type(pb.ctx, &nw_e, dtype, &rhs_expr.ty, out);
             if dim_exprs.len() == 1 {
                 out.push(BoogieCmd::Assume(BoogieExpr::eq(
@@ -4518,178 +4541,68 @@ fn lower_rhs_with_alloc(
                     )));
                 }
             }
-            mark_allocated(pb.ctx, &nw_e, out);
-            iterator::record_new_object(pb, &nw_e, out);
-
             if let Some(init_e) = init {
                 if dim_exprs.len() == 1
-                    && let TypedExprKind::SeqDisplay(elems) = &init_e.kind
+                    && let TypedExprKind::SeqDisplay(es) = &init_e.kind
                 {
-                    // Each element has a check for the element type of the array.
-                    for elem in elems {
+                    for elem in es {
                         pb.emit_wf(elem, out);
+                    }
+                    let arr_len = dim_exprs[0].clone();
+                    let meta = pb.ctx.alloc_assert(
+                        init_e.span,
+                        None,
+                        format!(
+                            "number of initializing elements ({}) must equal array length",
+                            es.len()
+                        ),
+                        "well-formedness",
+                    );
+                    if !dims.is_empty() {
+                        out.push(BoogieCmd::Assert(
+                            meta,
+                            BoogieExpr::eq(
+                                arr_len,
+                                BoogieExpr::int(i64::try_from(es.len()).unwrap_or(i64::MAX)),
+                            ),
+                        ));
+                    }
+                    for (k, el) in es.iter().enumerate() {
+                        let le = lower_expr(pb.ctx, el, &pb.env, fuel.clone());
+                        assert_value_type(pb, el, &le, elem_ty, out);
+                        out.push(BoogieCmd::Assume(BoogieExpr::eq(
+                            BoogieExpr::app(
+                                "read",
+                                vec![
+                                    pb.ctx.cur_heap.clone(),
+                                    nw_e.clone(),
+                                    BoogieExpr::app(
+                                        "IndexField",
+                                        vec![BoogieExpr::int(i64::try_from(k).unwrap_or(i64::MAX))],
+                                    ),
+                                ],
+                            ),
+                            pb.ctx.box_expr(le, elem_ty),
+                        )));
                     }
                 } else {
                     pb.emit_wf(init_e, out);
-                }
-                if let Some(frames) = pb.ctx.cur_reads_frames.clone()
-                    && !pb.ctx.skips_reads_checks
-                    && !pb.ctx.cur_reads_star_star
-                    && matches!(init_e.ty.unwrap_subset_base(), Ty::Arrow { .. })
-                    && !matches!(init_e.kind, TypedExprKind::SeqDisplay(_))
-                {
-                    let linit = lower_expr(pb.ctx, init_e, &pb.env, fuel.clone());
-                    let reads_fn = crate::lower::expr::ensure_reads_decl(pb.ctx, dims.len());
-                    let mut idx_vars = Vec::with_capacity(dims.len());
-                    let mut req_args = vec![linit];
-                    let mut bounds = BoogieExpr::BoolLit(true);
-                    for (k, ld) in dim_exprs.iter().enumerate() {
-                        let iv = format!("$arr_i{k}");
-                        let ive = BoogieExpr::var(iv.clone());
-                        idx_vars.push((iv, BoogieSort::Int));
-                        req_args.push(BoogieExpr::app("Box_Int", vec![ive.clone()]));
-                        bounds = BoogieExpr::and(
-                            bounds,
-                            BoogieExpr::and(
-                                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), ive.clone()),
-                                BoogieExpr::bin(BBinOp::Lt, ive, ld.clone()),
-                            ),
-                        );
-                    }
-                    let reads_set = BoogieExpr::app(reads_fn, req_args);
-                    let o = BoogieExpr::var("$o");
-                    let mem = BoogieExpr::Select(
-                        Box::new(reads_set),
-                        Box::new(BoogieExpr::app("Box_Ref", vec![o.clone()])),
+                    let handle = lower_expr(pb.ctx, init_e, &pb.env, fuel);
+                    let mut checks = Vec::new();
+                    super::expr::wf_element_init(
+                        pb.ctx,
+                        rhs_expr,
+                        &dim_exprs,
+                        init_e,
+                        handle,
+                        Some(&nw_e),
+                        &mut checks,
                     );
-                    let in_frames = frames.includes(pb.ctx, &o, FrameTarget::SomeField);
-                    let mem_trig = mem.clone();
-                    let antecedent = if pb.ctx.heap_in_scope {
-                        BoogieExpr::and(
-                            bounds,
-                            BoogieExpr::and(
-                                BoogieExpr::and(
-                                    mem,
-                                    BoogieExpr::neq(o.clone(), BoogieExpr::var("null")),
-                                ),
-                                BoogieExpr::app(
-                                    "Unbox_Bool",
-                                    vec![BoogieExpr::app(
-                                        "read",
-                                        vec![pb.ctx.cur_heap.clone(), o, BoogieExpr::var("alloc")],
-                                    )],
-                                ),
-                            ),
-                        )
-                    } else {
-                        BoogieExpr::and(
-                            bounds,
-                            BoogieExpr::and(mem, BoogieExpr::neq(o, BoogieExpr::var("null"))),
-                        )
-                    };
-                    idx_vars.push(("$o".to_owned(), BoogieSort::Ref));
-                    let meta = pb.ctx.alloc_assert(
-                        rhs_expr.span,
-                        None,
-                        "insufficient reads clause to invoke the initialization function",
-                        "well-formedness",
-                    );
-                    out.push(BoogieCmd::Assert(
-                        meta,
-                        BoogieExpr::forall(
-                            idx_vars,
-                            vec![vec![mem_trig]],
-                            None,
-                            BoogieExpr::implies(antecedent, in_frames),
-                        ),
-                    ));
+                    emit_wf_cmds(pb.ctx, checks, out);
                 }
             }
-            if dim_exprs.len() == 1
-                && let Some(init_e) = init
-            {
-                let arr_len = dim_exprs[0].clone();
-                match &init_e.kind {
-                    TypedExprKind::Lambda { params, body, .. } => {
-                        if let Some(p) = params.first() {
-                            let mut lam_env = pb.env.clone();
-                            lam_env.insert(p.id, BoogieExpr::var("$i"));
-                            let lbody = lower_expr(pb.ctx, body, &lam_env, fuel);
-                            let value =
-                                pb.ctx
-                                    .coerce_to_expected_sort(lbody.clone(), &body.ty, elem_ty);
-                            let fits = pb.ctx.value_constraint(&value, body, elem_ty);
-                            let own = pb.ctx.own_type(body).into_owned();
-                            let message = pb.ctx.type_check_message(&own, elem_ty);
-                            assert_array_elements(pb, init_e.span, message, &arr_len, fits, out);
-                            let value = pb.ctx.box_expr(lbody, elem_ty);
-                            out.push(assume_array_elements(
-                                &pb.ctx.cur_heap,
-                                &nw_e,
-                                arr_len,
-                                value,
-                            ));
-                        }
-                    }
-                    TypedExprKind::SeqDisplay(es) => {
-                        let meta = pb.ctx.alloc_assert(
-                            init_e.span,
-                            None,
-                            format!(
-                                "number of initializing elements ({}) must equal array length",
-                                es.len()
-                            ),
-                            "well-formedness",
-                        );
-                        if !dims.is_empty() {
-                            out.push(BoogieCmd::Assert(
-                                meta,
-                                BoogieExpr::eq(
-                                    arr_len,
-                                    BoogieExpr::int(i64::try_from(es.len()).unwrap_or(i64::MAX)),
-                                ),
-                            ));
-                        }
-                        for (k, el) in es.iter().enumerate() {
-                            let le = lower_expr(pb.ctx, el, &pb.env, fuel.clone());
-                            assert_value_type(pb, el, &le, elem_ty, out);
-                            out.push(BoogieCmd::Assume(BoogieExpr::eq(
-                                BoogieExpr::app(
-                                    "read",
-                                    vec![
-                                        pb.ctx.cur_heap.clone(),
-                                        nw_e.clone(),
-                                        BoogieExpr::app(
-                                            "IndexField",
-                                            vec![BoogieExpr::int(
-                                                i64::try_from(k).unwrap_or(i64::MAX),
-                                            )],
-                                        ),
-                                    ],
-                                ),
-                                pb.ctx.box_expr(le, elem_ty),
-                            )));
-                        }
-                    }
-                    _ => {
-                        let linit = lower_expr(pb.ctx, init_e, &pb.env, fuel);
-                        let app = BoogieExpr::app(
-                            "Apply#1",
-                            vec![
-                                linit,
-                                BoogieExpr::app("Box_Int", vec![BoogieExpr::var("$i")]),
-                            ],
-                        );
-                        if let Ty::Arrow { ret, .. } = &init_e.ty {
-                            let value = pb.ctx.unbox_expr(app.clone(), elem_ty);
-                            let fits = pb.ctx.assert_type_constraint(&value, ret, elem_ty, true);
-                            let message = pb.ctx.type_check_message(ret, elem_ty);
-                            assert_array_elements(pb, init_e.span, message, &arr_len, fits, out);
-                        }
-                        out.push(assume_array_elements(&pb.ctx.cur_heap, &nw_e, arr_len, app));
-                    }
-                }
-            }
+            mark_allocated(pb.ctx, &nw_e, out);
+            iterator::record_new_object(pb, &nw_e, out);
             nw_e
         }
         _ => {
@@ -5203,16 +5116,8 @@ fn eval_parallel_rhs(
         };
         let le = lower_rhs_with_alloc(pb, e, fuel.cloned(), out);
         let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, &target_ty);
-        if !matches!(prepared[idx], PreparedLhs::Other)
-            && let Some(tc) = pb.ctx.value_constraint(&coerced, e, &target_ty)
-        {
-            let meta = pb.ctx.alloc_assert(
-                e.span,
-                None,
-                (pb.ctx).type_check_message(&pb.ctx.own_type(e), &target_ty),
-                AssertMeta::TYPE_CHECK,
-            );
-            out.push(BoogieCmd::Assert(meta, tc));
+        if !matches!(prepared[idx], PreparedLhs::Other) {
+            check_assigned_type(pb.ctx, e, &coerced, &target_ty, out);
         }
         let fact = pb.ctx.widened_arrow_fact(&coerced, e, &target_ty);
         out.extend(fact.map(BoogieCmd::Assume));
@@ -5410,17 +5315,7 @@ fn lower_var_decl_assign_init(
                 TypedAssignRhs::Expr(e) => {
                     let le = lower_rhs_with_alloc(pb, e, fuel.clone(), out);
                     let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, vty);
-                    let fact = pb.ctx.widened_arrow_fact(&coerced, e, vty);
-                    out.extend(fact.map(BoogieCmd::Assume));
-                    if let Some(tc) = pb.ctx.value_constraint(&coerced, e, vty) {
-                        let meta = pb.ctx.alloc_assert(
-                            e.span,
-                            None,
-                            (pb.ctx).type_check_message(&pb.ctx.own_type(e), vty),
-                            AssertMeta::TYPE_CHECK,
-                        );
-                        out.push(BoogieCmd::Assert(meta, tc));
-                    }
+                    check_assigned_value(pb, e, &coerced, vty, out);
                     pairs.push((vname.clone(), coerced));
                 }
                 TypedAssignRhs::Havoc(_) => {
@@ -5476,7 +5371,7 @@ fn lower_var_decl_such_that(
         let meta = pb.ctx.alloc_assert(
             sp,
             None,
-            "cannot establish the existence of LHS values that satisfy the such-that predicate",
+            crate::lower::expr::choice_error(pb.ctx, pred),
             "assertion violation",
         );
         let typed: Vec<VarDeclHir> = vars
@@ -5592,36 +5487,27 @@ fn lower_assign_single_rhs_expr(
     sp: Span,
     out: &mut Vec<BoogieCmd>,
 ) -> BoogieExpr {
-    let fuel = Some(default_fuel());
-    let (lv, rspan, src_ty) = if let Some((tup_var, rhs_sp)) = unpack.tup {
+    let (lv, rspan) = if let Some((tup_var, rhs_sp)) = unpack.tup {
         let proj = tuple_proj(unpack.lhs_len, unpack.idx, tup_var);
-        (pb.ctx.unbox_expr(proj, ty), *rhs_sp, None)
+        (pb.ctx.unbox_expr(proj, ty), *rhs_sp)
     } else if let Some(TypedAssignRhs::Expr(e)) = rhs_item {
-        let raw = lower_rhs_with_alloc(pb, e, fuel, out);
-        (
-            pb.ctx.coerce_to_expected_sort(raw, &e.ty, ty),
-            e.span,
-            Some(pb.ctx.own_type(e)),
-        )
+        let raw = lower_rhs_with_alloc(pb, e, Some(default_fuel()), out);
+        let coerced = pb.ctx.coerce_to_expected_sort(raw, &e.ty, ty);
+        // As for a local assignment, check each possible result against
+        // the target type before storing it in the heap.
+        check_assigned_value(pb, e, &coerced, ty, out);
+        return coerced;
     } else {
         let tmp = pb.ctx.fresh_var(prefix);
         pb.locals.push((tmp.clone(), pb.ctx.sort_of_ty(ty)));
         out.push(BoogieCmd::Havoc(vec![tmp.clone()]));
-        (BoogieExpr::var(tmp), sp, None)
+        (BoogieExpr::var(tmp), sp)
     };
-    let is_certain = match rhs_item {
-        Some(TypedAssignRhs::Expr(e)) => pb.ctx.has_checked_type(e),
-        _ => false,
-    };
-    let tc_opt = match &src_ty {
-        Some(sty) => pb.ctx.assert_type_constraint(&lv, sty, ty, is_certain),
-        None => pb.ctx.is_constraint(&lv, ty),
-    };
-    if let Some(tc) = tc_opt {
+    if let Some(tc) = pb.ctx.is_constraint(&lv, ty) {
         let meta = pb.ctx.alloc_assert(
             rspan,
             None,
-            (pb.ctx).type_check_message(src_ty.as_deref().unwrap_or(ty), ty),
+            pb.ctx.type_check_message(ty, ty),
             AssertMeta::TYPE_CHECK,
         );
         out.push(BoogieCmd::Assert(meta, tc));
@@ -6085,17 +5971,7 @@ fn lower_assign_local_item(
     } else if let Some(TypedAssignRhs::Expr(e)) = rhs_item {
         let le = lower_rhs_with_alloc(pb, e, fuel, out);
         let coerced = pb.ctx.coerce_to_expected_sort(le, &e.ty, lty);
-        let fact = pb.ctx.widened_arrow_fact(&coerced, e, lty);
-        out.extend(fact.map(BoogieCmd::Assume));
-        if let Some(tc) = pb.ctx.value_constraint(&coerced, e, lty) {
-            let meta = pb.ctx.alloc_assert(
-                e.span,
-                None,
-                (pb.ctx).type_check_message(&pb.ctx.own_type(e), lty),
-                AssertMeta::TYPE_CHECK,
-            );
-            out.push(BoogieCmd::Assert(meta, tc));
-        }
+        check_assigned_value(pb, e, &coerced, lty, out);
         pairs.push((vname, coerced));
     } else {
         havocs.push((vname, lty.clone()));
@@ -6477,7 +6353,7 @@ fn emit_assign_such_that_exists_assert(
     let meta = pb.ctx.alloc_assert(
         sp,
         None,
-        "cannot establish the existence of LHS values that satisfy the such-that predicate",
+        crate::lower::expr::choice_error(pb.ctx, predicate),
         "assertion violation",
     );
     let locals: Option<Vec<VarDeclHir>> = lhs
@@ -6954,6 +6830,61 @@ impl CallerMeasure {
         (exprs, tys)
     }
 
+    /// Default decreases components for parameters follow the optional prefix,
+    /// reads set and receiver. Walk from the end to skip these synthetic slots.
+    fn component_span(&self, ctx: &LowerCtx<'_>, k: usize, arity: usize) -> Option<Span> {
+        if !self.decreases.is_empty() {
+            let index = k.checked_sub(usize::from(self.prefix_k.is_some()))?;
+            return match self.decreases.get(index)? {
+                TypedDecreases::Expr(expr) => Some(
+                    ctx.prog
+                        .program
+                        .decreases_tokens
+                        .get(&expr.span)
+                        .copied()
+                        .unwrap_or(expr.span),
+                ),
+                TypedDecreases::Star(_) => None,
+            };
+        }
+        self.params
+            .iter()
+            .rev()
+            .filter(|p| is_default_decreases_ty(ctx, &p.ty))
+            .nth(arity - 1 - k)
+            .map(|p| p.span)
+    }
+
+    pub(super) fn check_termination(
+        &self,
+        ctx: &LowerCtx<'_>,
+        at: Span,
+        new: (&[BoogieExpr], &[Ty]),
+        old: (&[BoogieExpr], &[Ty]),
+        own_result: Option<&BoogieExpr>,
+        out: &mut Vec<WfItem>,
+    ) {
+        let (bounds, descent) = call_checks(ctx, new, old);
+        let mut check = |clause, message, condition| {
+            let goal = if let Some(value) = own_result {
+                BoogieExpr::or(value.clone(), condition)
+            } else {
+                condition
+            };
+            let site = TerminationSite {
+                call: at,
+                clause,
+                message,
+                forced: self.is_forced(),
+            };
+            out.push(WfItem::Termination(site, goal));
+        };
+        for (k, message, bound) in bounds {
+            check(self.component_span(ctx, k, old.0.len()), message, bound);
+        }
+        check(None, self.message().to_owned(), descent);
+    }
+
     /// Whether the call of the function `callee` gives the result of the function whose
     /// postcondition is lowered.
     pub(crate) fn own_result(
@@ -7121,16 +7052,26 @@ pub(crate) fn method_call_termination(
     callee: &MethodHir,
     args: &HashMap<LocalId, BoogieExpr>,
     prefix_k: Option<&BoogieExpr>,
-) -> Option<(std::rc::Rc<CallerMeasure>, BoogieExpr)> {
-    let measure = (ctx.caller.clone()).filter(|c| c.is_recursive_call(callee.scc_id))?;
+    at: Span,
+    out: &mut Vec<WfItem>,
+) {
+    let Some(measure) = (ctx.caller.clone()).filter(|c| c.is_recursive_call(callee.scc_id)) else {
+        return;
+    };
     if measure.part == CallerPart::DefaultValue {
-        return Some((measure, BoogieExpr::BoolLit(false)));
+        let site = TerminationSite {
+            call: at,
+            clause: None,
+            message: measure.message().to_owned(),
+            forced: measure.is_forced(),
+        };
+        out.push(WfItem::Termination(site, BoogieExpr::BoolLit(false)));
+        return;
     }
     let (new, new_tys) = callee_measure(ctx, callee, args, prefix_k);
     let entry_heap = ctx.old_heap.clone();
     let (old, old_tys) = measure.lower(ctx, entry_heap);
-    let condition = call_terminates(ctx, &new, &new_tys, &old, &old_tys);
-    Some((measure, condition))
+    measure.check_termination(ctx, at, (&new, &new_tys), (&old, &old_tys), None, out);
 }
 
 fn check_recursive_call_decreases(
@@ -7141,11 +7082,9 @@ fn check_recursive_call_decreases(
     sp: Span,
     out: &mut Vec<BoogieCmd>,
 ) {
-    if let Some((measure, condition)) = method_call_termination(ctx, callee, c_env, prefix_k) {
-        let mut meta = ctx.alloc_assert(sp, None, measure.message(), "termination violation");
-        meta.is_forced = measure.is_forced();
-        out.push(BoogieCmd::Assert(meta, condition));
-    }
+    let mut checks = Vec::new();
+    method_call_termination(ctx, callee, c_env, prefix_k, sp, &mut checks);
+    emit_wf_cmds(ctx, checks, out);
 }
 
 /// The condition that `value`, a receiver of type `ty`, is a value of the type that declares the
@@ -8004,6 +7943,60 @@ fn lower_opaque_stmt(
     }
 }
 
+/// Export a universal recursive call as in Dafny's TrForallStmtCall. Only the
+/// induction parameters vary, but the comparison uses the whole method measure.
+fn lower_named_induction(pb: &mut ProcBuilder<'_, '_>, expr: &TypedExpr) -> BoogieExpr {
+    let TypedExprKind::Quantifier {
+        binders,
+        range,
+        body,
+        triggers,
+        ..
+    } = &expr.kind
+    else {
+        unreachable!("the induction rewriter emits a quantifier")
+    };
+    let mut args = pb.env.clone();
+    let (vars, domain) = crate::lower::expr::lower_quantifier_domain(pb.ctx, binders, &mut args);
+    let fuel = BoogieExpr::app("$LS", vec![BoogieExpr::var("$LZ")]);
+    let triggers = crate::lower::expr::lower_triggers(pb.ctx, triggers, &args, Some(&fuel));
+    let post = lower_expr(pb.ctx, body, &args, Some(fuel.clone()));
+    let mut fact = pb.ctx.can_call.with_assumption(post);
+    if let Some(range) = range {
+        let pre = lower_expr(pb.ctx, range, &args, Some(fuel));
+        fact = pb
+            .ctx
+            .can_call
+            .with_assumption_of(&pre, BoogieExpr::implies(pre.clone(), fact));
+    } else if pb.method.requires.is_empty() {
+        // Dafny starts the parallel call range with the source literal true.
+        // An explicit requires may already be normalized into the body.
+        let pre = pb.ctx.lit_wrap(BoogieExpr::BoolLit(true), &Ty::Bool);
+        fact = BoogieExpr::implies(pre, fact);
+    }
+
+    for (id, binder) in pb.method.induction_vars.iter().zip(binders) {
+        args.insert(*id, args[&binder.id].clone());
+    }
+    let (old, types) = callee_measure(pb.ctx, pb.method, &pb.env, None);
+    let (new, _) = callee_measure(pb.ctx, pb.method, &args, None);
+    let steps = types
+        .iter()
+        .zip(&new)
+        .zip(&old)
+        .map(|((ty, n), o)| MeasureStep::for_induction(pb.ctx, ty, n, o))
+        .collect::<Vec<_>>();
+    let mut guard = measure_decreases(&steps);
+    if let Some(domain) = domain {
+        guard = BoogieExpr::and(domain, guard);
+    }
+    let hypothesis = BoogieExpr::forall(vars, triggers, None, BoogieExpr::implies(guard, fact));
+    // The call permissions share the quantifier and its triggers. Generating
+    // a separate permission quantifier would give it different triggers.
+    pb.ctx.can_call.plain_facts.push(hypothesis.clone());
+    hypothesis
+}
+
 #[allow(clippy::too_many_lines)]
 fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<BoogieCmd>) {
     let fuel = Some(default_fuel());
@@ -8065,13 +8058,15 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             assume_wf,
             origin,
         } => {
-            let is_synth_induction = matches!(
-                &expr.kind,
-                bayleaf_resolve::TypedExprKind::Quantifier { binders, .. }
-                    if binders
-                        .iter()
-                        .any(|b| b.is_ghost && (b.name.starts_with("$ind_") || b.name.starts_with("_ind_")))
-            );
+            let named_induction = *origin == bayleaf_resolve::AssumeOrigin::NamedInduction;
+            let is_synth_induction = named_induction
+                || matches!(
+                    &expr.kind,
+                    bayleaf_resolve::TypedExprKind::Quantifier { binders, .. }
+                        if binders
+                            .iter()
+                            .any(|b| b.is_ghost && (b.name.starts_with("$ind_") || b.name.starts_with("_ind_")))
+                );
             let prev_ghost = pb.ctx.in_ghost_wf;
             pb.ctx.in_ghost_wf = true;
             if *assume_wf {
@@ -8086,7 +8081,11 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             } else {
                 Some(BoogieExpr::app("$LS", vec![default_fuel()]))
             };
-            let le = lower_expr(pb.ctx, expr, &pb.env, eff_fuel);
+            let le = if named_induction {
+                lower_named_induction(pb, expr)
+            } else {
+                lower_expr(pb.ctx, expr, &pb.env, eff_fuel)
+            };
             pb.ctx.in_ghost_wf = prev_ghost;
             let cmd = match origin {
                 bayleaf_resolve::AssumeOrigin::User => {
@@ -8115,7 +8114,8 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                     },
                     le,
                 ),
-                bayleaf_resolve::AssumeOrigin::Synthetic => BoogieCmd::Assume(le),
+                bayleaf_resolve::AssumeOrigin::Synthetic
+                | bayleaf_resolve::AssumeOrigin::NamedInduction => BoogieCmd::Assume(le),
             };
             out.push(cmd);
         }
@@ -8347,9 +8347,8 @@ fn rename_continue(cmds: &mut [BoogieCmd], from: &str, to: &str) {
     }
 }
 
-/// Checks that the operand `val` of a return statement has the type `rty` of the out-parameter.
-/// The return point checks a type without references.
-fn check_returned_value(
+/// Check the type of the right-hand side of an assignment or return.
+fn check_assigned_value(
     pb: &mut ProcBuilder<'_, '_>,
     val: &TypedExpr,
     coerced: &BoogieExpr,
@@ -8358,16 +8357,44 @@ fn check_returned_value(
 ) {
     let fact = pb.ctx.widened_arrow_fact(coerced, val, rty);
     out.extend(fact.map(BoogieCmd::Assume));
-    let own = pb.ctx.own_type(val);
-    if let Some(fits) = pb.ctx.value_constraint(coerced, val, rty) {
-        let meta = pb.ctx.alloc_assert(
-            val.span,
-            None,
-            pb.ctx.type_check_message(&own, rty),
-            AssertMeta::TYPE_CHECK,
-        );
+    check_assigned_type(pb.ctx, val, coerced, rty, out);
+}
+
+fn check_assigned_type(
+    ctx: &mut LowerCtx<'_>,
+    val: &TypedExpr,
+    coerced: &BoogieExpr,
+    ty: &Ty,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let Some(fits) = ctx.value_constraint(coerced, val, ty) else {
+        return;
+    };
+    let message = ctx.type_check_message(&ctx.own_type(val), ty);
+    if matches!(ty.unwrap_subset_base(), Ty::Arrow { .. }) {
+        // As in CheckWellformedWithResult, each possible function value
+        // must satisfy the target precondition on the path that selects it.
+        let results = body_results(val, coerced);
+        check_result_paths(ctx, &results, fits, &message, out);
+    } else {
+        let meta = ctx.alloc_assert(val.span, None, message, AssertMeta::TYPE_CHECK);
         out.push(BoogieCmd::Assert(meta, fits));
     }
+}
+
+fn check_result_paths(
+    ctx: &mut LowerCtx<'_>,
+    results: &[BodyResult],
+    fits: BoogieExpr,
+    message: &str,
+    out: &mut Vec<BoogieCmd>,
+) {
+    let mut parts = Vec::with_capacity(results.len());
+    for result in results {
+        let meta = ctx.alloc_assert(result.at, None, message, AssertMeta::TYPE_CHECK);
+        parts.push(BoogieCmd::Assert(meta, result.when_reached(fits.clone())));
+    }
+    push_goal(ctx, fits, parts, out);
 }
 
 fn lower_stmt_jump_or_label(
@@ -8385,7 +8412,7 @@ fn lower_stmt_jump_or_label(
                     if let Some((rname, rty)) = pb.return_vars.get(idx).cloned() {
                         let lowered = lower_rhs_with_alloc(pb, val, fuel.clone(), out);
                         let coerced = pb.ctx.coerce_to_expected_sort(lowered, &val.ty, &rty);
-                        check_returned_value(pb, val, &coerced, &rty, out);
+                        check_assigned_value(pb, val, &coerced, &rty, out);
                         pairs.push((rname, coerced));
                     }
                 }
@@ -8489,36 +8516,20 @@ fn build_quant_ind_lt(smaller: &BoogieExpr, larger: &BoogieExpr, ty: &Ty) -> Opt
             BoogieExpr::app("Seq#Length", vec![smaller.clone()]),
             BoogieExpr::app("Seq#Length", vec![larger.clone()]),
         )),
-        Ty::Set(_) => Some(BoogieExpr::and(
-            BoogieExpr::app("Set#Subset", vec![smaller.clone(), larger.clone()]),
-            BoogieExpr::Unary(
-                crate::ir::ast::BUnOp::Not,
-                Box::new(BoogieExpr::app(
-                    "Set#Equal",
-                    vec![smaller.clone(), larger.clone()],
-                )),
-            ),
-        )),
-        Ty::MultiSet(_) => Some(BoogieExpr::and(
-            BoogieExpr::app("MultiSet#Subset", vec![smaller.clone(), larger.clone()]),
-            BoogieExpr::Unary(
-                crate::ir::ast::BUnOp::Not,
-                Box::new(BoogieExpr::app(
-                    "MultiSet#Equal",
-                    vec![smaller.clone(), larger.clone()],
-                )),
-            ),
+        Ty::Set(_) | Ty::MultiSet(_) => Some(super::expr::subset_rel(
+            if matches!(ty.unwrap_subset_base(), Ty::Set(_)) {
+                "Set"
+            } else {
+                "MultiSet"
+            },
+            true,
+            smaller.clone(),
+            larger.clone(),
         )),
         Ty::Map(_, _) => {
             let ds = BoogieExpr::app("Map#Domain", vec![smaller.clone()]);
             let dl = BoogieExpr::app("Map#Domain", vec![larger.clone()]);
-            Some(BoogieExpr::and(
-                BoogieExpr::app("Set#Subset", vec![ds.clone(), dl.clone()]),
-                BoogieExpr::Unary(
-                    crate::ir::ast::BUnOp::Not,
-                    Box::new(BoogieExpr::app("Set#Equal", vec![ds, dl])),
-                ),
-            ))
+            Some(super::expr::subset_rel("Set", true, ds, dl))
         }
         Ty::Datatype { .. } => Some(BoogieExpr::bin(
             BBinOp::Lt,
@@ -9464,6 +9475,79 @@ fn has_assert(cmd: &BoogieCmd) -> bool {
     }
 }
 
+/// Dafny's `SetAssertionOnlyFilter` visits a parent assertion before its proof.
+/// A nested selection replaces the enclosing range, without extending past its end.
+fn assertion_ranges(ctx: &LowerCtx<'_>, member: Span) -> Vec<std::ops::Range<u32>> {
+    let mut ranges = Vec::<std::ops::Range<u32>>::new();
+    for (site, kind) in ctx.prog.program.assertion_selections(member) {
+        let end = if let Some(index) = ranges.iter().position(|r| r.contains(&site.start)) {
+            if kind == AssertOnly::Before {
+                ranges[index].end = site.end;
+                continue;
+            }
+            ranges.remove(index).end
+        } else {
+            member.end
+        };
+        match kind {
+            AssertOnly::Single => ranges.push(site.start..site.end),
+            AssertOnly::After => ranges.push(site.start..end),
+            AssertOnly::Before => {
+                // Every earlier selection intersects this prefix and takes precedence.
+                if ranges.is_empty() {
+                    ranges.push(member.start..site.end);
+                }
+            }
+        }
+    }
+    ranges
+}
+
+impl LowerCtx<'_> {
+    /// Apply the same member-local filter to specification and body obligations, including
+    /// generated checks such as call preconditions. Keep the facts of unchecked assertions.
+    pub(super) fn push_member_proc(&mut self, mut proc: BoogieProc) {
+        let ranges = assertion_ranges(self, proc.span);
+        if !ranges.is_empty() {
+            let selected = |at: Span| {
+                at.file == proc.span.file && ranges.iter().any(|r| r.contains(&at.start))
+            };
+            replace_checks(&mut proc.body, &|meta| {
+                if meta.is_at_exit() {
+                    // Method postconditions are free in this mode. Function postconditions
+                    // are checked by the function's well-formedness procedure.
+                    if proc.is_method_or_ctor {
+                        Check::Remove
+                    } else {
+                        Check::Keep
+                    }
+                } else if selected(meta.span) {
+                    Check::Keep
+                } else if meta.kind == AssertMeta::READS_CHECK_ONLY {
+                    Check::Remove
+                } else {
+                    Check::Assume
+                }
+            });
+            if self.track_proof_deps {
+                // A suppressed assertion must not be reported as a vacuous proof.
+                let omitted: HashSet<_> = self
+                    .proof_deps
+                    .iter()
+                    .filter(|dep| match dep.kind {
+                        ProofDepKind::ProofObligation { .. } => !selected(dep.span),
+                        ProofDepKind::Ensures => proc.is_method_or_ctor,
+                        _ => false,
+                    })
+                    .map(|dep| &dep.id)
+                    .collect();
+                self.cur_proc_deps.retain(|id| !omitted.contains(id));
+            }
+        }
+        self.push_proc(proc);
+    }
+}
+
 fn replace_checks(cmds: &mut Vec<BoogieCmd>, action: &impl Fn(&AssertMeta) -> Check) {
     cmds.retain_mut(|cmd| replace_check(cmd, action));
 }
@@ -10233,7 +10317,9 @@ fn emit_invariant_checks(
             part.at = whole;
         }
     }
-    goal.emit(pb.ctx, &error, out, |_| {});
+    goal.emit(pb.ctx, &error, out, |meta| {
+        meta.related_message.clone_from(&inv.error_message);
+    });
 }
 
 fn lower_while_iter_branch(
@@ -10274,7 +10360,7 @@ fn lower_while_iter_branch(
     if let Some((measure, old)) = measure {
         let steps = measure.steps(pb, &old);
         let first_expr = usize::from(measure.yields.is_some());
-        for (k, message, check) in measure_bounds(&steps) {
+        for (k, message, check) in measure_bounds(&steps, " at end of loop iteration") {
             let span = measure.spans[k - first_expr];
             emit_loop_check(
                 pb,
@@ -10539,9 +10625,13 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     for inv in invariants {
         let high = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
         let low = lower_expr(pb.ctx, &inv.expr, &pb.env, one_step_fuel.clone());
+        let fact = loop_invariants::lower_bound_instance(&high).map_or_else(
+            || high.clone(),
+            |instance| BoogieExpr::and(high.clone(), instance),
+        );
         head.push(
             pb.ctx
-                .tracked_assume(inv.expr.span, ProofDepKind::Invariant, high.clone()),
+                .tracked_assume(inv.expr.span, ProofDepKind::Invariant, fact),
         );
         if low != high {
             head.push(BoogieCmd::Assume(low));
@@ -10921,32 +11011,4 @@ fn assert_value_type(
             .alloc_assert(e.span, None, message, AssertMeta::TYPE_CHECK);
         out.push(BoogieCmd::Assert(meta, constraint));
     }
-}
-
-/// The obligation that `fits` is true for the initial value of each array element `$i`.
-fn assert_array_elements(
-    pb: &mut ProcBuilder<'_, '_>,
-    span: Span,
-    message: String,
-    len: &BoogieExpr,
-    fits: Option<BoogieExpr>,
-    out: &mut Vec<BoogieCmd>,
-) {
-    let Some(fits) = fits else {
-        return;
-    };
-    let index = BoogieExpr::var("$i");
-    let in_range = BoogieExpr::and(
-        BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), index.clone()),
-        BoogieExpr::bin(BBinOp::Lt, index, len.clone()),
-    );
-    let meta = pb
-        .ctx
-        .alloc_assert(span, None, message, AssertMeta::TYPE_CHECK);
-    let body = BoogieExpr::implies(in_range, fits);
-    let index = vec![("$i".to_owned(), BoogieSort::Int)];
-    out.push(BoogieCmd::Assert(
-        meta,
-        BoogieExpr::forall(index, Vec::new(), None, body),
-    ));
 }

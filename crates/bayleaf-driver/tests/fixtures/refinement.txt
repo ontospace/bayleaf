@@ -183,8 +183,8 @@ module A refines Z { function F(): int { 3 } }
 abstract module A { method M(x: int) { var x := 3; assume x == 3; } function F(): int }
 module B refines A { function F(): int { 3 } }
 ----
-<stdin>(1,51): Warning: assume statement has no {:axiom} annotation
-<stdin>(1,51): Warning: assume statement has no {:axiom} annotation
+<stdin>(1,51): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
+<stdin>(1,51): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 <stdin>(2,7): Related location: refining module
 Dafny program verifier finished with 0 verified, 0 errors
 ==== merge w_1
@@ -244,12 +244,12 @@ abstract module B refines A { }
 module C refines B { method M(x: int) { ...; assume x == 5; } }
 ----
 <stdin>(3,43): Warning: the ... refinement feature in statements is deprecated
-<stdin>(1,39): Warning: assume statement has no {:axiom} annotation
-<stdin>(1,39): Warning: assume statement has no {:axiom} annotation
+<stdin>(1,39): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
+<stdin>(1,39): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 <stdin>(2,16): Related location: refining module
-<stdin>(1,39): Warning: assume statement has no {:axiom} annotation
+<stdin>(1,39): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 <stdin>(3,7): Related location: refining module
-<stdin>(3,45): Warning: assume statement has no {:axiom} annotation
+<stdin>(3,45): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 Dafny program verifier finished with 0 verified, 0 errors
 ==== merge b_cls_nodots
 abstract module A { class D { } newtype N = int  trait T {} type S = x: int | x > 0 witness 3 }
@@ -385,7 +385,7 @@ module B refines A { module I { function G(): int { 4 } } }
 abstract module A { module I { method M(x: int) { assume x == 3; } } }
 module B refines A { }
 ----
-<stdin>(1,50): Warning: assume statement has no {:axiom} annotation
+<stdin>(1,50): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})
 Dafny program verifier finished with 0 verified, 0 errors
 ==== merge b_newtype
 abstract module A { newtype N = x: int | 0 <= x < 9 { function G(): int { 1 } } }

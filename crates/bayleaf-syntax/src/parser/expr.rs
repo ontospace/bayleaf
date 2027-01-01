@@ -637,7 +637,7 @@ impl Parser<'_> {
 
     pub(crate) fn parse_unary_expr(&mut self) -> Expr {
         let saved_chain = self.chain;
-        let mut ops: Vec<(Option<UnOp>, usize, Span)> = Vec::new();
+        let mut ops: Vec<(Option<UnOp>, u32, Span)> = Vec::new();
         loop {
             // `!!e` lexes as one token and means `!(!e)`.
             let (op, count) = match self.peek_kind(0) {
@@ -657,9 +657,17 @@ impl Parser<'_> {
         let mut expr = self.parse_primary_expr();
         self.chain = saved_chain;
         for (op, count, start) in ops.into_iter().rev() {
-            let span = start.merge(expr_span(&expr));
             if let Some(op) = op {
-                for _ in 0..count {
+                for offset in (0..count).rev() {
+                    // A prefix `!!` represents two separate unary operators.
+                    let token = if count == 1 {
+                        start
+                    } else {
+                        let at = start.start + offset;
+                        Span::new(start.file, at, at + 1)
+                    };
+                    let span = token.merge(expr_span(&expr));
+                    self.reported_tokens.record_range(span, token);
                     expr = Expr::Unary {
                         op,
                         expr: Box::new(expr),
@@ -667,6 +675,7 @@ impl Parser<'_> {
                     };
                 }
             } else {
+                let span = start.merge(expr_span(&expr));
                 expr = Expr::Approximate(Box::new(expr), span);
             }
         }
@@ -1885,6 +1894,7 @@ impl Parser<'_> {
         let body =
             self.parse_expr_flags(self.allow_stmt_expr_semi, self.allow_unparen_lambda, true);
         let span = start.merge(expr_span(&body));
+        self.reported_tokens.record_range(span, start);
         Expr::Quantifier {
             kind: if is_forall {
                 QuantKind::Forall

@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use bayleaf_core::{FastHashMap as HashMap, FastHashSet as HashSet, Span};
 use bayleaf_resolve::{
-    LocalId, ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs, TypedAssignRhs,
+    DefId, LocalId, ResolvedProgram, SpecClauseHir, SpecKind, Ty, TypedAssignLhs, TypedAssignRhs,
     TypedDecreases, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
     VarDeclHir,
 };
@@ -17,7 +17,10 @@ struct QuantTriggerFlags {
 
 struct TriggerCtx<'a> {
     manual_triggers: bool,
+    recursive_postcondition: Option<DefId>,
     next_local_id: &'a mut u32,
+    nat_synonym_checks: &'a std::collections::HashSet<Span>,
+    unlifted_bodies: HashMap<LocalId, crate::OriginalQuantifier>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -26,10 +29,13 @@ pub(crate) fn rewrite_quantifiers_and_triggers_with_id(
     manual_triggers: bool,
     verify_included: bool,
     next_local_id: &mut u32,
-) {
+) -> HashMap<LocalId, crate::OriginalQuantifier> {
     let mut ctx = TriggerCtx {
         manual_triggers,
+        recursive_postcondition: None,
         next_local_id,
+        nat_synonym_checks: &prog.nat_synonym_checks,
+        unlifted_bodies: HashMap::default(),
     };
     for dt in &mut prog.datatypes {
         for ctor in &mut dt.ctors {
@@ -76,9 +82,11 @@ pub(crate) fn rewrite_quantifiers_and_triggers_with_id(
         for req in &mut f.requires {
             rewrite_expr_quantifiers(&mut req.expr, &mut ctx);
         }
+        ctx.recursive_postcondition = f.is_recursive.then_some(f.id);
         for ens in &mut f.ensures {
             rewrite_expr_quantifiers(&mut ens.expr, &mut ctx);
         }
+        ctx.recursive_postcondition = None;
         for r in &mut f.reads {
             rewrite_expr_quantifiers(r, &mut ctx);
         }
@@ -129,6 +137,7 @@ pub(crate) fn rewrite_quantifiers_and_triggers_with_id(
             rewrite_stmt_list(body, &mut ctx);
         }
     }
+    ctx.unlifted_bodies
 }
 
 fn rewrite_var_decl(v: &mut VarDeclHir, ctx: &mut TriggerCtx<'_>) {
@@ -646,30 +655,41 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                     }
                 };
                 if split_bodies.len() > 1 {
-                    // In Dafny the parts share their triggers, and parts with the same triggers stay
-                    // in one quantifier. So only a matching loop splits a quantifier. Here each part
-                    // is a quantifier, and `no_split` marks the parts that are one quantifier there.
-                    let stays_whole = {
-                        let next_id = *ctx.next_local_id;
-                        let mut probe = |flags| {
+                    // As in Dafny's CollectAndShareTriggers and CombineSplitQuantifier, use
+                    // one quantifier when no matching loop separates the parts. Keep its
+                    // original body: splitting A ==> B && C copies the checks of A and
+                    // loses B as a guard for the well-formedness of C.
+                    {
+                        let probe = |flags| {
+                            let mut next_id = *ctx.next_local_id;
+                            let mut trial = TriggerCtx {
+                                next_local_id: &mut next_id,
+                                unlifted_bodies: HashMap::default(),
+                                ..*ctx
+                            };
                             let mut found = (binders.clone(), body.clone(), Vec::new());
                             let (binders, body, triggers) =
                                 (&mut found.0, &mut found.1, &mut found.2);
                             finalize_quantifier_triggers(
-                                ctx, *kind, binders, body, triggers, flags, expr.span,
+                                &mut trial, *kind, binders, body, triggers, flags, expr.span,
                             );
-                            (found.0.len(), triggers_key(&found.2, &found.0))
+                            (found.0, found.2)
                         };
                         let whole = probe(flags);
                         let looping = probe(QuantTriggerFlags {
                             allow_matching_loop: true,
                             ..flags
                         });
-                        *ctx.next_local_id = next_id;
-                        whole.0 == binders.len() && whole.1 == looping.1
-                    };
+                        if whole.0.len() == binders.len()
+                            && triggers_key(&whole.1, &whole.0)
+                                == triggers_key(&looping.1, &looping.0)
+                        {
+                            *triggers = whole.1;
+                            return;
+                        }
+                    }
+                    let first_fresh = LocalId(*ctx.next_local_id);
                     let mut groups: Vec<(String, Vec<TypedExpr>)> = Vec::new();
-                    let mut any_rewritten = false;
                     for mut part_body in split_bodies {
                         let mut part_binders = binders.clone();
                         let mut part_triggers = Vec::new();
@@ -684,7 +704,6 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                         );
                         // A part with a rewritten trigger has its own variable.
                         let is_rewritten = part_binders.len() != binders.len();
-                        any_rewritten |= is_rewritten;
                         let key = triggers_key(&part_triggers, &part_binders);
                         let part = TypedExpr {
                             kind: TypedExprKind::Quantifier {
@@ -703,33 +722,29 @@ fn rewrite_expr_quantifiers(expr: &mut TypedExpr, ctx: &mut TriggerCtx<'_>) {
                             ty: Ty::Bool,
                             span: expr.span,
                         };
-                        let group = (groups.iter_mut())
-                            .find(|(other, _)| stays_whole || (!is_rewritten && *other == key));
+                        let group =
+                            (groups.iter_mut()).find(|(other, _)| !is_rewritten && *other == key);
                         match group {
                             Some((_, parts)) => parts.push(part),
                             None => groups.push((key, vec![part])),
                         }
                     }
-                    let keep_unsplit_exists = *kind == QuantKind::Exists
-                        && stays_whole
-                        && !any_rewritten
-                        && groups.len() == 1
-                        && groups[0].0.is_empty();
-                    if !keep_unsplit_exists {
-                        let join = |l, r| bool_binary(join_op, l, r, expr.span);
-                        let parts = groups.into_iter().filter_map(|(_, mut parts)| {
-                            let is_joined = parts.len() > 1;
-                            for part in &mut parts {
-                                if let TypedExprKind::Quantifier { no_split, .. } = &mut part.kind {
-                                    *no_split = is_joined;
-                                }
+                    let join = |l, r| bool_binary(join_op, l, r, expr.span);
+                    let parts = groups.into_iter().filter_map(|(_, mut parts)| {
+                        let is_joined = parts.len() > 1;
+                        for part in &mut parts {
+                            if let TypedExprKind::Quantifier { no_split, .. } = &mut part.kind {
+                                *no_split = is_joined;
                             }
-                            parts.into_iter().reduce(join)
-                        });
-                        if let Some(joined) = parts.reduce(join) {
-                            *expr = joined;
-                            return;
                         }
+                        parts.into_iter().reduce(join)
+                    });
+                    if let Some(joined) = parts.reduce(join) {
+                        let source = std::mem::replace(expr, joined);
+                        if let Some(original) = ctx.unlifted_bodies.get_mut(&first_fresh) {
+                            original.before_split = Some(Box::new(source));
+                        }
+                        return;
                     }
                 }
             }
@@ -904,6 +919,24 @@ fn finalize_quantifier_triggers(
         has_disjunctive_eq_guard(body, &bound),
         flags.no_matching_loop_rewrite,
     ));
+    // The outer consequence axiom for F already fires on F(args). A second
+    // trigger on F(i) inside it can instantiate every earlier consequence
+    // again. Prefer independent groups when they cover all the binders.
+    // Explicit triggers returned above, and a sole recursive group stays.
+    if let Some(id) = ctx.recursive_postcondition
+        && kind == QuantKind::Forall
+        && !flags.allow_matching_loop
+        && !flags.no_matching_loop_rewrite
+    {
+        let independent = |group: &Vec<TypedExpr>| {
+            !group.iter().any(
+                |term| matches!(term.kind, TypedExprKind::FunctionCall { func, .. } if func == id),
+            )
+        };
+        if triggers.iter().any(independent) {
+            triggers.retain(independent);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -960,7 +993,17 @@ fn rewrite_matching_loop_arith(
                         let id = LocalId(*ctx.next_local_id);
                         *ctx.next_local_id = ctx.next_local_id.saturating_add(1);
                         let name = format!("_t#{}", id.0);
+                        if eq_guards.is_empty() {
+                            ctx.unlifted_bodies.insert(
+                                id,
+                                crate::OriginalQuantifier {
+                                    body: body.clone(),
+                                    before_split: None,
+                                },
+                            );
+                        }
                         let ty = match &arith.ty {
+                            _ if ctx.nat_synonym_checks.contains(&arith.span) => Ty::Nat,
                             Ty::Int | Ty::Nat | Ty::Ordinal => Ty::Int,
                             other => other.clone(),
                         };
@@ -1364,6 +1407,23 @@ fn collect_forall_conjuncts(expr: &TypedExpr, out: &mut Vec<TypedExpr>) {
         }
         _ => out.push(expr.clone()),
     }
+}
+
+/// A such-that assignment checks an existential with the predicate as
+/// its body. It has no explicit quantifier node when rewriting statements.
+#[must_use]
+pub fn choice_triggers(binders: &[VarDeclHir], predicate: &TypedExpr) -> Vec<Vec<TypedExpr>> {
+    let bound = binders.iter().map(|b| b.id).collect();
+    let mut candidates = Vec::new();
+    collect_trigger_candidates(predicate, &bound, &mut candidates);
+    select_trigger_groups(
+        &bound,
+        &candidates,
+        false,
+        &HashSet::default(),
+        has_disjunctive_eq_guard(predicate, &bound),
+        false,
+    )
 }
 
 /// Record `expr` as a trigger candidate if it mentions any bound variable.
@@ -4202,17 +4262,13 @@ fn select_trigger_groups(
     } else {
         general_candidates
     };
-    let full: Vec<(usize, &(TypedExpr, HashSet<LocalId>))> = cand_pool
+    // Cardinality is an independent candidate. A length observation can
+    // instantiate a nonempty-row contract even without a membership term.
+    let pool: Vec<(usize, &(TypedExpr, HashSet<LocalId>))> = cand_pool
         .iter()
         .copied()
         .filter(|(i, (_, vars))| !looping[*i] && bound.iter().all(|b| vars.contains(b)))
         .collect();
-    let non_card: Vec<(usize, &(TypedExpr, HashSet<LocalId>))> = full
-        .iter()
-        .copied()
-        .filter(|(_, (t, _))| !matches!(t.kind, TypedExprKind::Cardinality(_)))
-        .collect();
-    let pool = if non_card.is_empty() { full } else { non_card };
 
     if !pool.is_empty() {
         let all_terms: Vec<(usize, &TypedExpr)> = pool.iter().map(|(i, (t, _))| (*i, t)).collect();
@@ -4304,6 +4360,33 @@ fn greedy_trigger_cover(
     active: &[(usize, &(TypedExpr, HashSet<LocalId>))],
     lifted_vars: &HashSet<LocalId>,
 ) -> Option<Vec<Vec<TypedExpr>>> {
+    // When rewriting a matching loop introduces a second index, either
+    // index may occur in several different reads. Dafny keeps every minimal
+    // pair. Keeping only one misses instances when that read is guarded.
+    if bound.len() == 2
+        && lifted_vars.len() == 1
+        && active.iter().all(|(_, (_, vars))| vars.len() == 1)
+    {
+        let mut seen = HashSet::default();
+        let mut original = Vec::new();
+        let mut lifted = Vec::new();
+        for (_, (term, vars)) in active {
+            if seen.insert(canonical_expr_key(term)) {
+                if vars.is_disjoint(lifted_vars) {
+                    original.push(term);
+                } else {
+                    lifted.push(term);
+                }
+            }
+        }
+        let mut groups = Vec::new();
+        for left in lifted.into_iter().rev() {
+            for right in original.iter().rev() {
+                groups.push(vec![left.clone(), (*right).clone()]);
+            }
+        }
+        return (!groups.is_empty()).then_some(groups);
+    }
     let mut covered = HashSet::default();
     let mut selected = Vec::new();
     while covered.len() < bound.len() {

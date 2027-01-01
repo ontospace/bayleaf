@@ -1,0 +1,312 @@
+//! Quantified loop invariants and recursive function postconditions.
+
+use bayleaf_core::{ExitValue, parse_cli_args};
+use bayleaf_driver::run_with_options;
+
+fn check(source: &str, expected: ExitValue, diagnostics: &str) {
+    let opts = parse_cli_args([
+        "verify",
+        "--stdin",
+        "--no-cache",
+        "--verification-time-limit:20",
+    ])
+    .expect("verification options");
+    let mut out = Vec::new();
+    let code = run_with_options(&opts, Some(source.to_owned()), &mut out);
+    let output = String::from_utf8(out).expect("diagnostics");
+    assert_eq!(code, expected, "{output}");
+    assert_eq!(output, diagnostics);
+}
+
+const PREFIX: &str = r"method Ripple(x: array<bool>, y: array<bool>, start: int)
+  requires 0 <= start <= x.Length == y.Length
+{
+  var out := new bool[x.Length];
+  var pos := start;
+  var carry := false;
+  while pos < out.Length
+    invariant start <= pos <= out.Length
+    invariant carry == (pos > start && ((x[pos-1] || y[pos-1]) && !(out[pos-1] && (x[pos-1] != y[pos-1]))))
+    invariant forall k :: start <= k < pos ==>
+      out[k] == ((x[k] != y[k]) != (k > start && ((x[k-1] || y[k-1]) && !(out[k-1] && (x[k-1] != y[k-1])))))
+  {
+    out[pos] := (x[pos] != y[pos]) != carry;
+    carry := (x[pos] || y[pos]) && !(out[pos] && (x[pos] != y[pos]));
+    pos := pos + 1;
+  }
+}
+";
+
+#[test]
+fn a_guarded_predecessor_covers_the_whole_prefix() {
+    check(
+        PREFIX,
+        ExitValue::Success,
+        "\nDafny program verifier finished with 2 verified, 0 errors\n",
+    );
+}
+
+#[test]
+fn changing_the_bit_written_still_fails_maintenance() {
+    check(
+        &PREFIX.replace("!= carry;", "== carry;"),
+        ExitValue::VerificationError,
+        r"<stdin>(10,14): Error: this invariant could not be proved to be maintained by the loop
+ Related message: loop invariant violation
+   |
+10 |     invariant forall k :: start <= k < pos ==>
+   |               ^^^^^^
+
+
+Dafny program verifier finished with 1 verified, 1 error
+",
+    );
+}
+
+#[test]
+fn invariant_messages_belong_to_entry_and_maintenance_only() {
+    check(
+        r#"method Entry() {
+  var i := 0;
+  while i < 2
+    invariant i > 0
+  { i := i + 1; }
+}
+method Maintain() {
+  var k := 0;
+  while k < 2
+    invariant k == 0
+  { k := k + 1; }
+}
+method Custom() {
+  var k := 0;
+  while k < 2
+    invariant {:error "violated"} k == 0
+  { k := k + 1; }
+}
+method Separate(a: array<int>) {
+  assert forall j :: 0 <= j < a.Length ==> a[j] < 0;
+}
+"#,
+        ExitValue::VerificationError,
+        r#"<stdin>(4,16): Error: this loop invariant could not be proved on entry
+ Related message: loop invariant violation
+  |
+4 |     invariant i > 0
+  |                 ^
+
+<stdin>(10,16): Error: this invariant could not be proved to be maintained by the loop
+ Related message: loop invariant violation
+   |
+10 |     invariant k == 0
+   |                 ^^
+
+<stdin>(16,36): Error: this invariant could not be proved to be maintained by the loop
+ Related message: violated
+   |
+16 |     invariant {:error "violated"} k == 0
+   |                                     ^^
+
+<stdin>(20,2): Error: assertion could not be proved
+   |
+20 |   assert forall j :: 0 <= j < a.Length ==> a[j] < 0;
+   |   ^^^^^^
+
+
+Dafny program verifier finished with 0 verified, 4 errors
+"#,
+    );
+}
+
+#[test]
+fn related_locations_show_the_quantifier_keyword() {
+    check(
+        r"method Bad(a: array<int>)
+  ensures forall i :: 0 <= i < a.Length ==> a[i] == 0
+  ensures exists j :: 0 <= j < a.Length && a[j] == 1
+{}
+",
+        ExitValue::VerificationError,
+        r"<stdin>(4,0): Error: a postcondition could not be proved on this return path
+  |
+4 | {}
+  | ^
+
+<stdin>(2,10): Related location: this is the postcondition that could not be proved
+  |
+2 |   ensures forall i :: 0 <= i < a.Length ==> a[i] == 0
+  |           ^^^^^^
+
+<stdin>(4,0): Error: a postcondition could not be proved on this return path
+  |
+4 | {}
+  | ^
+
+<stdin>(3,10): Related location: this is the postcondition that could not be proved
+  |
+3 |   ensures exists j :: 0 <= j < a.Length && a[j] == 1
+  |           ^^^^^^
+
+
+Dafny program verifier finished with 1 verified, 2 errors
+",
+    );
+}
+
+const PACK: &str = r"function Pack(a: array<bool>, n: nat): bv4
+  requires a.Length == 4
+  requires n < a.Length
+  reads a
+  decreases n
+  ensures forall k :: 0 <= k < n ==>
+    (Pack(a, k) >> k) & 1 == (if a[k] then 1 else 0)
+{
+  var bit: bv4 := if a[n] then 1 else 0;
+  if n == 0 then bit else (bit << n) + Pack(a, n - 1)
+}
+
+method Read(a: array<bool>, k: nat)
+  requires a.Length == 4 && k < 3
+  ensures (Pack(a, k) >> k) & 1 == (if a[k] then 1 else 0)
+{
+  var packed := Pack(a, 3);
+}
+";
+
+fn lowered(source: &str) -> String {
+    use bayleaf_boogie::{format_boogie_program, translate_to_boogie};
+    use bayleaf_core::{DafnyOptions, SourceMap};
+    use bayleaf_resolve::resolve_units;
+    use bayleaf_rewrite::rewrite_program;
+    use bayleaf_syntax::load_program_with_includes;
+
+    let opts = DafnyOptions::default();
+    let mut sources = SourceMap::new();
+    let loaded = load_program_with_includes(&mut sources, &[], Some(source.to_owned()), &opts);
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let resolved = resolve_units(&loaded.units, &opts).expect("resolve");
+    let rewritten = rewrite_program(&resolved, &opts);
+    format_boogie_program(&translate_to_boogie(&rewritten, &opts))
+}
+
+#[test]
+fn lifted_array_reads_keep_every_distinct_trigger_pair() {
+    let program = lowered(PREFIX);
+    let entry = program
+        .lines()
+        .find(|line| {
+            line.contains("invariant could not be proved on entry") && line.contains("forall ")
+        })
+        .expect("quantified entry obligation");
+    // Three current reads and three previous reads form nine distinct pairs.
+    assert_eq!(entry.matches("{ read(").count(), 9, "{entry}");
+    assert_eq!(entry.matches(", read(").count(), 9, "{entry}");
+}
+
+#[test]
+fn recursive_array_reader_uses_distinct_body_and_assertion_fuel() {
+    let bpl = lowered(PACK);
+    // A literal index alone cannot fix the contents of a mutable array.
+    let definitions = bpl
+        .lines()
+        .filter(|line| line.starts_with("hideable axiom") && line.contains(".Pack("));
+    assert_eq!(definitions.count(), 1);
+    assert!(
+        bpl.lines()
+            .any(|line| line.contains(" := ") && line.contains(".Pack($LS($LZ),"))
+    );
+    assert!(
+        bpl.lines()
+            .any(|line| line.trim_start().starts_with("assert ")
+                && line.contains("forall ")
+                && line.contains(".Pack($LS($LS($LZ)),"))
+    );
+    check(
+        PACK,
+        ExitValue::Success,
+        "\nDafny program verifier finished with 3 verified, 0 errors\n",
+    );
+}
+
+#[test]
+fn recursive_postcondition_prefers_an_independent_trigger_and_respects_explicit_ones() {
+    fn consequence(bpl: &str) -> &str {
+        bpl.lines()
+            .find(|line| {
+                line.starts_with("axiom ")
+                    && line.contains(".Pack#canCall(")
+                    && line.contains("bvand(")
+            })
+            .expect("consequence")
+    }
+    let only_self = lowered(&PACK.replace("(if a[k] then 1 else 0)", "1"));
+    assert!(
+        consequence(&only_self)
+            .matches("{ _module.__default.Pack(")
+            .count()
+            > 1
+    );
+    let auto = lowered(PACK);
+    let manual = lowered(&PACK.replace("forall k ::", "forall k {:trigger Pack(a,k)} ::"));
+    // The outer axiom still needs Pack. Only the inferred inner pattern
+    // should rely on the array read instead of requesting another expansion.
+    assert_eq!(
+        consequence(&auto)
+            .matches("{ _module.__default.Pack(")
+            .count(),
+        1
+    );
+    assert!(consequence(&auto).contains("{ read("));
+    assert!(
+        consequence(&manual)
+            .matches("{ _module.__default.Pack(")
+            .count()
+            > 1
+    );
+    assert!(!consequence(&manual).contains("{ read("));
+}
+
+#[test]
+fn wrong_bit_position_fails_the_recursive_contract() {
+    check(
+        &PACK.replace("bit << n", "bit << 0"),
+        ExitValue::VerificationError,
+        r"<stdin>(10,37): Error: a postcondition could not be proved on this return path
+   |
+10 |   if n == 0 then bit else (bit << 0) + Pack(a, n - 1)
+   |                                      ^
+
+<stdin>(6,10): Related location: this is the postcondition that could not be proved
+  |
+6 |   ensures forall k :: 0 <= k < n ==>
+  |           ^^^^^^
+
+
+Dafny program verifier finished with 2 verified, 1 error
+",
+    );
+}
+
+#[test]
+fn a_recursive_contract_does_not_prove_the_opposite_bit() {
+    check(
+        &PACK.replace(
+            "ensures (Pack(a, k) >> k) & 1 ==",
+            "ensures (Pack(a, k) >> k) & 1 !=",
+        ),
+        ExitValue::VerificationError,
+        r"<stdin>(16,0): Error: a postcondition could not be proved on this return path
+   |
+16 | {
+   | ^
+
+<stdin>(15,32): Related location: this is the postcondition that could not be proved
+   |
+15 |   ensures (Pack(a, k) >> k) & 1 != (if a[k] then 1 else 0)
+   |                                 ^^
+
+
+Dafny program verifier finished with 2 verified, 1 error
+",
+    );
+}

@@ -1,7 +1,7 @@
 //! Findings of the bug audit in options that had no effect (package WP-43).
 //!
-//! Each file `fixtures/options/*.expect` has the arguments and the answer of Dafny 4.11.0 without the
-//! source snippets.
+//! Each file `fixtures/options/*.expect` has the arguments and the output without snippets.
+//! The fixtures started on Dafny 4.11.0. The `assume` warning follows the pinned nightly.
 #![allow(clippy::unwrap_used)]
 
 use std::fmt::Write as _;

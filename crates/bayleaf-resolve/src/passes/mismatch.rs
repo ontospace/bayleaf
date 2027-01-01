@@ -79,10 +79,10 @@ impl Callee {
     }
 }
 
-fn literal_kind(value: &TypedExpr) -> Option<String> {
+pub(super) fn literal_kind(value: &TypedExpr) -> Option<String> {
     let kind = match &value.kind {
         TypedExprKind::IntLit(..) => "integer",
-        TypedExprKind::RealLit(..) => "real",
+        TypedExprKind::RealLit(..) => "decimal",
         TypedExprKind::BoolLit(..) => "boolean",
         TypedExprKind::CharLit(..) => "character",
         TypedExprKind::StringLit(text, ..) => return Some(format!("string literal \"{text}\"")),

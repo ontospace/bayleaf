@@ -113,7 +113,9 @@ mod tests {
         );
         assert_eq!(id("unresolved identifier: y"), None);
         #[allow(clippy::literal_string_with_formatting_args)]
-        let assume_id = id("assume statement has no {:axiom} annotation");
+        let assume_id = id(
+            "program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})",
+        );
         assert_eq!(assume_id, Some("r_assume_statement_without_axiom"));
         assert_eq!(
             id("sorry, arrays of that many dimensions (99999999999) are not supported"),

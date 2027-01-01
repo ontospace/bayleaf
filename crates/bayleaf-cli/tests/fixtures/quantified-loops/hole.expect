@@ -1,0 +1,7 @@
+hole.dfy(10,17): Error: destructor 'value' can only be applied to datatype values constructed by 'Entry'
+   |
+10 |     var n := row.value;
+   |                  ^^^^^
+
+
+Dafny program verifier finished with 0 verified, 1 error

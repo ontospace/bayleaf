@@ -1,0 +1,61 @@
+invalid-unary.dfy(2,12): Error: type of unary - must be of a numeric or bitvector type (instead got bool)
+  |
+2 |   var p := -true;
+  |             ^^^^
+
+invalid-unary.dfy(3,11): Error: logical/bitwise negation expects a boolean or bitvector argument (instead got int)
+  |
+3 |   var q := !2;
+  |            ^
+
+invalid-unary.dfy(4,12): Error: type of unary - must be of a numeric or bitvector type (instead got string)
+  |
+4 |   var r := -s;
+  |             ^
+
+invalid-unary.dfy(5,11): Error: logical/bitwise negation expects a boolean or bitvector argument (instead got string)
+  |
+5 |   var t := !s;
+  |            ^
+
+invalid-unary.dfy(6,12): Error: type of unary - must be of a numeric or bitvector type (instead got bool)
+  |
+6 |   var u := -(s == s);
+  |             ^
+
+invalid-unary.dfy(7,12): Error: type of unary - must be of a numeric or bitvector type (instead got seq<int>)
+  |
+7 |   var v := -[1];
+  |             ^
+
+invalid-unary.dfy(8,12): Error: type of unary - must be of a numeric or bitvector type (instead got ORDINAL)
+  |
+8 |   var w := -o;
+  |             ^
+
+invalid-unary.dfy(9,12): Error: type of unary - must be of a numeric or bitvector type (instead got T)
+  |
+9 |   var a := -x;
+  |             ^
+
+invalid-unary.dfy(10,12): Error: type of unary - must be of a numeric or bitvector type (instead got bool)
+   |
+10 |   var c := -b;
+   |             ^
+
+invalid-unary.dfy(11,11): Error: logical/bitwise negation expects a boolean or bitvector argument (instead got fp32)
+   |
+11 |   var d := !f;
+   |            ^
+
+invalid-unary.dfy(12,12): Error: logical/bitwise negation expects a boolean or bitvector argument (instead got int)
+   |
+12 |   var e := !!3;
+   |             ^
+
+invalid-unary.dfy(12,11): Error: logical/bitwise negation expects a boolean or bitvector argument (instead got int)
+   |
+12 |   var e := !!3;
+   |            ^
+
+12 resolution/type errors detected in invalid-unary.dfy

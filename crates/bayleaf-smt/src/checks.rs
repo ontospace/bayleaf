@@ -7,6 +7,7 @@ use bayleaf_vc::VcParts;
 /// The numbers from zero are the assertions of the VC. The numbers after them are the parts of the
 /// assertions with more than one check.
 pub struct Checks<'a> {
+    pub(crate) model_limit: usize,
     flag_names: &'a [String],
     ranges: &'a [Range<usize>],
     part_flags: &'a [String],
@@ -19,6 +20,7 @@ impl<'a> Checks<'a> {
     #[must_use]
     pub const fn new(flag_names: &'a [String]) -> Self {
         Self {
+            model_limit: crate::strategy::ERROR_LIMIT,
             flag_names,
             ranges: &[],
             part_flags: &[],
@@ -33,6 +35,9 @@ impl<'a> Checks<'a> {
         parts_smt2: &'a (dyn Fn() -> Option<String> + Sync),
     ) -> Self {
         Self {
+            // Prepared conditions may serve several reporting limits through
+            // the same cache entry, including --error-limit 0.
+            model_limit: usize::MAX,
             flag_names,
             ranges: parts.ranges.as_slice(),
             part_flags: parts.flag_names.as_slice(),

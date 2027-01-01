@@ -1,7 +1,7 @@
 resolve verbose/warnings.dfy --verbose
 warnings.dfy(1,44): Warning: constructors no longer need 'this' to be listed in modifies clauses (ID: g_deprecated_this_in_constructor_modifies_clause)
 warnings.dfy(4,47): Warning: timeLimitMultiplier annotation overrides timeLimit annotation (ID: rw_timelimit_multiplier)
-warnings.dfy(2,30): Warning: assume statement has no {:axiom} annotation (ID: r_assume_statement_without_axiom)
+warnings.dfy(2,30): Warning: program contains an assume statement (to suppress this warning, annotate the statement with {:axiom}) (ID: r_assume_statement_without_axiom)
 warnings.dfy(2,52): Warning: the quantifier has the form 'exists x :: A ==> B', which most often is a typo for 'exists x :: A && B'; if you think otherwise, rewrite as 'exists x :: (A ==> B)' or 'exists x :: !A || B' to suppress this warning (ID: r_exists_quantifier_warning)
 warnings.dfy(2,52): Warning: Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification. To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
 Compilation failed because warnings were found and --allow-warnings is false

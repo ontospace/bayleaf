@@ -328,6 +328,23 @@ fn and(left: BoogieExpr, right: BoogieExpr) -> BoogieExpr {
 }
 
 impl MeasureStep {
+    /// Induction ranges only over smaller values in the well-founded part of the order.
+    /// Unlike a termination check, this bounds the *new* numeric value.
+    pub(super) fn for_induction(
+        ctx: &LowerCtx<'_>,
+        ty: &Ty,
+        new: &BoogieExpr,
+        old: &BoogieExpr,
+    ) -> Self {
+        let mut step = Self::new(ctx, ty, new, old);
+        if step.bound.is_some()
+            && let Some((bound, _)) = Self::new(ctx, ty, old, new).bound
+        {
+            step.less = BoogieExpr::and(bound, step.less);
+        }
+        step
+    }
+
     pub(super) fn new(ctx: &LowerCtx<'_>, ty: &Ty, new: &BoogieExpr, old: &BoogieExpr) -> Self {
         let ty = ty.unwrap_newtype_and_subset_base();
         let bin = |op, l: &BoogieExpr, r: &BoogieExpr| BoogieExpr::bin(op, l.clone(), r.clone());
@@ -350,11 +367,12 @@ impl MeasureStep {
             bound: None,
         };
         let subset = |prefix: &str, n: BoogieExpr, o: BoogieExpr| {
-            let sub = BoogieExpr::app(format!("{prefix}#Subset"), vec![n.clone(), o.clone()]);
+            let less = super::expr::subset_rel(prefix, true, n.clone(), o.clone());
+            let at_most = super::expr::subset_rel(prefix, false, n.clone(), o.clone());
             let eq = BoogieExpr::app(format!("{prefix}#Equal"), vec![n, o]);
             Self {
-                less: BoogieExpr::and(sub.clone(), BoogieExpr::not(eq.clone())),
-                at_most: sub,
+                less,
+                at_most,
                 eq,
                 bound: None,
             }
@@ -605,6 +623,28 @@ pub(super) fn measure_of_call(ctx: &LowerCtx<'_>, new: Clause<'_>, old: Clause<'
         })
 }
 
+/// Calls check that each numeric component is bounded before checking strict
+/// descent. The caller can therefore report the exact failing clause, even
+/// when both assertions fail on different paths. A shorter caller tuple ends
+/// with an implicit top element, so equality of the prefix suffices.
+pub(super) fn call_checks(
+    ctx: &LowerCtx<'_>,
+    new: Clause<'_>,
+    old: Clause<'_>,
+) -> (Vec<(usize, String, BoogieExpr)>, BoogieExpr) {
+    let steps = clause_steps(ctx, new, old);
+    let descent = if steps.len() == old.0.len() && old.0.len() < new.0.len() {
+        measure_at_most(&steps)
+    } else {
+        measure_decreases(&steps)
+    };
+    let bounds = measure_bounds(&steps, "")
+        .into_iter()
+        .map(|(k, message, check)| (k, message, with_rank_fact(new.1, old.1, check)))
+        .collect();
+    (bounds, with_rank_fact(new.1, old.1, descent))
+}
+
 /// `term`, with `sequence_rank_fact` if the clauses have sequences.
 pub(super) fn with_rank_fact(new: &[Ty], old: &[Ty], term: BoogieExpr) -> BoogieExpr {
     let is_seq = |ty: &Ty| matches!(ty.unwrap_newtype_and_subset_base(), Ty::Seq(_));
@@ -632,7 +672,10 @@ pub(super) fn measure_of_override(
 
 /// The checks that each component has a lower bound where the measure uses it, with the index of
 /// the component and Dafny's text.
-pub(super) fn measure_bounds(steps: &[MeasureStep]) -> Vec<(usize, String, BoogieExpr)> {
+pub(super) fn measure_bounds(
+    steps: &[MeasureStep],
+    suffix: &str,
+) -> Vec<(usize, String, BoogieExpr)> {
     let mut out = Vec::new();
     for (k, step) in steps.iter().enumerate() {
         let Some((bound, zero)) = &step.bound else {
@@ -648,9 +691,7 @@ pub(super) fn measure_bounds(steps: &[MeasureStep]) -> Vec<(usize, String, Boogi
         };
         out.push((
             k,
-            format!(
-                "decreases {component} must be bounded below by {zero} at end of loop iteration"
-            ),
+            format!("decreases {component} must be bounded below by {zero}{suffix}"),
             BoogieExpr::or(bounded, step.eq.clone()),
         ));
     }

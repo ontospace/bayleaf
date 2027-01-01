@@ -1,0 +1,12 @@
+witness-both.dfy(5,4): Error: assertion could not be proved
+  |
+5 |     assert forall i :: 0 <= i < |values| ==> values[i] >= 2;
+  |     ^^^^^^
+
+witness-both.dfy(7,4): Error: assertion could not be proved
+  |
+7 |     assert forall j :: 0 <= j < |values| ==> values[j] <= 1;
+  |     ^^^^^^
+
+
+Dafny program verifier finished with 0 verified, 2 errors

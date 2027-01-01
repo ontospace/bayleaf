@@ -558,6 +558,88 @@ method Use() returns (r: Result<int>) {
 }
 
 #[test]
+fn a_negated_postcondition_keeps_the_origin_of_the_checked_proposition() {
+    let source = r"function Bad(b: bool): bool
+  ensures !!b
+{ !!b }
+";
+    let options = &["--type-system-refresh=true"];
+    let (exit, out) = verify_src(options, source);
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert_eq!(
+        out,
+        r"<stdin>(3,2): Error: a postcondition could not be proved on this return path
+  |
+3 | { !!b }
+  |   ^
+
+<stdin>(2,12): Related location: this is the postcondition that could not be proved
+  |
+2 |   ensures !!b
+  |             ^
+
+
+Dafny program verifier finished with 0 verified, 1 error
+"
+    );
+    let valid = source.replace("ensures !!b", "ensures Bad(b) == !!b");
+    assert_verify_ok(options, &valid, "double negation of the same variable");
+}
+
+fn check_generic_rank_comparison(source: &str) {
+    let typed = source
+        .replace("Nil <", "List<T>.Nil <")
+        .replace("> Nil", "> List<T>.Nil");
+    for (options, left, right) in [
+        (&[][..], "", ""),
+        (
+            &["--type-system-refresh=true"][..],
+            " ('List<?0>')",
+            " ('List<?2>')",
+        ),
+    ] {
+        let (exit, out) = verify_src(options, source);
+        assert_eq!(exit, ExitValue::DafnyError, "{out}");
+        assert_eq!(
+            out,
+            format!(
+                r"<stdin>(4,10): Error: the type{left} of this expression is underspecified
+  |
+4 |   assert (Nil < xs) <==> (xs > Nil);
+  |           ^^^
+
+<stdin>(4,31): Error: the type{right} of this expression is underspecified
+  |
+4 |   assert (Nil < xs) <==> (xs > Nil);
+  |                                ^^^
+
+2 resolution/type errors detected in <stdin>
+"
+            )
+        );
+        let (exit, out) = verify_src(options, &typed);
+        assert_eq!(exit, ExitValue::Success, "{out}");
+        assert_eq!(
+            out,
+            "\nDafny program verifier finished with 1 verified, 0 errors\n"
+        );
+        let (exit, out) = verify_src(options, &typed.replace("xs >", "xs <"));
+        assert_eq!(exit, ExitValue::VerificationError, "{out}");
+        assert_eq!(
+            out,
+            r"<stdin>(4,2): Error: assertion could not be proved
+  |
+4 |   assert (List<T>.Nil < xs) <==> (xs < List<T>.Nil);
+  |   ^^^^^^
+
+
+Dafny program verifier finished with 0 verified, 1 error
+"
+        );
+    }
+}
+
+#[test]
 fn smt_regressions_traits_bv_and_rank() {
     assert_verify_ok(
         &[],
@@ -604,16 +686,13 @@ lemma Test(a: B) {
         "bitvector complement in newtype constraint",
     );
 
-    assert_verify_ok(
-        &[],
-        r"
+    let rank = r"
 datatype List<T> = Nil | Cons(head: T, tail: List<T>)
 lemma Test<T>(xs: List<T>) {
   assert (Nil < xs) <==> (xs > Nil);
 }
-",
-        "generic datatype rank ordering",
-    );
+";
+    check_generic_rank_comparison(rank);
 
     assert_verify_ok(
         &[],
@@ -1513,9 +1592,7 @@ lemma OlderPathAlloc(src: Cell, p: PathG, dst: Cell, S: set<Cell>)
 
 #[test]
 fn old_triggers_frame_anchor_defass_and_set_extensionality() {
-    assert_verify_ok(
-        &[],
-        r"
+    let source = r"
 method FlipPrefix(a: array<int>)
   modifies a
   ensures forall i :: 0 <= i < a.Length ==> a[i] == old(a[a.Length - 1 - i])
@@ -1567,7 +1644,19 @@ method SetNeqSkolem(Q: set<int>, x: int) returns (y: int)
 {
   y :| y in Q - {x};
 }
-",
+";
+    // The inferred membership pattern on the existential prevents a
+    // witness based on Q alone. Check the original program and the same
+    // proof with the cardinality identity that supplies the missing fact.
+    let (exit, output) = verify_src(&["--show-snippets:false"], source);
+    assert_eq!(exit, ExitValue::VerificationError, "{output}");
+    assert!(output.ends_with(
+        "<stdin>(51,4): Error: cannot establish the existence of LHS values that satisfy the such-that predicate\n\nDafny program verifier finished with 6 verified, 1 error\n"
+    ), "{output}");
+    let proof = source.replace("  y :|", "  assert |Q - {x}| + 1 == |Q|;\n  y :|");
+    assert_verify_ok(
+        &[],
+        &proof,
         "old() triggers, function frame anchor across fresh alloc, existential guard defass, Set#Equal Skolem witness",
     );
 }
@@ -2991,6 +3080,7 @@ method Check() {
 #[test]
 #[allow(clippy::literal_string_with_formatting_args)]
 fn assume_checks_definite_assignment_and_axiom_warnings() {
+    let warning = "program contains an assume statement (to suppress this warning, annotate the statement with {:axiom})";
     let uninit = r"
 method M() {
   var order_id: int;
@@ -2999,34 +3089,22 @@ method M() {
 ";
     let (exit, out_s) = verify_src(&["--allow-warnings"], uninit);
     assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
-    assert!(
-        out_s.contains("assume statement has no {:axiom} annotation"),
-        "out={out_s}"
-    );
+    assert!(out_s.contains(warning), "out={out_s}");
     assert!(out_s.contains("order_id"), "out={out_s}");
     assert!(out_s.contains("definite-assignment"), "out={out_s}");
 
     let bare = "method M() { assume true; }";
     let (exit_def, out_def) = resolve_src(bare, &[]);
     assert_eq!(exit_def, ExitValue::DafnyError, "out={out_def}");
-    assert!(
-        out_def.contains("assume statement has no {:axiom} annotation"),
-        "out={out_def}"
-    );
+    assert!(out_def.contains(warning), "out={out_def}");
 
     let (exit_allow_warn, out_allow_warn) = resolve_src(bare, &["--allow-warnings"]);
     assert_eq!(exit_allow_warn, ExitValue::Success, "out={out_allow_warn}");
-    assert!(
-        out_allow_warn.contains("assume statement has no {:axiom} annotation"),
-        "out={out_allow_warn}"
-    );
+    assert!(out_allow_warn.contains(warning), "out={out_allow_warn}");
 
     let (exit_allow_ax, out_allow_ax) = resolve_src(bare, &["--allow-axioms"]);
     assert_eq!(exit_allow_ax, ExitValue::Success, "out={out_allow_ax}");
-    assert!(
-        !out_allow_ax.contains("assume statement has no {:axiom} annotation"),
-        "out={out_allow_ax}"
-    );
+    assert!(!out_allow_ax.contains(warning), "out={out_allow_ax}");
 
     let (exit_annot, out_annot) = resolve_src("method M() { assume {:axiom} true; }", &[]);
     assert_eq!(exit_annot, ExitValue::Success, "out={out_annot}");
@@ -3034,10 +3112,7 @@ method M() {
 
     let (exit_cap, out_cap) = resolve_src("method M() { assume {:Axiom} true; }", &[]);
     assert_eq!(exit_cap, ExitValue::DafnyError, "out={out_cap}");
-    assert!(
-        out_cap.contains("assume statement has no {:axiom} annotation"),
-        "out={out_cap}"
-    );
+    assert!(out_cap.contains(warning), "out={out_cap}");
 }
 
 #[test]

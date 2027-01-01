@@ -142,3 +142,135 @@ fn verify_only_interactions_with_verify_false_axiom_and_invalid_args() {
         "out={out}"
     );
 }
+
+fn verify_assert_only(src: &str) -> (ExitValue, String) {
+    run(
+        &[
+            "verify",
+            "--allow-warnings",
+            "--no-cache",
+            "--show-snippets:false",
+            "--stdin",
+        ],
+        Some(src),
+    )
+}
+
+#[test]
+fn assertion_only_in_prefix_lemma_checks_the_selected_statement() {
+    let src =
+        include_str!("fixtures/options/warn/prefix-1.dfy").replace("old(1) == 1", "old(1) != 1");
+    let (exit, out) = verify_assert_only(&src);
+    assert_eq!(exit, ExitValue::Success, "{out}");
+    assert!(
+        out.ends_with("Dafny program verifier finished with 2 verified, 0 errors\n"),
+        "{out}"
+    );
+
+    let selected = src.replace("assert {:only} true;", "assert {:only} false;");
+    let (exit, out) = verify_assert_only(&selected);
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert!(
+        out.contains("(11,22): Error: assertion could not be proved"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("Dafny program verifier finished with 1 verified, 1 error\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn assertion_only_assumes_unselected_checks_and_preserves_siblings() {
+    let (exit, out) = verify_assert_only(concat!(
+        "method Focus(x: int) requires 2 / x == 1 ensures false {\n",
+        "  assert x > 10;\n",
+        "  assert {:only} x > 5;\n",
+        "  var y := 1 / 0;\n",
+        "}\n",
+        "method Other(x: int) { assert x > 5; }\n",
+    ));
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert!(
+        out.contains("(6,23): Error: assertion could not be proved"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("Dafny program verifier finished with 1 verified, 1 error\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn assertion_only_ranges_respect_nested_proofs_and_boundaries() {
+    let (exit, out) = verify_assert_only(
+        r#"method Ranges(x: int) ensures false {
+  assert x >= 1;
+  assert {:only "after"} x >= 2;
+  assert x >= 3;
+  assert {:only "before"} x >= 4;
+  assert x >= 5;
+}
+method Nested(x: int) ensures false {
+  assert {:only} x >= 5 by {
+    assert x >= 1;
+    assert {:only "after"} x >= 2;
+    assert x >= 3;
+  }
+  assert x >= 6;
+}
+"#,
+    );
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    for at in ["(3,2)", "(4,2)", "(5,2)", "(11,4)", "(12,4)"] {
+        assert!(
+            out.contains(&format!("{at}: Error: assertion could not be proved")),
+            "{out}"
+        );
+    }
+    assert!(
+        out.ends_with("Dafny program verifier finished with 0 verified, 5 errors\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn assertion_only_preserves_function_postconditions() {
+    let (exit, out) = verify_assert_only(concat!(
+        "function F(): int ensures false { assert {:only} true; 1 }\n",
+        "function G(): int { assert {:only} true; assert false; 1 }\n",
+        "const K: int := assert {:only} true; assert false; 1\n",
+        "function H(): int { 2 } by method { assert {:only} true; return 1; }\n",
+    ));
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert!(
+        out.contains("(1,55): Error: a postcondition could not be proved on this return path"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("Dafny program verifier finished with 3 verified, 1 error\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn assertion_only_uses_the_last_attribute_for_selection_and_warnings() {
+    let (exit, out) = verify_assert_only(
+        r#"method Duplicate(i: int) {
+  assert i >= 1;
+  assert {:only "before"} {:only "after"} i >= 2;
+  assert i >= 3;
+}
+"#,
+    );
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert_eq!(
+        out,
+        concat!(
+            "<stdin>(3,28): Warning: Assertion with {:only} temporarily transforms other assertions into assumptions\n",
+            "<stdin>(3,2): Error: assertion could not be proved\n",
+            "<stdin>(4,2): Error: assertion could not be proved\n",
+            "\nDafny program verifier finished with 0 verified, 2 errors\n",
+        )
+    );
+}

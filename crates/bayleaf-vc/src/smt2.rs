@@ -8,6 +8,14 @@ use bayleaf_core::DafnyOptions;
 use crate::prune::PrunedDecls;
 use crate::wp::VcPlan;
 
+use crate::smt2_witness;
+
+/// The control-flow function in a counterexample projection.
+pub const DIAGNOSTIC_LABEL: &str = "ControlFlow";
+/// Boogie assigns the last assertion label 1, then names its block,
+/// then visits preceding assertions in reverse order.
+pub const DIAGNOSTIC_BLOCK: i64 = 2;
+
 const BASE_Z3_OPTIONS: &str = "\
 (set-option :print-success false)
 (set-info :smt-lib-version 2.6)
@@ -96,7 +104,7 @@ const ARRAY_MAPS: &str = "\
 
 /// Writes the definitions of the maps at `start` if the text after it uses them. The other queries
 /// stay without them: an unused axiom or symbol changes the order of the proof search.
-fn insert_map_theories(out: &mut String, start: usize) {
+pub(super) fn insert_map_theories(out: &mut String, start: usize) {
     let uses = |name| out.get(start..).is_some_and(|text| text.contains(name));
     let (uses_heap, uses_sets, uses_multisets, uses_maps) = (
         uses("DafnyHeap"),
@@ -490,7 +498,11 @@ fn write_plan_tail_with_declared(
         out.push_str("))\n");
     }
     out.push_str("(assert ");
-    write_smt_expr(out, &plan.goal_formula);
+    if let Some(goal) = smt2_witness::shared_goal(plan) {
+        write_shared_goal(out, goal);
+    } else {
+        write_smt_expr(out, &plan.goal_formula);
+    }
     out.push_str(")\n");
     for tid in &plan.track_ids {
         out.push_str("(assert (! ");
@@ -500,6 +512,35 @@ fn write_plan_tail_with_declared(
         out.push_str("))\n");
     }
     out.push_str("(check-sat)\n");
+}
+
+fn write_shared_goal(out: &mut String, goal: smt2_witness::SharedGoal<'_>) {
+    // Every term copied below comes from the already emitted equations.
+    // Pick a fresh bound name, including with respect to nullary functions.
+    let mut index = "bayleaf_goal_index".to_owned();
+    while out.contains(&index) {
+        index.push('_');
+    }
+    out.push_str("(exists ((");
+    write_smt_sym(out, &index);
+    out.push_str(" Int)) (or");
+    for name in goal.names {
+        out.push(' ');
+        if let Some(&(binder, body)) = goal.targets.get(name) {
+            out.push_str("(and ");
+            write_smt_sym(out, name);
+            out.push_str(" (not (let ((");
+            write_smt_sym(out, binder);
+            out.push(' ');
+            write_smt_sym(out, &index);
+            out.push_str(")) ");
+            write_smt_expr(out, body);
+            out.push_str(")))");
+        } else {
+            write_smt_sym(out, name);
+        }
+    }
+    out.push_str("))");
 }
 
 /// Emit every non-axiom declaration in dependency order: sorts, constants and their `distinct`
@@ -848,6 +889,20 @@ pub fn emit_wp_smt2_cached(
         return None;
     }
     let wp_goal = plan.wp_goal.as_ref()?;
+    let (mut out, start) = query_prefix(plan, pruned, cache, opts);
+    out.push_str("(assert ");
+    write_smt_expr(&mut out, wp_goal);
+    out.push_str(")\n(check-sat)\n");
+    insert_map_theories(&mut out, start);
+    Some(out)
+}
+
+pub(super) fn query_prefix(
+    plan: &VcPlan,
+    pruned: &PrunedDecls<'_>,
+    cache: &DeclSmtCache<'_>,
+    opts: &DafnyOptions,
+) -> (String, usize) {
     let mut out = String::with_capacity(32_768);
     write_header_options(&mut out, plan, opts);
     let start = out.len();
@@ -865,11 +920,7 @@ pub fn emit_wp_smt2_cached(
         write_smt_sort(&mut out, vsort);
         out.push_str(")\n");
     }
-    out.push_str("(assert ");
-    write_smt_expr(&mut out, wp_goal);
-    out.push_str(")\n(check-sat)\n");
-    insert_map_theories(&mut out, start);
-    Some(out)
+    (out, start)
 }
 
 #[must_use]
@@ -1152,31 +1203,40 @@ fn write_smt_sort(out: &mut String, sort: &BoogieSort) {
     }
 }
 
-fn write_smt_expr(out: &mut String, expr: &BoogieExpr) {
+pub(super) fn write_smt_expr(out: &mut String, expr: &BoogieExpr) {
     write_smt_expr_prefixed(out, expr, "", &HashSet::new(), &mut Vec::new());
 }
 
-fn is_valid_smt_pattern(expr: &BoogieExpr) -> bool {
+/// Z3 expands SMT lets before validating a pattern. A syntactically simple
+/// variable in the pattern can therefore stand for a forbidden expression.
+struct SmtBinding<'a> {
+    name: &'a str,
+    forbidden_in_pattern: bool,
+}
+
+fn is_valid_smt_pattern(expr: &BoogieExpr, scope: &[SmtBinding<'_>]) -> bool {
     match expr {
         BoogieExpr::App(_, args) => {
-            !args.is_empty() && !args.iter().any(has_forbidden_pattern_node)
+            !args.is_empty() && !args.iter().any(|e| has_forbidden_pattern_node(e, scope))
         }
         BoogieExpr::Select(a, i) => {
-            !has_forbidden_pattern_node(a) && !has_forbidden_pattern_node(i)
+            !has_forbidden_pattern_node(a, scope) && !has_forbidden_pattern_node(i, scope)
         }
         _ => false,
     }
 }
 
-fn has_forbidden_pattern_node(expr: &BoogieExpr) -> bool {
+fn has_forbidden_pattern_node(expr: &BoogieExpr, scope: &[SmtBinding<'_>]) -> bool {
     match expr {
         BoogieExpr::Quant { .. } | BoogieExpr::Let(_, _) | BoogieExpr::Ite(_, _, _) => true,
-        BoogieExpr::Unary(op, e) => matches!(op, BUnOp::Not) || has_forbidden_pattern_node(e),
+        BoogieExpr::Unary(op, e) => {
+            matches!(op, BUnOp::Not) || has_forbidden_pattern_node(e, scope)
+        }
         BoogieExpr::BvZeroExtend(_, e)
         | BoogieExpr::BvExtract(_, _, e)
         | BoogieExpr::BvToInt(e)
         | BoogieExpr::IntToBv(_, e)
-        | BoogieExpr::ConstArray(_, _, e) => has_forbidden_pattern_node(e),
+        | BoogieExpr::ConstArray(_, _, e) => has_forbidden_pattern_node(e, scope),
         BoogieExpr::Binary(op, l, r) => {
             matches!(
                 op,
@@ -1194,23 +1254,29 @@ fn has_forbidden_pattern_node(expr: &BoogieExpr) -> bool {
                     | BBinOp::BvULe
                     | BBinOp::BvUGt
                     | BBinOp::BvUGe
-            ) || has_forbidden_pattern_node(l)
-                || has_forbidden_pattern_node(r)
+            ) || has_forbidden_pattern_node(l, scope)
+                || has_forbidden_pattern_node(r, scope)
         }
-        BoogieExpr::App(_, args) => args.iter().any(has_forbidden_pattern_node),
-        BoogieExpr::Select(a, i) => has_forbidden_pattern_node(a) || has_forbidden_pattern_node(i),
+        BoogieExpr::App(_, args) => args.iter().any(|e| has_forbidden_pattern_node(e, scope)),
+        BoogieExpr::Select(a, i) => {
+            has_forbidden_pattern_node(a, scope) || has_forbidden_pattern_node(i, scope)
+        }
         BoogieExpr::Store(a, i, v) => {
-            has_forbidden_pattern_node(a)
-                || has_forbidden_pattern_node(i)
-                || has_forbidden_pattern_node(v)
+            has_forbidden_pattern_node(a, scope)
+                || has_forbidden_pattern_node(i, scope)
+                || has_forbidden_pattern_node(v, scope)
         }
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
         | BoogieExpr::Fp32Lit(_)
         | BoogieExpr::Fp64Lit(_)
-        | BoogieExpr::BvLit(_, _)
-        | BoogieExpr::Var(_) => false,
+        | BoogieExpr::BvLit(_, _) => false,
+        BoogieExpr::Var(name) => scope
+            .iter()
+            .rev()
+            .find(|bound| bound.name == name)
+            .is_some_and(|bound| bound.forbidden_in_pattern),
     }
 }
 
@@ -1259,7 +1325,7 @@ fn write_smt_expr_prefixed<'a>(
     expr: &'a BoogieExpr,
     prefix: &str,
     locals: &HashSet<&str>,
-    shadowed: &mut Vec<&'a str>,
+    shadowed: &mut Vec<SmtBinding<'a>>,
 ) {
     match expr {
         BoogieExpr::BoolLit(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -1300,7 +1366,7 @@ fn write_smt_expr_prefixed<'a>(
             out.push(')');
         }
         BoogieExpr::Var(name) => {
-            if locals.contains(name.as_str()) && !shadowed.contains(&name.as_str()) {
+            if locals.contains(name.as_str()) && !shadowed.iter().any(|bound| bound.name == name) {
                 write_smt_sym_prefixed(out, prefix, name);
             } else {
                 write_smt_sym(out, name);
@@ -1433,8 +1499,14 @@ fn write_smt_expr_prefixed<'a>(
             }
             out.push_str(") ");
             let prev = shadowed.len();
-            for (n, _) in binds {
-                shadowed.push(n.as_str());
+            // The bindings of one SMT let are simultaneous. Resolve every
+            // right-hand side in the outer scope, even if a name is reused.
+            for (name, value) in binds {
+                let forbidden_in_pattern = has_forbidden_pattern_node(value, &shadowed[..prev]);
+                shadowed.push(SmtBinding {
+                    name,
+                    forbidden_in_pattern,
+                });
             }
             write_smt_expr_prefixed(out, body, prefix, locals, shadowed);
             shadowed.truncate(prev);
@@ -1464,13 +1536,17 @@ fn write_smt_expr_prefixed<'a>(
             }
             out.push_str(") ");
             let prev = shadowed.len();
-            for (n, _) in vars {
-                shadowed.push(n.as_str());
+            for (name, _) in vars {
+                shadowed.push(SmtBinding {
+                    name,
+                    forbidden_in_pattern: false,
+                });
             }
             let valid_triggers: Vec<&[BoogieExpr]> = triggers
                 .iter()
                 .filter_map(|tg| {
-                    if !tg.is_empty() && tg.iter().all(is_valid_smt_pattern) {
+                    if !tg.is_empty() && tg.iter().all(|term| is_valid_smt_pattern(term, shadowed))
+                    {
                         Some(tg.as_slice())
                     } else {
                         None
@@ -1573,6 +1649,47 @@ fn fp_smt_define_fun(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trigger_expansion_respects_simultaneous_let_bindings_and_quantifier_shadowing() {
+        let bad = BoogieExpr::Ite(
+            Box::new(BoogieExpr::var("guard")),
+            Box::new(BoogieExpr::int(1)),
+            Box::new(BoogieExpr::int(2)),
+        );
+        let x = BoogieExpr::var("x");
+        let term =
+            |name: &str, arg: &str| BoogieExpr::app(name, vec![x.clone(), BoogieExpr::var(arg)]);
+        let quant = BoogieExpr::forall(
+            vec![("x".to_owned(), BoogieSort::Int)],
+            vec![
+                vec![term("Sibling", "x"), term("Captured", "prior")],
+                vec![term("Valid", "n")],
+                vec![term("Shadowed", "x")],
+            ],
+            Some(3),
+            BoogieExpr::and(term("Valid", "n"), term("Captured", "prior")),
+        );
+        let inner = BoogieExpr::Let(
+            vec![
+                ("n".to_owned(), BoogieExpr::int(0)),
+                ("prior".to_owned(), BoogieExpr::var("n")),
+            ],
+            Box::new(quant),
+        );
+        let expr = BoogieExpr::Let(
+            vec![("n".to_owned(), bad.clone()), ("x".to_owned(), bad)],
+            Box::new(inner),
+        );
+        let mut script = String::new();
+        write_smt_expr(&mut script, &expr);
+        assert!(script.contains("(and (Valid x n) (Captured x prior))"));
+        assert!(script.contains(":weight 3"));
+        assert!(script.contains(":pattern ((Valid x n))"));
+        assert!(script.contains(":pattern ((Shadowed x x))"));
+        assert!(!script.contains("Sibling"));
+        assert_eq!(script.matches(":pattern").count(), 2);
+    }
 
     #[test]
     fn emit_batched_smt2_prefixes_locals_and_preserves_globals_and_binders() {

@@ -24,8 +24,11 @@ use crate::passes::local_types::{
     join_references, join_values, keep_nulls, keep_pattern_types, needs_downcast,
     resolve_call_args, variance_of,
 };
-use crate::passes::mismatch::{Callee, Target, report, report_value, resolve_value, retarget};
+use crate::passes::mismatch::{
+    Callee, Target, literal_kind, report, report_value, resolve_value, retarget,
+};
 use crate::passes::stmt_resolve::ty_has_proxy;
+use crate::passes::subtraction::may_be_map;
 
 pub(crate) fn apply_mod_opaque_substs(ctx: &ResolverCtx, mod_idx: usize, ty: &Ty) -> Ty {
     let m = &ctx.modules[mod_idx];
@@ -72,6 +75,30 @@ pub(crate) fn resolve_assigned_expr(
     expected: Option<&Ty>,
     assign_span: Option<Span>,
 ) -> TypedExpr {
+    resolve_constrained_expr(
+        ctx,
+        scope,
+        expr,
+        expected,
+        ConstraintSite::Value(assign_span),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ConstraintSite {
+    Value(Option<Span>),
+    /// The context supplies a candidate type for the result of an operator,
+    /// not a separate assignment target for each of its arguments.
+    Operand,
+}
+
+fn resolve_constrained_expr(
+    ctx: &mut ResolverCtx,
+    scope: &mut LocalScope,
+    expr: &Expr,
+    expected: Option<&Ty>,
+    site: ConstraintSite,
+) -> TypedExpr {
     let mut resolved = resolve_expr_inner(ctx, scope, expr, expected);
     keep_nulls(ctx, &mut resolved);
     let has_opaque = !ctx.modules[scope.mod_idx].opaque_subst.is_empty()
@@ -97,14 +124,33 @@ pub(crate) fn resolve_assigned_expr(
                 && !matches!(want, Ty::Error | Ty::Proxy(_))
                 && !is_assignable_subtype_opts(ctx.type_system_refresh, &ctx.program, &got, &want)
             {
-                match assign_span {
-                    Some(span) => ctx.error(
+                match site {
+                    ConstraintSite::Value(Some(span)) => ctx.error(
                         span,
                         format!("RHS (of type {got}) not assignable to LHS (of type {want})"),
                     ),
-                    None => report_value(ctx, &resolved, &got, &want),
+                    ConstraintSite::Value(None) => report_value(ctx, &resolved, &got, &want),
+                    ConstraintSite::Operand => {
+                        // In refreshed inference a literal has a pre-type variable.
+                        // A contextual binding wins even if the literal cannot
+                        // inhabit it. Keep both the binding and the failed check.
+                        // Declarations instead keep their own type, checked at
+                        // the operator and its result's use.
+                        if ctx.type_system_refresh
+                            && let Some(kind) = literal_kind(&resolved)
+                        {
+                            ctx.deferred_operands.push(OperandCheck::Literal {
+                                kind,
+                                target: want.clone(),
+                                span: resolved.span,
+                            });
+                            resolved.ty = want.clone();
+                        }
+                    }
                 }
-                if ctx.unifier.resolve(exp_subst) != want {
+                if matches!(site, ConstraintSite::Value(_))
+                    && ctx.unifier.resolve(exp_subst) != want
+                {
                     // The caller compares the types again.
                     resolved.ty = Ty::Error;
                 }
@@ -2207,6 +2253,20 @@ fn resolve_map_display_expr(
     display
 }
 
+/// The token of a complete operand. The parser records member, call, index
+/// and infix tokens on their expressions. Displays and groups start with
+/// their own delimiter, even if the HIR does not retain the parentheses.
+fn operand_span(expr: &Expr) -> Span {
+    let at = expr.span();
+    let len = match expr {
+        Expr::Paren(..) | Expr::SeqDisplay(..) | Expr::SetDisplay { is_iset: false, .. } => 1,
+        Expr::SetDisplay { is_iset: true, .. } => 4,
+        Expr::MultisetDisplay { .. } => 8,
+        _ => return at,
+    };
+    Span::new(at.file, at.start, at.start + len)
+}
+
 fn resolve_unary_expr(
     ctx: &mut ResolverCtx,
     scope: &mut LocalScope,
@@ -2242,23 +2302,31 @@ fn resolve_unary_expr(
             span,
         };
     }
-    let r = resolve_expr(ctx, scope, expr, expected);
-    let ty = match op {
-        UnOp::Not => {
-            let rt = ctx.unifier.resolve(&r.ty);
-            match rt.unwrap_newtype_and_subset_base() {
-                Ty::BitVec(_) | Ty::Bool => rt,
-                _ => {
-                    let _ = ctx.unifier.unify(&r.ty, &Ty::Bool);
-                    Ty::Bool
-                }
-            }
-        }
-        UnOp::Neg => {
-            let rt = ctx.unifier.resolve(&r.ty);
-            if matches!(rt, Ty::Nat) { Ty::Int } else { rt }
-        }
-        UnOp::BitNot => ctx.unifier.resolve(&r.ty),
+    let r = resolve_constrained_expr(ctx, scope, expr, expected, ConstraintSite::Operand);
+    let operand = ctx.unifier.resolve(&r.ty);
+    if op == UnOp::Neg && matches!(expr, Expr::RealLit(..)) {
+        ctx.program.signed_decimals.insert(span);
+    }
+    if op == UnOp::Neg && matches!(expr, Expr::IntLit(..)) {
+        ctx.program.signed_integers.insert(r.span);
+    }
+    let at = if ctx.type_system_refresh && op != UnOp::Neg {
+        span
+    } else {
+        operand_span(expr)
+    };
+    if !ctx.type_system_refresh && !ty_has_proxy(&operand) {
+        super::operands::check_unary(ctx, op, &operand, at);
+    } else {
+        ctx.deferred_operands.push(OperandCheck::Unary {
+            op,
+            operand: operand.clone(),
+            span: at,
+        });
+    }
+    let ty = match (&op, &operand) {
+        (UnOp::Neg, Ty::Nat) => Ty::Int,
+        _ => operand,
     };
     TypedExpr {
         kind: TypedExprKind::Unary {
@@ -2302,6 +2370,7 @@ fn resolve_chained_rel_expr(
                 .map_or_else(|| resolve_expr(ctx, scope, rhs, None), |(_, e)| e)
         } else {
             let exp_rhs = if matches!(op, BinOp::In | BinOp::NotIn)
+                || independent_order(*op, &prev_ty)
                 || (!needs_expected_context(rhs) && !is_numeric_lit_expr(rhs))
             {
                 None
@@ -2310,16 +2379,13 @@ fn resolve_chained_rel_expr(
             };
             resolve_expr(ctx, scope, rhs, exp_rhs)
         };
-        let prev_is_local = matches!(
-            resolved_ops.last().map_or(&r_first, |(_, e)| e).kind,
-            TypedExprKind::Local(..)
-        );
-        check_rel_binary_operands(ctx, *op, &prev_ty, &r_rhs.ty, prev_is_local, span);
+        let previous = resolved_ops.last().map_or(&r_first, |(_, e)| e);
+        check_rel_binary_operands(ctx, *op, previous, &r_rhs, span);
         if matches!(op, BinOp::In | BinOp::NotIn) {
             let before = resolved_ops
                 .last()
                 .map_or(r_first.span, |(_, e): &(_, TypedExpr)| e.span);
-            ctx.deferred_operands.push(OperandCheck {
+            ctx.deferred_operands.push(OperandCheck::Binary {
                 op: *op,
                 left: prev_ty.clone(),
                 right: r_rhs.ty.clone(),
@@ -3605,7 +3671,7 @@ fn resolve_lambda_expr(
         _ => r_body.ty.clone(),
     };
     let arrow_ty = Ty::Arrow {
-        kind: bayleaf_syntax::ArrowKind::Total,
+        kind: arrow_kind(reads_star || !reads.is_empty(), !reqs.is_empty()),
         params: r_params.iter().map(|p| p.ty.clone()).collect(),
         ret: Box::new(ret),
     };
@@ -5258,12 +5324,16 @@ fn report_unknown_module_member(
 }
 
 fn fn_arrow_kind(f: &crate::model::hir::FunctionHir) -> bayleaf_syntax::ArrowKind {
-    if f.reads_star || !f.reads.is_empty() {
-        bayleaf_syntax::ArrowKind::Total
-    } else if !f.requires.is_empty() {
-        bayleaf_syntax::ArrowKind::Partial
+    arrow_kind(f.reads_star || !f.reads.is_empty(), !f.requires.is_empty())
+}
+
+fn arrow_kind(reads: bool, requires: bool) -> ArrowKind {
+    if reads {
+        ArrowKind::Total
+    } else if requires {
+        ArrowKind::Partial
     } else {
-        bayleaf_syntax::ArrowKind::Pure
+        ArrowKind::Pure
     }
 }
 
@@ -7919,6 +7989,16 @@ fn is_null_expr(expr: &Expr) -> bool {
     }
 }
 
+/// A rank comparison does not infer the type of either operand from the
+/// other. Invalid operand types must also reach the orderability check.
+fn independent_order(op: BinOp, ty: &Ty) -> bool {
+    matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+        && matches!(
+            ty.unwrap_subset_base(),
+            Ty::Datatype { .. } | Ty::TypeParam { .. } | Ty::Tuple(_) | Ty::Proxy(_) | Ty::Bool
+        )
+}
+
 #[allow(clippy::too_many_lines)]
 fn resolve_binary_operands(
     ctx: &mut ResolverCtx,
@@ -7961,17 +8041,21 @@ fn resolve_binary_operands(
     if resolve_rhs_first {
         let rr = resolve_expr(ctx, scope, right, None);
         let exp_left = ctx.unifier.resolve(&rr.ty);
-        let rl = resolve_expr(ctx, scope, left, Some(&exp_left));
+        let hint = (!independent_order(op, &exp_left)).then_some(&exp_left);
+        let rl = resolve_expr(ctx, scope, left, hint);
         return (rl, rr);
     }
 
-    let rl = resolve_expr(ctx, scope, left, hint);
+    let site = if matches!(
+        op,
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+    ) {
+        ConstraintSite::Operand
+    } else {
+        ConstraintSite::Value(None)
+    };
+    let rl = resolve_constrained_expr(ctx, scope, left, hint, site);
     let rl_resolved = ctx.unifier.resolve(&rl.ty);
-    let is_dt_cmp = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
-        && matches!(
-            rl_resolved.unwrap_subset_base(),
-            Ty::Datatype { .. } | Ty::Proxy(_)
-        );
     let right_has_known_elems = match right {
         Expr::SetDisplay { elems, .. }
         | Expr::MultisetDisplay { elems, .. }
@@ -8007,15 +8091,8 @@ fn resolve_binary_operands(
             | BinOp::ShiftRight
             | BinOp::BvRotateLeft
             | BinOp::BvRotateRight => None,
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge if is_dt_cmp => None,
-            BinOp::Sub
-                if matches!(
-                    rl_resolved.unwrap_newtype_and_subset_base(),
-                    Ty::Map(_, _) | Ty::IMap(_, _)
-                ) =>
-            {
-                None
-            }
+            _ if independent_order(op, &rl_resolved) => None,
+            BinOp::Sub if may_be_map(ctx, &rl_resolved) => None,
             BinOp::Add | BinOp::Sub | BinOp::Mul
                 if matches!(
                     rl_resolved.unwrap_newtype_and_subset_base(),
@@ -8036,7 +8113,7 @@ fn resolve_binary_operands(
             _ => Some(rl.ty.clone()),
         }
     };
-    let rr = resolve_expr(ctx, scope, right, exp_right.as_ref());
+    let rr = resolve_constrained_expr(ctx, scope, right, exp_right.as_ref(), site);
     (rl, rr)
 }
 
@@ -8074,20 +8151,39 @@ fn resolve_logical_binary_ty(
     }
 }
 
-fn is_non_codata_cmp_pair(ctx: &ResolverCtx, lt: &Ty, rt: &Ty) -> bool {
-    let is_non_codata_dt_or_tp = |t: &Ty| match t.unwrap_subset_base() {
+/// Dafny's RankOrderable constraint permits a type parameter only in the
+/// smaller position. Return false for ordinary comparisons or pending types.
+fn check_rank_comparison(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty, span: Span) -> bool {
+    let lt = ctx.unifier.resolve(lhs);
+    let rt = ctx.unifier.resolve(rhs);
+    let (small, large) = if op == BinOp::Gt {
+        (&rt, &lt)
+    } else {
+        (&lt, &rt)
+    };
+    let inductive = |ty: &Ty| match ty.unwrap_subset_base() {
         Ty::Datatype { id, .. } => ctx.datatype(*id).is_some_and(|d| !d.is_codatatype),
-        Ty::TypeParam { .. } => true,
+        Ty::Tuple(_) => true,
         _ => false,
     };
-    is_non_codata_dt_or_tp(rt)
-        && (is_non_codata_dt_or_tp(lt) || matches!(lt.unwrap_subset_base(), Ty::Proxy(_)))
-        && (matches!(rt.unwrap_subset_base(), Ty::Datatype { .. })
-            || matches!(lt.unwrap_subset_base(), Ty::Datatype { .. })
-            || matches!(
-                (lt.unwrap_subset_base(), rt.unwrap_subset_base()),
-                (Ty::TypeParam { .. }, Ty::TypeParam { .. })
-            ))
+    let child = inductive(small) || matches!(small.unwrap_subset_base(), Ty::TypeParam { .. });
+    let parent = inductive(large);
+    if !child && !parent {
+        return false;
+    }
+    let pending = |ty: &Ty| matches!(ty, Ty::Proxy(id) if !ctx.unifier.is_numeric_proxy(*id));
+    if pending(large) || matches!(small, Ty::Error) || matches!(large, Ty::Error) {
+        return false;
+    }
+    if !parent || !(child || pending(small)) {
+        let lt = resolve_failed_ty(&ctx.unifier, lhs);
+        let rt = resolve_failed_ty(&ctx.unifier, rhs);
+        ctx.error(
+            span,
+            format!("arguments to rank comparison must be datatypes (got {lt} and {rt})"),
+        );
+    }
+    true
 }
 
 fn is_orderable_operand(ctx: &ResolverCtx, op: BinOp, ty: &Ty) -> bool {
@@ -8115,28 +8211,86 @@ fn is_orderable_operand(ctx: &ResolverCtx, op: BinOp, ty: &Ty) -> bool {
     }
 }
 
-fn check_ordering_operands(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty, span: Span) {
-    let lt = ctx.unifier.resolve(lhs);
-    let rt = ctx.unifier.resolve(rhs);
-    if !is_orderable_operand(ctx, op, &lt) || !is_orderable_operand(ctx, op, &rt) {
-        let op_str = match op {
-            BinOp::Lt => "<",
-            BinOp::Le => "<=",
-            BinOp::Gt => ">",
-            BinOp::Ge => ">=",
-            _ => "",
+/// An ordinary ordering requires a common supertype and an orderable
+/// left operand. Dafny checks these separately from the rank constraint.
+fn check_ordering_operands(
+    ctx: &mut ResolverCtx,
+    op: BinOp,
+    left: &TypedExpr,
+    right: &TypedExpr,
+    span: Span,
+    compatible: bool,
+) {
+    let symbol = match op {
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        BinOp::Ge => ">=",
+        _ => unreachable!(),
+    };
+    let lt = resolve_failed_ty(&ctx.unifier, &left.ty);
+    let rt = resolve_failed_ty(&ctx.unifier, &right.ty);
+    let mut ordered = &lt;
+    let mut common_error = None;
+    if !compatible {
+        // Pre-type inference gives a literal the other operand's type
+        // before checking which literals that type accepts.
+        let literal = |e: &TypedExpr| {
+            matches!(
+                e.kind,
+                TypedExprKind::IntLit(_)
+                    | TypedExprKind::RealLit(_)
+                    | TypedExprKind::BoolLit(_)
+                    | TypedExprKind::CharLit(..)
+            )
         };
+        if ctx.type_system_refresh && literal(left) && !is_orderable_operand(ctx, op, &rt) {
+            report_value(ctx, left, &lt, &rt);
+            ordered = &rt;
+        } else if ctx.type_system_refresh && literal(right) && !is_orderable_operand(ctx, op, &lt) {
+            report_value(ctx, right, &rt, &lt);
+        } else {
+            let message =
+                format!("arguments to {symbol} must have a common supertype (got {lt} and {rt})");
+            // Legacy numeric proxies are resolved after checking orderability.
+            if !ctx.type_system_refresh
+                && matches!(
+                    right.kind,
+                    TypedExprKind::IntLit(_) | TypedExprKind::RealLit(_)
+                )
+            {
+                common_error = Some(message);
+            } else {
+                ctx.error(span, message);
+            }
+        }
+    }
+    if !is_orderable_operand(ctx, op, ordered)
+        || (compatible && !is_orderable_operand(ctx, op, &rt))
+    {
         let seq_clause = if matches!(op, BinOp::Lt | BinOp::Le) {
             "a sequence type, "
         } else {
             ""
         };
+        let shown = if ctx.type_system_refresh {
+            ordered.to_string()
+        } else if let Ty::Datatype { name, .. } = &lt
+            && lt == rt
+        {
+            format!("{name} and {name}")
+        } else {
+            format!("{lt} and {rt}")
+        };
         ctx.error(
             span,
             format!(
-                "arguments to {op_str} must be of a numeric type, bitvector type, ORDINAL, char, {seq_clause}or a set-like type (instead got {lt} and {rt})"
+                "arguments to {symbol} must be of a numeric type, bitvector type, ORDINAL, char, {seq_clause}or a set-like type (instead got {shown})"
             ),
         );
+    }
+    if let Some(message) = common_error {
+        ctx.error(span, message);
     }
 }
 
@@ -8364,11 +8518,11 @@ fn check_membership_elem(
 fn check_rel_binary_operands(
     ctx: &mut ResolverCtx,
     op: BinOp,
-    lhs: &Ty,
-    rhs: &Ty,
-    lhs_is_local: bool,
+    left: &TypedExpr,
+    right: &TypedExpr,
     span: Span,
 ) {
+    let (lhs, rhs) = (&left.ty, &right.ty);
     if matches!(op, BinOp::Eq | BinOp::Neq) {
         bind_numbers_to_base(ctx, lhs, rhs);
         bind_numbers_to_base(ctx, rhs, lhs);
@@ -8386,15 +8540,11 @@ fn check_rel_binary_operands(
             {
                 ctx.deferred_in_bounds.push((lhs.clone(), elem, span));
             } else {
+                let lhs_is_local = matches!(left.kind, TypedExprKind::Local(..));
                 check_membership_elem(ctx, lhs, &elem, lhs_is_local, span);
             }
         }
-        BinOp::Lt | BinOp::Gt
-            if is_non_codata_cmp_pair(
-                ctx,
-                &ctx.unifier.resolve(lhs),
-                &ctx.unifier.resolve(rhs),
-            ) => {}
+        BinOp::Lt | BinOp::Gt if check_rank_comparison(ctx, op, lhs, rhs, span) => {}
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
             if {
                 let lt = ctx.unifier.resolve(lhs);
@@ -8456,17 +8606,27 @@ fn check_rel_binary_operands(
                     && !matches!(lt, Ty::Error | Ty::Proxy(_))
                     && !matches!(rt, Ty::Error | Ty::Proxy(_)))
             {
-                ctx.error(span, format!("type mismatch: expected '{lt}', got '{rt}'"));
+                if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                    check_ordering_operands(ctx, op, left, right, span, false);
+                } else {
+                    ctx.error(span, format!("type mismatch: expected '{lt}', got '{rt}'"));
+                }
             }
         }
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            check_ordering_operands(ctx, op, lhs, rhs, span);
+            check_ordering_operands(ctx, op, left, right, span, true);
         }
         _ => {}
     }
 }
 
-fn resolve_arith_binary_ty(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty, span: Span) -> Ty {
+pub(super) fn resolve_arith_binary_ty(
+    ctx: &mut ResolverCtx,
+    op: BinOp,
+    lhs: &Ty,
+    rhs: &Ty,
+    span: Span,
+) -> Ty {
     if !unify_bin_operands(ctx, lhs, rhs) {
         let lt = resolve_failed_ty(&ctx.unifier, lhs);
         let rt = resolve_failed_ty(&ctx.unifier, rhs);
@@ -8482,12 +8642,20 @@ fn resolve_arith_binary_ty(ctx: &mut ResolverCtx, op: BinOp, lhs: &Ty, rhs: &Ty,
             return sup;
         }
         if !matches!(lt, Ty::Error | Ty::Proxy(_)) && !matches!(rt, Ty::Error | Ty::Proxy(_)) {
-            ctx.error(span, format!("type mismatch: expected '{lt}', got '{rt}'"));
+            let message = if ctx.type_system_refresh && op == BinOp::Sub {
+                format!("type of right argument to - ({lt}) must agree with the result type ({rt})")
+            } else {
+                format!("type mismatch: expected '{lt}', got '{rt}'")
+            };
+            ctx.error(span, message);
         }
     }
     let res = ctx.unifier.resolve(lhs);
     let rhs_res = ctx.unifier.resolve(rhs);
-    if op == BinOp::Sub && matches!(res.unwrap_newtype_and_subset_base(), Ty::Seq(_)) {
+    if !ctx.type_system_refresh
+        && op == BinOp::Sub
+        && matches!(res.unwrap_newtype_and_subset_base(), Ty::Seq(_))
+    {
         ctx.error(
             span,
             format!(
@@ -8553,23 +8721,23 @@ fn resolve_binary(
         | BinOp::Disjoint
         | BinOp::In
         | BinOp::NotIn => {
-            let lhs_is_local = matches!(r_left.kind, TypedExprKind::Local(..));
-            check_rel_binary_operands(ctx, op, &r_left.ty, &r_right.ty, lhs_is_local, span);
+            check_rel_binary_operands(ctx, op, &r_left, &r_right, span);
             Ty::Bool
         }
         BinOp::DecreasesTo | BinOp::NonincreasesTo => Ty::Bool,
         BinOp::ShiftLeft | BinOp::ShiftRight | BinOp::BvRotateLeft | BinOp::BvRotateRight => {
             ctx.unifier.resolve(&r_left.ty)
         }
-        BinOp::Sub
-            if matches!(
-                ctx.unifier
-                    .resolve(&r_left.ty)
-                    .unwrap_newtype_and_subset_base(),
-                Ty::Map(_, _) | Ty::IMap(_, _)
-            ) =>
-        {
-            ctx.unifier.resolve(&r_left.ty)
+        BinOp::Sub if may_be_map(ctx, &ctx.unifier.resolve(&r_left.ty)) => {
+            ctx.deferred_operands.push(OperandCheck::Subtraction {
+                left: r_left.ty.clone(),
+                right: r_right.ty.clone(),
+                operator: span,
+                argument: operand_span(right),
+            });
+            // Entry removal preserves key and value types but may invalidate
+            // a subset predicate on the whole map.
+            ctx.unifier.resolve(&r_left.ty).unwrap_subset_base().clone()
         }
         BinOp::Add
         | BinOp::Sub
@@ -8593,7 +8761,7 @@ fn resolve_binary(
             | BinOp::In
             | BinOp::NotIn
     ) {
-        ctx.deferred_operands.push(OperandCheck {
+        ctx.deferred_operands.push(OperandCheck::Binary {
             op,
             left: r_left.ty.clone(),
             right: r_right.ty.clone(),
@@ -8603,6 +8771,15 @@ fn resolve_binary(
                     matches!(operand.kind, TypedExprKind::Local(id, _) if scope.unannotated_locals.contains(&id))
                 }),
             span: operator_span(r_left.span, r_right.span, op),
+        });
+    } else if matches!(
+        op,
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+    ) {
+        ctx.deferred_operands.push(OperandCheck::Arithmetic {
+            op,
+            result: out_ty.clone(),
+            span,
         });
     }
 

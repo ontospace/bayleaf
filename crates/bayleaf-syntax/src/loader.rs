@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use bayleaf_core::{DafnyOptions, Diagnostic, ExitValue, FileId, Severity, SourceMap, Span};
 
@@ -133,7 +133,7 @@ impl<'a> Loader<'a> {
     /// Queue the files `program` includes, resolved against `base_dir`.
     fn queue_includes(&mut self, program: &Program, base_dir: &Path) {
         for inc in &program.includes {
-            let next = normalize_path(&base_dir.join(&inc.path));
+            let next = full_path(&base_dir.join(&inc.path));
             self.includes.push((next, inc.span));
         }
     }
@@ -152,13 +152,13 @@ impl<'a> Loader<'a> {
     }
 
     fn load_doo_unit(&mut self, path: &Path, enforce_compat: bool) {
-        let norm = normalize_path(path);
+        let norm = file_identity(path);
         if !self.visited_libs.insert(norm) {
             return;
         }
         if has_extension(path, "dfy") {
-            let path = normalize_path(path);
-            if self.visited.insert(path.clone())
+            let path = full_path(path);
+            if self.visited.insert(file_identity(&path))
                 && let Ok(text) = read_source_text(&path)
             {
                 self.push_library(&path, &text);
@@ -257,7 +257,7 @@ pub fn load_program_with_includes(
                         let _ = loader.opts.apply_project_value(name, value, project_dir);
                     }
                     for file in expand_project_includes(project_dir, &cfg) {
-                        loader.queue.push(normalize_path(&file));
+                        loader.queue.push(full_path(&file));
                     }
                 }
                 Err(err) => {
@@ -268,7 +268,7 @@ pub fn load_program_with_includes(
                 }
             }
         } else {
-            loader.queue.push(normalize_path(input));
+            loader.queue.push(full_path(input));
         }
     }
 
@@ -315,7 +315,7 @@ pub fn load_program_with_includes(
                 None => break,
             }
         };
-        if !loader.visited.insert(path.clone()) {
+        if !loader.visited.insert(file_identity(&path)) {
             continue;
         }
         let Ok(text) = read_source_text(&path) else {
@@ -382,7 +382,25 @@ fn has_extension(path: &Path, ext: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
+/// Resolve dot segments as Dafny does, without replacing symlinks in diagnostics.
+#[must_use]
+pub fn full_path(path: &Path) -> PathBuf {
+    let mut full = PathBuf::new();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    for part in cwd.join(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                full.pop();
+            }
+            other => full.push(other),
+        }
+    }
+    full
+}
+
+/// Use the physical file only for cycle detection and duplicate inputs.
+fn file_identity(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 

@@ -15,7 +15,7 @@ use bayleaf_syntax::{BinOp, CompKind, FunctionKind, MethodKind, QuantKind, UnOp}
 use super::warnings::reads_heap;
 use crate::model::hir::{
     MapMemberKind, MethodHir, SpecClauseHir, TypedAssignLhs, TypedAssignRhs, TypedCalcLine,
-    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, VarDeclHir,
+    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
@@ -1027,7 +1027,7 @@ fn is_guard(cond: &TypedExpr, then_branch: &TypedExpr) -> bool {
 struct Search<'e> {
     span: Span,
     kind: Option<QuantKind>,
-    binders: &'e [VarDeclHir],
+    binders: Vec<LocalId>,
     range: Option<&'e TypedExpr>,
     terms: Vec<&'e TypedExpr>,
     attrs: TriggerAttrs,
@@ -1044,16 +1044,17 @@ struct Call<'e> {
 struct Finder<'a> {
     ctx: &'a ResolverCtx,
     found: Vec<Diagnostic>,
+    missing_choice_triggers: std::collections::HashSet<Span>,
     is_in_old: bool,
 }
 
 const HINT: &str = "To silence this warning, add an explicit trigger using the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.";
 
 impl<'a> Finder<'a> {
-    fn search(&mut self, search: &Search<'_>) {
+    fn groups(&self, search: &Search<'_>) -> Vec<Part> {
         let attrs = search.attrs;
         if attrs.has_own || attrs.no_warning || search.binders.is_empty() {
-            return;
+            return Vec::new();
         }
         let mut pool = Pool::default();
         let mut builder = Builder {
@@ -1086,7 +1087,7 @@ impl<'a> Finder<'a> {
             terms = all.into_iter().collect();
         }
         let part = |terms: Vec<Id>| Part {
-            bound: search.binders.iter().map(|b| b.id).collect(),
+            bound: search.binders.clone(),
             range,
             terms,
             candidates: Vec::new(),
@@ -1100,7 +1101,29 @@ impl<'a> Finder<'a> {
             }
             _ => vec![part(terms)],
         };
-        for part in pool.find_triggers(parts, attrs, search.kind.is_some()) {
+        pool.find_triggers(parts, attrs, search.kind.is_some())
+    }
+
+    // Dafny searches for triggers of the existential behind :|, but only
+    // reports their absence when the existence check itself fails.
+    fn choice(&mut self, span: Span, binders: Vec<LocalId>, predicate: &TypedExpr) {
+        let groups = self.groups(&Search {
+            span,
+            kind: Some(QuantKind::Exists),
+            binders,
+            range: None,
+            terms: vec![predicate],
+            attrs: self.attrs(span),
+            call: None,
+        });
+        if groups.iter().any(|group| group.candidates.is_empty()) {
+            self.missing_choice_triggers.insert(predicate.span);
+        }
+    }
+
+    fn search(&mut self, search: &Search<'_>) {
+        let attrs = search.attrs;
+        for part in self.groups(search) {
             let message = if part.candidates.is_empty() {
                 "Could not find a trigger for this quantifier. Without a trigger, the quantifier may cause brittle verification."
             } else if !part.has_safe_trigger && !attrs.allows_loops && !self.is_in_old {
@@ -1165,7 +1188,7 @@ impl<'a> Finder<'a> {
         self.search(&Search {
             span: Span::new(last.file, last.end.saturating_sub(2), last.end),
             kind: Some(QuantKind::Exists),
-            binders,
+            binders: binders.iter().map(|v| v.id).collect(),
             range: None,
             terms: vec![condition],
             attrs: TriggerAttrs {
@@ -1197,6 +1220,16 @@ impl HirVisitor for Finder<'_> {
                 }
                 return self.visit_expr(else_branch);
             }
+            TypedExprKind::Let {
+                is_such_that: true,
+                vars,
+                rhs,
+                ..
+            } => {
+                if let Some(pred) = rhs.first() {
+                    self.choice(expr.span, vars.iter().map(|v| v.id).collect(), pred);
+                }
+            }
             TypedExprKind::Quantifier {
                 kind,
                 binders,
@@ -1206,7 +1239,7 @@ impl HirVisitor for Finder<'_> {
             } => self.search(&Search {
                 span: keyword_span(expr.span, 6),
                 kind: Some(*kind),
-                binders,
+                binders: binders.iter().map(|v| v.id).collect(),
                 range: range.as_deref(),
                 terms: vec![body],
                 attrs: self.attrs(expr.span),
@@ -1228,7 +1261,7 @@ impl HirVisitor for Finder<'_> {
                     },
                 ),
                 kind: None,
-                binders,
+                binders: binders.iter().map(|v| v.id).collect(),
                 range: range.as_deref(),
                 terms: (term.as_deref().into_iter())
                     .chain(map_val.as_deref())
@@ -1249,6 +1282,21 @@ impl HirVisitor for Finder<'_> {
 
     fn visit_stmt(&mut self, stmt: &TypedStmt) {
         match &stmt.kind {
+            TypedStmtKind::VarDecl {
+                vars,
+                init:
+                    Some(TypedVarInit::SuchThat {
+                        predicate,
+                        has_assume: false,
+                    }),
+            } => self.choice(stmt.span, vars.iter().map(|v| v.id).collect(), predicate),
+            TypedStmtKind::AssignSuchThat { lhs, predicate } => {
+                let ids = lhs.iter().filter_map(|l| match l {
+                    TypedAssignLhs::Local(id, ..) => Some(*id),
+                    _ => None,
+                });
+                self.choice(stmt.span, ids.collect(), predicate);
+            }
             TypedStmtKind::If {
                 cond: Some(cond),
                 then_branch,
@@ -1301,7 +1349,7 @@ impl HirVisitor for Finder<'_> {
             self.search(&Search {
                 span: stmt.span,
                 kind: Some(QuantKind::Forall),
-                binders,
+                binders: binders.iter().map(|v| v.id).collect(),
                 range: range.as_ref(),
                 terms: ensures
                     .chain(clauses.map(|clause| &clause.expr))
@@ -1492,22 +1540,15 @@ fn keyword_span(span: Span, len: u32) -> Span {
     )
 }
 
-/// Whether an explicit lemma `{:induction ...}` hypothesis over `binders` has at least one
-/// candidate trigger in `ensures`.
+/// Search the whole lemma contract as one quantifier. Dafny's GetTriggers(false)
+/// rejects patterns that need fresh binders from a matching-loop rewrite.
 #[must_use]
 pub fn has_induction_trigger(
     ctx: &ResolverCtx,
-    binders: &[VarDeclHir],
+    binders: &[LocalId],
+    requires: &[SpecClauseHir],
     ensures: &[SpecClauseHir],
-    attrs: &[bayleaf_syntax::Attribute],
 ) -> bool {
-    if binders.is_empty() || ensures.is_empty() {
-        return true;
-    }
-    let trigger_attrs = TriggerAttrs::new(attrs);
-    if trigger_attrs.no_warning {
-        return true;
-    }
     let mut pool = Pool::default();
     let mut builder = Builder {
         ctx,
@@ -1517,27 +1558,33 @@ pub fn has_induction_trigger(
         this: None,
     };
     let range = builder.range(None);
-    let terms: Vec<&TypedExpr> = ensures.iter().map(|c| &c.expr).collect();
-    let term_ids = builder.build_all(terms);
+    let term_ids = builder.build_all(requires.iter().chain(ensures).map(|c| &c.expr));
     let part = Part {
-        bound: binders.iter().map(|b| b.id).collect(),
+        bound: binders.to_vec(),
         range,
         terms: term_ids,
         candidates: Vec::new(),
         looping: Vec::new(),
         has_safe_trigger: false,
     };
-    pool.find_triggers(vec![part], trigger_attrs, false)
+    pool.find_triggers(vec![part], TriggerAttrs::default(), true)
         .iter()
-        .all(|p| !p.candidates.is_empty())
+        .any(|p| p.bound.len() == binders.len() && !p.candidates.is_empty())
 }
 
 /// Finds the quantifiers without a trigger. The warnings of one member are in the order of Dafny.
 #[must_use]
 pub fn find_missing_triggers(ctx: &ResolverCtx) -> Vec<Diagnostic> {
+    trigger_diagnostics(ctx).0
+}
+
+pub(crate) fn trigger_diagnostics(
+    ctx: &ResolverCtx,
+) -> (Vec<Diagnostic>, std::collections::HashSet<Span>) {
     let mut finder = Finder {
         ctx,
         found: Vec::new(),
+        missing_choice_triggers: std::collections::HashSet::new(),
         is_in_old: false,
     };
     for f in &ctx.program.functions {
@@ -1573,5 +1620,5 @@ pub fn find_missing_triggers(ctx: &ResolverCtx) -> Vec<Diagnostic> {
             finder.clauses(&m.ensures);
         }
     }
-    finder.found
+    (finder.found, finder.missing_choice_triggers)
 }

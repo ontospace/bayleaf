@@ -25,10 +25,13 @@ pub struct ReadsFrame {
     entry_heap: Option<BoogieExpr>,
     /// The frame of `reads *`.
     includes_all: bool,
+    /// Lambda diagnostics refer to the local reads clause.
+    is_lambda: bool,
 }
 
 /// A function in a frame: all that it reads for an argument (`f.reads`), or all its results.
 struct FunctionFrame {
+    heap: BoogieExpr,
     value: BoogieExpr,
     arity: usize,
     /// The type of the results, or `None` for `f.reads`.
@@ -47,6 +50,7 @@ impl FunctionFrame {
         {
             let value = lower_expr(ctx, function, env, fuel.cloned());
             return Some(Self {
+                heap: ctx.arrow_heap(function),
                 value,
                 arity: params.len(),
                 result: None,
@@ -57,6 +61,7 @@ impl FunctionFrame {
         };
         let value = lower_expr(ctx, frame, env, fuel.cloned());
         Some(Self {
+            heap: ctx.arrow_heap(frame),
             value,
             arity: params.len(),
             result: Some(ret.as_ref().clone()),
@@ -67,7 +72,7 @@ impl FunctionFrame {
     fn has_no_reads(&self, ctx: &mut LowerCtx<'_>) -> BoogieExpr {
         let args = (0..self.arity).map(|i| format!("$arg{i}"));
         let mut binders: Vec<_> = args.map(|a| (a, BoogieSort::Box)).collect();
-        let mut call_args = vec![self.value.clone()];
+        let mut call_args = vec![self.heap.clone(), self.value.clone()];
         call_args.extend(binders.iter().map(|(a, _)| BoogieExpr::var(a)));
         let set = BoogieExpr::app(ensure_reads_decl(ctx, self.arity), call_args);
         let member = select_ref(set, &BoogieExpr::var("$o"));
@@ -79,7 +84,7 @@ impl FunctionFrame {
     /// Whether `obj` is in the frame for some arguments.
     fn includes(&self, ctx: &mut LowerCtx<'_>, obj: &BoogieExpr) -> BoogieExpr {
         let args: Vec<String> = (0..self.arity).map(|i| format!("$arg{i}")).collect();
-        let mut call_args = vec![self.value.clone()];
+        let mut call_args = vec![self.heap.clone(), self.value.clone()];
         call_args.extend(args.iter().map(BoogieExpr::var));
         let (trigger, member) = match &self.result {
             None => {
@@ -115,6 +120,81 @@ fn select_ref(set: BoogieExpr, obj: &BoogieExpr) -> BoogieExpr {
     )
 }
 
+/// Dafny's frame axiom for a typed function value. Agreement on the
+/// objects in either reads set preserves all three selectors. Keep the
+/// argument types here because the selectors themselves use boxes.
+pub(super) fn arrow_frame(ctx: &LowerCtx<'_>, value: &BoogieExpr, params: &[Ty]) -> BoogieExpr {
+    let h0 = BoogieExpr::var("$h0");
+    let h1 = BoogieExpr::var("$h1");
+    let mut vars = vec![
+        ("$h0".to_owned(), BoogieSort::Heap),
+        ("$h1".to_owned(), BoogieSort::Heap),
+    ];
+    let succ = BoogieExpr::app("$HeapSucc", vec![h0.clone(), h1.clone()]);
+    let mut guard = BoogieExpr::and(
+        succ.clone(),
+        BoogieExpr::and(
+            BoogieExpr::app("$IsGoodHeap", vec![h0.clone()]),
+            BoogieExpr::app("$IsGoodHeap", vec![h1.clone()]),
+        ),
+    );
+    let mut args = vec![value.clone()];
+    for (index, ty) in params.iter().enumerate() {
+        let name = format!("$bx_{index}");
+        let arg = BoogieExpr::var(&name);
+        if let Some(condition) = ctx.boxed_constraint_at(&arg, ty, 0) {
+            guard = BoogieExpr::and(guard, condition);
+        }
+        vars.push((name, BoogieSort::Box));
+        args.push(arg);
+    }
+    let selector = |name: &str, heap: &BoogieExpr| {
+        BoogieExpr::app(
+            format!("{name}#{}", params.len()),
+            std::iter::once(heap.clone())
+                .chain(args.iter().cloned())
+                .collect(),
+        )
+    };
+    let agrees = |heap: &BoogieExpr| {
+        let o = BoogieExpr::var("$o");
+        let field = BoogieExpr::var("$field");
+        let read =
+            |h: &BoogieExpr| BoogieExpr::app("read", vec![h.clone(), o.clone(), field.clone()]);
+        let member = select_ref(selector("Reads", heap), &o);
+        BoogieExpr::forall(
+            vec![
+                ("$o".to_owned(), BoogieSort::Ref),
+                ("$field".to_owned(), BoogieSort::Field),
+            ],
+            Vec::new(),
+            None,
+            BoogieExpr::implies(
+                BoogieExpr::and(BoogieExpr::neq(o.clone(), BoogieExpr::var("null")), member),
+                BoogieExpr::eq(read(&h0), read(&h1)),
+            ),
+        )
+    };
+    let triggers = ["Reads", "Requires", "Apply"]
+        .map(|name| vec![succ.clone(), selector(name, &h1)])
+        .to_vec();
+    let same = |name| BoogieExpr::eq(selector(name, &h0), selector(name, &h1));
+    // An application in this frame fact is not a source-level call.
+    // Guard it so #canCall cannot grant its own precondition.
+    let in_domain = BoogieExpr::and(selector("Requires", &h0), selector("Requires", &h1));
+    let equal = BoogieExpr::and(
+        BoogieExpr::and(same("Reads"), same("Requires")),
+        BoogieExpr::implies(in_domain, same("Apply")),
+    );
+    let unchanged = BoogieExpr::or(agrees(&h0), agrees(&h1));
+    BoogieExpr::forall(
+        vars,
+        triggers,
+        None,
+        BoogieExpr::implies(BoogieExpr::and(guard, unchanged), equal),
+    )
+}
+
 /// The function `f`, if `frame` is `f.reads` or `f.reads(x)`.
 fn read_function(frame: &TypedExpr) -> Option<&TypedExpr> {
     match &frame.kind {
@@ -138,6 +218,51 @@ fn function_of_reads(frame: &TypedExpr) -> Option<&TypedExpr> {
 }
 
 impl ReadsFrame {
+    pub(super) fn of_lambda<S: BuildHasher + Clone>(
+        ctx: &mut LowerCtx<'_>,
+        reads: &[TypedExpr],
+        env: &HashMap<LocalId, BoogieExpr, S>,
+        fuel: Option<&BoogieExpr>,
+    ) -> Self {
+        Self {
+            is_lambda: true,
+            ..Self::new(ctx, reads, None, env, fuel)
+        }
+    }
+
+    /// The advice in Dafny's ReadFrameSubset for a field access in a lambda.
+    pub(super) fn field_error(&self, receiver: &TypedExpr, field: &str) -> String {
+        fn path(e: &TypedExpr) -> Option<String> {
+            match &e.kind {
+                TypedExprKind::This => Some("this".to_owned()),
+                TypedExprKind::Local(_, name) => Some(name.clone()),
+                TypedExprKind::FieldRead {
+                    receiver, field, ..
+                }
+                | TypedExprKind::DatatypeDestructor {
+                    receiver,
+                    field_name: field,
+                    ..
+                } => Some(format!("{}.{field}", path(receiver)?)),
+                _ => None,
+            }
+        }
+        let message = "insufficient reads clause to read field";
+        let Some(object) = self.is_lambda.then(|| path(receiver)).flatten() else {
+            return message.to_owned();
+        };
+        let extract = if self.items.is_empty() && self.functions.is_empty() {
+            format!(
+                "extracting {object}.{field} to a local variable before the lambda expression, or "
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "{message}; Consider {extract}adding 'reads {object}' in the enclosing lambda specification for resolution"
+        )
+    }
+
     /// The frame of `reads *`. As in Dafny, there are checks, which always hold.
     pub(super) fn all() -> Self {
         Self {
@@ -394,6 +519,7 @@ pub(super) fn check_function_call<S: BuildHasher + Clone>(
             && let Some(value) = callee_env.get(&p.id)
         {
             let function = FunctionFrame {
+                heap: ctx.cur_heap.clone(),
                 value: value.clone(),
                 arity: params.len(),
                 result: None,

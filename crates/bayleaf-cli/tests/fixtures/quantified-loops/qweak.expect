@@ -1,0 +1,17 @@
+qweak.dfy(6,43): Error: index out of range
+  |
+6 |     invariant forall j :: 0 <= j < i ==> xs[j] == xs[j]
+  |                                            ^
+
+qweak.dfy(6,52): Error: index out of range
+  |
+6 |     invariant forall j :: 0 <= j < i ==> xs[j] == xs[j]
+  |                                                     ^
+
+qweak.dfy(10,2): Error: assertion could not be proved
+   |
+10 |   assert i == |xs|;
+   |   ^^^^^^
+
+
+Dafny program verifier finished with 0 verified, 3 errors

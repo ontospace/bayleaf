@@ -21,6 +21,7 @@ pub fn run_format(
     let (folders, mut files): (Vec<PathBuf>, Vec<PathBuf>) =
         opts.inputs.iter().cloned().partition(|path| path.is_dir());
     let program_name = match &files[..] {
+        [] if opts.stdin => "<stdin>".to_owned(),
         [file] => file_name(file),
         _ => "the_program".to_owned(),
     };

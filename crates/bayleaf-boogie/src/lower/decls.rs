@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use bayleaf_resolve::{
     DatatypeHir, DefId, FieldHir, FunctionHir, LocalId, NewtypeHir, ResolvedProgram, SubsetTypeHir,
@@ -9,6 +9,7 @@ use bayleaf_resolve::{
 use crate::ir::ast::{
     AssertMeta, BBinOp, BoogieCmd, BoogieDecl, BoogieExpr, BoogieProc, BoogieSort,
 };
+use crate::ir::prelude::add_box_pair;
 use crate::lower::expr::{emit_wf_cmds, lower_expr, wf_expr};
 use crate::lower::stmt::{emit_proc_wf, lower_iterator, lower_method_impl};
 use crate::lower::{
@@ -24,6 +25,7 @@ struct ReachableDefs {
     instantiated_datatypes: Vec<(DefId, Vec<Ty>)>,
     tuple_arities: BTreeSet<usize>,
     bv_widths: BTreeSet<u32>,
+    array_elements: BTreeMap<(usize, String), Ty>,
     subsets: HashSet<DefId>,
     opaques: HashSet<DefId>,
     opaque_names: BTreeSet<String>,
@@ -274,6 +276,15 @@ impl<'a> ReachBuilder<'a> {
     #[allow(clippy::too_many_lines)]
     fn visit_expr(&mut self, expr: &TypedExpr) {
         self.visit_ty(&expr.ty);
+        if let TypedExprKind::Index { receiver, .. } | TypedExprKind::Slice { receiver, .. } =
+            &expr.kind
+            && let Ty::Array { dims, elem, .. } = receiver.ty.unwrap_newtype_and_subset_base()
+        {
+            self.defs
+                .array_elements
+                .entry((*dims, super::canonical_ty_key(elem)))
+                .or_insert_with(|| (**elem).clone());
+        }
         match &expr.kind {
             TypedExprKind::ConstRef(cid, _, receiver, owner_args) => {
                 self.enqueue_def(*cid);
@@ -1067,6 +1078,14 @@ pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
     emit_consts(ctx, &reachable);
     emit_functions(ctx, &reachable);
     emit_methods(ctx, &reachable);
+    for ((dims, _), elem) in &reachable.array_elements {
+        if let Some(expr) = ctx.array_element_axiom(*dims, elem) {
+            ctx.decls.push(BoogieDecl::Axiom {
+                expr,
+                uses: vec!["IndexField".to_owned()],
+            });
+        }
+    }
     emit_tuples(ctx);
     emit_bv_box_decls(ctx);
     emit_extra_fields(ctx);
@@ -1232,48 +1251,14 @@ fn emit_type_ctor_decls(ctx: &mut LowerCtx<'_>) {
     }
 }
 
-/// Declares `box_fn`/`unbox_fn` for `sort` and the `unbox(box(x)) == x` axiom.
-fn emit_box_unbox_pair(
-    ctx: &mut LowerCtx<'_>,
-    box_fn: &str,
-    unbox_fn: &str,
-    sort: BoogieSort,
-    uses: &[String],
-) {
-    ctx.decls.push(BoogieDecl::Function {
-        name: box_fn.to_owned(),
-        params: vec![("x".to_owned(), sort.clone())],
-        ret: BoogieSort::Box,
-        body: None,
-        uses: uses.to_vec(),
-    });
-    ctx.decls.push(BoogieDecl::Function {
-        name: unbox_fn.to_owned(),
-        params: vec![("b".to_owned(), BoogieSort::Box)],
-        ret: sort.clone(),
-        body: None,
-        uses: uses.to_vec(),
-    });
-    let x = BoogieExpr::var("x");
-    let bx = BoogieExpr::app(box_fn, vec![x.clone()]);
-    ctx.decls.push(BoogieDecl::Axiom {
-        expr: BoogieExpr::forall(
-            vec![("x".to_owned(), sort)],
-            vec![vec![bx.clone()]],
-            None,
-            BoogieExpr::eq(BoogieExpr::app(unbox_fn, vec![bx]), x),
-        ),
-        uses: uses.to_vec(),
-    });
-}
-
 fn emit_bv_box_decls(ctx: &mut LowerCtx<'_>) {
-    let widths: Vec<u32> = ctx.bv_widths.iter().copied().collect();
-    for w in widths {
-        let box_fn = format!("Box_Bv{w}");
-        let unbox_fn = format!("Unbox_Bv{w}");
-        let uses = [box_fn.clone(), unbox_fn.clone()];
-        emit_box_unbox_pair(ctx, &box_fn, &unbox_fn, BoogieSort::BitVec(w), &uses);
+    for &w in &ctx.bv_widths {
+        add_box_pair(
+            &mut ctx.decls,
+            &format!("Bv{w}"),
+            BoogieSort::BitVec(w),
+            None,
+        );
     }
 }
 
@@ -1421,7 +1406,13 @@ pub(super) fn expr_uses_heap(
                 || expr_uses_heap(v, heap_funcs, heap_methods)
         }),
         TypedExprKind::SeqComprehension { len, init } => {
-            expr_uses_heap(len, heap_funcs, heap_methods)
+            matches!(
+                init.ty.unwrap_subset_base(),
+                Ty::Arrow {
+                    kind: bayleaf_syntax::ArrowKind::Total,
+                    ..
+                }
+            ) || expr_uses_heap(len, heap_funcs, heap_methods)
                 || expr_uses_heap(init, heap_funcs, heap_methods)
         }
         TypedExprKind::SetComprehension {
@@ -1486,7 +1477,13 @@ pub(super) fn expr_uses_heap(
         TypedExprKind::Apply { callee, args }
         | TypedExprKind::ArrowRequires { callee, args }
         | TypedExprKind::ArrowReads { callee, args } => {
-            expr_uses_heap(callee, heap_funcs, heap_methods)
+            matches!(
+                callee.ty.unwrap_subset_base(),
+                Ty::Arrow {
+                    kind: bayleaf_syntax::ArrowKind::Total,
+                    ..
+                }
+            ) || expr_uses_heap(callee, heap_funcs, heap_methods)
                 || args
                     .iter()
                     .any(|a| expr_uses_heap(a, heap_funcs, heap_methods))
@@ -1899,6 +1896,51 @@ fn emit_field_decls(
 }
 
 impl LowerCtx<'_> {
+    /// A slice keeps the original heap boxes. A typed index expression unboxes
+    /// them. Relate the two only for valid slots of this exact array type.
+    fn array_element_axiom(&self, dims: usize, elem: &Ty) -> Option<BoogieExpr> {
+        use super::expr::{array_dim_length_fn, array_index_field, index_in_range};
+        use super::instance::{array_dtype, type_arg_of};
+
+        let heap = BoogieExpr::var("h");
+        let array = BoogieExpr::var("a");
+        let mut vars = vec![
+            ("h".to_owned(), BoogieSort::Heap),
+            ("a".to_owned(), BoogieSort::Ref),
+        ];
+        let mut guards = vec![
+            BoogieExpr::app("$IsGoodHeap", vec![heap.clone()]),
+            BoogieExpr::neq(array.clone(), BoogieExpr::var("null")),
+            BoogieExpr::eq(
+                BoogieExpr::app("dtype", vec![array.clone()]),
+                BoogieExpr::int(array_dtype(dims)),
+            ),
+            BoogieExpr::eq(type_arg_of(array.clone(), 0), self.type_tag_expr(elem)),
+        ];
+        let mut indices = Vec::new();
+        for dim in 0..dims {
+            let name = format!("i{dim}");
+            let index = BoogieExpr::var(&name);
+            let length = BoogieExpr::app(array_dim_length_fn(dims, dim), vec![array.clone()]);
+            vars.push((name, BoogieSort::Int));
+            guards.push(index_in_range(index.clone(), length));
+            indices.push(index);
+        }
+        let read = BoogieExpr::app("read", vec![heap, array, array_index_field(&indices)]);
+        let mut facts = self.box_sort_guard(&read, elem)?;
+        if self.ty_is_concrete_runtime_rec(elem, 0)
+            && let Some(tc) = self.is_constraint(&self.unbox_expr(read.clone(), elem), elem)
+        {
+            facts = BoogieExpr::and(facts, tc);
+        }
+        Some(BoogieExpr::forall(
+            vars,
+            vec![vec![read]],
+            None,
+            BoogieExpr::implies(conjunction(guards), facts),
+        ))
+    }
+
     /// In each good heap, the field `name` of `obj` has its type. With `is_ghost`, `obj` is a
     /// quantified variable, and the axiom leaves out the object of a constructor if the type can
     /// be empty. Without it, `obj` is that object.
@@ -1915,6 +1957,7 @@ impl LowerCtx<'_> {
         let value = self.unbox_expr(read.clone(), ty);
         let is_allocated = read_alloc(h.clone(), obj.clone());
         let facts = [
+            self.box_sort_guard(&read, ty),
             self.is_constraint(&value, ty),
             self.alloc_constraint(&value, ty, &h)
                 .map(|a| BoogieExpr::implies(is_allocated.clone(), a)),
@@ -2032,21 +2075,7 @@ fn emit_opaque_sorts(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         let sort_name = format!("Opaque.{op_name}");
         ctx.decls.push(BoogieDecl::Sort(sort_name.clone()));
         let sort = BoogieSort::Named(sort_name.clone());
-        let box_fn = format!("Box_{sort_name}");
-        let unbox_fn = format!("Unbox_{sort_name}");
-        let uses = vec![sort_name, box_fn.clone(), unbox_fn.clone()];
-        emit_box_unbox_pair(ctx, &box_fn, &unbox_fn, sort, &uses);
-        let b = BoogieExpr::var("b");
-        let ub = BoogieExpr::app(&unbox_fn, vec![b.clone()]);
-        ctx.decls.push(BoogieDecl::Axiom {
-            expr: BoogieExpr::forall(
-                vec![("b".to_owned(), BoogieSort::Box)],
-                vec![vec![ub.clone()]],
-                None,
-                BoogieExpr::eq(BoogieExpr::app(&box_fn, vec![ub]), b),
-            ),
-            uses,
-        });
+        add_box_pair(&mut ctx.decls, &sort_name, sort, None);
     }
 }
 
@@ -2137,6 +2166,14 @@ fn compute_recursive_datatypes(prog: &bayleaf_rewrite::RewrittenProgram) -> Hash
         }
     }
     recursive
+}
+
+fn field_rank_lt(rank: &str, field: &BoogieExpr, ctor: &BoogieExpr) -> BoogieExpr {
+    BoogieExpr::bin(
+        BBinOp::Lt,
+        BoogieExpr::app(rank, vec![field.clone()]),
+        BoogieExpr::app("DtRank", vec![ctor.clone()]),
+    )
 }
 
 /// A rank axiom; `gate_rank` makes it conditional on `$RankUsed`.
@@ -2538,25 +2575,20 @@ fn emit_datatype_ctor_axioms(
         let dest_fn = super::dt_destructor_name(dt, &field.name);
         let proj = BoogieExpr::app(&dest_fn, vec![ctor_term.clone()]);
         fact = BoogieExpr::and(fact, BoogieExpr::eq(proj, arg_exprs[f_idx].clone()));
-        let field_sort = ctx.sort_of_ty(&field.ty);
-        let rank_lt = if field_sort == BoogieSort::Datatype {
-            Some(BoogieExpr::app("DtRank", vec![arg_exprs[f_idx].clone()]))
-        } else if field_sort == BoogieSort::Seq {
-            Some(BoogieExpr::app("Seq#Rank", vec![arg_exprs[f_idx].clone()]))
-        } else if field_sort == BoogieSort::Box {
-            Some(BoogieExpr::app(
-                "DtRank",
-                vec![BoogieExpr::app("Unbox_Dt", vec![arg_exprs[f_idx].clone()])],
-            ))
-        } else {
-            None
+        // Codatatypes can contain cycles. Their destructors still apply,
+        // but a strict rank on the tail would rule out a constant stream.
+        if dt.is_codatatype {
+            continue;
+        }
+        // A generic field can hold any sort. Measure the box itself.
+        let rank = match ctx.sort_of_ty(&field.ty) {
+            BoogieSort::Datatype => Some("DtRank"),
+            BoogieSort::Seq => Some("Seq#Rank"),
+            BoogieSort::Box => Some("BoxRank"),
+            _ => None,
         };
-        if let Some(lhs_rank) = rank_lt {
-            rank_facts.push(BoogieExpr::bin(
-                BBinOp::Lt,
-                lhs_rank,
-                BoogieExpr::app("DtRank", vec![ctor_term.clone()]),
-            ));
+        if let Some(rank) = rank {
+            rank_facts.push(field_rank_lt(rank, &arg_exprs[f_idx], &ctor_term));
         }
         emit_container_rank_axioms(
             ctx,
@@ -2654,10 +2686,6 @@ fn emit_datatype_exhaustiveness_axioms(
     disc_names: &[String],
 ) {
     let d = BoogieExpr::var("d");
-    let mut disj = BoogieExpr::BoolLit(false);
-    for dn in disc_names {
-        disj = BoogieExpr::or(disj, BoogieExpr::app(dn, vec![d.clone()]));
-    }
     let triggers = if dt.ctors.len() > 1 {
         disc_names
             .iter()
@@ -2676,7 +2704,7 @@ fn emit_datatype_exhaustiveness_axioms(
             vec![("d".to_owned(), BoogieSort::Datatype)],
             triggers,
             None,
-            BoogieExpr::implies(BoogieExpr::app(is_name, vec![d]), disj),
+            super::datatype_exhaustiveness(dt, &d),
         ),
         uses: dt_uses.to_vec(),
     });
@@ -3012,10 +3040,13 @@ fn seed_instantiated_datatypes(
         let Some(dt) = ctx.datatypes_by_id.get(&id).copied() else {
             continue;
         };
+        // A concrete argument also constrains the representation of an
+        // erased field, even when its source type has no refinement.
         if dt.type_params.len() != args.len()
-            || !args
-                .iter()
-                .any(|a| ty_may_have_constraint(a, &ctx.subsets_by_id, &ctx.newtypes_by_id))
+            || !args.iter().any(|a| {
+                ctx.sort_of_ty(a) != BoogieSort::Box
+                    || ty_may_have_constraint(a, &ctx.subsets_by_id, &ctx.newtypes_by_id)
+            })
         {
             continue;
         }
@@ -3110,7 +3141,7 @@ fn emit_instantiated_ctor_axioms(
     for (f_idx, field) in ctor.params.iter().enumerate() {
         let inst_ty = field.ty.substitute_params(mapping);
         let coerced = ctx.coerce_to_expected_sort(arg_exprs[f_idx].clone(), &field.ty, &inst_ty);
-        if let Some(c) = ctx.is_constraint(&coerced, &inst_ty) {
+        if let Some(c) = ctx.slot_constraint_at(&coerced, &inst_ty, 0) {
             prem = BoogieExpr::and(prem, c);
         }
     }
@@ -3139,7 +3170,7 @@ fn emit_instantiated_ctor_axioms(
             vec![d_var.clone()],
         );
         let coerced = ctx.coerce_to_expected_sort(f_expr.clone(), &field.ty, &inst_ty);
-        if let Some(fc) = ctx.is_constraint(&coerced, &inst_ty) {
+        if let Some(fc) = ctx.slot_constraint_at(&coerced, &inst_ty, 0) {
             ctx.decls.push(BoogieDecl::Axiom {
                 expr: BoogieExpr::forall(
                     vec![("d".to_owned(), BoogieSort::Datatype)],
@@ -3240,6 +3271,18 @@ fn emit_tuples(ctx: &mut LowerCtx<'_>) {
             conj = BoogieExpr::and(conj, BoogieExpr::eq(proj, arg.clone()));
         }
         conj = BoogieExpr::and(conj, BoogieExpr::app(&is_name, vec![ctor_app.clone()]));
+        // A tuple is an inductive datatype with one type parameter per field.
+        let ranks = conjunction(
+            arg_exprs
+                .iter()
+                .map(|arg| field_rank_lt("BoxRank", arg, &ctor_app)),
+        );
+        let trigger = BoogieExpr::app("DtRank", vec![ctor_app.clone()]);
+        ctx.decls.push(rank_axiom(
+            BoogieExpr::forall(vars.clone(), vec![vec![trigger]], None, ranks),
+            uses.clone(),
+            true,
+        ));
         ctx.decls.push(BoogieDecl::Axiom {
             expr: BoogieExpr::forall(vars, vec![vec![ctor_app]], None, conj),
             uses,
@@ -3625,7 +3668,20 @@ fn push_default_witness_checks(
     match default_witness_expr(ctx, base) {
         DefaultWitness::Skip => (),
         DefaultWitness::SomeExpr(w) => {
-            let base_tc = ctx.is_constraint(&w, base);
+            // The empty map or set has no entries subject to a type
+            // constraint. A predicate on the whole value is still checked,
+            // including any refinements inherited from a named base type.
+            let empty = match base {
+                Ty::Map(..) => Some("map[]"),
+                Ty::IMap(..) => Some("imap[]"),
+                Ty::Set(_) => Some("{}"),
+                Ty::ISet(_) => Some("iset{}"),
+                _ => None,
+            };
+            let base_tc = empty
+                .is_none()
+                .then(|| ctx.is_constraint(&w, base))
+                .flatten();
             if base_tc.is_none() && pred_fn.is_none() {
                 return;
             }
@@ -3639,12 +3695,13 @@ fn push_default_witness_checks(
                 cmds.push(BoogieCmd::Assert(meta, tc));
             }
             if let Some(pfn) = pred_fn {
-                let meta = ctx.alloc_assert(
-                    span,
-                    None,
-                    format!("cannot find witness that shows type '{display_name}' is inhabited"),
-                    "witness well-formedness",
+                let message = empty.map_or_else(
+                    || format!("cannot find witness that shows type '{display_name}' is inhabited"),
+                    |witness| format!(
+                        "cannot find witness that shows type is inhabited (only tried {witness}); try giving a hint through a 'witness' or 'ghost witness' clause, or use 'witness *' to treat as a possibly empty type"
+                    ),
                 );
+                let meta = ctx.alloc_assert(span, None, message, "witness well-formedness");
                 cmds.push(BoogieCmd::Assert(meta, BoogieExpr::app(pfn, vec![w])));
             }
         }
@@ -3751,7 +3808,7 @@ fn emit_const_wf_proc(
     emit_wf_cmds(ctx, wf_guards, &mut cmds);
     emit_const_type_constraint(ctx, init, rhs, &c.ty, &env, &mut cmds);
     if ctx.has_call || cmds.iter().any(super::stmt::cmd_has_assert) {
-        ctx.push_proc(BoogieProc {
+        ctx.push_member_proc(BoogieProc {
             name: format!("CheckWellformed$${}", c.boogie_name),
             verbose_name: format!("{} (well-formedness)", c.name),
             member_name: c.name.clone(),
@@ -4315,7 +4372,11 @@ fn emit_specialized_generic_dt_instance(
         cc_args.push(pv.clone());
         let inst_ty = p.ty.substitute_params(&mapping);
         let pv_inst = ctx.coerce_to_expected_sort(pv, &p.ty, &inst_ty);
-        if let Some(tc) = ctx.type_constraint(&pv_inst, &inst_ty) {
+        for tc in ctx
+            .type_constraint(&pv_inst, &inst_ty)
+            .into_iter()
+            .chain(ctx.unboxed_from(&pv_inst, &inst_ty))
+        {
             prem = BoogieExpr::and(prem.clone(), tc);
         }
     };
@@ -5004,7 +5065,11 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                     }
                 )
             });
-            if f.is_recursive && !value_params.is_empty() && !has_let_such_that {
+            // As in Dafny's AddFunctionAxiom, literal arguments do not fix
+            // a heap-reading function's inputs. Use its ordinary fuel instead.
+            let literal_unrolling = f.reads.is_empty() && !f.reads_star && !f.reads_star_star;
+            if literal_unrolling && f.is_recursive && !value_params.is_empty() && !has_let_such_that
+            {
                 let mut dec_ids = HashSet::new();
                 if f.has_explicit_decreases {
                     for d in &f.decreases {
@@ -5052,7 +5117,8 @@ fn emit_functions(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
                         track_id: fn_track_id,
                     });
                 }
-            } else if !f.is_recursive
+            } else if literal_unrolling
+                && !f.is_recursive
                 && !value_params.is_empty()
                 && expr_calls_any_recursive(body, ctx)
                 && let Some((lit_args, lit_env)) = lit_param_env(ctx, f, |_| true)

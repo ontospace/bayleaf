@@ -122,43 +122,11 @@ pub fn warn_method(ctx: &mut ResolverCtx, module: usize, decl: &MethodDecl, m: &
     }
 }
 
-/// Warns when an explicit `{:induction ...}` lemma's induction hypothesis has no trigger in `ensures`.
-pub fn warn_lemma_induction_trigger(
-    ctx: &mut ResolverCtx,
-    attrs: &[Attribute],
-    m: &MethodHir,
-    ensures: &[crate::model::hir::SpecClauseHir],
-    span: Span,
-) {
-    if !(m.is_ghost && m.returns.is_empty()) {
-        return;
-    }
-    let Some(attr) = attrs.iter().find(|attr| attr.name == "induction") else {
-        return;
-    };
-    if attr.args.is_empty() || matches!(attr.args[..], [Expr::BoolLit(..)]) {
-        return;
-    }
-    let mut binders = Vec::new();
-    let mut next = 0;
-    for arg in &attr.args {
-        let Expr::Ident(name) = arg else {
-            return;
-        };
-        let Some(idx) = m.params.iter().position(|p| p.name == name.name) else {
-            return;
-        };
-        if idx < next {
-            return;
-        }
-        next = idx + 1;
-        binders.push(m.params[idx].clone());
-    }
-    if !super::triggers::has_induction_trigger(ctx, &binders, ensures, attrs) {
-        #[allow(clippy::literal_string_with_formatting_args)]
-        let msg = "Could not find a trigger for the induction hypothesis. Without a trigger, this may cause brittle verification. Change or remove the {:induction} attribute to generate a different induction hypothesis, or add {:nowarn} to silence this warning. For more information, see the section on quantifier instantiation rules in the reference manual.";
-        ctx.induction_warnings.push(Diagnostic::warning(span, msg));
-    }
+/// Warns when the requested induction hypothesis has no usable trigger.
+pub fn warn_lemma_induction_trigger(ctx: &mut ResolverCtx, span: Span) {
+    #[allow(clippy::literal_string_with_formatting_args)]
+    let msg = "Could not find a trigger for the induction hypothesis. Without a trigger, this may cause brittle verification. Change or remove the {:induction} attribute to generate a different induction hypothesis, or add {:nowarn} to silence this warning. For more information, see the section on quantifier instantiation rules in the reference manual.";
+    ctx.induction_warnings.push(Diagnostic::warning(span, msg));
 }
 
 #[allow(clippy::literal_string_with_formatting_args)]
@@ -320,7 +288,7 @@ pub fn attr_name_span(attr: &Attribute) -> Span {
 /// Warns about `{:only}`, and about `assert!(..)`, which looks like Rust.
 #[allow(clippy::literal_string_with_formatting_args)]
 pub fn warn_assert(ctx: &mut ResolverCtx, attrs: &[Attribute], expr: &Expr, span: Span) {
-    if let Some(only) = attrs.iter().find(|attr| attr.name == "only") {
+    if let Some(only) = attrs.iter().rev().find(|attr| attr.name == "only") {
         ctx.warning(
             attr_name_span(only),
             "Assertion with {:only} temporarily transforms other assertions into assumptions",

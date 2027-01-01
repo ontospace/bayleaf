@@ -81,7 +81,7 @@ impl ProgramCache {
     #[must_use]
     pub fn program_key(opts: &DafnyOptions, z3_version: &str) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-prog-v39");
+        h.update_str("bayleaf-prog-v40");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
@@ -125,12 +125,19 @@ impl ProgramCache {
             h.update_bool(spec.log_file_name.as_deref() == Some(Path::new("-")));
         }
         hash_opt_path(&mut h, opts.prelude.as_deref());
+        // Diagnostic paths depend on the working directory and on the spelling of
+        // symlinked inputs. Canonical paths alone do not identify the rendered output.
+        if let Ok(cwd) = std::env::current_dir() {
+            h.update_str(&cwd.to_string_lossy());
+        }
         h.update_usize(opts.libraries.len());
         for lib in &opts.libraries {
+            h.update_str(&lib.to_string_lossy());
             hash_canonical_path(&mut h, lib);
         }
         h.update_usize(opts.inputs.len());
         for inp in &opts.inputs {
+            h.update_str(&inp.to_string_lossy());
             hash_canonical_path(&mut h, inp);
         }
         h.finish_hex()
@@ -187,7 +194,7 @@ impl MemberCache {
     #[must_use]
     pub fn with_dir(dir: PathBuf, z3_version: &str, opts: &DafnyOptions) -> Self {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-member-v6");
+        h.update_str("bayleaf-member-v7");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);

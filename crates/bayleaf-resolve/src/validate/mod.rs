@@ -3,6 +3,7 @@ mod bound_inference;
 mod bounds;
 mod call_graph;
 mod casts;
+mod constructor_variables;
 mod decls;
 mod determinism;
 mod duplicate_names;
@@ -177,9 +178,10 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
         .chain(failed_names.iter().copied())
         .collect();
     add_dependent_modules(ctx, pending, &mut skipped);
-    let (type_arg_errors, nat_synonym_checks) =
+    let (type_arg_errors, nat_synonyms) =
         type_args::check_type_args(ctx, pending, &meta, &ghost, &skipped);
-    ctx.program.nat_synonym_checks = nat_synonym_checks;
+    ctx.program.nat_synonym_checks = nat_synonyms.checks;
+    ctx.program.inferred_binder_types = nat_synonyms.binders;
     ghost_errors.retain(|(span, msg)| {
         let module = pending.module_spans.module_at(*span);
         !ghost::follows_type_args(msg) || type_arg_errors.iter().all(|error| error.module != module)

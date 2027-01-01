@@ -1,0 +1,22 @@
+let-fail.dfy(12,0): Error: a postcondition could not be proved on this return path
+   |
+12 | {}
+   | ^
+
+let-fail.dfy(11,11): Related location: this is the postcondition that could not be proved
+   |
+11 |   ensures P(x, (if guard then 1 else 2) + 1) && Q(x)
+   |            ^
+
+let-fail.dfy(12,0): Error: a postcondition could not be proved on this return path
+   |
+12 | {}
+   | ^
+
+let-fail.dfy(11,49): Related location: this is the postcondition that could not be proved
+   |
+11 |   ensures P(x, (if guard then 1 else 2) + 1) && Q(x)
+   |                                                  ^
+
+
+Dafny program verifier finished with 0 verified, 2 errors

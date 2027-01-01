@@ -1,0 +1,11 @@
+map-late.dfy(3,21): Error: map subtraction expects right-hand operand to have type set<int> (instead got map<int, bool>)
+  |
+3 |   var rest := left - right;
+  |                      ^^^^^
+
+map-late.dfy(3,21): Error: map subtraction expects right-hand operand to have type set<int> (instead got map<int, bool>)
+  |
+3 |   var rest := left - right;
+  |                      ^^^^^
+
+2 resolution/type errors detected in map-late.dfy
