@@ -7,6 +7,8 @@ use crate::model::types::{DefId, Ty};
 pub struct TypeUnifier {
     bindings: Vec<Option<Ty>>,
     numeric_proxies: HashSet<u32>,
+    /// Unannotated binders in the refreshed type system infer a base type.
+    bound_proxies: HashSet<u32>,
     /// The numeric proxies that come from real literals.
     real_proxies: HashSet<u32>,
     /// The numeric proxies that come from approximate `~` floating-point literals.
@@ -22,6 +24,7 @@ pub struct TypeUnifier {
 enum UndoStep {
     Binding { id: u32, previous: Option<Ty> },
     NumericMark(u32),
+    BoundMark(u32),
 }
 
 /// A state that [`TypeUnifier::rollback`] can restore. Checkpoints must close in LIFO order.
@@ -42,6 +45,22 @@ impl TypeUnifier {
         let id = u32::try_from(self.bindings.len()).unwrap_or(u32::MAX);
         self.bindings.push(None);
         Ty::Proxy(id)
+    }
+
+    /// A use in a narrower parameter position creates a well-formedness
+    /// obligation. It cannot silently narrow the quantified domain.
+    pub fn fresh_bound_proxy(&mut self) -> Ty {
+        let proxy = self.fresh_proxy();
+        if let Ty::Proxy(id) = proxy {
+            self.mark_bound(id);
+        }
+        proxy
+    }
+
+    fn mark_bound(&mut self, id: u32) {
+        if self.bound_proxies.insert(id) && self.open_checkpoints > 0 {
+            self.trail.push(UndoStep::BoundMark(id));
+        }
     }
 
     pub fn fresh_int_proxy(&mut self) -> Ty {
@@ -134,6 +153,9 @@ impl TypeUnifier {
                     if let Some(slot) = self.bindings.get_mut(id as usize) {
                         *slot = previous;
                     }
+                }
+                UndoStep::BoundMark(id) => {
+                    self.bound_proxies.remove(&id);
                 }
                 UndoStep::NumericMark(id) => {
                     self.numeric_proxies.remove(&id);
@@ -252,6 +274,13 @@ impl TypeUnifier {
                         Ty::Ordinal | Ty::Proxy(_) | Ty::Error
                     ) => {}
                 _ => return false,
+            }
+        }
+        if self.bound_proxies.contains(&id) {
+            match resolved_target.unwrap_subset_base() {
+                Ty::Nat => return self.set_binding(id, Ty::Int),
+                Ty::Proxy(other) => self.mark_bound(*other),
+                base => return self.set_binding(id, base.clone()),
             }
         }
         self.set_binding(id, resolved_target)
@@ -576,10 +605,31 @@ fn contains_proxy(ty: &Ty, target: u32) -> bool {
 mod tests {
     use super::*;
 
-    type State = (Vec<Option<Ty>>, HashSet<u32>);
+    type State = (Vec<Option<Ty>>, HashSet<u32>, HashSet<u32>, HashSet<u32>);
 
     fn state(u: &TypeUnifier) -> State {
-        (u.bindings.clone(), u.numeric_proxies.clone())
+        (
+            u.bindings.clone(),
+            u.numeric_proxies.clone(),
+            u.real_proxies.clone(),
+            u.bound_proxies.clone(),
+        )
+    }
+
+    #[test]
+    fn rollback_restores_inferred_domains() {
+        let mut u = TypeUnifier::default();
+        let alias = u.fresh_proxy();
+        let before = state(&u);
+        let cp = u.checkpoint();
+        let binder = u.fresh_bound_proxy();
+        assert!(u.unify(&binder, &alias));
+        assert!(u.unify(&alias, &Ty::Nat));
+        assert_eq!(u.resolve(&binder), Ty::Int);
+        u.rollback(cp);
+        assert_eq!(state(&u), before);
+        assert!(u.unify(&alias, &Ty::Nat));
+        assert_eq!(u.resolve(&alias), Ty::Nat);
     }
 
     fn seq(ty: &Ty) -> Ty {

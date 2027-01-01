@@ -1,0 +1,197 @@
+//! Regression oracles for implicit subset binders, type instantiation and arithmetic
+//! witnesses. Each case checks the diagnostic lines and summary from the pinned nightly.
+use bayleaf_core::parse_cli_args;
+use bayleaf_driver::run_with_options;
+
+fn check(src: &str, lines: &[usize], verified: usize) {
+    let opts = parse_cli_args(["verify", "--allow-warnings", "--no-cache", "--stdin"])
+        .expect("parse verify args");
+    let mut out = Vec::new();
+    run_with_options(&opts, Some(src.to_owned()), &mut out);
+    let out = String::from_utf8_lossy(&out);
+    let mut errors: Vec<usize> = out
+        .lines()
+        .filter_map(|line| {
+            let (place, _) = line.split_once("): Error")?;
+            place.rsplit_once('(')?.1.split_once(',')?.0.parse().ok()
+        })
+        .collect();
+    errors.sort_unstable();
+    assert_eq!(errors, lines, "{out}");
+    let n = lines.len();
+    let plural = if n == 1 { "" } else { "s" };
+    assert!(
+        out.contains(&format!(
+            "finished with {verified} verified, {n} error{plural}"
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn implicit_binders_keep_the_base_type() {
+    check(
+        r"function H(v:nat):bool {v>=0}
+function Good(i:int):bool {true}
+type Pos = i:int | i>0 witness 1
+function J(v:Pos):bool {true}
+type Elt = i:nat | i<7
+function K(v:Elt):bool {true}
+ghost predicate Unbounded(){ forall x :: H(x) }
+ghost predicate Explicit(){ forall x:nat :: H(x) }
+ghost predicate Range(){ forall x | x>=0 :: H(x) }
+ghost predicate Lookup(s:set<nat>){forall x :: x in s ==> H(x)}
+ghost predicate Lookup2(s:set<nat>){forall x | x in s :: H(x)}
+ghost predicate Existential(){exists x :: H(x)}
+ghost predicate PosDomain(){forall x :: J(x)}
+ghost predicate NestedDomain(){forall x :: K(x)}
+ghost predicate PosExplicit(){forall x:Pos :: J(x)}
+ghost predicate Both(){forall x :: Good(x) ==> H(x)}
+ghost predicate Under(s:set<nat>){forall x :: x in s ==> x >= 0}
+ghost predicate Guard(x:int){x<0 || H(x)}
+ghost predicate SelfGuard(){forall x :: x<0 || H(x)}
+lemma Spec() ensures forall x :: H(x) {}
+lemma Body() {assert forall x :: H(x);}
+lemma Body2() {assert forall x:nat :: H(x);}
+",
+        &[7, 12, 13, 14, 16, 20, 20, 21, 21],
+        8,
+    );
+}
+
+#[test]
+fn arrow_preconditions_on_the_reachable_domain() {
+    check(
+        r"predicate A(p: nat -> bool, q: nat --> int)
+  requires forall x :: p(x) ==> q.requires(x)
+{ true }
+predicate B(p: nat -> bool, q: nat --> int)
+  requires forall x: int :: p(x) ==> q.requires(x)
+{ true }
+predicate C(p: nat -> bool, q: nat --> int)
+  requires forall x: nat :: p(x) ==> q.requires(x)
+{ true }
+predicate D(p: nat -> bool, q: nat --> int, x: int)
+  requires p(x) ==> q.requires(x)
+{ true }
+predicate E(p: nat -> bool, q: nat --> int, x: int)
+  requires x >= 0 && p(x) ==> q.requires(x)
+{ true }
+predicate F(q: nat --> int,x: int)
+  requires q.requires(x)
+{ true }
+predicate G(p: nat -> bool, x:int)
+{p(x)}
+function H(v:nat):bool {true}
+predicate I()
+  requires forall x :: H(x)
+{true}",
+        &[2, 5, 11, 17, 20, 23],
+        2,
+    );
+}
+
+#[test]
+fn explicit_and_inferred_lambda_domains() {
+    check(
+        r"predicate Needs(p:nat->bool,q:nat-->nat)
+ requires forall n :: p(n) ==> q.requires(n)
+{true}
+lemma Caller() ensures Needs(x=>true,x=>x) {}
+lemma CallerExplicit() ensures Needs((x:nat)=>true,(x:nat)=>x) {}
+lemma CallerInt() ensures Needs((x:int)=>true,(x:int)=>x) {}
+lemma CallerBad() ensures Needs(x=>true, (x:nat) requires x>2 =>x) {}
+lemma CallerGuard() ensures Needs(x=>x>2, (x:nat) requires x>2 =>x) {}",
+        &[2, 5, 7],
+        8,
+    );
+}
+
+#[test]
+fn generic_quantifiers_use_the_instantiated_domain() {
+    check(
+        r"datatype Entry = Entry(row: nat, col: nat)
+function RequiresInjective<T(!new)>(f: T->T): bool
+  requires forall x: T,y: T :: x != y ==> f(x) != f(y)
+{true}
+function Moves(d:nat):bool{
+  var shift := (p:Entry) => Entry(p.row+d,p.col);
+  RequiresInjective(shift)
+}
+function Fixed():bool{
+  var f := (p:Entry) => Entry(p.row+1,p.col);
+  RequiresInjective(f)
+}
+function Id():bool{
+  RequiresInjective((p:Entry)=>p)
+}
+function Drops(d:nat):bool{
+  var shift := (p:Entry) => Entry(p.row+d,0);
+  RequiresInjective(shift)
+}
+function Ints(d:int):bool{
+  RequiresInjective((p:int) => p+d)
+}
+function Constant(d:int):bool{
+  RequiresInjective((p:int) => d)
+}
+lemma Symbolic(d:nat){
+  var shift := (p:Entry) => Entry(p.row+d,p.col);
+  assert forall a:Entry,b:Entry :: a!=b ==> shift(a)!=shift(b);
+}
+lemma Direct(d:nat){
+  assert forall a:Entry,b:Entry :: a!=b ==> Entry(a.row+d,a.col)!=Entry(b.row+d,b.col);
+}",
+        &[18, 24],
+        6,
+    );
+}
+
+#[test]
+fn permuting_all_fields_is_injective() {
+    check(
+        r"datatype Pair = P(a:int,b:int)
+function Accept<T(!new)>(f:T->T):bool
+ requires forall u:T,v:T :: u != v ==> f(u) != f(v)
+{true}
+function Concrete(f:Pair->Pair):bool
+ requires forall u:Pair,v:Pair :: u != v ==> f(u) != f(v)
+{true}
+function Generic(): bool {
+  Accept((p:Pair)=>P(p.b,p.a))
+}
+function Defined(): bool {
+  Concrete((p:Pair)=>P(p.b,p.a))
+}
+lemma Shift(){assert forall u:Pair,v:Pair :: u != v ==> P(u.b,u.a) != P(v.b,v.a);}",
+        &[],
+        3,
+    );
+}
+
+#[test]
+fn ground_arithmetic_is_a_witness_for_a_symbolic_divisor() {
+    check(
+        r"lemma Tiles() {
+  assert 12 % 3 == 0;
+  assert exists k | 1 < k < 12 :: 12 % k == 0;
+}
+lemma Groups() {
+  assert 30 / 5 == 6;
+  assert exists k | 3 < k < 8 :: 30 / k == 6;
+}
+lemma Allocation() {
+  assert 9 * 7 == 63;
+  assert exists k | 1 < k < 10 :: 9 * k == 63;
+}
+lemma Hole() {
+  assert 12 % 3 == 0;
+  assert exists k | 3 < k < 5 :: 12 % k == 1;
+}
+lemma TilesDynamic(n:int,k:int) requires k>0 && n % k == 0 {
+  assert exists x | 0 < x :: n % x == 0;
+}",
+        &[15],
+        5,
+    );
+}

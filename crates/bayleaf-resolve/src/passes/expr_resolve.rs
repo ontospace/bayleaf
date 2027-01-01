@@ -3557,6 +3557,8 @@ fn resolve_lambda_expr(
         let id = ctx.alloc_local();
         let ty = if let Some(te) = p.ty.as_ref() {
             resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te)
+        } else if ctx.type_system_refresh {
+            ctx.unifier.fresh_bound_proxy()
         } else {
             ctx.unifier.fresh_proxy()
         };
@@ -9033,7 +9035,13 @@ pub fn resolve_bound_vars_with_domains(
             resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te)
         } else {
             declare_open_var(ctx, scope, id, bv.name.span);
-            dom_ty.unwrap_or_else(|| ctx.unifier.fresh_proxy())
+            dom_ty.unwrap_or_else(|| {
+                if ctx.type_system_refresh {
+                    ctx.unifier.fresh_bound_proxy()
+                } else {
+                    ctx.unifier.fresh_proxy()
+                }
+            })
         };
         ctx.check_new_name(scope, kind, &bv.name.name, bv.name.span);
         scope.insert(
