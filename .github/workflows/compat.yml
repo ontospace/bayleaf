@@ -55,7 +55,9 @@ jobs:
   corpus:
     name: External Dafny Corpus Parity
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Main runs the entire external corpus after a cold native Z3 build.
+    # Keep the harness's per-case deadline independent of this job budget.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 180 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
