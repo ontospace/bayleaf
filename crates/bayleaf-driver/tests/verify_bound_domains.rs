@@ -195,3 +195,30 @@ lemma TilesDynamic(n:int,k:int) requires k>0 && n % k == 0 {
         5,
     );
 }
+
+#[test]
+fn generic_function_parameters_are_upper_bounds() {
+    check(
+        r"datatype List<T> = Empty | Node(head: T, tail: List<T>)
+function Sample<A,B>(f: A -> B, xs: List<A>): B
+  requires xs.Node?
+{ f(xs.head) }
+function Backwards<A,B>(xs: List<A>, f: A -> B): B
+  requires xs.Node?
+{ f(xs.head) }
+method Use(ns:List<nat>) requires ns.Node? {
+  var r := Sample(x => x + 1, ns);
+  assert r > 0;
+  var s := Backwards(ns, x => x + 1);
+  assert r == s;
+  var t := Sample((x:int) => x + 1, ns);
+  assert t == r;
+}
+method Unsound(xs:List<int>) requires xs.Node? {
+  var r := Sample((x:nat) => x + 1, xs);
+  assert r > 0;
+}",
+        &[17, 18],
+        3,
+    );
+}
