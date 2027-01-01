@@ -66,22 +66,13 @@ impl Collector<'_> {
         let is_verified = self.opts.verify_included_files
             || !self.program.included_files.contains(&span.file.source());
         let lines = || (file.line_col(span.start).line, file.line_col(span.end).line);
-        if !is_verified || !self.has_symbol_name(&name) || !self.has_position(span, lines()) {
+        if !is_verified || !self.opts.matches_symbol(&name) || !self.has_position(span, lines()) {
             return;
         }
         let module = self.modules.get(module_path).copied().unwrap_or(0);
         let start = name_offset(file, span.start, position_name);
         let file_order = u32::try_from(self.found.len()).unwrap_or(u32::MAX);
         self.found.push(((module, start, file_order), name));
-    }
-
-    fn has_symbol_name(&self, name: &str) -> bool {
-        self.opts.filter_symbol.is_empty()
-            || (self.opts.filter_symbol.iter()).any(|filter| {
-                filter
-                    .strip_suffix('.')
-                    .map_or_else(|| name.contains(filter.as_str()), |end| name.ends_with(end))
-            })
     }
 
     fn has_position(&self, span: Span, (start, end): (u32, u32)) -> bool {

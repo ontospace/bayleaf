@@ -5,6 +5,8 @@
 ## [0.10.3] - 2027-01-01
 
 - Added `unicodeChar` to native `verifyDafny` for Node and Bun. Set it to `false` to model JavaScript strings as UTF-16 code units. Each verification uses its own setting. The default stays in Unicode scalar mode.
+- Added `filterSymbol` to the Node and Bun verification API. Selection happens before solving, including on the counterexample pass.
+- Aligned `--filter-symbol` selection with the pinned Dafny nightly for trailing dots and repeated options. The final option wins.
 
 ## [0.10.2] - 2026-12-31
 

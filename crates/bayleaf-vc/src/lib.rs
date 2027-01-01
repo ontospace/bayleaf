@@ -1236,7 +1236,7 @@ pub fn proc_matches_filters(
         .collect();
     let matches_symbol =
         |pat: &str| proc_decl.member_name.contains(pat) || proc_decl.name.contains(pat);
-    if (!opts.filter_symbol.is_empty() && !opts.filter_symbol.iter().any(|p| matches_symbol(p)))
+    if !opts.matches_symbol(&proc_decl.member_name)
         || (!boogie_procs.is_empty() && !boogie_procs.iter().any(|p| matches_symbol(p)))
     {
         return false;

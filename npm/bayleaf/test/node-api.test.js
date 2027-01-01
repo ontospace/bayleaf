@@ -69,6 +69,26 @@ const scalar = await verifyDafny('lemma Scalar() ensures |"😀"| == 1 {}', {
 })
 assert.equal(scalar.status, "Errors", JSON.stringify(scalar))
 
+// Verify selected declarations, with both modules still present at resolution.
+const modules = `
+module Primary { lemma Preserve(n:int) ensures n+1 > n {} }
+module Secondary { lemma Broken(n:int) ensures n+1 == n {} }
+module Third { lemma Other(n:int) ensures n*2 == n+n {} }
+`
+const chosen = await verifyDafny(modules, { filterSymbol: "Primary" })
+assert.equal(chosen.status, "Correct", JSON.stringify(chosen))
+assert.deepEqual(chosen.members.map(m => m.name), ["Primary.Preserve"])
+const rejected = await verifyDafny(modules, { filterSymbol: "Broken.", extractCounterexample: true })
+assert.equal(rejected.status, "Errors", JSON.stringify(rejected))
+assert.deepEqual(rejected.members.map(m => m.name), ["Secondary.Broken"])
+const none = await verifyDafny(modules, { filterSymbol: "Primary." })
+assert.equal(none.members.length, 0, JSON.stringify(none))
+const unfiltered = await verifyDafny(modules)
+assert.equal(unfiltered.status, "Errors", JSON.stringify(unfiltered))
+assert.equal(unfiltered.members.length, 3)
+const malformed = await verifyDafny(modules, { filterSymbol: [1] })
+assert.equal(malformed.status, "Error", JSON.stringify(malformed))
+
 // 4. solveSmt2: QF_LIA sat with model
 const lia = await solveSmt2(
   "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (> x 41))\n(assert (< x 43))\n(check-sat)\n(get-model)\n"

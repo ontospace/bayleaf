@@ -78,6 +78,8 @@ const result = await verifyDafny(program, { unicodeChar: false })
 console.log(result.status) // Correct
 ```
 
+To select verification obligations within a composed program, pass `filterSymbol`. The verifier still parses and resolves the entire source. For example, `{ filterSymbol: "Primary" }` selects names containing `Primary`. A trailing dot selects a suffix, so `"Primary.Preserve."` selects names ending in `Primary.Preserve`. Inspect `result.members` to check coverage. As with the CLI, a filter that matches no symbols can return zero verified members.
+
 ## Native binaries
 
 For CLI usage, CI, or local development where native binaries are supported, download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) (with statically bundled Z3 and the pinned Dafny nightly standard library) or install via `cargo install bayleaf-cli`.

@@ -45,6 +45,7 @@ struct VerifyRequestOptions {
     rlimit: Option<u64>,
     seed: Option<u64>,
     unicode_char: Option<bool>,
+    filter_symbol: Option<String>,
     extract_counterexample: bool,
     allow_warnings: bool,
     standard_libraries: bool,
@@ -63,6 +64,14 @@ fn parse_verify_options(
         rlimit: val.get("rlimit").and_then(JsonVal::as_u64),
         seed: val.get("seed").and_then(JsonVal::as_u64),
         unicode_char: val.get("unicodeChar").and_then(JsonVal::as_bool),
+        filter_symbol: val
+            .get("filterSymbol")
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "filterSymbol must be a string".to_owned())
+            })
+            .transpose()?,
         extract_counterexample: val
             .get("extractCounterexample")
             .and_then(JsonVal::as_bool)
@@ -90,6 +99,7 @@ fn build_dafny_opts(req: &VerifyRequestOptions, extract_ce: bool) -> DafnyOption
         verification_time_limit: req.timeout_secs,
         resource_limit: req.rlimit,
         random_seed: req.seed,
+        filter_symbol: req.filter_symbol.iter().cloned().collect(),
         extract_counterexample: extract_ce,
         allow_warnings: req.allow_warnings,
         standard_libraries: req.standard_libraries,

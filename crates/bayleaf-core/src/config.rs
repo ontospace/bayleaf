@@ -318,6 +318,19 @@ const fn usage_error(message: String) -> CliError {
 }
 
 impl DafnyOptions {
+    /// Dafny matches a substring of the source name. A final dot instead
+    /// anchors the preceding text at the end of that name.
+    #[must_use]
+    pub fn matches_symbol(&self, name: &str) -> bool {
+        self.filter_symbol.is_empty()
+            || self.filter_symbol.iter().any(|filter| {
+                filter.strip_suffix('.').map_or_else(
+                    || name.contains(filter.as_str()),
+                    |suffix| name.ends_with(suffix),
+                )
+            })
+    }
+
     /// Add an argument that is not an option. `run` has one file; the rest goes to the program.
     fn push_operand(&mut self, arg: &str) {
         if self.command == Command::Run && !self.inputs.is_empty() {
@@ -429,7 +442,7 @@ impl DafnyOptions {
                 check_cores(&cores)?;
                 opts.cores = Some(cores);
             }
-            "filter-symbol" => opts.filter_symbol.push(flag.value()?),
+            "filter-symbol" => opts.filter_symbol = vec![flag.value()?],
             "methods-to-test" => {
                 let pattern = flag.value()?;
                 crate::regex::Regex::new(&pattern)

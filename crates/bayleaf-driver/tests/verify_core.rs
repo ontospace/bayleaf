@@ -134,6 +134,42 @@ function Head(s: seq<int>): int {
 }
 
 #[test]
+fn selects_source_symbols_like_dafny() {
+    let src = r"
+module Primary { lemma Preserve(n:int) ensures n+1 > n {} }
+module Secondary { lemma Broken(n:int) ensures n+1 == n {} }
+module Third { lemma Other(n:int) ensures n*2 == n+n {} }
+";
+    for (filter, count, exit) in [
+        ("Primary", "1 verified, 0 errors", ExitValue::Success),
+        ("Primary.", "0 verified, 0 errors", ExitValue::Success),
+        ("Preserve.", "1 verified, 0 errors", ExitValue::Success),
+        (
+            "Primary.Preserve.",
+            "1 verified, 0 errors",
+            ExitValue::Success,
+        ),
+        (
+            "Secondary",
+            "0 verified, 1 error",
+            ExitValue::VerificationError,
+        ),
+        ("Missing", "0 verified, 0 errors", ExitValue::Success),
+    ] {
+        let (actual, log) = verify_src(src, &["--filter-symbol", filter]);
+        assert_eq!(actual, exit, "{filter}: {log}");
+        assert!(log.contains(count), "{filter}: {log}");
+    }
+    for (a, b, expected) in [
+        ("Primary", "Secondary", ExitValue::VerificationError),
+        ("Secondary", "Primary", ExitValue::Success),
+    ] {
+        let (actual, log) = verify_src(src, &["--filter-symbol", a, "--filter-symbol", b]);
+        assert_eq!(actual, expected, "{log}");
+    }
+}
+
+#[test]
 fn distinguishes_utf16_vs_unicode_scalar_strings() {
     let src = r#"
 lemma EmojiLen()

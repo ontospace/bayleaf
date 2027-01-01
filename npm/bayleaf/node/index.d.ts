@@ -1,6 +1,8 @@
 export interface VerifyDafnyOptions {
   /** Use Unicode scalar values (default). Pass false to count UTF-16 code units. */
   unicodeChar?: boolean
+  /** Dafny --filter-symbol. Match a source name substring, or a suffix if the filter ends in a dot. */
+  filterSymbol?: string
   timeoutSecs?: number
   rlimit?: number
   seed?: number
