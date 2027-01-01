@@ -1,11 +1,11 @@
 verify progress/p.dfy progress/lib.dfy --progress symbol --allow-warnings --filter-symbol L --cores 1
 Verified 0/4 symbols. Waiting for YL to verify.
-lib.dfy(3,35): Error: assertion might not hold
+lib.dfy(3,35): Error: assertion could not be proved
 Verified 1/4 symbols. Waiting for GL to verify.
-p.dfy(7,41): Error: assertion might not hold
+p.dfy(7,41): Error: assertion could not be proved
 Verified 2/4 symbols. Waiting for LL to verify.
-p.dfy(8,40): Error: assertion might not hold
+p.dfy(8,40): Error: assertion could not be proved
 Verified 3/4 symbols. Waiting for L.InL to verify.
-lib.dfy(1,26): Error: assertion might not hold
+lib.dfy(1,26): Error: assertion could not be proved
 Dafny program verifier finished with 0 verified, 4 errors
 [exit 4]

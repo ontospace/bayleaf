@@ -1177,6 +1177,8 @@ pub struct ResolvedProgram {
     pub has_reading_functions: bool,
     /// Whether `--type-system-refresh` was enabled during resolution.
     pub type_system_refresh: bool,
+    /// Integer expressions whose pre-type retained a transparent synonym of `nat`.
+    pub nat_synonym_checks: std::collections::HashSet<Span>,
     /// The `modify` statements and loops in compiled methods that are ghost: they can change only
     /// ghost fields.
     pub ghost_frames: std::collections::HashSet<Span>,

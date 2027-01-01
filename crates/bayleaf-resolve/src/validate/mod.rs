@@ -12,6 +12,7 @@ mod frames;
 mod ghost;
 mod locality;
 mod meta;
+mod numeric_pretypes;
 mod overrides;
 mod refinement;
 mod required_equality;
@@ -176,7 +177,9 @@ pub fn validate_program(ctx: &mut ResolverCtx, pending: &PendingUnits, opts: &Da
         .chain(failed_names.iter().copied())
         .collect();
     add_dependent_modules(ctx, pending, &mut skipped);
-    let type_arg_errors = type_args::check_type_args(ctx, pending, &meta, &ghost, &skipped);
+    let (type_arg_errors, nat_synonym_checks) =
+        type_args::check_type_args(ctx, pending, &meta, &ghost, &skipped);
+    ctx.program.nat_synonym_checks = nat_synonym_checks;
     ghost_errors.retain(|(span, msg)| {
         let module = pending.module_spans.module_at(*span);
         !ghost::follows_type_args(msg) || type_arg_errors.iter().all(|error| error.module != module)

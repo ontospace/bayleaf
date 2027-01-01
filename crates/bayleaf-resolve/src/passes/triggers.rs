@@ -1541,9 +1541,6 @@ pub fn find_missing_triggers(ctx: &ResolverCtx) -> Vec<Diagnostic> {
         is_in_old: false,
     };
     for f in &ctx.program.functions {
-        if f.is_included {
-            continue;
-        }
         // Dafny also makes a prefix predicate of an extreme predicate.
         let is_extreme = matches!(
             f.kind,
@@ -1560,9 +1557,6 @@ pub fn find_missing_triggers(ctx: &ResolverCtx) -> Vec<Diagnostic> {
         }
     }
     for m in &ctx.program.methods {
-        if m.is_included {
-            continue;
-        }
         let is_extreme = matches!(m.kind, MethodKind::LeastLemma | MethodKind::GreatestLemma);
         for _ in 0..=usize::from(is_extreme) {
             finder.clauses(&m.ensures);

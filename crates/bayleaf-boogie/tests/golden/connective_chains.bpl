@@ -675,10 +675,10 @@ procedure {:verboseName "MapAndSeqComp (well-formedness)"} CheckWellformed$$_mod
 {
   var res_23: bool;
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_52)));
-  assert {:msg "element may not be in domain"} ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> Map#Domain(Comp_4(v_53))[Box_Int(LitInt(3))]);
+  assert {:msg "element could not be proved to be in domain"} ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> Map#Domain(Comp_4(v_53))[Box_Int(LitInt(3))]);
   assert {:msg "index out of range"} (((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_4(v_53))[Box_Int(LitInt(3))]))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_52))));
   if ((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_4(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))))) {
-    assert {:msg "seq length might be negative"} (0 <= LitInt(5));
+    assert {:msg "seq length could not be proved to be non-negative"} (0 <= LitInt(5));
     assert {:msg "function precondition could not be proved"} (forall $seq_i: int :: (((0 <= $seq_i) && ($seq_i < LitInt(5))) ==> Requires#1(LambdaHandle_6(v_53), Box_Int($seq_i))));
     assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(SeqGen_5(LitInt(5), v_53))));
   }
@@ -837,7 +837,7 @@ procedure {:verboseName "StatementExpr (well-formedness)"} CheckWellformed$$_mod
   assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_72)));
   if ((v_73 < Unbox_Int(Seq#Index(v_72, LitInt(0))))) {
     assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_72)));
-    assert {:msg "assertion might not hold"} (LitInt(0) < Unbox_Int(Seq#Index(v_72, LitInt(1))));
+    assert {:msg "assertion could not be proved"} (LitInt(0) < Unbox_Int(Seq#Index(v_72, LitInt(1))));
     assume (LitInt(0) < Unbox_Int(Seq#Index(v_72, LitInt(1))));
     assert {:msg "index out of range"} ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_72)));
   }
@@ -865,13 +865,13 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   assume ((v_75 != null) ==> (dtype(v_75) == 1));
   assume ((v_75 == null) || Unbox_Bool(read($Heap, v_75, alloc)));
   if (!((v_75 == null))) {
-    assert {:msg "target object might be null"} (v_75 != null);
+    assert {:msg "target object could not be proved to be non-null"} (v_75 != null);
     assert {:msg "insufficient reads clause to read field"} true;
   }
   if ((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data))))) {
-    assert {:msg "target object might be null"} (v_74 != null);
+    assert {:msg "target object could not be proved to be non-null"} (v_74 != null);
     assert {:msg "insufficient reads clause to read field"} true;
-    assert {:msg "target object might be null"} (v_75 != null);
+    assert {:msg "target object could not be proved to be non-null"} (v_75 != null);
     assert {:msg "insufficient reads clause to read field"} true;
     assert {:msg "possible division by zero"} (Unbox_Int(read($Heap, v_75, _module.Cell.data)) != 0);
   }
@@ -899,13 +899,13 @@ procedure {:verboseName "TwoState (well-formedness)"} CheckWellformed$$_module._
   assume ((v_78 != null) && (dtype(v_78) == 1));
   assume ((v_78 == null) || Unbox_Bool(read($Heap, v_78, alloc)));
   assume ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc)));
-  assert {:msg "target object might be null"} (v_78 != null);
-  assert {:msg "target object might not be allocated in the old state"} ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc)));
+  assert {:msg "target object could not be proved to be non-null"} (v_78 != null);
+  assert {:msg "target object could not be proved to be allocated in the old state"} ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc)));
   if ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data)))) {
-    assert {:msg "target object might be null"} (v_78 != null);
+    assert {:msg "target object could not be proved to be non-null"} (v_78 != null);
     assert {:msg "insufficient reads clause to read field"} true;
-    assert {:msg "target object might be null"} (v_78 != null);
-    assert {:msg "target object might not be allocated in the old state"} ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc)));
+    assert {:msg "target object could not be proved to be non-null"} (v_78 != null);
+    assert {:msg "target object could not be proved to be allocated in the old state"} ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc)));
     assert {:msg "possible division by zero"} (Unbox_Int(read($Heap_old, v_78, _module.Cell.data)) != 0);
   }
   if (((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_78, _module.Cell.data)), Unbox_Int(read($Heap_old, v_78, _module.Cell.data)))))) {
@@ -928,7 +928,7 @@ procedure {:verboseName "BitVectors (well-formedness)"} CheckWellformed$$_module
   assume (v_83 == 0);
   assert {:msg "possible division by zero"} (v_82 != 0bv8);
   if ((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8))) {
-    assert {:msg "when converting shift amount to a bit vector, the value to be converted might not fit in bv4"} ((0 <= LitInt(1)) && (LitInt(1) < 16));
+    assert {:msg "when converting shift amount to a bit vector, the value to be converted could not be proved to fit in bv4"} ((0 <= LitInt(1)) && (LitInt(1) < 16));
     assert {:msg "shift amount must not exceed the width of the result (8)"} (LitInt(1) <= 8);
   }
   if (((bvugt(bvudiv(v_81, v_82), 1bv8) && (bvand(v_81, v_82) == 0bv8)) && !((bvshl(v_81, 1bv8) == v_82)))) {
@@ -955,7 +955,7 @@ procedure {:verboseName "Relations (well-formedness)"} CheckWellformed$$_module.
   assume $IsMap(v_89);
   assume (forall $bx: Box :: { Map#Domain(v_89)[$bx] } (Map#Domain(v_89)[$bx] ==> (Box_Int(Unbox_Int($bx)) == $bx)));
   assert {:msg "destructor 'v' can only be applied to datatype values constructed by Blue"} ((!((v_85 == v_86)) && is#_module.Color.Blue(v_85)) ==> is#_module.Color.Blue(v_85));
-  assert {:msg "element may not be in domain"} ((((((((!((v_85 == v_86)) && is#_module.Color.Blue(v_85)) && (LitInt(0) < _module.Color.v(v_85))) && Set#Subset(v_87, v_88)) && Set#Disjoint(v_87, v_88)) && v_87[Box_Int(LitInt(3))]) && !(Map#Domain(v_89)[Box_Int(LitInt(4))])) && (Set#Subset(v_87, Set#Union(v_87, v_88)) && !(Set#Equal(v_87, Set#Union(v_87, v_88))))) ==> Map#Domain(v_89)[Box_Int(LitInt(3))]);
+  assert {:msg "element could not be proved to be in domain"} ((((((((!((v_85 == v_86)) && is#_module.Color.Blue(v_85)) && (LitInt(0) < _module.Color.v(v_85))) && Set#Subset(v_87, v_88)) && Set#Disjoint(v_87, v_88)) && v_87[Box_Int(LitInt(3))]) && !(Map#Domain(v_89)[Box_Int(LitInt(4))])) && (Set#Subset(v_87, Set#Union(v_87, v_88)) && !(Set#Equal(v_87, Set#Union(v_87, v_88))))) ==> Map#Domain(v_89)[Box_Int(LitInt(3))]);
   assert {:msg "possible division by zero"} (((((((((!((v_85 == v_86)) && is#_module.Color.Blue(v_85)) && (LitInt(0) < _module.Color.v(v_85))) && Set#Subset(v_87, v_88)) && Set#Disjoint(v_87, v_88)) && v_87[Box_Int(LitInt(3))]) && !(Map#Domain(v_89)[Box_Int(LitInt(4))])) && (Set#Subset(v_87, Set#Union(v_87, v_88)) && !(Set#Equal(v_87, Set#Union(v_87, v_88))))) && (LitInt(0) < Unbox_Int(Map#Elements(v_89)[Box_Int(LitInt(3))]))) ==> (v_90 != 0.0));
   assert {:msg "lower bound out of range"} (((((((((((((!((v_85 == v_86)) && is#_module.Color.Blue(v_85)) && (LitInt(0) < _module.Color.v(v_85))) && Set#Subset(v_87, v_88)) && Set#Disjoint(v_87, v_88)) && v_87[Box_Int(LitInt(3))]) && !(Map#Domain(v_89)[Box_Int(LitInt(4))])) && (Set#Subset(v_87, Set#Union(v_87, v_88)) && !(Set#Equal(v_87, Set#Union(v_87, v_88))))) && (LitInt(0) < Unbox_Int(Map#Elements(v_89)[Box_Int(LitInt(3))]))) && (1.0 <= (v_90 / v_90))) && ((Seq#Length(v_91) <= Seq#Length(Seq#Append(v_91, v_91))) && Seq#SameUntil(v_91, Seq#Append(v_91, v_91), Seq#Length(v_91)))) && (char#ToInt(LitChar(char#FromInt(97))) < char#ToInt(LitChar(char#FromInt(98))))) && ((v_85 == v_86) <==> Set#Equal(v_87, v_88))) ==> ((0 <= LitInt(1)) && (LitInt(1) <= Seq#Length(v_91))));
   assert {:msg "index out of range"} ((((((((((((((!((v_85 == v_86)) && is#_module.Color.Blue(v_85)) && (LitInt(0) < _module.Color.v(v_85))) && Set#Subset(v_87, v_88)) && Set#Disjoint(v_87, v_88)) && v_87[Box_Int(LitInt(3))]) && !(Map#Domain(v_89)[Box_Int(LitInt(4))])) && (Set#Subset(v_87, Set#Union(v_87, v_88)) && !(Set#Equal(v_87, Set#Union(v_87, v_88))))) && (LitInt(0) < Unbox_Int(Map#Elements(v_89)[Box_Int(LitInt(3))]))) && (1.0 <= (v_90 / v_90))) && ((Seq#Length(v_91) <= Seq#Length(Seq#Append(v_91, v_91))) && Seq#SameUntil(v_91, Seq#Append(v_91, v_91), Seq#Length(v_91)))) && (char#ToInt(LitChar(char#FromInt(97))) < char#ToInt(LitChar(char#FromInt(98))))) && ((v_85 == v_86) <==> Set#Equal(v_87, v_88))) && (Seq#Rank(Seq#Drop(v_91, LitInt(1))) < Seq#Rank(v_91))) ==> ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_91))));
@@ -1015,7 +1015,7 @@ procedure {:verboseName "M (correctness)"} Impl$$_module.__default.M(v_92: Seq, 
   assume ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))) && (_module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2)))) ==> Requires#1(LambdaHandle_6(v_93), Box_Int(LitInt(3)))))));
   v_95 := (((((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) && (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93))) && _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(2))))) && (LitInt(0) < Unbox_Int(Apply#1(LambdaHandle_6(v_93), Box_Int(LitInt(3)))))) && (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(3))), v_93)));
   $defass_ret_95 := true;
-  assert {:msg "variable 'r', which is subject to definite-assignment rules, might be uninitialized here"} $defass_ret_95;
+  assert {:msg "variable 'r', which is subject to definite-assignment rules, could not be proved to be initialized here"} $defass_ret_95;
   if (!(v_95)) {
     assert {:msg "index out of range"} ((0 <= LitInt(0)) && (LitInt(0) < Seq#Length(v_92)));
     assert {:msg "possible division by zero"} (v_93 != 0);
@@ -1025,8 +1025,8 @@ procedure {:verboseName "M (correctness)"} Impl$$_module.__default.M(v_92: Seq, 
     assert {:msg "function precondition could not be proved"} _module.__default.P#pre(Unbox_Int(Seq#Index(v_92, LitInt(1))));
   }
   assume (!(v_95) ==> (!((LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(1))))));
-  assert {:msg "assertion might not hold"} (((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) || _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1))))) || (LitInt(0) < Set#Card(Comp_3(v_93))));
-  assert {:msg "out-parameter 'r', which is subject to definite-assignment rules, might be uninitialized at this return point"} $defass_ret_95;
+  assert {:msg "assertion could not be proved"} (((v_95 || (LitInt(0) < Div(Unbox_Int(Seq#Index(v_92, LitInt(0))), v_93))) || _module.__default.P(Unbox_Int(Seq#Index(v_92, LitInt(1))))) || (LitInt(0) < Set#Card(Comp_3(v_93))));
+  assert {:msg "out-parameter 'r', which is subject to definite-assignment rules, could not be proved to be initialized at this return point"} $defass_ret_95;
   assume (v_95 ==> ((v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))) ==> ((v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_92, LitInt(2)))))));
   assert {:msg "a postcondition could not be proved on this return path"} (v_95 ==> (v_93 < Unbox_Int(Seq#Index(v_92, LitInt(0)))));
   assert {:msg "a postcondition could not be proved on this return path"} (v_95 ==> (v_94 < Div(Unbox_Int(Seq#Index(v_92, LitInt(1))), v_93)));

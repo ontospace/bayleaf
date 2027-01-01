@@ -876,12 +876,14 @@ impl Parser<'_> {
             self.invalid("AssertStmt");
             Expr::Wildcard(start)
         };
+        let span = start.merge(self.prev_span());
+        self.reported_tokens.record_range(span, start);
         Stmt::Assert {
             attrs,
             label,
             expr,
             by_block,
-            span: start.merge(self.prev_span()),
+            span,
         }
     }
 

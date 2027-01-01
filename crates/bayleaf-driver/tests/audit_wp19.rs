@@ -5,10 +5,10 @@ use bayleaf_core::parse_cli_args;
 use bayleaf_driver::run_with_options;
 
 const NOT_PROVED: &str = "cannot prove termination; try supplying a decreases clause for the loop";
-const NOT_SMALLER: &str = "decreases expression might not decrease";
+const NOT_SMALLER: &str = "decreases expression could not be proved to decrease";
 const NOT_BOUNDED: &str =
     "decreases expression must be bounded below by 0 at end of loop iteration";
-const ASSERTION: &str = "assertion might not hold";
+const ASSERTION: &str = "assertion could not be proved";
 
 /// The errors as `(line, column, text)` in order, and the summary line.
 fn verify(src: &str) -> (Vec<(u32, u32, String)>, String) {

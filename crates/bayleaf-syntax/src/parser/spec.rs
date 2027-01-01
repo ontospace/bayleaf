@@ -329,8 +329,10 @@ impl Parser<'_> {
             return FrameExpr::Expr(expr);
         }
         let field = self.parse_ident_or_int();
+        let span = expr_span(&expr).merge(field.span);
+        self.reported_tokens.record(span, field.span);
         FrameExpr::Expr(Expr::MemLoc {
-            span: expr_span(&expr).merge(field.span),
+            span,
             receiver: Some(Box::new(expr)),
             field: Some(field),
             indices: Vec::new(),

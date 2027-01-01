@@ -66,8 +66,8 @@ method Unrelated(x: int) { assert {:error "precondition override subject to defi
     assert_eq!(
         actual,
         [
-            "assertion might not hold",
-            "assertion might not hold",
+            "assertion could not be proved",
+            "assertion could not be proved",
             "calc",
             "outer",
             "possible division by zero",

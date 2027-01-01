@@ -401,7 +401,7 @@ pub(super) fn assert_new_is_fresh(
     out: &mut Vec<BoogieCmd>,
 ) {
     if let Some(fresh) = new_is_fresh(pb) {
-        let message = "assertion might not hold";
+        let message = "assertion could not be proved";
         let meta = pb
             .ctx
             .alloc_assert(span, None, message, "invariant violation");

@@ -60,7 +60,7 @@ fn other_errors_come_before_the_missing_option() {
     for (src, message, expected) in [
         (
             "method Main() { assert false; }",
-            "assertion might not hold",
+            "assertion could not be proved",
             ExitValue::VerificationError,
         ),
         (

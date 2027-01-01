@@ -203,13 +203,8 @@ impl<'a> CompiledProgram<'a> {
                 } else {
                     error.render(s.map, s.use_basename, s.show_snippets)
                 };
-                // Only a snippet has an empty line after it.
-                let lines = if s.show_snippets {
-                    &text
-                } else {
-                    text.trim_end()
-                };
-                lines.to_owned()
+                // The code generator writes its own final line break.
+                text.strip_suffix('\n').unwrap_or(&text).to_owned()
             },
         )
     }

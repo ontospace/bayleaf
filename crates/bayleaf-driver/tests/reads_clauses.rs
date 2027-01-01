@@ -115,7 +115,7 @@ fn a_function_can_only_call_what_its_reads_clause_permits() {
                 "function G(k: K, n: nat): int { if n == 0 then 0 else H(k, n - 1) } function H(k: K, n: nat): int reads k decreases n { if n == 0 then k.z else G(k, n - 1) }",
                 &[
                     "cannot prove termination",
-                    "decreases clause might not decrease",
+                    "decreases clause could not be proved to decrease",
                 ],
             ),
             (
@@ -462,7 +462,7 @@ fn a_method_with_a_reads_clause_can_only_call_what_it_permits() {
             (
                 "method G(k: K) returns (r: int) reads {} decreases k.F() { }",
                 &[
-                    "out-parameter 'r', which is subject to definite-assignment rules, might be uninitialized at this return point",
+                    "out-parameter 'r', which is subject to definite-assignment rules, could not be proved to be initialized at this return point",
                 ],
             ),
             (
@@ -851,11 +851,11 @@ fn a_call_without_a_heap_has_the_checks_of_its_values() {
         ),
         (
             "method B(c: O?) { ghost var z := c.Q(); }",
-            vec!["target object might be null"],
+            vec!["target object could not be proved to be non-null"],
         ),
         (
             "method B(c: O?) { ghost var z := old(c.Q()); }",
-            vec!["target object might be null"],
+            vec!["target object could not be proved to be non-null"],
         ),
         (
             "method B() { var c := new O(); ghost var z := O.P(c) && c.Q(); }",

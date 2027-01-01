@@ -14,7 +14,7 @@ Verified 5/29 symbols. Waiting for A.M to verify.
 Verified 6/29 symbols. Waiting for #A.D.D2 to verify.
 Verified 7/29 symbols. Waiting for A.D.G to verify.
 Verified 8/29 symbols. Waiting for A.D.H to verify.
-modules.dfy(10,83): Error: assertion might not hold
+modules.dfy(10,83): Error: assertion could not be proved
 Verified 9/29 symbols. Waiting for A.C._ctor to verify.
 Verified 10/29 symbols. Waiting for A.C.Q to verify.
 Verified 11/29 symbols. Waiting for A.C.h to verify.
@@ -35,7 +35,7 @@ Verified 24/29 symbols. Waiting for A.NoBodyF to verify.
 Verified 25/29 symbols. Waiting for A.LV to verify.
 Verified 26/29 symbols. Waiting for A.BM to verify.
 Verified 27/29 symbols. Waiting for A.In.W to verify.
-modules.dfy(21,27): Error: assertion might not hold
+modules.dfy(21,27): Error: assertion could not be proved
 Verified 28/29 symbols. Waiting for Bb.Extra to verify.
 Dafny program verifier finished with 7 verified, 3 errors
 [exit 4]

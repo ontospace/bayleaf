@@ -1,4 +1,4 @@
-body_assertions.dfy(1,37): Error: assertion might not hold
-body_assertions.dfy(2,37): Error: assertion might not hold
-body_assertions.dfy(2,60): Error: assertion might not hold
+body_assertions.dfy(1,37): Error: assertion could not be proved
+body_assertions.dfy(2,37): Error: assertion could not be proved
+body_assertions.dfy(2,60): Error: assertion could not be proved
 Dafny program verifier finished with 6 verified, 3 errors

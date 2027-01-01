@@ -44,7 +44,10 @@ fn output_is_the_same_for_any_core_count_with_and_without_batches() {
         assert_eq!(outputs[0], outputs[1], "extra={extra:?}");
         assert_eq!(outputs[0].0, ExitValue::VerificationError);
         assert_eq!(
-            outputs[0].1.matches("assertion might not hold").count(),
+            outputs[0]
+                .1
+                .matches("assertion could not be proved")
+                .count(),
             8,
             "out={}",
             outputs[0].1

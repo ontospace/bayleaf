@@ -2786,7 +2786,10 @@ method Bad(x: int) {
     let (exit, out_s) = verify_src(&[], src);
     assert_eq!(exit, ExitValue::VerificationError, "out={out_s}");
     assert!(out_s.contains("4 verified, 1 error"), "out={out_s}");
-    assert!(out_s.contains("assertion might not hold"), "out={out_s}");
+    assert!(
+        out_s.contains("assertion could not be proved"),
+        "out={out_s}"
+    );
 }
 
 #[test]
@@ -3673,7 +3676,7 @@ method NotATheorem0<T>(tree: Tree<T>) {
     let exit = run_with_options(&opts, Some(ind_src.to_owned()), &mut buf);
     let out = String::from_utf8_lossy(&buf);
     assert_eq!(exit, ExitValue::VerificationError, "out={out}");
-    assert!(out.contains("assertion might not hold"), "out={out}");
+    assert!(out.contains("assertion could not be proved"), "out={out}");
     assert!(!out.contains("timed out"), "out={out}");
 
     let lst_src = r"
@@ -3713,7 +3716,7 @@ method CharBigBv(big: bv1024) returns (nr: NotSpace) {
     let out = String::from_utf8_lossy(&buf);
     assert_eq!(exit, ExitValue::VerificationError, "out={out}");
     assert!(
-        out.contains("bit-vector value to be converted might not fit in NotSpace"),
+        out.contains("bit-vector value to be converted could not be proved to fit in NotSpace"),
         "out={out}"
     );
     assert!(!out.contains("timed out"), "out={out}");
@@ -4047,7 +4050,8 @@ function InCalc(): int { calc { 1; { var y := 1 by { assert false; } } 1; } 3 }
     let silent: Vec<&str> = numbered
         .filter(|(i, line)| {
             let is_error = |l: &str| {
-                l.contains(&format!("({},", i + 1)) && l.contains("Error: assertion might not hold")
+                l.contains(&format!("({},", i + 1))
+                    && l.contains("Error: assertion could not be proved")
             };
             line.contains("assert false") && !out.lines().any(is_error)
         })
@@ -4429,7 +4433,8 @@ method N(k: int) { }
     let silent: Vec<usize> = (1..=29)
         .filter(|line| {
             let is_error = |l: &str| {
-                l.contains(&format!("({line},")) && l.contains("Error: assertion might not hold")
+                l.contains(&format!("({line},"))
+                    && l.contains("Error: assertion could not be proved")
             };
             !out.lines().any(is_error)
         })

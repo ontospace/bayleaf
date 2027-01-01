@@ -1,6 +1,6 @@
-clients.dfy(4,91): Error: assertion might not hold
-clients.dfy(8,38): Error: decreases expression might not decrease
-clients.dfy(10,164): Error: assertion might not hold
+clients.dfy(4,91): Error: assertion could not be proved
+clients.dfy(8,38): Error: decreases expression could not be proved to decrease
+clients.dfy(10,164): Error: assertion could not be proved
 clients.dfy(11,83): Error: a precondition for this call could not be proved
 clients.dfy(10,9): Related location: this is the precondition that could not be proved
 clients.dfy(11,83): Error: a precondition for this call could not be proved

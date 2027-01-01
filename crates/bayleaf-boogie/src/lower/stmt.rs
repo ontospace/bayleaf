@@ -572,7 +572,7 @@ fn check_trait_override_reads<S: BuildHasher + Clone>(
         let meta = ctx.alloc_assert(
             f.span,
             None,
-            "function might read an object not in the parent trait context's reads clause",
+            "accessed object in function could not be proved to be in the parent trait's reads clause",
             "well-formedness",
         );
         body.push(BoogieCmd::Assert(meta, BoogieExpr::BoolLit(false)));
@@ -618,7 +618,7 @@ fn check_trait_override_reads<S: BuildHasher + Clone>(
     let meta = ctx.alloc_assert(
         f.span,
         None,
-        "function might read an object not in the parent trait context's reads clause",
+        "accessed object in function could not be proved to be in the parent trait's reads clause",
         "well-formedness",
     );
     body.push(BoogieCmd::Assert(meta, cond));
@@ -667,7 +667,7 @@ fn check_trait_override_modifies<S: BuildHasher + Clone>(
     let meta = ctx.alloc_assert(
         m.span,
         None,
-        "method might modify an object not in the parent trait context's modifies clause",
+        "modified object in method could not be proved to be in the parent trait's modifies clause",
         "well-formedness",
     );
     pre_cmds.push(BoogieCmd::Assert(meta, cond));
@@ -2799,7 +2799,7 @@ impl ProcBuilder<'_, '_> {
             let meta = self.ctx.alloc_assert(
                 span,
                 None,
-                format!("field '{fname}', which is subject to definite-assignment rules, might be uninitialized at this point in the constructor body"),
+                format!("field '{fname}', which is subject to definite-assignment rules, could not be proved to be initialized at this point in the constructor body"),
                 "well-formedness",
             );
             out.push(BoogieCmd::Assert(meta, BoogieExpr::var(dvar)));
@@ -2892,7 +2892,7 @@ impl ProcBuilder<'_, '_> {
             let meta = self.ctx.alloc_assert(
                 unassigned_at,
                 None,
-                format!("out-parameter '{name}', which is subject to definite-assignment rules, might be uninitialized at this return point"),
+                format!("out-parameter '{name}', which is subject to definite-assignment rules, could not be proved to be initialized at this return point"),
                 "definite-assignment",
             );
             out.push(BoogieCmd::Assert(meta, BoogieExpr::var(dvar)));
@@ -4465,7 +4465,7 @@ fn lower_rhs_with_alloc(
                 let meta = pb.ctx.alloc_assert(
                     d.span,
                     None,
-                    "array size might be negative",
+                    "array size could not be proved to be non-negative",
                     "well-formedness",
                 );
                 out.push(BoogieCmd::Assert(
@@ -4802,7 +4802,7 @@ fn emit_array_write_checks(
     let meta_null = pb.ctx.alloc_assert(
         rec_span,
         None,
-        "target object might be null",
+        "target object could not be proved to be non-null",
         "well-formedness",
     );
     out.push(BoogieCmd::Assert(
@@ -4829,7 +4829,7 @@ fn emit_array_write_checks(
     let meta_mod = pb.ctx.alloc_assert(
         lhs_span,
         None,
-        "assignment might update an array element not in the enclosing context's modifies clause",
+        "modified array location could not be proved to be in the current modifies clause",
         "modifies violation",
     );
     out.push(BoogieCmd::Assert(meta_mod, mod_cond));
@@ -4843,7 +4843,7 @@ fn emit_lowered_array_write(
     idx_spans: &[Span],
     dims: usize,
     elem: &Ty,
-    lv: BoogieExpr,
+    rhs: impl FnOnce(&mut ProcBuilder<'_, '_>, &mut Vec<BoogieCmd>) -> BoogieExpr,
     rec_span: Span,
     lhs_span: Span,
     fuel: Option<&BoogieExpr>,
@@ -4860,6 +4860,9 @@ fn emit_lowered_array_write(
         fuel,
         out,
     );
+    // Dafny checks the target and its frame before checking a single
+    // assignment's RHS. Parallel assignments pass already evaluated values.
+    let lv = rhs(pb, out);
     let boxed = pb.ctx.box_expr(lv, elem);
     out.push(assign_heap(
         &pb.ctx.cur_heap,
@@ -4884,7 +4887,7 @@ fn emit_field_write_checks(
     let meta_null = pb.ctx.alloc_assert(
         lhs_span,
         None,
-        "target object might be null",
+        "target object could not be proved to be non-null",
         "well-formedness",
     );
     out.push(BoogieCmd::Assert(
@@ -4895,7 +4898,7 @@ fn emit_field_write_checks(
     let meta_mod = pb.ctx.alloc_assert(
         lhs_span,
         None,
-        "assignment might update an object field not in the enclosing context's modifies clause",
+        "modified field could not be proved to be in the current modifies clause",
         "modifies violation",
     );
     out.push(BoogieCmd::Assert(meta_mod, mod_cond));
@@ -4907,12 +4910,13 @@ fn emit_lowered_field_write(
     lr: BoogieExpr,
     fname: String,
     ty: &Ty,
-    lv: BoogieExpr,
+    rhs: impl FnOnce(&mut ProcBuilder<'_, '_>, &mut Vec<BoogieCmd>) -> BoogieExpr,
     lhs_span: Span,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) {
     emit_field_write_checks(pb, &lr, &fname, lhs_span, fuel, out);
+    let lv = rhs(pb, out);
     iterator::check_new_shrinks(pb, &lr, &fname, &lv, lhs_span, out);
     let boxed = pb.ctx.box_expr(lv, ty);
     out.push(assign_heap(
@@ -4931,7 +4935,7 @@ fn emit_array_write_checks_and_update(
     indices: &[TypedExpr],
     dims: usize,
     elem: &Ty,
-    lv: BoogieExpr,
+    rhs: impl FnOnce(&mut ProcBuilder<'_, '_>, &mut Vec<BoogieCmd>) -> BoogieExpr,
     lhs_span: Span,
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
@@ -4949,7 +4953,7 @@ fn emit_array_write_checks_and_update(
         &idx_spans,
         dims,
         elem,
-        lv,
+        rhs,
         receiver.span,
         lhs_span,
         fuel,
@@ -5253,7 +5257,7 @@ fn lower_parallel_assign(
                 lhs_span,
             } => {
                 let lv = unwrap_or_havoc_tmp(pb, rval, "havoc_field", &ty, out);
-                emit_lowered_field_write(pb, rec, field_bname, &ty, lv, lhs_span, fuel, out);
+                emit_lowered_field_write(pb, rec, field_bname, &ty, |_, _| lv, lhs_span, fuel, out);
             }
             PreparedLhs::Index {
                 rec,
@@ -5266,7 +5270,17 @@ fn lower_parallel_assign(
             } => {
                 let lv = unwrap_or_havoc_tmp(pb, rval, "havoc_elem", &elem, out);
                 emit_lowered_array_write(
-                    pb, rec, &indices, &idx_spans, dims, &elem, lv, rec_span, lhs_span, fuel, out,
+                    pb,
+                    rec,
+                    &indices,
+                    &idx_spans,
+                    dims,
+                    &elem,
+                    |_, _| lv,
+                    rec_span,
+                    lhs_span,
+                    fuel,
+                    out,
                 );
             }
             PreparedLhs::Other => {}
@@ -6109,9 +6123,19 @@ fn lower_assign_heap_item(
             pb.emit_wf(receiver, out);
             let lr = lower_expr(pb.ctx, receiver, &pb.env, Some(fuel.clone()));
             let lr = pb.ctx.coerce_to_ref(lr, &receiver.ty);
-            let lv = lower_assign_single_rhs_expr(pb, ty, unpack, rhs_item, "havoc_field", sp, out);
             let fname = pb.ctx.field_boogie_name(*owner, &receiver.ty, field);
-            emit_lowered_field_write(pb, lr, fname, ty, lv, *span, Some(&fuel), out);
+            emit_lowered_field_write(
+                pb,
+                lr,
+                fname,
+                ty,
+                |pb, out| {
+                    lower_assign_single_rhs_expr(pb, ty, unpack, rhs_item, "havoc_field", sp, out)
+                },
+                *span,
+                Some(&fuel),
+                out,
+            );
         }
         TypedAssignLhs::Index {
             receiver,
@@ -6124,22 +6148,23 @@ fn lower_assign_heap_item(
                 pb.emit_wf(i, out);
             }
             if let Ty::Array { dims, elem, .. } = receiver.ty.unwrap_subset_base().clone() {
-                let lv = lower_assign_single_rhs_expr(
-                    pb,
-                    &elem,
-                    unpack,
-                    rhs_item,
-                    "havoc_elem",
-                    sp,
-                    out,
-                );
                 emit_array_write_checks_and_update(
                     pb,
                     receiver,
                     indices,
                     dims,
                     &elem,
-                    lv,
+                    |pb, out| {
+                        lower_assign_single_rhs_expr(
+                            pb,
+                            &elem,
+                            unpack,
+                            rhs_item,
+                            "havoc_elem",
+                            sp,
+                            out,
+                        )
+                    },
                     *span,
                     Some(&fuel),
                     out,
@@ -6793,7 +6818,7 @@ fn resolve_call_prefix_k(
         let meta = pb.ctx.alloc_assert(
             ke.span,
             None,
-            "prefix depth might be negative",
+            "prefix depth could not be proved to be non-negative",
             "well-formedness",
         );
         out.push(BoogieCmd::Assert(
@@ -6866,7 +6891,7 @@ impl CallerMeasure {
             prefix_k: None,
             is_forced: has_own_decreases(ctx, decreases, frame.unwrap_or_default(), params),
             message: if is_explicit {
-                "decreases clause might not decrease"
+                "decreases clause could not be proved to decrease"
             } else {
                 "cannot prove termination; try supplying a decreases clause"
             },
@@ -7164,7 +7189,7 @@ fn bind_method_call_this_and_args(
                 let meta = pb.ctx.alloc_assert(
                     r.span,
                     None,
-                    "target object might be null",
+                    "target object could not be proved to be non-null",
                     "well-formedness",
                 );
                 out.push(BoogieCmd::Assert(meta, tc));
@@ -7702,7 +7727,16 @@ fn write_call_outs(
                 ty,
                 lhs_span,
             } => {
-                emit_lowered_field_write(pb, rec, field_bname, &ty, lv, lhs_span, Some(fuel), out);
+                emit_lowered_field_write(
+                    pb,
+                    rec,
+                    field_bname,
+                    &ty,
+                    |_, _| lv,
+                    lhs_span,
+                    Some(fuel),
+                    out,
+                );
             }
             PreparedLhs::Index {
                 rec,
@@ -7720,7 +7754,7 @@ fn write_call_outs(
                     &idx_spans,
                     dims,
                     &elem,
-                    lv,
+                    |_, _| lv,
                     rec_span,
                     lhs_span,
                     Some(fuel),
@@ -8191,7 +8225,7 @@ fn lower_stmt_assert(
                 sp: expr.span,
                 related: None,
                 error_message,
-                msg: "assertion might not hold",
+                msg: "assertion could not be proved",
                 kind: "assertion violation",
                 emit_wf: true,
                 assume_after: true,
@@ -8213,7 +8247,7 @@ fn lower_stmt_assert(
     let goal = split_goal(pb.ctx, expr, le);
     let error = GoalError {
         at: (refined.is_some() || is_calc_step || !goal.is_split).then_some(sp),
-        message: "assertion might not hold",
+        message: "assertion could not be proved",
         kind: "assertion violation",
     };
     let is_split = goal.is_split;
@@ -9363,7 +9397,8 @@ fn lower_stmt(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec<Boog
     }
 }
 
-const CALL_FRAME_ERROR: &str = "call might violate context's modifies clause";
+const CALL_FRAME_ERROR: &str =
+    "modified object in call could not be proved to be in the current modifies clause";
 
 /// Check `stmt` after its proof, in a branch of its own. After that, assume what shows that the
 /// values are well-formed, that the assignments are in the frame, and an assertion after `:-`. As in Dafny, the
@@ -10016,7 +10051,7 @@ fn modify_frame(
     let meta = pb.ctx.alloc_assert(
         span,
         None,
-        "modify statement might violate context's modifies clause",
+        "modified object in modify statement could not be proved to be in the current modifies clause",
         "modifies violation",
     );
     out.push(BoogieCmd::Assert(meta, crate::lower::conjunction(checks)));
@@ -10034,7 +10069,7 @@ fn loop_modifies(
     let meta = pb.ctx.alloc_assert(
         spec.span,
         None,
-        "loop modifies clause might violate context's modifies clause",
+        "modified object in loop modifies clause could not be proved to be in the current modifies clause",
         "modifies violation",
     );
     out.push(BoogieCmd::Assert(meta, crate::lower::conjunction(checks)));
@@ -10253,7 +10288,7 @@ fn lower_while_iter_branch(
         let message = if measure.inferred {
             "cannot prove termination; try supplying a decreases clause for the loop"
         } else {
-            "decreases expression might not decrease"
+            "decreases expression could not be proved to decrease"
         };
         emit_loop_check(
             pb,

@@ -1,5 +1,5 @@
 callers.dfy(2,110): Error: a precondition for this call could not be proved
 callers.dfy(1,9): Related location: this is the precondition that could not be proved
-callers.dfy(9,129): Error: assertion might not hold
-callers.dfy(12,127): Error: assignment might update an object not in the enclosing context's modifies clause
+callers.dfy(9,129): Error: assertion could not be proved
+callers.dfy(12,127): Error: modified field could not be proved to be in the current modifies clause
 Dafny program verifier finished with 14 verified, 3 errors

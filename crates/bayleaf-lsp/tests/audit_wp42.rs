@@ -186,7 +186,7 @@ fn bug_d_034_warnings_of_parser_and_resolver_are_published() {
                 uri.clone(),
                 vec![
                     warning(1, 17, semicolon),
-                    (3, 2, 1, "assertion might not hold".to_owned())
+                    (3, 2, 1, "assertion could not be proved".to_owned())
                 ]
             ),
             (uri, vec![]),

@@ -3557,7 +3557,7 @@ fn emit_witness_wf_proc(
                     None,
                     if matches!(base, Ty::Nat | Ty::Subset { .. }) {
                         format!(
-                            "result of operation might violate subset type constraint for '{base}'"
+                            "result of operation could not be proved to satisfy subset type constraint for '{base}'"
                         )
                     } else {
                         ctx.type_check_message(&w_expr.ty, base)
@@ -3570,7 +3570,7 @@ fn emit_witness_wf_proc(
                 let meta = ctx.alloc_assert(
                     w_expr.span,
                     None,
-                    "the given witness expression might not satisfy constraint",
+                    "the given witness expression could not be proved to satisfy constraint",
                     "witness well-formedness",
                 );
                 cmds.push(BoogieCmd::Assert(meta, BoogieExpr::app(pfn, vec![coerced])));
@@ -3697,7 +3697,9 @@ fn emit_const_type_constraint(
     if let Some(tc) = ctx.is_constraint(lowered, ty) {
         let msg = match ty {
             Ty::Newtype { .. } => {
-                format!("result of operation might violate newtype constraint for '{ty}'")
+                format!(
+                    "result of operation could not be proved to satisfy newtype constraint for '{ty}'"
+                )
             }
             Ty::Subset { .. } => {
                 format!("value does not satisfy the subset constraints of '{ty}'")

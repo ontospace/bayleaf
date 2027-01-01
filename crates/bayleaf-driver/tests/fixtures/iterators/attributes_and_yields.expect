@@ -1,4 +1,4 @@
-attributes_and_yields.dfy(2,57): Error: assertion might not hold
+attributes_and_yields.dfy(2,57): Error: assertion could not be proved
 attributes_and_yields.dfy(3,120): Error: possible violation of yield-ensures condition
 attributes_and_yields.dfy(3,67): Related location: this is the yield ensures that could not be proved
 attributes_and_yields.dfy(7,48): Error: value does not satisfy the subset constraints of 'nat'

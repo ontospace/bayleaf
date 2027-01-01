@@ -109,7 +109,6 @@ impl Diagnostic {
             show_snippets,
         );
         for rel in &self.related {
-            out.push('\n');
             render_location(
                 &mut out,
                 sources,
@@ -197,16 +196,17 @@ fn render_location(
         " ".repeat(caret_offset),
         "^".repeat(caret_len)
     );
+    out.push('\n');
 }
 
 #[must_use]
 pub fn format_parse_error_summary(count: usize, basename: &str) -> String {
-    format!("\n{count} parse errors detected in {basename}\n")
+    format!("{count} parse errors detected in {basename}\n")
 }
 
 #[must_use]
 pub fn format_resolve_error_summary(count: usize, basename: &str) -> String {
-    format!("\n{count} resolution/type errors detected in {basename}\n")
+    format!("{count} resolution/type errors detected in {basename}\n")
 }
 
 #[must_use]
@@ -252,7 +252,7 @@ mod tests {
         let rendered = diag.render(&sm, false, true);
         assert_eq!(
             rendered,
-            "tmp.dfy(1,10): Error: closeparen expected\n  |\n1 | method M( { }\n  |           ^\n"
+            "tmp.dfy(1,10): Error: closeparen expected\n  |\n1 | method M( { }\n  |           ^\n\n"
         );
     }
 
@@ -260,7 +260,7 @@ mod tests {
     fn formats_summaries() {
         assert_eq!(
             format_parse_error_summary(1, "foo.dfy"),
-            "\n1 parse errors detected in foo.dfy\n"
+            "1 parse errors detected in foo.dfy\n"
         );
         assert_eq!(
             format_verify_summary(19, 0),

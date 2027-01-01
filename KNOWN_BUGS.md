@@ -2,10 +2,11 @@
 
 `KNOWN_BUGS.md` tracks **open** bugs in upstream Dafny so we can file upstream tickets. Entries are removed once they are fixed upstream.
 
-Every entry below was tested on 2026-12-27 against the pinned upstream Dafny nightly in [`.dafny-version`](.dafny-version) (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) and audited against `dafny-lang/dafny` `origin/master` (`2f03ebe9`) and existing upstream issues, except the three entries marked `4.11.1+60a6cc8`, which were added and verified on 2026-12-31 against `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc87c54eda7cdecd982ab7fb5ca1f8f7107e`). Six entries fixed upstream were removed (five fixed on nightly, plus `match` statement in an iterator fixed on `origin/master` by [#6886](https://github.com/dafny-lang/dafny/pull/6886) / [#6871](https://github.com/dafny-lang/dafny/issues/6871)). The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`), so the five C# entries were verified from `dafny translate cs` output and `origin/master` source.
+Except for the wide-integer case dated 2027-01-01, each entry below was tested on 2026-12-27 against the pinned upstream Dafny nightly in [`.dafny-version`](.dafny-version) (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) and audited against `dafny-lang/dafny` `origin/master` (`2f03ebe9`) and existing upstream issues, except the three entries marked `4.11.1+60a6cc8`, which were added and verified on 2026-12-31 against `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc87c54eda7cdecd982ab7fb5ca1f8f7107e`). Six entries fixed upstream were removed (five fixed on nightly, plus `match` statement in an iterator fixed on `origin/master` by [#6886](https://github.com/dafny-lang/dafny/pull/6886) / [#6871](https://github.com/dafny-lang/dafny/issues/6871)). The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`), so the five C# entries were verified from `dafny translate cs` output and `origin/master` source.
 
 | Bug | Kind | bayleaf | Dafny nightly (`4.11.1+97b3bc0`) | Upstream issue |
 | --- | --- | --- | --- | --- |
+| [False proofs with wide integer constants](#false-proofs-with-wide-integer-constants) | unsound | rejects all 54 false assertions | 15 false assertions accepted in a batched run (`4.11.1+60a6cc8`) | unfiled, solver-sensitive |
 | [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
 | [Postcondition of an iterator whose body has no assertion](#postcondition-of-an-iterator-whose-body-has-no-assertion) | unsound | same: accepts | reproduces (`verify` accepts `ensures false`; C# run needs .NET 10 SDK) | [#6888](https://github.com/dafny-lang/dafny/issues/6888) |
 | [Precondition of a two-state call at a label](#precondition-of-a-two-state-call-at-a-label) | unsound | different: rejects at precondition | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
@@ -35,6 +36,21 @@ Every entry below was tested on 2026-12-27 against the pinned upstream Dafny nig
 | [`find-dead-code`: labeled `break`](#find-dead-code-labeled-break) | rejects a correct program | same: fails | reproduces (exit 2: failed at resolving/translating inlined Dafny code) | not filed (verified valid) |
 | [`find-dead-code`: end of a loop body](#find-dead-code-end-of-a-loop-body) | wrong output | same | reproduces (line 5 reported potentially unreachable) | not filed (verified valid) |
 | [`find-dead-code` with `--loop-unroll`](#find-dead-code-with---loop-unroll) | wrong output | same | reproduces (`Out of 7 basic blocks, 0 are reachable.`) | not filed (verified valid) |
+
+## False proofs with wide integer constants
+
+**Observed 2027-01-01** with the pinned nightly `nightly-2026-12-28-60a6cc8` and Boogie 3.5.8. This is a wrong verdict in the upstream verification pipeline. We have not isolated which component is responsible.
+
+Run the [unmodified batch](crates/bayleaf-driver/tests/fixtures/wide_arithmetic.dfy) from the repository root. Preserve the order of the obligations. The solver result depends on batching.
+
+```sh
+.dafny-bin/dafny/dafny verify --allow-warnings crates/bayleaf-driver/tests/fixtures/wide_arithmetic.dfy
+bayleaf verify --no-cache --allow-warnings crates/bayleaf-driver/tests/fixtures/wide_arithmetic.dfy
+```
+
+The batch has 12 valid helper obligations and 54 deliberately false assertions. Each test replaces the correct answer with zero, or with one when the correct answer is zero. Finite numbers are in units of `2^-1074`. For example, `Check2Add` on line 79 adds `-7 × 2^1073` and `2 × 2^1074`. The sum is exactly `-3 × 2^1073`, which needs no rounding. Its assertion that the sum is zero is false. The pinned verifier returned `27 verified, 39 errors` and did not report this line. An isolated run can give a different verdict. A timeout alone does not establish this bug.
+
+Bayleaf also accepted incorrect assertions with the old arithmetic solver. As of 0.10.3, queries with very wide numerals select Z3 arithmetic solver 6 in both private and shared sessions. The same batch returned `12 verified, 54 errors`, including line 79. The assertions and preconditions are unchanged. Recheck this case when updating Dafny or Z3.
 
 ## Upper bound for a product of reals
 

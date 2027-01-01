@@ -122,10 +122,16 @@ impl ReportedTokens {
     /// Reports `text` at `token`. The last token for a piece of text counts.
     pub fn record(&mut self, text: Span, token: Span) {
         if token.start != text.start {
-            self.index.take();
-            self.entries
-                .push([text.start, text.end, token.start, token.end]);
+            self.record_range(text, token);
         }
+    }
+
+    /// Report exactly the token range, including when it starts at the same
+    /// offset as the enclosing construct (for example, the assert keyword).
+    pub fn record_range(&mut self, text: Span, token: Span) {
+        self.index.take();
+        self.entries
+            .push([text.start, text.end, token.start, token.end]);
     }
 
     /// Reports `text` at its start, also if it has another token.

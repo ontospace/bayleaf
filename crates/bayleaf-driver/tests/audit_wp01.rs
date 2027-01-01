@@ -210,7 +210,7 @@ method P(r: real)
         assert_eq!(exit, ExitValue::VerificationError, "out={out}");
         let positions: Vec<&str> = out
             .lines()
-            .filter_map(|line| line.strip_suffix(": Error: assertion might not hold"))
+            .filter_map(|line| line.strip_suffix(": Error: assertion could not be proved"))
             .filter_map(|line| line.rsplit_once('(').map(|(_, position)| position))
             .collect();
         assert_eq!(positions, ["7,2)", "8,2)", "13,2)", "19,2)"], "out={out}");

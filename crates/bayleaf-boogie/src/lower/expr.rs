@@ -5916,7 +5916,7 @@ fn index_check_span(indices: &[TypedExpr], d: usize, at: Span) -> Span {
 fn wf_non_null_assert(sp: Span, obj: BoogieExpr, out: &mut Vec<WfItem>) {
     out.push(WfItem::Assert(
         sp,
-        "target object might be null".to_owned(),
+        "target object could not be proved to be non-null".to_owned(),
         BoogieExpr::neq(obj, BoogieExpr::var("null")),
     ));
 }
@@ -8142,7 +8142,7 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
                 }
                 part.nested.clear();
             }
-            out.push(WfItem::Goal(goal, "assertion might not hold", false));
+            out.push(WfItem::Goal(goal, "assertion could not be proved", false));
             let assume_lc = match label {
                 Some(lbl) => {
                     BoogieExpr::implies(BoogieExpr::var(format!("$reveal_lbl_{lbl}")), assume_lc)
@@ -8848,7 +8848,7 @@ fn wf_binary_expr<S: BuildHasher + Clone>(
                     out.push(WfItem::Assert(
                         sp,
                         format!(
-                            "result of operation might violate newtype constraint for '{}'",
+                            "result of operation could not be proved to satisfy newtype constraint for '{}'",
                             expr.ty
                         ),
                         tc,
@@ -8904,7 +8904,19 @@ fn wf_quantifier_expr<S: BuildHasher + Clone>(
     }
     mark_branch(&mut inner_obs, start);
     mark_branch(&mut inner_obs, 0);
-    close_wf_items(inner_obs, &qvars, tg.as_ref(), out);
+    let mut closed = Vec::new();
+    close_wf_items(inner_obs, &qvars, tg.as_ref(), &mut closed);
+    // Dafny checks result conversions at a fresh choice of the bound variables.
+    // A universally closed conversion check must not become a hypothesis for a
+    // following expression outside the quantifier.
+    if closed
+        .iter()
+        .any(|item| matches!(item, WfItem::AssertType(..)))
+    {
+        out.push(WfItem::Isolated(closed));
+    } else {
+        out.extend(closed);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9170,7 +9182,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                 let dom = BoogieExpr::app("Map#Domain", vec![lr]);
                 out.push(WfItem::Assert(
                     expr.span,
-                    "element may not be in domain".to_owned(),
+                    "element could not be proved to be in domain".to_owned(),
                     BoogieExpr::Select(Box::new(dom), Box::new(ctx.box_expr(li, k_ty))),
                 ));
             }
@@ -9182,7 +9194,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                     out.push(WfItem::Assert(
                         expr.span,
                         format!(
-                            "result of operation might violate newtype constraint for '{}'",
+                            "result of operation could not be proved to satisfy newtype constraint for '{}'",
                             expr.ty
                         ),
                         tc,
@@ -9196,7 +9208,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                 wf_ref_allocated_assert(
                     ctx,
                     receiver.span,
-                    "target object might not be allocated in the old state",
+                    "target object could not be proved to be allocated in the old state",
                     &lr,
                     out,
                 );
@@ -9505,7 +9517,9 @@ fn wf_cast_expr<S: BuildHasher + Clone>(
     if let Some(tc) = ctx.type_constraint(&casted, to) {
         out.push(WfItem::AssertType(
             sp,
-            format!("result of operation might violate {kind} constraint for '{to}'"),
+            format!(
+                "result of operation could not be proved to satisfy {kind} constraint for '{to}'"
+            ),
             tc,
         ));
     }
@@ -9542,7 +9556,7 @@ fn wf_numeric_conversion(
         }
         Ty::Ordinal if is_number && !matches!(to, Ty::Ordinal) => {
             check(
-                "value to be converted might be bigger than every natural number".to_owned(),
+                "value to be converted could not be proved to be a natural number".to_owned(),
                 BoogieExpr::app("ORD#IsNat", vec![li.clone()]),
             );
             Some(ordinal_offset(li.clone()))
@@ -9581,7 +9595,7 @@ fn wf_numeric_conversion(
                 }
             };
             check(
-                format!("{prefix}value to be converted might not fit in {target}"),
+                format!("{prefix}value to be converted could not be proved to fit in {target}"),
                 cond,
             );
         }
@@ -9605,7 +9619,7 @@ fn wf_numeric_conversion(
                 },
             };
             check(
-                format!("value to be converted might not fit in {target}"),
+                format!("value to be converted could not be proved to fit in {target}"),
                 cond,
             );
         }
@@ -9700,7 +9714,7 @@ fn wf_function_call_receiver<S: BuildHasher + Clone>(
                 wf_ref_allocated_assert(
                     ctx,
                     receiver.span,
-                    "target object might not be allocated in the old state",
+                    "target object could not be proved to be allocated in the old state",
                     &lr,
                     out,
                 );
@@ -9745,7 +9759,7 @@ fn wf_shift_amount(
 ) {
     let k = w.bit_width();
     let fits = format!(
-        "when converting shift amount to a bit vector, the value to be converted might not fit in bv{k}"
+        "when converting shift amount to a bit vector, the value to be converted could not be proved to fit in bv{k}"
     );
     let in_width = format!("shift amount must not exceed the width of the result ({w})");
     match n.ty.unwrap_newtype_and_subset_base() {
@@ -10483,7 +10497,7 @@ fn wf_map_comp_injectivity<S: BuildHasher + Clone>(
     all_q.extend(qvars2);
     out.push(WfItem::Assert(
         sp,
-        "map comprehension keys might not uniquely determine values".to_owned(),
+        "key expressions could not be proved to refer to different values".to_owned(),
         BoogieExpr::forall(
             all_q,
             Vec::new(),
@@ -10580,6 +10594,22 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
         ctx.in_codatatype_ctor = false;
     }
     wf_expr_inner_body(ctx, expr, env, current_fn, fuel, out);
+    if ctx.prog.program.nat_synonym_checks.contains(&expr.span) {
+        let value = lower_expr(ctx, expr, env, fuel.cloned());
+        if let Some(constraint) = ctx.type_constraint(&value, &Ty::Nat) {
+            let span = if matches!(expr.kind, TypedExprKind::Unary { op: UnOp::Neg, .. }) {
+                Span::new(expr.span.file, expr.span.start, expr.span.start + 1)
+            } else {
+                expr.span
+            };
+            out.push(WfItem::AssertType(
+                span,
+                "result of operation could not be proved to satisfy subset type constraint for 'nat'"
+                    .to_owned(),
+                constraint,
+            ));
+        }
+    }
     ctx.in_codatatype_ctor = prev_co;
     ctx.in_precondition = in_precondition;
 }
@@ -10765,7 +10795,7 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
                 wf_ref_allocated_assert(
                     ctx,
                     expr.span,
-                    "target object might not be allocated in the old state",
+                    "target object could not be proved to be allocated in the old state",
                     &lr,
                     out,
                 );
@@ -10821,7 +10851,7 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
                 let ld = lower_expr(ctx, d, env, None);
                 out.push(WfItem::Assert(
                     d.span,
-                    "array size might be negative".to_owned(),
+                    "array size could not be proved to be non-negative".to_owned(),
                     BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), ld),
                 ));
             }
@@ -10949,7 +10979,7 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                 Some(BoogieExpr::BoolLit(true)) => ctx.has_call = true,
                 Some(tracker) => {
                     let message = format!(
-                        "variable '{name}', which is subject to definite-assignment rules, might be uninitialized here"
+                        "variable '{name}', which is subject to definite-assignment rules, could not be proved to be initialized here"
                     );
                     out.push(WfItem::Assert(sp, message, tracker.clone()));
                 }
@@ -11065,7 +11095,7 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                 let lr = ctx.coerce_to_ref(lr, &rec.ty);
                 out.push(WfItem::Assert(
                     sp,
-                    "frame expression might dereference null".to_owned(),
+                    "frame expression could not be proved to be non-null".to_owned(),
                     BoogieExpr::neq(lr.clone(), BoogieExpr::var("null")),
                 ));
                 for (dim, i) in indices.iter().enumerate() {
@@ -11098,7 +11128,7 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                     out.push(WfItem::Assert(
                         sp,
                         format!(
-                            "result of operation might violate newtype constraint for '{}'",
+                            "result of operation could not be proved to satisfy newtype constraint for '{}'",
                             expr.ty
                         ),
                         tc,
@@ -11261,7 +11291,7 @@ fn wf_const_ref<S: BuildHasher + Clone>(
                 wf_ref_allocated_assert(
                     ctx,
                     r.span,
-                    "target object might not be allocated in the old state",
+                    "target object could not be proved to be allocated in the old state",
                     &obj,
                     out,
                 );
@@ -11314,7 +11344,7 @@ fn wf_index_update_expr<S: BuildHasher + Clone>(
             let count = lower_expr(ctx, value, env, None);
             out.push(WfItem::Assert(
                 value.span,
-                "new number of occurrences might be negative".to_owned(),
+                "new number of occurrences could not be proved to be non-negative".to_owned(),
                 BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), count),
             ));
             wf_element_type(ctx, index, elem, env, out);
@@ -11340,7 +11370,7 @@ fn wf_seq_comp_expr<S: BuildHasher + Clone>(
     let l_len = lower_expr(ctx, len, env, None);
     out.push(WfItem::Assert(
         len.span,
-        "seq length might be negative".to_owned(),
+        "seq length could not be proved to be non-negative".to_owned(),
         BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), l_len.clone()),
     ));
     wf_expr_inner(ctx, init, env, current_fn, fuel, out);

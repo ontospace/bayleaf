@@ -125,17 +125,77 @@ fn insert_map_theories(out: &mut String, start: usize) {
         }
         out.insert_str(start, &prefix);
     }
-    switch_arith_solver_for_fp(out, false);
+    select_arithmetic_solver(out, false);
 }
 
-/// Z3's `smt.arith.solver=2` hits a debug assertion on `fp.to_real` + `to_int`
-/// (`theory_arith_core.h:1280`). Switch to solver 6 whenever FloatingPoint sorts appear.
-fn switch_arith_solver_for_fp(out: &mut String, force: bool) {
-    if (force || out.contains("(_ FloatingPoint"))
-        && let Some(pos) = out.find("(set-option :smt.arith.solver 2)")
-    {
-        let end = pos + "(set-option :smt.arith.solver 2)".len();
-        out.replace_range(pos..end, "(set-option :smt.arith.solver 6)");
+/// Solver 2 can return a false UNSAT for nonlinear integer VCs with
+/// coefficients beyond the finite binary64 range. Select solver 6 well
+/// before that range (including products of large operands), and for
+/// fp.to_real + to_int, which can hit a solver 2 assertion. This selection
+/// changes no formula. It must include local goals and shared declarations.
+fn needs_robust_arithmetic(text: &str) -> bool {
+    text.contains("(_ FloatingPoint")
+        || (text.len() >= 128
+            && text
+                .as_bytes()
+                .split(|b| !b.is_ascii_digit())
+                .any(|digits| digits.len() >= 128))
+}
+
+fn robust_term(term: &BoogieExpr) -> bool {
+    use BoogieExpr as E;
+    match term {
+        E::BoolLit(_) | E::Var(_) => false,
+        E::IntLit(n) | E::RealLit(n) | E::BvLit(n, _) => needs_robust_arithmetic(n),
+        E::Fp32Lit(_) | E::Fp64Lit(_) => true,
+        E::Unary(_, x)
+        | E::BvZeroExtend(_, x)
+        | E::BvExtract(_, _, x)
+        | E::IntToBv(_, x)
+        | E::BvToInt(x)
+        | E::ConstArray(_, _, x) => robust_term(x),
+        E::App(_, xs) => xs.iter().any(robust_term),
+        E::Binary(_, x, y) | E::Select(x, y) => robust_term(x) || robust_term(y),
+        E::Ite(x, y, z) | E::Store(x, y, z) => robust_term(x) || robust_term(y) || robust_term(z),
+        E::Let(defs, body) => defs.iter().any(|(_, e)| robust_term(e)) || robust_term(body),
+        E::Quant {
+            triggers,
+            body,
+            vars,
+            ..
+        } => {
+            vars.iter()
+                .any(|(_, sort)| matches!(sort, BoogieSort::Fp32 | BoogieSort::Fp64))
+                || triggers.iter().flatten().any(robust_term)
+                || robust_term(body)
+        }
+    }
+}
+
+pub(crate) fn robust_batch(plans: &[(VcPlan, PrunedDecls<'_>)], cache: &DeclSmtCache<'_>) -> bool {
+    let mut seen = HashSet::new();
+    plans.iter().any(|(plan, p)| {
+        p.indices
+            .iter()
+            .any(|&i| seen.insert(i) && needs_robust_arithmetic(cache.get(i)))
+            || plan
+                .dsa_vars
+                .iter()
+                .any(|(_, sort)| matches!(sort, BoogieSort::Fp32 | BoogieSort::Fp64))
+            || plan.bool_defs.iter().any(|(_, x)| robust_term(x))
+            || robust_term(&plan.goal_formula)
+            || plan.wp_goal.as_ref().is_some_and(robust_term)
+    })
+}
+
+fn select_arithmetic_solver(out: &mut String, force: bool) {
+    const LEGACY: &str = "(set-option :smt.arith.solver 2)";
+    if force || needs_robust_arithmetic(out) {
+        // The IntToBv prelude can repeat the default after solver options.
+        // A trailing legacy setting must never undo the selection.
+        while let Some(pos) = out.find(LEGACY) {
+            out.replace_range(pos..pos + LEGACY.len(), "(set-option :smt.arith.solver 6)");
+        }
     }
 }
 
@@ -665,7 +725,7 @@ pub fn emit_shared_preamble(
     shared_indices: &[usize],
     cache: &DeclSmtCache<'_>,
     opts: &DafnyOptions,
-    force_fp_solver: bool,
+    force_robust_solver: bool,
 ) -> String {
     let mut out = String::with_capacity(65_536);
     out.push_str(BASE_Z3_BATCH_OPTIONS);
@@ -680,7 +740,7 @@ pub fn emit_shared_preamble(
     out.push_str(ARRAY_MAPS);
 
     write_decls(&mut out, &cache.entries(shared_indices.iter().copied()));
-    switch_arith_solver_for_fp(&mut out, force_fp_solver);
+    select_arithmetic_solver(&mut out, force_robust_solver);
     out
 }
 
@@ -1643,15 +1703,27 @@ mod tests {
     }
 
     #[test]
-    fn switch_arith_solver_for_fp_single_and_shared_preamble() {
+    fn wide_declarations_and_local_goals_select_solver_six() {
+        let n = "9".repeat(330);
+        let mut query = format!(
+            "(set-option :smt.arith.solver 2)\\n(set-option :smt.arith.solver 2)\\n(assert (= x {n}))"
+        );
+        select_arithmetic_solver(&mut query, false);
+        assert_eq!(query.matches(":smt.arith.solver 6").count(), 2);
+        assert!(robust_term(&BoogieExpr::IntLit(n)));
+        assert!(!robust_term(&BoogieExpr::int(42)));
+    }
+
+    #[test]
+    fn select_arithmetic_solver_single_and_shared_preamble() {
         let mut non_fp = "(set-option :smt.arith.solver 2)\n(declare-const x Int)\n".to_owned();
-        switch_arith_solver_for_fp(&mut non_fp, false);
+        select_arithmetic_solver(&mut non_fp, false);
         assert!(non_fp.contains("(set-option :smt.arith.solver 2)"));
 
         let mut fp =
             "(set-option :smt.arith.solver 2)\n(declare-const x (_ FloatingPoint 11 53))\n"
                 .to_owned();
-        switch_arith_solver_for_fp(&mut fp, false);
+        select_arithmetic_solver(&mut fp, false);
         assert!(fp.contains("(set-option :smt.arith.solver 6)"));
 
         let decls = vec![BoogieDecl::Const {

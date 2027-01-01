@@ -117,7 +117,7 @@ impl UnsatCache {
             prefix_key.push_str("no-nl;");
         }
         let mut ir_prefix_sha = Sha256::new();
-        ir_prefix_sha.update_str("ir-v2");
+        ir_prefix_sha.update_str("ir-v3");
         ir_prefix_sha.update_str(&prefix_key);
         Self {
             dir,

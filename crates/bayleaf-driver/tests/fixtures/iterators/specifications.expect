@@ -1,4 +1,4 @@
-specifications.dfy(1,139): Error: assertion might not hold
+specifications.dfy(1,139): Error: assertion could not be proved
 specifications.dfy(2,89): Error: possible violation of yield-ensures condition
 specifications.dfy(2,52): Related location: this is the yield ensures that could not be proved
 specifications.dfy(3,54): Error: a postcondition could not be proved on this return path

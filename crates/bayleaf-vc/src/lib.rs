@@ -347,12 +347,8 @@ impl<'a> PreparedVerification<'a> {
         }
         self.lazy_preamble
             .get_or_init(|| {
-                let any_fp = self.plans.iter().any(|(_, p)| {
-                    p.indices
-                        .iter()
-                        .any(|&i| self.decl_cache.get(i).contains("(_ FloatingPoint"))
-                });
-                emit_shared_preamble(&self.shared_indices, &self.decl_cache, opts, any_fp)
+                let robust = smt2::robust_batch(&self.plans, &self.decl_cache);
+                emit_shared_preamble(&self.shared_indices, &self.decl_cache, opts, robust)
             })
             .as_str()
     }
@@ -926,12 +922,8 @@ fn batch_plans<'a>(
     {
         String::new()
     } else {
-        let any_fp = plans.iter().any(|(_, p)| {
-            p.indices
-                .iter()
-                .any(|&i| decl_cache.get(i).contains("(_ FloatingPoint"))
-        });
-        emit_shared_preamble(&shared_indices, &decl_cache, opts, any_fp)
+        let robust = smt2::robust_batch(&plans, &decl_cache);
+        emit_shared_preamble(&shared_indices, &decl_cache, opts, robust)
     };
 
     let has_exists: Vec<bool> = plans

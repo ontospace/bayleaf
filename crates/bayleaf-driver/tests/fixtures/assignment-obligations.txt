@@ -1,0 +1,8 @@
+assignment-obligations.dfy(3,18): Error: modified field could not be proved to be in the current modifies clause
+assignment-obligations.dfy(5,31): Error: frame expression could not be proved to be non-null
+assignment-obligations.dfy(8,2): Error: index out of range
+assignment-obligations.dfy(8,2): Error: modified array location could not be proved to be in the current modifies clause
+assignment-obligations.dfy(15,37): Error: decreases clause could not be proved to decrease
+assignment-obligations.dfy(16,21): Error: decreases expression could not be proved to decrease
+
+Dafny program verifier finished with 1 verified, 6 errors

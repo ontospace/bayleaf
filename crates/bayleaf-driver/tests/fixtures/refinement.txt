@@ -58,7 +58,7 @@ module B refines A { const K: int := 3 }
 abstract module A { method M() { assert 1 == 2; } function F(): int }
 module B refines A { function F(): int { 3 } }
 ----
-<stdin>(1,33): Error: assertion might not hold
+<stdin>(1,33): Error: assertion could not be proved
 Dafny program verifier finished with 0 verified, 1 error
 ==== copies a_export
 abstract module A { export E provides F reveals H function F(): int function H(): int { F() } }
@@ -136,7 +136,7 @@ Dafny program verifier finished with 1 verified, 0 errors
 abstract module A { function F(): int opaque function H(): int { F() } }
 module B refines A { function F(): int { 3 } method T() { reveal H(); assert H() == 3; } method U() { assert H() == 3; } }
 ----
-<stdin>(2,102): Error: assertion might not hold
+<stdin>(2,102): Error: assertion could not be proved
 Dafny program verifier finished with 1 verified, 1 error
 ==== copies a_parent_alias
 module O { abstract module A { function F(): int function H(): int { F() } } }
@@ -166,7 +166,7 @@ module B refines A { function F(): int { 3 } }
 module C refines A { function F(): int { 4 } }
 method T() { assert B.H() == 3 && C.H() == 4; assert B.F() == C.F(); }
 ----
-<stdin>(4,46): Error: assertion might not hold
+<stdin>(4,46): Error: assertion could not be proved
 Dafny program verifier finished with 0 verified, 1 error
 ==== copies a_type
 abstract module A { type T(0,==)

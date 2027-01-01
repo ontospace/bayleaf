@@ -1,9 +1,9 @@
-well_formedness.dfy(4,54): Error: target object might be null
-well_formedness.dfy(4,54): Error: target object might be null
+well_formedness.dfy(4,54): Error: target object could not be proved to be non-null
+well_formedness.dfy(4,54): Error: target object could not be proved to be non-null
 well_formedness.dfy(5,65): Error: index out of range
 well_formedness.dfy(5,65): Error: index out of range
 well_formedness.dfy(6,58): Error: index out of range
 well_formedness.dfy(7,49): Error: possible division by zero
 well_formedness.dfy(7,49): Error: possible division by zero
-well_formedness.dfy(9,60): Error: assertion might not hold
+well_formedness.dfy(9,60): Error: assertion could not be proved
 Dafny program verifier finished with 16 verified, 8 errors

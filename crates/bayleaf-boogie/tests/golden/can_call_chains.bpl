@@ -353,7 +353,7 @@ procedure {:verboseName "ReadsCell (well-formedness)"} CheckWellformed$$_module.
   assume $IsHeapAnchor($Heap);
   assume ((v_6 != null) && (dtype(v_6) == 0));
   assume ((v_6 == null) || Unbox_Bool(read($Heap, v_6, alloc)));
-  assert {:msg "target object might be null"} (v_6 != null);
+  assert {:msg "target object could not be proved to be non-null"} (v_6 != null);
   assert {:msg "insufficient reads clause to read field"} true;
   res_5 := (LitInt(0) < Unbox_Int(read($Heap, v_6, _module.Cell.data)));
   assume (_module.__default.ReadsCell($Heap, v_6) == res_5);
@@ -395,7 +395,7 @@ procedure {:verboseName "TwoComps (well-formedness)"} CheckWellformed$$_module._
 {
   var res_24: bool;
   assume ((LitInt(0) < Set#Card(Comp_0(v_44))) ==> _module.__default.P#canCall(v_44));
-  assert {:msg "element may not be in domain"} (((LitInt(0) < Set#Card(Comp_0(v_44))) && _module.__default.P(v_44)) ==> Map#Domain(Comp_2(v_45))[Box_Int(LitInt(3))]);
+  assert {:msg "element could not be proved to be in domain"} (((LitInt(0) < Set#Card(Comp_0(v_44))) && _module.__default.P(v_44)) ==> Map#Domain(Comp_2(v_45))[Box_Int(LitInt(3))]);
   assume ((LitInt(0) < Set#Card(Comp_0(v_44))) ==> (_module.__default.P#canCall(v_44) && (_module.__default.P(v_44) ==> ((LitInt(0) < Unbox_Int(Map#Elements(Comp_2(v_45))[Box_Int(LitInt(3))])) ==> (_module.__default.P#canCall(v_45) && (_module.__default.P(v_45) ==> (_module.__default.F#canCall(v_44) && _module.__default.P#canCall(_module.__default.F(v_44)))))))));
   res_24 := (((((LitInt(0) < Set#Card(Comp_0(v_44))) && _module.__default.P(v_44)) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_2(v_45))[Box_Int(LitInt(3))]))) && _module.__default.P(v_45)) && _module.__default.P(_module.__default.F(v_44)));
   assume (_module.__default.TwoComps(v_44, v_45) == res_24);
@@ -406,7 +406,7 @@ procedure {:verboseName "SeqComp (well-formedness)"} CheckWellformed$$_module.__
   var res_25: bool;
   assume _module.__default.P#canCall(v_46);
   if (_module.__default.P(v_46)) {
-    assert {:msg "seq length might be negative"} (0 <= LitInt(5));
+    assert {:msg "seq length could not be proved to be non-negative"} (0 <= LitInt(5));
     assert {:msg "function precondition could not be proved"} (forall $seq_i: int :: (((0 <= $seq_i) && ($seq_i < LitInt(5))) ==> Requires#1(LambdaHandle_4(v_46), Box_Int($seq_i))));
     assert {:msg "index out of range"} ((0 <= LitInt(2)) && (LitInt(2) < Seq#Length(SeqGen_3(LitInt(5), v_46))));
   }
@@ -477,7 +477,7 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   }
   assume (!((v_83 == null)) ==> _module.__default.ReadsCell#canCall($Heap, v_83));
   if ((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83))) {
-    assert {:msg "target object might be null"} (v_82 != null);
+    assert {:msg "target object could not be proved to be non-null"} (v_82 != null);
     assert {:msg "insufficient reads clause to read field"} true;
   }
   assume (!((v_83 == null)) ==> _module.__default.ReadsCell#canCall($Heap, v_83));
@@ -485,12 +485,12 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   assert {:msg "insufficient reads clause to invoke function"} true;
   assume (!((v_83 == null)) ==> (_module.__default.ReadsCell#canCall($Heap, v_83) && (_module.__default.ReadsCell($Heap, v_83) ==> ((v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> _module.__default.ReadsCell#canCall($Heap, v_82)))));
   if ((((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.ReadsCell($Heap, v_82))) {
-    assert {:msg "target object might be null"} (v_82 != null);
+    assert {:msg "target object could not be proved to be non-null"} (v_82 != null);
     assert {:msg "insufficient reads clause to read field"} true;
   }
   assume (!((v_83 == null)) ==> (_module.__default.ReadsCell#canCall($Heap, v_83) && (_module.__default.ReadsCell($Heap, v_83) ==> ((v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_82) && (_module.__default.ReadsCell($Heap, v_82) ==> _module.__default.P#canCall(Unbox_Int(read($Heap, v_82, _module.Cell.data)))))))));
   if (((((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.ReadsCell($Heap, v_82)) && _module.__default.P(Unbox_Int(read($Heap, v_82, _module.Cell.data))))) {
-    assert {:msg "target object might be null"} (v_83 != null);
+    assert {:msg "target object could not be proved to be non-null"} (v_83 != null);
     assert {:msg "insufficient reads clause to read field"} true;
   }
   assume (!((v_83 == null)) ==> (_module.__default.ReadsCell#canCall($Heap, v_83) && (_module.__default.ReadsCell($Heap, v_83) ==> ((v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_82) && (_module.__default.ReadsCell($Heap, v_82) ==> (_module.__default.P#canCall(Unbox_Int(read($Heap, v_82, _module.Cell.data))) && (_module.__default.P(Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> _module.__default.P#canCall(Unbox_Int(read($Heap, v_83, _module.Cell.data)))))))))));
@@ -508,19 +508,19 @@ procedure {:verboseName "TwoState (well-formedness)"} CheckWellformed$$_module._
   assume ((v_85 != null) && (dtype(v_85) == 0));
   assume ((v_85 == null) || Unbox_Bool(read($Heap, v_85, alloc)));
   assume ((v_85 == null) || Unbox_Bool(read($Heap_old, v_85, alloc)));
-  assert {:msg "target object might be null"} (v_85 != null);
-  assert {:msg "target object might not be allocated in the old state"} ((v_85 == null) || Unbox_Bool(read($Heap_old, v_85, alloc)));
+  assert {:msg "target object could not be proved to be non-null"} (v_85 != null);
+  assert {:msg "target object could not be proved to be allocated in the old state"} ((v_85 == null) || Unbox_Bool(read($Heap_old, v_85, alloc)));
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> ((v_85 == null) || Unbox_Bool(read($Heap, v_85, alloc))));
   assert {:msg "insufficient reads clause to invoke function"} true;
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> _module.__default.ReadsCell#canCall($Heap, v_85));
   if (((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && _module.__default.ReadsCell($Heap, v_85))) {
-    assert {:msg "target object might be null"} (v_85 != null);
+    assert {:msg "target object could not be proved to be non-null"} (v_85 != null);
     assert {:msg "insufficient reads clause to read field"} true;
   }
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_85) && (_module.__default.ReadsCell($Heap, v_85) ==> _module.__default.P#canCall(Unbox_Int(read($Heap, v_85, _module.Cell.data))))));
   if ((((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && _module.__default.ReadsCell($Heap, v_85)) && _module.__default.P(Unbox_Int(read($Heap, v_85, _module.Cell.data))))) {
-    assert {:msg "target object might be null"} (v_85 != null);
-    assert {:msg "target object might not be allocated in the old state"} ((v_85 == null) || Unbox_Bool(read($Heap_old, v_85, alloc)));
+    assert {:msg "target object could not be proved to be non-null"} (v_85 != null);
+    assert {:msg "target object could not be proved to be allocated in the old state"} ((v_85 == null) || Unbox_Bool(read($Heap_old, v_85, alloc)));
   }
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_85) && (_module.__default.ReadsCell($Heap, v_85) ==> (_module.__default.P#canCall(Unbox_Int(read($Heap, v_85, _module.Cell.data))) && (_module.__default.P(Unbox_Int(read($Heap, v_85, _module.Cell.data))) ==> (_module.__default.P#canCall(Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && (_module.__default.P(Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> _module.__default.P#canCall(v_86))))))));
   res_41 := (((((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && _module.__default.ReadsCell($Heap, v_85)) && _module.__default.P(Unbox_Int(read($Heap, v_85, _module.Cell.data)))) && _module.__default.P(Unbox_Int(read($Heap_old, v_85, _module.Cell.data)))) && _module.__default.P(v_86));
@@ -534,12 +534,12 @@ procedure {:verboseName "Recursive (well-formedness)"} CheckWellformed$$_module.
   assume (_module.__default.P#canCall(v_88) && (_module.__default.P(v_88) ==> ((LitInt(0) < v_87) ==> _module.__default.P#canCall(v_87))));
   if (((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87))) {
     assert {:msg "value does not satisfy the subset constraints of 'nat'"} (0 <= (v_87 - 1));
-    assert {:msg "decreases clause might not decrease"} ((0 <= v_87) && ((v_87 - 1) < v_87));
+    assert {:msg "decreases clause could not be proved to decrease"} ((0 <= v_87) && ((v_87 - 1) < v_87));
   }
   assume (_module.__default.P#canCall(v_88) && (_module.__default.P(v_88) ==> ((LitInt(0) < v_87) ==> (_module.__default.P#canCall(v_87) && (_module.__default.P(v_87) ==> (_module.__default.Recursive#canCall((v_87 - 1), v_88) && (_module.__default.Recursive($LS($LZ), (v_87 - 1), v_88) ==> (_module.__default.F#canCall(v_88) && _module.__default.P#canCall(_module.__default.F(v_88))))))))));
   if ((((((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) && _module.__default.Recursive($LS($LZ), (v_87 - 1), v_88)) && _module.__default.P(_module.__default.F(v_88))) && (LitInt(0) < Set#Card(Comp_10(v_87, v_88))))) {
     assert {:msg "value does not satisfy the subset constraints of 'nat'"} (0 <= (v_87 - 1));
-    assert {:msg "decreases clause might not decrease"} ((0 <= v_87) && ((v_87 - 1) < v_87));
+    assert {:msg "decreases clause could not be proved to decrease"} ((0 <= v_87) && ((v_87 - 1) < v_87));
   }
   assume (_module.__default.P#canCall(v_88) && (_module.__default.P(v_88) ==> ((LitInt(0) < v_87) ==> (_module.__default.P#canCall(v_87) && (_module.__default.P(v_87) ==> (_module.__default.Recursive#canCall((v_87 - 1), v_88) && (_module.__default.Recursive($LZ, (v_87 - 1), v_88) ==> ((_module.__default.F#canCall(v_88) && _module.__default.P#canCall(_module.__default.F(v_88))) && (_module.__default.P(_module.__default.F(v_88)) ==> ((LitInt(0) < Set#Card(Comp_11(v_87, v_88))) ==> ((_module.__default.F#canCall(v_88) && _module.__default.Recursive#canCall((v_87 - 1), _module.__default.F(v_88))) && (_module.__default.Recursive($LZ, (v_87 - 1), _module.__default.F(v_88)) ==> (_module.__default.F#canCall(v_87) && _module.__default.P#canCall(_module.__default.F(v_87)))))))))))))));
   res_42 := (((((((_module.__default.P(v_88) && (LitInt(0) < v_87)) && _module.__default.P(v_87)) && _module.__default.Recursive($LZ, (v_87 - 1), v_88)) && _module.__default.P(_module.__default.F(v_88))) && (LitInt(0) < Set#Card(Comp_11(v_87, v_88)))) && _module.__default.Recursive($LZ, (v_87 - 1), _module.__default.F(v_88))) && _module.__default.P(_module.__default.F(v_87)));

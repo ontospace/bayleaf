@@ -1,4 +1,4 @@
-yield_and_frame.dfy(3,44): Error: assertion might not hold
-yield_and_frame.dfy(4,37): Error: assignment might update an object not in the enclosing context's modifies clause
-yield_and_frame.dfy(5,65): Error: assertion might not hold
+yield_and_frame.dfy(3,44): Error: assertion could not be proved
+yield_and_frame.dfy(4,37): Error: modified field could not be proved to be in the current modifies clause
+yield_and_frame.dfy(5,65): Error: assertion could not be proved
 Dafny program verifier finished with 9 verified, 3 errors

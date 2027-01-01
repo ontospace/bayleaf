@@ -1,0 +1,12 @@
+assignment-writes.dfy(1,47): Error: index out of range
+assignment-writes.dfy(1,47): Error: modified array location could not be proved to be in the current modifies clause
+assignment-writes.dfy(2,58): Error: index out of range
+assignment-writes.dfy(2,66): Error: element could not be proved to be in domain
+assignment-writes.dfy(3,32): Error: index out of range
+assignment-writes.dfy(3,32): Error: modified array location could not be proved to be in the current modifies clause
+assignment-writes.dfy(4,43): Error: index out of range
+assignment-writes.dfy(4,51): Error: possible division by zero
+assignment-writes.dfy(5,67): Error: modified array location could not be proved to be in the current modifies clause
+assignment-writes.dfy(6,86): Error: element could not be proved to be in domain
+
+Dafny program verifier finished with 2 verified, 10 errors

@@ -19,6 +19,7 @@ use crate::passes::decl_resolve::{PendingIterator, PendingUnits};
 
 use super::ghost::{GhostFacts, assign_lhs_is_ghost, expr_references_ghost, stmts_are_erased};
 use super::meta::{ParamBounds, TypeCharReq, ValidationMeta, is_inc};
+use super::numeric_pretypes::{Head as NumericHead, NumericPretypes};
 use super::types::{
     contains_no_references_in_mod, supports_auto_init_in_mod, supports_equality_except,
     supports_equality_operator, supports_nonempty_in_mod,
@@ -60,7 +61,7 @@ pub(super) fn check_type_args(
     meta: &ValidationMeta,
     ghost: &GhostFacts,
     skipped: &HashSet<usize>,
-) -> Vec<TypeArgError> {
+) -> (Vec<TypeArgError>, HashSet<Span>) {
     let mut check = TypeArgCheck::new(ctx, pending, meta, ghost);
     for (module, decl) in declarations(ctx, pending) {
         if !skipped.contains(&module) {
@@ -98,7 +99,7 @@ pub(super) fn check_type_args(
         dependent.extend(more);
     }
     check.errors.retain(|e| !dependent.contains(&e.module));
-    check.errors
+    (check.errors, check.nat_synonym_checks)
 }
 
 enum Decl<'a> {
@@ -252,6 +253,8 @@ struct TypeArgCheck<'a> {
     strict: HashSet<DefId>,
     /// Whether there are type arguments that a `Ty` does not have: those of synonyms and newtypes.
     has_hidden_args: bool,
+    numeric_pretypes: Option<NumericPretypes>,
+    nat_synonym_checks: HashSet<Span>,
     module: usize,
     errors: Vec<TypeArgError>,
 }
@@ -308,6 +311,13 @@ impl<'a> TypeArgCheck<'a> {
             ghost,
             strict: with_reqs.chain(with_bounds).collect(),
             has_hidden_args,
+            numeric_pretypes: (ctx.type_system_refresh
+                && ctx
+                    .written_types
+                    .iter()
+                    .any(|ty| ty.ty == Ty::Nat && ty.def.is_some()))
+            .then(NumericPretypes::default),
+            nat_synonym_checks: HashSet::new(),
             is_scan: false,
             may_fail: false,
             names,
@@ -376,7 +386,15 @@ impl<'a> TypeArgCheck<'a> {
                 let is_ghost = self.meta.ghost_consts.contains(id);
                 let init = |check: &mut Self| {
                     check.within(is_ghost, |c| {
-                        constant.init.iter().for_each(|i| c.visit_expr(i));
+                        if let Some(value) = &constant.init {
+                            c.visit_expr(value);
+                            if let Some(written) = written {
+                                c.expect_numeric(
+                                    &c.written_at(written.span(), &constant.ty),
+                                    value,
+                                );
+                            }
+                        }
                     });
                 };
                 if std::iter::once(&constant.ty)
@@ -384,7 +402,7 @@ impl<'a> TypeArgCheck<'a> {
                     .any(|ty| self.type_may_fail(ty))
                 {
                     // The type below needs the types of the variables in the value.
-                    self.passes(init);
+                    self.passes(init, true);
                 } else {
                     return self.body(init);
                 }
@@ -536,7 +554,12 @@ impl<'a> TypeArgCheck<'a> {
             check.decreases(&function.decreases);
             // Dafny does not check the body of the `by method`.
             check.within(is_ghost, |c| {
-                function.body.iter().for_each(|b| c.visit_expr(b));
+                if let Some(body) = &function.body {
+                    c.visit_expr(body);
+                    if let Some(result) = result {
+                        c.expect_numeric(&c.written_at(result.span(), &function.return_ty), body);
+                    }
+                }
             });
         });
     }
@@ -571,7 +594,15 @@ impl<'a> TypeArgCheck<'a> {
             self.visit_written(param.span, &param.ty, param.span, is_ghost);
             self.body(|check| {
                 check.within(is_ghost, |c| {
-                    param.default.iter().for_each(|d| c.visit_expr(d));
+                    if let Some(value) = &param.default {
+                        if c.is_first_pass && c.numeric_pretypes.is_some() {
+                            for p in params {
+                                c.local(p);
+                            }
+                        }
+                        c.visit_expr(value);
+                        c.expect_numeric(&c.written_at(param.span, &param.ty), value);
+                    }
                 });
             });
         }
@@ -614,17 +645,22 @@ impl<'a> TypeArgCheck<'a> {
             visit(self);
             self.is_scan = false;
         }
-        if self.may_fail {
-            self.passes(visit);
+        if self.may_fail || self.numeric_pretypes.is_some() {
+            self.passes(visit, self.may_fail);
         }
     }
 
     /// Goes through a body two times: first for the types of the variables, then for the errors.
-    fn passes(&mut self, visit: impl Fn(&mut Self)) {
+    fn passes(&mut self, visit: impl Fn(&mut Self), check_types: bool) {
         self.is_first_pass = true;
         visit(self);
+        if let Some(pretypes) = self.numeric_pretypes.as_mut() {
+            std::mem::take(pretypes).finish(&mut self.nat_synonym_checks);
+        }
         self.is_first_pass = false;
-        visit(self);
+        if check_types {
+            visit(self);
+        }
     }
 
     fn error(&mut self, span: Span, message: String) {
@@ -1385,8 +1421,29 @@ impl<'a> TypeArgCheck<'a> {
         })
     }
 
+    fn expect_numeric(&mut self, shape: &Shape, value: &TypedExpr) {
+        if self.is_first_pass
+            && NumericPretypes::applies(&shape.ty)
+            && let Some(pretypes) = self.numeric_pretypes.as_mut()
+        {
+            pretypes.expect(NumericHead::from_shape(shape), value);
+        }
+    }
+
     fn local(&mut self, var: &VarDeclHir) {
-        if self.is_first_pass && !self.is_scan && !self.locals.contains_key(&var.id) {
+        if self.is_first_pass && !self.is_scan {
+            if self.numeric_pretypes.is_some() && NumericPretypes::applies(&var.ty) {
+                let head = self
+                    .find(var.span, &var.ty)
+                    .as_ref()
+                    .map(NumericHead::from_shape);
+                if let Some(pretypes) = self.numeric_pretypes.as_mut() {
+                    pretypes.declare(var.id, head);
+                }
+            }
+            if self.locals.contains_key(&var.id) {
+                return;
+            }
             let written = self.find(var.span, &var.ty);
             if written.is_none() {
                 self.untyped.insert(var.id);
@@ -1431,6 +1488,9 @@ impl<'a> TypeArgCheck<'a> {
     /// Gives a variable that an assignment changes the type of `value`.
     fn assigned(&mut self, id: LocalId, value: &TypedExpr) {
         if self.is_first_pass {
+            if let Some(pretypes) = self.numeric_pretypes.as_mut() {
+                pretypes.assign(id, value);
+            }
             let is_new = self.untyped.contains(&id);
             self.local_from(id, self.infer(value));
             if is_new && !self.untyped.contains(&id) {
@@ -2136,6 +2196,13 @@ impl<'a> TypeArgCheck<'a> {
         for (index, arg) in args.iter().enumerate() {
             let is_ghost = params.get(index).is_some_and(|p| p.is_ghost);
             self.within(is_ghost, |check| check.visit_expr(arg));
+            if let Some(param) = params.get(index)
+                && self.is_first_pass
+                && self.numeric_pretypes.is_some()
+                && NumericPretypes::applies(&param.ty)
+            {
+                self.expect_numeric(&self.written_at(param.span, &param.ty), arg);
+            }
         }
     }
 
@@ -2396,11 +2463,38 @@ impl HirVisitor for TypeArgCheck<'_> {
         self.within(is_ghost, |check| check.compiled_or_ghost_stmt(stmt));
     }
 
-    #[allow(clippy::too_many_lines)]
     fn visit_expr(&mut self, expr: &TypedExpr) {
         if self.is_scan {
             return self.scan_expr(expr);
         }
+        self.visit_expr_parts(expr);
+        if self.is_first_pass && self.numeric_pretypes.is_some() {
+            let head = if NumericPretypes::applies(&expr.ty)
+                && matches!(
+                    expr.kind,
+                    TypedExprKind::Cast { .. }
+                        | TypedExprKind::ConstRef(..)
+                        | TypedExprKind::FieldRead { .. }
+                        | TypedExprKind::DatatypeDestructor { .. }
+                        | TypedExprKind::FunctionCall { .. }
+                        | TypedExprKind::Apply { .. }
+                        | TypedExprKind::Index { .. }
+                        | TypedExprKind::TupleIndex { .. }
+                ) {
+                NumericHead::from_shape(&self.infer(expr))
+            } else {
+                NumericHead::Int
+            };
+            if let Some(pretypes) = self.numeric_pretypes.as_mut() {
+                pretypes.expression(expr, head);
+            }
+        }
+    }
+}
+
+impl TypeArgCheck<'_> {
+    #[allow(clippy::too_many_lines)]
+    fn visit_expr_parts(&mut self, expr: &TypedExpr) {
         match &expr.kind {
             TypedExprKind::Binary {
                 op: BinOp::In | BinOp::NotIn,
@@ -2594,7 +2688,7 @@ impl HirVisitor for TypeArgCheck<'_> {
                         && self.is_first_pass
                         && !is_such_that
                     {
-                        self.local_from(var.id, self.infer(value));
+                        self.assigned(var.id, value);
                     }
                 }
                 self.visit_expr(body);

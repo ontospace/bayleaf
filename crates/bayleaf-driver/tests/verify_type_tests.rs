@@ -200,7 +200,7 @@ method Y7(a: array<K>) { var o: object := a; var b := o as array<T>; }
                 17,
                 "value of expression (of type 'object') is not known to be an instance of type 'G<int>'",
             ),
-            (19, "assertion might not hold"),
+            (19, "assertion could not be proved"),
             (
                 23,
                 "value of expression (of type 'object') is not known to be an instance of type 'array<T>'",
@@ -260,8 +260,8 @@ class S { static function Id(s: S): S { s } method Me() returns (o: object) ensu
         &[],
         src,
         &[
-            (7, "assertion might not hold"),
-            (12, "assertion might not hold"),
+            (7, "assertion could not be proved"),
+            (12, "assertion could not be proved"),
             (
                 14,
                 "value of expression (of type 'object') is not known to be an instance of type 'K'",
@@ -274,8 +274,8 @@ class S { static function Id(s: S): S { s } method Me() returns (o: object) ensu
                 19,
                 "value of expression (of type 'object') is not known to be an instance of type 'G<Y>'",
             ),
-            (22, "assertion might not hold"),
-            (23, "assertion might not hold"),
+            (22, "assertion could not be proved"),
+            (23, "assertion could not be proved"),
             (
                 30,
                 "value of expression (of type 'T') is not known to be an instance of type 'K'",
@@ -441,7 +441,7 @@ method Z6(d: D) { assert (d as V) is D; assert (d as V) is C; }
                 6,
                 "value of expression (of type 'V') is not known to be an instance of type 'D'",
             ),
-            (10, "assertion might not hold"),
+            (10, "assertion could not be proved"),
         ],
     );
 }
@@ -549,7 +549,7 @@ function F2(k: nat): int { P(k); 0 }
             ),
             (
                 3,
-                "when converting shift amount to a bit vector, the value to be converted might not fit in bv4",
+                "when converting shift amount to a bit vector, the value to be converted could not be proved to fit in bv4",
             ),
             (
                 5,
@@ -557,14 +557,20 @@ function F2(k: nat): int { P(k); 0 }
             ),
             (
                 6,
-                "when converting shift amount to a bit vector, the value to be converted might not fit in bv4",
+                "when converting shift amount to a bit vector, the value to be converted could not be proved to fit in bv4",
             ),
             (
                 8,
-                "when converting shift amount to a bit vector, the value to be converted might not fit in bv0",
+                "when converting shift amount to a bit vector, the value to be converted could not be proved to fit in bv0",
             ),
-            (9, "new number of occurrences might be negative"),
-            (11, "new number of occurrences might be negative"),
+            (
+                9,
+                "new number of occurrences could not be proved to be non-negative",
+            ),
+            (
+                11,
+                "new number of occurrences could not be proved to be non-negative",
+            ),
             (12, "value does not satisfy the subset constraints of 'nat'"),
             (13, "value does not satisfy the subset constraints of 'nat'"),
             (16, "value does not satisfy the subset constraints of 'nat'"),
@@ -631,29 +637,35 @@ method X3(r: real) requires r == 100000000.0 { var x := r as SC; }
         &[],
         src,
         &[
-            (6, "value to be converted might not fit in char"),
+            (
+                6,
+                "value to be converted could not be proved to fit in char",
+            ),
             (7, "a negative integer cannot be converted to an ORDINAL"),
-            (8, "bit-vector value to be converted might not fit in char"),
-            (9, "value to be converted might not fit in bv8"),
+            (
+                8,
+                "bit-vector value to be converted could not be proved to fit in char",
+            ),
+            (9, "value to be converted could not be proved to fit in bv8"),
             (
                 10,
-                "result of operation might violate newtype constraint for 'byte'",
+                "result of operation could not be proved to satisfy newtype constraint for 'byte'",
             ),
             (
                 11,
-                "result of operation might violate subset type constraint for 'even'",
+                "result of operation could not be proved to satisfy subset type constraint for 'even'",
             ),
             (
                 12,
-                "value to be converted might be bigger than every natural number",
+                "value to be converted could not be proved to be a natural number",
             ),
             (
                 13,
-                "value to be converted might be bigger than every natural number",
+                "value to be converted could not be proved to be a natural number",
             ),
             (
                 14,
-                "result of operation might violate newtype constraint for 'byte'",
+                "result of operation could not be proved to satisfy newtype constraint for 'byte'",
             ),
             (
                 14,
@@ -661,36 +673,51 @@ method X3(r: real) requires r == 100000000.0 { var x := r as SC; }
             ),
             (
                 16,
-                "result of operation might violate subset type constraint for 'even'",
+                "result of operation could not be proved to satisfy subset type constraint for 'even'",
             ),
             (
                 17,
-                "result of operation might violate newtype constraint for 'byte'",
+                "result of operation could not be proved to satisfy newtype constraint for 'byte'",
             ),
-            (18, "value to be converted might not fit in bv4"),
+            (
+                18,
+                "value to be converted could not be proved to fit in bv4",
+            ),
             (
                 19,
-                "result of operation might violate subset type constraint for 'nat'",
+                "result of operation could not be proved to satisfy subset type constraint for 'nat'",
             ),
             (
                 20,
-                "result of operation might violate newtype constraint for 'unit'",
+                "result of operation could not be proved to satisfy newtype constraint for 'unit'",
             ),
             (
                 21,
                 "the real-based number must be an integer (if you want truncation, apply .Floor to the real-based number)",
             ),
-            (22, "real value to be converted might not fit in char"),
+            (
+                22,
+                "real value to be converted could not be proved to fit in char",
+            ),
             (
                 22,
                 "the real-based number must be an integer (if you want truncation, apply .Floor to the real-based number)",
             ),
-            (24, "value to be converted might not fit in bv0"),
-            (25, "value to be converted might not fit in bv8"),
-            (26, "bit-vector value to be converted might not fit in char"),
+            (
+                24,
+                "value to be converted could not be proved to fit in bv0",
+            ),
+            (
+                25,
+                "value to be converted could not be proved to fit in bv8",
+            ),
+            (
+                26,
+                "bit-vector value to be converted could not be proved to fit in char",
+            ),
             (
                 28,
-                "result of operation might violate newtype constraint for 'byte'",
+                "result of operation could not be proved to satisfy newtype constraint for 'byte'",
             ),
             (
                 31,
@@ -702,16 +729,22 @@ method X3(r: real) requires r == 100000000.0 { var x := r as SC; }
             ),
             (
                 36,
-                "value to be converted might be bigger than every natural number",
+                "value to be converted could not be proved to be a natural number",
             ),
             (
                 37,
-                "result of operation might violate subset type constraint for 'nat'",
+                "result of operation could not be proved to satisfy subset type constraint for 'nat'",
             ),
-            (38, "value to be converted might not fit in bv4"),
-            (41, "value to be converted might not fit in SB"),
-            (42, "value to be converted might not fit in SB"),
-            (43, "real value to be converted might not fit in SC"),
+            (
+                38,
+                "value to be converted could not be proved to fit in bv4",
+            ),
+            (41, "value to be converted could not be proved to fit in SB"),
+            (42, "value to be converted could not be proved to fit in SB"),
+            (
+                43,
+                "real value to be converted could not be proved to fit in SC",
+            ),
         ],
     );
 }
@@ -736,10 +769,10 @@ method Q9(o: G<int -> int>) { var x: object := o; assert !(x is G<int ~> int>); 
         &[],
         src,
         &[
-            (3, "assertion might not hold"),
-            (4, "assertion might not hold"),
-            (5, "assertion might not hold"),
-            (10, "assertion might not hold"),
+            (3, "assertion could not be proved"),
+            (4, "assertion could not be proved"),
+            (5, "assertion could not be proved"),
+            (10, "assertion could not be proved"),
         ],
     );
 }
@@ -866,11 +899,11 @@ method C9(t: T) { if t is A { var a := t as A; } else { assert !(t is A); assert
                 6,
                 "value of expression (of type 'T') is not known to be an instance of type 'A'",
             ),
-            (7, "assertion might not hold"),
-            (8, "assertion might not hold"),
-            (9, "assertion might not hold"),
-            (10, "assertion might not hold"),
-            (13, "assertion might not hold"),
+            (7, "assertion could not be proved"),
+            (8, "assertion could not be proved"),
+            (9, "assertion could not be proved"),
+            (10, "assertion could not be proved"),
+            (13, "assertion could not be proved"),
         ],
     );
 }
@@ -906,32 +939,32 @@ method A9(a: (int, int)) { var x: (Pos, int) := (0, 1); }
         &[
             (
                 3,
-                "result of operation might violate subset type constraint for 'Pos'",
+                "result of operation could not be proved to satisfy subset type constraint for 'Pos'",
             ),
             (
                 4,
-                "result of operation might violate subset type constraint for 'Pos'",
+                "result of operation could not be proved to satisfy subset type constraint for 'Pos'",
             ),
             (
                 5,
-                "result of operation might violate subset type constraint for 'Pos'",
+                "result of operation could not be proved to satisfy subset type constraint for 'Pos'",
             ),
             (
                 6,
-                "result of operation might violate subset type constraint for 'Pos'",
+                "result of operation could not be proved to satisfy subset type constraint for 'Pos'",
             ),
             (
                 7,
-                "the given witness expression might not satisfy constraint",
+                "the given witness expression could not be proved to satisfy constraint",
             ),
             (
                 8,
-                "the given witness expression might not satisfy constraint",
+                "the given witness expression could not be proved to satisfy constraint",
             ),
             (9, "value does not satisfy the subset constraints of 'Pos'"),
             (
                 10,
-                "result of operation might violate subset type constraint for 'Pos'",
+                "result of operation could not be proved to satisfy subset type constraint for 'Pos'",
             ),
             (13, "value does not satisfy the subset constraints of 'Pos'"),
             (14, "value does not satisfy the subset constraints of 'Pos'"),
@@ -1040,19 +1073,19 @@ abstract module M { type Q  function C1(q: Q, n: nat): int decreases q, n { if n
         &[],
         src,
         &[
-            (2, "decreases clause might not decrease"),
-            (4, "decreases clause might not decrease"),
-            (5, "decreases clause might not decrease"),
-            (7, "decreases clause might not decrease"),
-            (14, "decreases clause might not decrease"),
-            (15, "decreases clause might not decrease"),
-            (16, "decreases clause might not decrease"),
-            (20, "decreases clause might not decrease"),
-            (21, "decreases clause might not decrease"),
-            (22, "decreases expression might not decrease"),
-            (28, "decreases clause might not decrease"),
-            (30, "decreases clause might not decrease"),
-            (32, "decreases clause might not decrease"),
+            (2, "decreases clause could not be proved to decrease"),
+            (4, "decreases clause could not be proved to decrease"),
+            (5, "decreases clause could not be proved to decrease"),
+            (7, "decreases clause could not be proved to decrease"),
+            (14, "decreases clause could not be proved to decrease"),
+            (15, "decreases clause could not be proved to decrease"),
+            (16, "decreases clause could not be proved to decrease"),
+            (20, "decreases clause could not be proved to decrease"),
+            (21, "decreases clause could not be proved to decrease"),
+            (22, "decreases expression could not be proved to decrease"),
+            (28, "decreases clause could not be proved to decrease"),
+            (30, "decreases clause could not be proved to decrease"),
+            (32, "decreases clause could not be proved to decrease"),
         ],
     );
 }
@@ -1071,7 +1104,7 @@ method M6(k: K) modifies k { k.x := 5; ghost var s := seq(3, i => old(k.x) + i);
 method M7(k: K) modifies k { k.x := 5; ghost var s := seq(3, i => old(k.x) + i); assert s[1] == k.x + 1; }
 twostate function T(k: K): int reads k { old(k.x) + k.x }
 ";
-    check(&[], src, &[(9, "assertion might not hold")]);
+    check(&[], src, &[(9, "assertion could not be proved")]);
 }
 
 /// A value of a class gives the omitted type arguments of a parent trait.
@@ -1412,7 +1445,7 @@ fn each_form_checks_a_subset_type() {
 
 #[test]
 fn each_form_checks_a_newtype() {
-    let text = "result of operation might violate newtype constraint for 'Small'";
+    let text = "result of operation could not be proved to satisfy newtype constraint for 'Small'";
     check_forms("Small", "-1", "", &[], text);
 }
 
@@ -1589,9 +1622,9 @@ method A7(s: seq<Cov<nat>>, i: int) { assert s != [Cv(-1)]; assert s != [Cv(i)];
 method A8(s: seq<nat>, i: int) { assert s != [-1]; assert s != [i]; }
 ";
     let expected = [
-        (9, "assertion might not hold"),
-        (11, "assertion might not hold"),
-        (12, "assertion might not hold"),
+        (9, "assertion could not be proved"),
+        (11, "assertion could not be proved"),
+        (12, "assertion could not be proved"),
     ];
     check(&[], src, &expected);
 }
@@ -1801,7 +1834,7 @@ method Good2(x: int) returns (r: nat) { if x < 0 { return -x; } return x; }
         (7, "value does not satisfy the subset constraints of 'Even'"),
         (
             8,
-            "result of operation might violate newtype constraint for 'Small'",
+            "result of operation could not be proved to satisfy newtype constraint for 'Small'",
         ),
         (
             9,
@@ -2585,8 +2618,8 @@ method D8(x: int, g: nat -> int) requires x < 0 { var b := KF(x, g); assert fals
             34,
             "value of expression (of type 'C?') is not known to be an instance of type 'C', because it could not be proved to be non-null",
         ),
-        (37, "assertion might not hold"),
-        (38, "assertion might not hold"),
+        (37, "assertion could not be proved"),
+        (38, "assertion could not be proved"),
         (
             38,
             "value does not satisfy the subset constraints of 'int -> int' (possible cause: it may be partial or have read effects)",
@@ -2676,7 +2709,7 @@ method SetUpcastOk(s: set<B>) {
 }
 ";
     let expected = [
-        (11, "assertion might not hold"),
+        (11, "assertion could not be proved"),
         (
             15,
             "value of expression (of type 'seq<object>') is not known to be an instance of type 'seq<B>'",

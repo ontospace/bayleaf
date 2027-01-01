@@ -932,7 +932,7 @@ impl<'a> LowerCtx<'a> {
                     let proved_outside_user_code =
                         meta.span.is_copy() || meta.message.contains("override");
                     let is_assert_stmt = meta.kind == "assertion violation"
-                        || meta.message.contains("assertion might not hold");
+                        || meta.message.contains("assertion could not be proved");
                     let id = format!("id{}", self.next_proof_dep_id);
                     self.next_proof_dep_id += 1;
                     proc_deps.push(id.clone());
@@ -2819,6 +2819,9 @@ impl<'a> LowerCtx<'a> {
     /// type in the resolver must give a check that fails, and never a check that is missing.
     #[allow(clippy::too_many_lines)]
     pub(super) fn has_checked_type(&self, e: &TypedExpr) -> bool {
+        if self.prog.program.nat_synonym_checks.contains(&e.span) {
+            return true;
+        }
         let has_type = |part: &TypedExpr, ty: &Ty| {
             self.is_static_subtype(&part.ty, ty) && self.has_checked_type(part)
         };
@@ -3030,6 +3033,9 @@ impl<'a> LowerCtx<'a> {
     /// The type of `e`. As in Dafny, the clauses of a lambda expression and of a function decide
     /// the kind of its arrow type; the resolver gives them a fixed kind.
     pub(super) fn own_type<'e>(&self, e: &'e TypedExpr) -> std::borrow::Cow<'e, Ty> {
+        if self.prog.program.nat_synonym_checks.contains(&e.span) {
+            return std::borrow::Cow::Owned(Ty::Nat);
+        }
         if let Some(ty) = self.own_object_type(e) {
             return std::borrow::Cow::Owned(ty);
         }
@@ -4040,7 +4046,7 @@ fn proof_obligation_success_desc(msg: &str) -> String {
     msg.strip_prefix("value does not satisfy the subset constraints of ")
         .map_or_else(
             || {
-                if msg.contains("assertion might not hold") {
+                if msg.contains("assertion could not be proved") {
                     "assertion always holds".to_owned()
                 } else if msg.contains("postcondition") {
                     "postcondition always holds".to_owned()
