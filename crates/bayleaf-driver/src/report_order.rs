@@ -1,7 +1,7 @@
 //! The order in which Dafny reports the results of the verifier.
 
 use bayleaf_boogie::{AssertMeta, BoogieProc};
-use bayleaf_core::{SourceMap, Span};
+use bayleaf_core::{FileId, SourceMap, Span};
 use bayleaf_resolve::ResolvedProgram;
 
 /// The procedures in the order of their declarations: those of a module come together, and the
@@ -41,14 +41,15 @@ fn module_offset(
         .map(|m| sources.reported(*m).start)
 }
 
-/// Direct failures come before nested predicate failures at the same return position,
-/// including when each assertion has its own verification task.
-pub fn exit_depth(meta: &AssertMeta) -> usize {
-    if meta.is_at_exit() {
-        meta.nested.len()
-    } else {
-        0
+/// At the same return, order errors by the location of the failed
+/// postcondition. Direct failures precede nested failures of that same
+/// clause, including when each assertion has its own verification task.
+pub fn exit_key(meta: &AssertMeta, sources: &SourceMap) -> Option<(FileId, u32, usize)> {
+    if !meta.is_at_exit() {
+        return None;
     }
+    let at = sources.reported(meta.related?);
+    Some((at.file.source(), at.start, meta.nested.len()))
 }
 
 /// Sorts the numbers of the assertions that failed by position. At the same position, an error on
@@ -60,13 +61,12 @@ pub fn sort_failures(failing: &mut [usize], assertions: &[AssertMeta], sources: 
             let is_at_end = ["this invariant could not", "a postcondition could not"]
                 .iter()
                 .any(|text| meta.message.starts_with(text));
-            let depth = exit_depth(meta);
             (
                 at.file.source(),
                 at.start,
                 is_at_end,
                 meta.message.clone(),
-                depth,
+                exit_key(meta, sources),
             )
         })
     });

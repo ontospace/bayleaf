@@ -54,6 +54,39 @@ fn errors_in_refinements_specifications_and_statements() {
 }
 
 #[test]
+fn failed_postconditions_at_one_exit_follow_their_clauses() {
+    // Only the order of the clauses changes. Expanding a predicate into
+    // two failed obligations must not move it past the direct failure.
+    let source = "predicate P(x:int) { x>0 && x<5 }
+method A(x:int) ensures P(x) ensures x != 3 {}
+method B(x:int) ensures x != 3 ensures P(x) {}
+";
+    let expected = [
+        "(2,44): Error",
+        "(2,25): Related location",
+        "(1,22): Related location",
+        "(2,44): Error",
+        "(2,25): Related location",
+        "(1,29): Related location",
+        "(2,44): Error",
+        "(2,39): Related location",
+        "(3,44): Error",
+        "(3,26): Related location",
+        "(3,44): Error",
+        "(3,40): Related location",
+        "(1,22): Related location",
+        "(3,44): Error",
+        "(3,40): Related location",
+        "(1,29): Related location",
+    ];
+    for flags in [&[][..], &["--isolate-assertions"][..]] {
+        let output = verify(source, flags);
+        assert_eq!(positions(&output), expected, "{output}");
+        assert!(output.ends_with("0 verified, 6 errors\n"), "{output}");
+    }
+}
+
+#[test]
 fn errors_of_loops_and_calls() {
     same_as_dafny("loops");
 }
