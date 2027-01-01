@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.10.4] - 2027-01-01
+
+- Prevented exponential expansion of shared ground terms when a raw SMT query requests a model. Bayleaf now emits scoped SMT-LIB `let` bindings for large terms. The solver verdict and modeled values are unchanged.
+- Parallelized the native addon and profile-guided CLI builds for all release platforms.
+
 ## [0.10.3] - 2027-01-01
 
 - Added `unicodeChar` to native `verifyDafny` for Node and Bun. Set it to `false` to model JavaScript strings as UTF-16 code units. Each verification uses its own setting. The default stays in Unicode scalar mode.

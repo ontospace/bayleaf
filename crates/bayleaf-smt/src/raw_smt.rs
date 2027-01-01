@@ -4,9 +4,10 @@
 //! rather than Dafny's tactic overrides so `QF_S`, `QF_LIA`, `QF_LRA`,
 //! `QF_LIRA`, `QF_NRA`, and `ALL` queries behave like `z3 -in`.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use z3::ast::Ast as _;
+use z3::ast::{Ast, Dynamic};
 use z3::{Config, FuncDecl, FuncInterp, Interp, Model, Params, SatResult, Solver};
 
 use crate::SolverVerdict;
@@ -71,7 +72,17 @@ pub fn eval_raw_smt2(input: &str, opts: &RawSmtOptions) -> Result<RawSmtOutput, 
         };
 
         let mut params = Params::new();
-        let has_params = timeout_ms.is_some() || rlimit.is_some() || seed.is_some();
+        // Dafny contexts install process-wide defaults before their first
+        // check. A raw query must not inherit that model completion mode:
+        // it exposes define-fun macros as model declarations, duplicating
+        // shared subtrees and even making model replay ill-formed.
+        params.set_bool("model.completion", false);
+        params.set_bool("model.compact", true);
+        params.set_u32("smt.arith.solver", 6);
+        params.set_u32("smt.case_split", 1);
+        params.set_bool("smt.mbqi", true);
+        params.set_bool("smt.delay_units", false);
+        params.set_f64("smt.qi.eager_threshold", 10.0);
         if let Some(ms) = timeout_ms {
             params.set_u32("timeout", u32::try_from(ms).unwrap_or(u32::MAX));
         }
@@ -81,7 +92,7 @@ pub fn eval_raw_smt2(input: &str, opts: &RawSmtOptions) -> Result<RawSmtOutput, 
         if let Some(s) = seed {
             params.set_u32("random_seed", u32::try_from(s).unwrap_or(u32::MAX));
         }
-        if has_params && let Err(err) = solver.set_params(&params) {
+        if let Err(err) = solver.set_params(&params) {
             return Err(format!(
                 "(error \"{}\")",
                 escape_smt_string(&err.to_string())
@@ -468,6 +479,78 @@ fn parse_func_decl_signature(decl: &FuncDecl) -> Option<(Vec<String>, String)> {
     Some((domains, (*range).to_owned()))
 }
 
+/// Give large application DAGs shared SMT-LIB syntax. The native expression
+/// printer can expand these as trees, outside the solver's timeout. Keep its
+/// syntax for ordinary values and for subexpressions under binders.
+fn format_model_term(value: &Dynamic) -> String {
+    const INLINE_LIMIT: usize = 4096;
+
+    let mut counts = HashMap::new();
+    let mut postorder = Vec::new();
+    let mut pending = vec![(value.clone(), None::<Vec<Dynamic>>)];
+    while let Some((node, children)) = pending.pop() {
+        // Moving a subexpression out of a binder can change its scope.
+        if !node.is_app() {
+            return value.to_string();
+        }
+        if counts.contains_key(&node.get_z3_ast()) {
+            continue;
+        }
+        if let Some(children) = children {
+            let count = children
+                .iter()
+                .map(|child: &Dynamic| counts.get(&child.get_z3_ast()).copied().unwrap_or(1))
+                .fold(1_usize, |sum, child| {
+                    sum.saturating_add(child).min(INLINE_LIMIT)
+                });
+            counts.insert(node.get_z3_ast(), count);
+            postorder.push((node, children));
+        } else if node.num_children() > 0 {
+            let children = node.children();
+            pending.push((node, Some(children.clone())));
+            pending.extend(children.into_iter().rev().map(|child| (child, None)));
+        } else {
+            counts.insert(node.get_z3_ast(), 1);
+            postorder.push((node, Vec::new()));
+        }
+    }
+
+    if counts.get(&value.get_z3_ast()).copied().unwrap_or(1) < INLINE_LIMIT {
+        return value.to_string();
+    }
+
+    let mut names: HashSet<_> = postorder
+        .iter()
+        .filter_map(|(node, _)| node.safe_decl().ok().map(|decl| decl.name()))
+        .collect();
+    let mut aliases = HashMap::new();
+    let mut out = String::new();
+    for (node, children) in &postorder {
+        if children.is_empty() {
+            continue;
+        }
+        let args: Vec<&dyn Ast> = children
+            .iter()
+            .map(|child| aliases.get(&child.get_z3_ast()).unwrap_or(child) as &dyn Ast)
+            .collect();
+        let shell = node.decl().apply(&args);
+        if node.get_z3_ast() == value.get_z3_ast() {
+            let _ = write!(out, "{shell}");
+            break;
+        }
+        let alias = loop {
+            let fresh = Dynamic::fresh_const("bayleaf_model", &node.get_sort());
+            if names.insert(fresh.decl().name()) {
+                break fresh;
+            }
+        };
+        let _ = write!(out, "(let (({alias} {shell})) ");
+        aliases.insert(node.get_z3_ast(), alias);
+    }
+    out.extend(std::iter::repeat_n(')', aliases.len()));
+    out
+}
+
 fn format_func_interp(name: &str, decl: &FuncDecl, fi: &FuncInterp) -> Option<String> {
     let (domains, range) = parse_func_decl_signature(decl)?;
     let mut out = String::new();
@@ -482,18 +565,18 @@ fn format_func_interp(name: &str, decl: &FuncDecl, fi: &FuncInterp) -> Option<St
 
     let else_val = fi
         .get_else()
-        .map_or_else(|| "false".to_owned(), |v| v.to_string());
+        .map_or_else(|| "false".to_owned(), |value| format_model_term(&value));
     let entries = fi.get_entries();
     let mut body = else_val;
     for entry in entries.iter().rev() {
         let args = entry.get_args();
-        let val = entry.get_value();
+        let val = format_model_term(&entry.get_value());
         let cond = if args.len() == 1 {
-            format!("(= x!0 {})", args[0])
+            format!("(= x!0 {})", format_model_term(&args[0]))
         } else {
             let mut parts = Vec::with_capacity(args.len());
             for (idx, arg) in args.iter().enumerate() {
-                parts.push(format!("(= x!{idx} {arg})"));
+                parts.push(format!("(= x!{idx} {})", format_model_term(arg)));
             }
             format!("(and {})", parts.join(" "))
         };
@@ -511,7 +594,12 @@ fn format_smt2_model(model: &Model) -> String {
         match model.get_interp(&decl) {
             Some(Interp::Const(val)) => {
                 wrote_any = true;
-                let _ = writeln!(out, "  (define-fun {sym} () {} {val})", val.get_sort());
+                let _ = writeln!(
+                    out,
+                    "  (define-fun {sym} () {} {})",
+                    val.get_sort(),
+                    format_model_term(&val)
+                );
             }
             Some(Interp::Func(fi)) => {
                 if let Some(rendered) = format_func_interp(&sym, &decl, &fi) {
@@ -573,6 +661,82 @@ mod tests {
         assert_eq!(unsat.verdict, SolverVerdict::Unsat);
         assert_eq!(unsat.stdout, "unsat\n");
         assert!(unsat.model.is_none());
+    }
+
+    #[test]
+    fn renders_a_shared_model_term_without_expanding_its_tree() {
+        crate::inproc::with_dafny_z3_context(|| {
+            let _ = z3::Solver::new();
+        });
+        let mut definitions = "(declare-datatype Tree ((leaf) (pair (left Tree) (right Tree))))\n\
+                               (define-fun t0 () Tree leaf)\n"
+            .to_owned();
+        for i in 1..=18 {
+            let previous = i - 1;
+            writeln!(
+                definitions,
+                "(define-fun t{i} () Tree (pair t{previous} t{previous}))"
+            )
+            .expect("generate a shared tree");
+        }
+        let sat_query = format!(
+            "{definitions}(declare-const answer Tree)\n\
+             (assert (= answer t18))\n(check-sat)\n(get-model)\n"
+        );
+        let options = RawSmtOptions {
+            timeout_ms: Some(1500),
+            ..RawSmtOptions::default()
+        };
+        let result = eval_raw_smt2(&sat_query, &options).expect("shared tree is satisfiable");
+        assert_eq!(result.verdict, SolverVerdict::Sat);
+        let model = result.model.expect("model with a shared tree");
+        assert!(model.contains("(let (("), "{model}");
+        assert_eq!(model.matches("(define-fun ").count(), 1);
+        assert!(
+            model.len() < 4096,
+            "unexpected model length {}",
+            model.len()
+        );
+
+        let binding = model
+            .strip_prefix("(\n")
+            .and_then(|body| body.strip_suffix(")\n"))
+            .expect("model envelope");
+        let replay = format!("{definitions}{binding}(assert (not (= answer t18)))\n(check-sat)\n");
+        let replayed = eval_raw_smt2(&replay, &options).expect("rendered SMT-LIB model parses");
+        assert_eq!(replayed.verdict, SolverVerdict::Unsat);
+    }
+
+    #[test]
+    fn renders_a_deep_application_dag_with_linear_output() {
+        let tree = z3::DatatypeBuilder::new("PrintTree")
+            .variant("leaf", vec![])
+            .variant(
+                "pair",
+                vec![
+                    ("left", z3::DatatypeAccessor::Datatype("PrintTree".into())),
+                    ("right", z3::DatatypeAccessor::Datatype("PrintTree".into())),
+                ],
+            )
+            .finish()
+            .expect("recursive tree datatype");
+        let leaf = tree.variants[0].constructor.apply(&[]);
+        let pair = &tree.variants[1].constructor;
+        let value = (0..64).fold(leaf, |child, _| pair.apply(&[&child, &child]));
+        let rendered = format_model_term(&value);
+        assert_eq!(rendered.matches("(let ((").count(), 63);
+        assert!(
+            rendered.len() < 8192,
+            "unexpected expression length {}",
+            rendered.len()
+        );
+    }
+
+    #[test]
+    fn retains_the_ordinary_model_output() {
+        let query = "(declare-const x Int)\n(assert (= x 7))\n(check-sat)\n(get-model)\n";
+        let out = eval_raw_smt2(query, &RawSmtOptions::default()).expect("integer model");
+        assert_eq!(out.stdout, "sat\n(\n  (define-fun x () Int 7)\n)\n");
     }
 
     #[test]
