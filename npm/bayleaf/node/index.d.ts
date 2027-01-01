@@ -1,4 +1,6 @@
 export interface VerifyDafnyOptions {
+  /** Use Unicode scalar values (default). Pass false to count UTF-16 code units. */
+  unicodeChar?: boolean
   timeoutSecs?: number
   rlimit?: number
   seed?: number

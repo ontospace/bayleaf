@@ -44,6 +44,7 @@ struct VerifyRequestOptions {
     timeout_secs: Option<u64>,
     rlimit: Option<u64>,
     seed: Option<u64>,
+    unicode_char: Option<bool>,
     extract_counterexample: bool,
     allow_warnings: bool,
     standard_libraries: bool,
@@ -61,6 +62,7 @@ fn parse_verify_options(
         timeout_secs: val.get("timeoutSecs").and_then(JsonVal::as_u64),
         rlimit: val.get("rlimit").and_then(JsonVal::as_u64),
         seed: val.get("seed").and_then(JsonVal::as_u64),
+        unicode_char: val.get("unicodeChar").and_then(JsonVal::as_bool),
         extract_counterexample: val
             .get("extractCounterexample")
             .and_then(JsonVal::as_bool)
@@ -81,7 +83,7 @@ fn parse_verify_options(
 }
 
 fn build_dafny_opts(req: &VerifyRequestOptions, extract_ce: bool) -> DafnyOptions {
-    DafnyOptions {
+    let mut opts = DafnyOptions {
         command: Command::Verify,
         stdin: true,
         no_cache: true,
@@ -98,7 +100,12 @@ fn build_dafny_opts(req: &VerifyRequestOptions, extract_ce: bool) -> DafnyOption
             log_file_name: None,
         }],
         ..DafnyOptions::default()
+    };
+    if let Some(enabled) = req.unicode_char {
+        opts.unicode_char = enabled;
+        opts.unicode_char_explicit_false = !enabled;
     }
+    opts
 }
 
 fn run_verify_pass(

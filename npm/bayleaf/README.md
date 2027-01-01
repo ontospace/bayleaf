@@ -66,6 +66,18 @@ if (!status.complete) throw new Error(status.diagnostics[0]?.message)
 
 A program can also be too large for the 4 GB of WebAssembly memory. Then the function throws an `Error` that says so, with the WebAssembly trap in `cause`. In Node, Bun and Workers the next call uses a new instance. In a browser bundle, load the module again (for example in a new Web Worker).
 
+## Native verification in Node and Bun
+
+Use `verifyDafny` with the native addon to check a complete Dafny program. By default, each character represents one Unicode scalar value. For JavaScript string lengths and indexing, pass `unicodeChar: false` to use UTF-16 code units. This option also applies when extracting a counterexample.
+
+```ts
+import { verifyDafny } from "@ontoapp/bayleaf/node"
+
+const program = 'lemma Utf16() ensures |"😀"| == 2 {}'
+const result = await verifyDafny(program, { unicodeChar: false })
+console.log(result.status) // Correct
+```
+
 ## Native binaries
 
 For CLI usage, CI, or local development where native binaries are supported, download a prebuilt archive from [GitHub Releases](https://github.com/ontospace/bayleaf/releases) (with statically bundled Z3 and the pinned Dafny nightly standard library) or install via `cargo install bayleaf-cli`.

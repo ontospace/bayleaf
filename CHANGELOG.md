@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.10.3] - 2027-01-01
+
+- Added `unicodeChar` to native `verifyDafny` for Node and Bun. Set it to `false` to model JavaScript strings as UTF-16 code units. Each verification uses its own setting. The default stays in Unicode scalar mode.
+
 ## [0.10.2] - 2026-12-31
 
 - Fixed resolver parity bugs against pinned upstream Dafny nightly (`nightly-2026-12-28-60a6cc8` / `4.11.1+60a6cc8`): mutable `var` fields in non-reference traits, `null` vs non-reference diagnostics, skipped outer-module warning suppression, `set<Node?>` local widening on union while preserving non-null LHS types on `set`/`iset`/`multiset` difference (`SchorrWaite.dfy`), block-scoped assert labels (`reveal`), tuple-destructuring type inference for empty sequences, and explicit lemma `{:induction}` trigger warnings.

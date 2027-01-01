@@ -51,6 +51,24 @@ assert.equal(seqSub.ok, false, JSON.stringify(seqSub))
 assert.equal(seqSub.status, "Error", JSON.stringify(seqSub))
 assert.ok(seqSub.reason?.includes("arguments to -"), JSON.stringify(seqSub))
 
+// Match the driver's distinguishes_utf16_vs_unicode_scalar_strings regression.
+// Neither an explicit option nor the counterexample pass may affect later calls.
+const emojiLen = 'lemma EmojiLen() ensures |"😀"| == 2 {}'
+for (const [options, status] of [
+  [undefined, "Errors"],
+  [{ unicodeChar: false }, "Correct"],
+  [{ unicodeChar: true, extractCounterexample: true }, "Errors"],
+  [undefined, "Errors"],
+]) {
+  const result = await verifyDafny(emojiLen, options)
+  assert.equal(result.status, status, JSON.stringify(result))
+}
+const scalar = await verifyDafny('lemma Scalar() ensures |"😀"| == 1 {}', {
+  unicodeChar: false,
+  extractCounterexample: true,
+})
+assert.equal(scalar.status, "Errors", JSON.stringify(scalar))
+
 // 4. solveSmt2: QF_LIA sat with model
 const lia = await solveSmt2(
   "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (> x 41))\n(assert (< x 43))\n(check-sat)\n(get-model)\n"
