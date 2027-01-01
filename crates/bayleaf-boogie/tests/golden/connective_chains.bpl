@@ -707,7 +707,7 @@ procedure {:verboseName "MapAndSeqComp (well-formedness)"} CheckWellformed$$_mod
   assert {:msg "element could not be proved to be in domain"} ((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) ==> Map#Domain(Comp_4(v_53))[Box_Int(LitInt(3))]);
   assert {:msg "index out of range"} (((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_4(v_53))[Box_Int(LitInt(3))]))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_52))));
   if ((((v_53 < Unbox_Int(Seq#Index(v_52, LitInt(0)))) && (LitInt(0) < Unbox_Int(Map#Elements(Comp_4(v_53))[Box_Int(LitInt(3))]))) && (v_53 < Unbox_Int(Seq#Index(v_52, LitInt(1)))))) {
-    assert {:msg "seq length could not be proved to be non-negative"} (0 <= LitInt(5));
+    assert {:msg "sequence size could not be proved to be non-negative"} (0 <= LitInt(5));
     if (*) {
       assert {:msg "all sequence indices must be in the domain of the initialization function"} (forall $init_i0: int :: (((0 <= $init_i0) && ($init_i0 < LitInt(5))) ==> Requires#1($OneHeap, LambdaHandle_6(v_53), Box_Int($init_i0))));
       assume false;
