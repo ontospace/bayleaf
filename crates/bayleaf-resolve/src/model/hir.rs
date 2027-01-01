@@ -396,6 +396,16 @@ impl TypedExpr {
     #[must_use]
     pub fn value_span(&self) -> Span {
         let span = self.span;
+        if let TypedExprKind::Lambda { params, .. } = &self.kind {
+            // A parenthesized lambda starts at its opening parenthesis.
+            // A bare parameter starts at the identifier itself.
+            if let Some(first) = params.first()
+                && first.span.start == span.start
+            {
+                return first.span;
+            }
+            return Span::new(span.file, span.start, span.end.min(span.start + 1));
+        }
         if let TypedExprKind::DatatypeCtor { args, .. } = &self.kind
             && !args.is_empty()
         {

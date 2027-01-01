@@ -218,6 +218,8 @@ impl AssertMeta {
 
     /// The kind of a check that a value has a type.
     pub const TYPE_CHECK: &'static str = "type check";
+    /// A subtype check of a newly formed lambda, without invoking its body.
+    pub const LAMBDA_TYPE_CHECK: &'static str = "lambda type check";
     /// The kind of a check of the `reads` clause.
     pub const READS_CHECK: &'static str = "reads check";
     /// The kind of a check of the `reads` clause that is not a fact after the check.
@@ -251,7 +253,10 @@ impl AssertMeta {
     /// Boogie sees a type test or an implication here, not the condition.
     #[must_use]
     pub fn has_opaque_condition(&self) -> bool {
-        self.kind == Self::TYPE_CHECK || self.kind == Self::INVARIANT
+        matches!(
+            self.kind,
+            Self::TYPE_CHECK | Self::LAMBDA_TYPE_CHECK | Self::INVARIANT
+        )
     }
 }
 

@@ -3967,6 +3967,7 @@ fn assume_wf_item(item: &WfItem) -> Option<BoogieCmd> {
     match item {
         WfItem::Assert(_, _, fact)
         | WfItem::Assigned(_, _, fact)
+        | WfItem::LambdaType(_, _, fact)
         | WfItem::AssertType(_, _, fact)
         | WfItem::Termination(_, fact)
         | WfItem::Forced(_, _, fact)
@@ -9453,6 +9454,7 @@ fn lower_with_proof(
         "well-formedness"
         | "read"
         | "assertion violation"
+        | AssertMeta::LAMBDA_TYPE_CHECK
         | AssertMeta::TYPE_CHECK
         | AssertMeta::READS_CHECK
         | AssertMeta::READS_CHECK_ONLY => Check::Assume,

@@ -6243,3 +6243,26 @@ fn checks_after_assume_false_count_as_verified() {
         "exit {exit}: {out}"
     );
 }
+
+/// A closure's frame, termination, conversion and caller postcondition are separate obligations.
+#[test]
+fn lambda_conversion_and_function_read_frames() {
+    same_as_dafny(
+        "",
+        &[
+            (0, 0, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+ghost function C(n: nat): int ensures C(n) == n { G((m: nat) => m, n) }"),
+            (0, 0, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+ghost function C(n: nat): int decreases n { if n==0 then 0 else G((m: nat) => C(n-1), n) }"),
+            (4, 1, "ghost function G(f: int -> int, n: int): int { f(n) }
+ghost function C(n: int): int { G(x requires x > 3 => x, n) }"),
+            (4, 2, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+class C { var x: int ghost function F(n: nat): int reads this ensures false { G((m: nat) reads this => x, n) } }"),
+            (4, 2, "ghost function G(f: nat -> int, n: nat): int { f(n) }
+class C { var x: int ghost function F(n: nat): int reads this ensures false { G((m: nat) => F(m), n) } }"),
+            (4, 1, "method A(f: int ~> int) { ghost var s := f.reads(1); }"),
+            (4, 1, "method A(f: int ~> int) requires f.requires(1) { ghost var s: set<object> := f.reads(1); }"),
+            (4, 1, "method A(f: int ~> int) requires f.requires(1) { ghost var s: set<object?> := f.reads(1); assert null !in s; }"),
+        ],
+    );
+}

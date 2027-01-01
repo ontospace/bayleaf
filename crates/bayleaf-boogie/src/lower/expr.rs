@@ -6242,7 +6242,24 @@ fn wf_lambda<S: BuildHasher + Clone>(
     ctx.cur_reads_frames = prev_frames;
     ctx.cur_heap = prev_heap;
     mark_isolated(&mut inner_obs, 0);
-    close_wf_items(inner_obs, &qvars, guard.as_ref(), out);
+    // The lambda body is checked in a separate branch ending in
+    // assume false. A failed decrease there cannot discharge the
+    // conversion of the closure at its creation site.
+    let mut closed = Vec::new();
+    close_wf_items(inner_obs, &qvars, guard.as_ref(), &mut closed);
+    if !closed.is_empty() {
+        // A universally closed decrease check can be inconsistent even
+        // though many individual calls decrease. It cannot be used to
+        // prove the frame of the same call.
+        let closed = closed
+            .into_iter()
+            .map(|item| match item {
+                WfItem::Termination(..) => WfItem::Isolated(vec![item]),
+                _ => item,
+            })
+            .collect();
+        out.push(WfItem::Isolated(closed));
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -7537,6 +7554,8 @@ pub enum WfItem {
     Assigned(Span, String, BoogieExpr),
     /// A value has a type.
     AssertType(Span, String, BoogieExpr),
+    /// Conversion of a newly constructed closure, prior to any application.
+    LambdaType(Span, String, BoogieExpr),
     /// A check that stays when the code comes from a refined module.
     Forced(Span, String, BoogieExpr),
     /// A check of a proposition, which Dafny makes for each part. The last field tells if the
@@ -7564,6 +7583,7 @@ impl WfItem {
         match self {
             Self::Assert(sp, msg, g) => out.push(Self::Assert(sp, msg, f(g))),
             Self::Assigned(sp, msg, g) => out.push(Self::Assigned(sp, msg, f(g))),
+            Self::LambdaType(sp, msg, g) => out.push(Self::LambdaType(sp, msg, f(g))),
             Self::AssertType(sp, msg, g) => out.push(Self::AssertType(sp, msg, f(g))),
             Self::Termination(site, g) => out.push(Self::Termination(site, f(g))),
             Self::Forced(sp, msg, g) => out.push(Self::Forced(sp, msg, f(g))),
@@ -7611,6 +7631,11 @@ impl WfItem {
                     BoogieExpr::Let(binds.to_vec(), Box::new(g)),
                 ));
             }
+            Self::LambdaType(sp, msg, g) => out.push(Self::LambdaType(
+                sp,
+                msg,
+                BoogieExpr::Let(binds.to_vec(), Box::new(g)),
+            )),
             Self::AssertType(sp, msg, g) => {
                 out.push(Self::AssertType(
                     sp,
@@ -7687,6 +7712,7 @@ impl WfItem {
         match self {
             Self::Assert(_, _, g)
             | Self::Assigned(_, _, g)
+            | Self::LambdaType(_, _, g)
             | Self::AssertType(_, _, g)
             | Self::Termination(_, g)
             | Self::Forced(_, _, g)
@@ -7818,6 +7844,26 @@ fn mark_cases(out: &mut Vec<WfItem>, starts: &[usize]) {
     }
 }
 
+/// A separate proof path whose local assumptions cannot escape to its caller.
+fn emit_isolated_wf_cmds(
+    ctx: &mut LowerCtx<'_>,
+    inner: Vec<WfItem>,
+    out: &mut Vec<crate::ir::ast::BoogieCmd>,
+) {
+    let mut then_cmds = Vec::new();
+    emit_wf_cmds(ctx, inner, &mut then_cmds);
+    if !then_cmds.is_empty() {
+        then_cmds.push(crate::ir::ast::BoogieCmd::Assume(BoogieExpr::BoolLit(
+            false,
+        )));
+        out.push(crate::ir::ast::BoogieCmd::If {
+            cond: None,
+            then_cmds,
+            else_cmds: Vec::new(),
+        });
+    }
+}
+
 pub fn emit_wf_cmds(
     ctx: &mut LowerCtx<'_>,
     items: Vec<WfItem>,
@@ -7850,6 +7896,11 @@ pub fn emit_wf_cmds(
                 meta.is_forced = is_forced;
                 out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
             }
+            WfItem::LambdaType(sp, msg, g) => {
+                let meta =
+                    ctx.alloc_assert(sp, None, msg, crate::ir::ast::AssertMeta::LAMBDA_TYPE_CHECK);
+                out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
+            }
             WfItem::AssertType(sp, msg, g) => {
                 let meta = ctx.alloc_assert(sp, None, msg, crate::ir::ast::AssertMeta::TYPE_CHECK);
                 out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
@@ -7880,20 +7931,7 @@ pub fn emit_wf_cmds(
                 out.push(crate::ir::ast::BoogieCmd::Assume(g));
             }
             WfItem::Reveal(cmd) => out.push(crate::ir::ast::BoogieCmd::Reveal(cmd)),
-            WfItem::Isolated(inner) => {
-                let mut then_cmds = Vec::new();
-                emit_wf_cmds(ctx, inner, &mut then_cmds);
-                if !then_cmds.is_empty() {
-                    then_cmds.push(crate::ir::ast::BoogieCmd::Assume(BoogieExpr::BoolLit(
-                        false,
-                    )));
-                    out.push(crate::ir::ast::BoogieCmd::If {
-                        cond: None,
-                        then_cmds,
-                        else_cmds: Vec::new(),
-                    });
-                }
-            }
+            WfItem::Isolated(inner) => emit_isolated_wf_cmds(ctx, inner, out),
             WfItem::Guarded(cond, inner) => {
                 let single_leaf = inner
                     .iter()
@@ -8385,6 +8423,7 @@ fn assume_non_precond(item: WfItem, label_guard: Option<&BoogieExpr>, out: &mut 
         | WfItem::Assigned(_, _, cond)
         | WfItem::Termination(_, cond)
         | WfItem::Forced(_, _, cond)
+        | WfItem::LambdaType(_, _, cond)
         | WfItem::AssertType(_, _, cond)
         | WfItem::Goal(Goal { whole: cond, .. }, ..)
         | WfItem::Assume(cond)
@@ -10160,7 +10199,17 @@ fn wf_argument_type(
             WfItem::Assume(c.constraint)
         } else {
             let message = ctx.type_check_message(&ctx.own_type(a), &c.ty);
-            WfItem::AssertType(a.value_span(), message, c.constraint)
+            if matches!(a.kind, TypedExprKind::Lambda { .. }) {
+                // Check the conversion apart from the call. Its synthetic
+                // applications are not uses of the closure in the program.
+                WfItem::Isolated(vec![WfItem::LambdaType(
+                    a.value_span(),
+                    message,
+                    c.constraint,
+                )])
+            } else {
+                WfItem::AssertType(a.value_span(), message, c.constraint)
+            }
         });
     }
     let param_ty = param_ty.substitute_params(type_args);
@@ -11378,6 +11427,12 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                         "function precondition could not be proved".to_owned(),
                         BoogieExpr::app(requires, call_args.clone()),
                     ));
+                    // Reads is a typed selector on a valid handle. Its result
+                    // is a set of boxed references (possibly null), even when
+                    // the use site demands a more restrictive element type.
+                    let reads = BoogieExpr::app(ensure_reads_decl(ctx, args.len()), call_args.clone());
+                    let declared = Ty::Set(Box::new(Ty::Object { nullable: true }));
+                    out.extend(ctx.type_constraint(&reads, &declared).map(WfItem::TypeFact));
                 }
                 check_function_value_reads(ctx, sp, callee, call_args, current_fn, out);
             } else if ctx.cur_reads_frames.is_some() {

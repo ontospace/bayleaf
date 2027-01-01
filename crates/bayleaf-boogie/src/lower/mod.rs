@@ -854,7 +854,10 @@ impl<'a> LowerCtx<'a> {
         // Dafny shows a second location only for a condition of a specification.
         let has_related = !matches!(
             kind,
-            AssertMeta::TYPE_CHECK | "modifies violation" | "well-formedness"
+            AssertMeta::TYPE_CHECK
+                | AssertMeta::LAMBDA_TYPE_CHECK
+                | "modifies violation"
+                | "well-formedness"
         );
         let related = related.filter(|_| has_related);
         let related_message = related.map(|_| default_related_message(kind, &message).to_owned());
@@ -2991,6 +2994,9 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::Cast { .. }
             | TypedExprKind::NewObject { .. }
             | TypedExprKind::NewArray { .. } => true,
+            // The selector establishes its declared set<object?> result.
+            TypedExprKind::ArrowReads { .. } =>
+                matches!(&e.ty, Ty::Set(elem) if matches!(**elem, Ty::Object { nullable: true })),
             // The resolver can give `null` a type without null.
             TypedExprKind::Null => instance::is_nullable(&e.ty),
             TypedExprKind::Tuple(parts) => match &e.ty {

@@ -477,6 +477,14 @@ impl CanCallSymbols {
     pub fn assume_in(&self, cmds: Vec<BoogieCmd>) -> Vec<BoogieCmd> {
         let mut out = Vec::with_capacity(cmds.len());
         for cmd in cmds {
+            // The type predicate quantifies over hypothetical applications.
+            // Granting #canCall here lets a recursive lambda use its own
+            // unproved postcondition to satisfy the conversion.
+            if matches!(&cmd, BoogieCmd::Assert(meta, _) if meta.kind == crate::ir::ast::AssertMeta::LAMBDA_TYPE_CHECK)
+            {
+                out.push(cmd);
+                continue;
+            }
             let mut parts = Vec::new();
             match &cmd {
                 BoogieCmd::Assume(expr) if self.plain_facts.contains(expr) => {}
