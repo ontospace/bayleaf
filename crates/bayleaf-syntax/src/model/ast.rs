@@ -35,6 +35,8 @@ pub struct Program {
     pub null_operators: Vec<Span>,
     /// The warnings about unusual indentation. `lint_precedence` finds them.
     pub precedence_warnings: Vec<PrecedenceWarning>,
+    /// The attributes that have no effect, such as those of an `if`. No statement keeps them.
+    pub unused_attrs: Vec<Attribute>,
     /// Where the messages about the expressions are. `parse_file` moves this to the source file.
     pub reported_tokens: ReportedTokens,
     pub span: Span,

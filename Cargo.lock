@@ -89,6 +89,7 @@ dependencies = [
  "bayleaf-core",
  "bayleaf-driver",
  "bayleaf-smt",
+ "bayleaf-syntax",
  "napi",
  "napi-build",
  "napi-derive",

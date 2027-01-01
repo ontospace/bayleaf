@@ -1,5 +1,6 @@
 pub mod config;
 pub mod diagnostic;
+pub mod diagnostic_json;
 pub mod error_ids;
 pub mod exit;
 pub mod fast_hash;
@@ -21,6 +22,7 @@ pub use diagnostic::{
     format_resolve_error_summary, format_resolve_success_summary, format_verify_summary,
     format_verify_summary_full,
 };
+pub use diagnostic_json::{diagnostics_to_rich_json, span_to_range_json};
 pub use exit::ExitValue;
 pub use fast_hash::{FastBuildHasher, FastHashMap, FastHashSet, FxHasher};
 pub use hash::{Sha256, bytes_to_hex, hash_bytes, hash_hex};

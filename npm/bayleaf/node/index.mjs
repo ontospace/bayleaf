@@ -221,6 +221,15 @@ export function solveSmt2(smt2, opts) {
   return runNative("solveSmt2", smt2, opts)
 }
 
+/**
+ * Parse an in-memory Dafny file and describe its members, specifications, proof statements and
+ * attributes. Like `z3Version`, this needs an addon that is already on disk.
+ */
+export function programFacts(source, filename = "model.dfy", opts) {
+  const optsJson = opts ? JSON.stringify(opts) : undefined
+  return JSON.parse(loadAddonSync().programFacts(source, filename, optsJson))
+}
+
 export function z3Version() {
   return loadAddonSync().z3Version()
 }

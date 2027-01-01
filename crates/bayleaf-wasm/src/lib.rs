@@ -12,8 +12,8 @@ use bayleaf_boogie::{format_boogie_program, translate_to_boogie};
 use bayleaf_core::{
     DafnyOptions, Diagnostic, FileId, JsonVal, LogAssertionDetail, LogCounterexample,
     LogMemberOutcome, LogMemberResult, LogSpan, Severity, SourceMap, Span,
-    format_counterexample_text, format_json_log, json_string, parse_counterexample_bindings,
-    parse_json,
+    diagnostics_to_rich_json, format_counterexample_text, format_json_log, json_string,
+    parse_counterexample_bindings, parse_json, span_to_range_json,
 };
 use bayleaf_prover::count_cert_steps;
 use bayleaf_resolve::{ResolvedProgram, resolve_units};
@@ -352,59 +352,6 @@ fn parse_virtual_files(files_json: &str) -> Result<Vec<(String, String)>, String
     Ok(out)
 }
 
-fn span_to_range_json(sources: &SourceMap, span: Span) -> String {
-    sources.get(span.file).map_or_else(
-        || "null".to_owned(),
-        |f| {
-            let span = sources.reported(span);
-            let start = f.line_col(span.start);
-            let end = f.line_col(span.end.max(span.start));
-            format!(
-                "{{\"file\":{},\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{}}}",
-                json_string(&f.display_path(false)),
-                start.line,
-                start.col_one_based,
-                end.line,
-                end.col_one_based
-            )
-        },
-    )
-}
-
-fn diagnostics_to_rich_json(sources: &SourceMap, diags: &[Diagnostic]) -> String {
-    let mut out = String::from("[");
-    for (i, d) in diags.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let sp = span_to_range_json(sources, d.span);
-        let sev = match d.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-            Severity::Info => "info",
-        };
-        let _ = write!(
-            out,
-            "{{\"severity\":\"{sev}\",\"message\":{},\"span\":{sp},\"related\":[",
-            json_string(&d.message)
-        );
-        for (ri, rel) in d.related.iter().enumerate() {
-            if ri > 0 {
-                out.push(',');
-            }
-            let rsp = span_to_range_json(sources, rel.span);
-            let _ = write!(
-                out,
-                "{{\"span\":{rsp},\"message\":{}}}",
-                json_string(&rel.message)
-            );
-        }
-        out.push_str("]}");
-    }
-    out.push(']');
-    out
-}
-
 fn qualify_sym(module_path: &[String], name: &str) -> String {
     if module_path.is_empty() {
         name.to_owned()
@@ -719,6 +666,17 @@ pub fn analyze_project(files_json: &str, entry_file: &str, opts_json: &str) -> S
         }
         Err(err_json) => err_json.replacen("{\"ok\":false,", "{\"ok\":false,\"symbols\":[],", 1),
     }
+}
+
+/// Parse an in-memory Dafny source and describe its members, specifications, proof statements
+/// and attributes. See [`bayleaf_syntax::program_facts`] for the JSON.
+///
+/// Of `opts_json`, only `unicode_char` has an effect.
+#[wasm_bindgen]
+#[must_use]
+pub fn program_facts(source: &str, filename: &str, opts_json: &str) -> String {
+    let (opts, _) = parse_wasm_opts(opts_json);
+    bayleaf_syntax::program_facts(source, filename, opts.unicode_char)
 }
 
 /// Compile a multi-file in-memory Dafny project to formatted Boogie 3.5.8 IR.

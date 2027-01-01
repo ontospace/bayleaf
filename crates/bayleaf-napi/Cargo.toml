@@ -17,6 +17,7 @@ crate-type = ["cdylib"]
 bayleaf-core.workspace = true
 bayleaf-driver.workspace = true
 bayleaf-smt.workspace = true
+bayleaf-syntax.workspace = true
 napi = { version = "2", default-features = false, features = ["napi8", "async"] }
 napi-derive = "2"
 

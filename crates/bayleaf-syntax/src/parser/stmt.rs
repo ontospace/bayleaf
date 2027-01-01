@@ -133,7 +133,7 @@ impl Parser<'_> {
 
     fn parse_return_stmt(&mut self) -> Stmt {
         let start = self.advance().span; // return
-        self.parse_attributes();
+        self.parse_unused_attributes();
         let values = self.parse_return_values();
         let end = self.expect(&TokenKind::Semi);
         Stmt::Return {
@@ -193,7 +193,7 @@ impl Parser<'_> {
         let mut count = 1_usize;
         let mut label = None;
         if is_continue {
-            self.parse_attributes();
+            self.parse_unused_attributes();
         }
         if is_ident_or_int(self.peek_kind(0)) || starts_ident(self.peek_kind(0)) {
             label = Some(self.parse_declared_ident_or_int());
@@ -313,7 +313,7 @@ impl Parser<'_> {
             self.invalid("Rhs");
             AssignRhs::Expr(Expr::Wildcard(self.la_span()))
         };
-        self.parse_attributes();
+        self.parse_unused_attributes();
         rhs
     }
 
@@ -351,7 +351,7 @@ impl Parser<'_> {
         } else {
             AssignRhs::BindOrReturn(self.parse_expr_with(false, false), op_span)
         };
-        self.parse_attributes();
+        self.parse_unused_attributes();
         let mut rhs = vec![first];
         while self.eat(&TokenKind::Comma) {
             rhs.push(match self.parse_rhs() {
@@ -468,7 +468,7 @@ impl Parser<'_> {
             self.peek_kind(0),
             TokenKind::ColonBar | TokenKind::LBraceColon
         ) {
-            self.parse_attributes();
+            self.parse_unused_attributes();
             self.expect(&TokenKind::ColonBar);
             for sp in lhs.pattern_spans {
                 self.sem_err(
@@ -563,7 +563,7 @@ impl Parser<'_> {
 
     fn finish_call_stmt(&mut self, expr: Expr, start: Span) -> Stmt {
         let has_attrs = self.at(&TokenKind::LBraceColon);
-        self.parse_attributes();
+        self.parse_unused_attributes();
         let mut by_block = None;
         if has_attrs || matches!(self.peek_kind(0), TokenKind::KwBy | TokenKind::Semi) {
             by_block = self.parse_by_or_semi("AssignStatement");
@@ -590,7 +590,7 @@ impl Parser<'_> {
 
     fn parse_if_stmt(&mut self) -> Stmt {
         let start = self.advance().span; // if
-        self.parse_attributes();
+        self.parse_unused_attributes();
         if self.at_alternative_block() {
             let cases = self.parse_alternative_block(true);
             return Stmt::IfCase {
@@ -617,7 +617,7 @@ impl Parser<'_> {
                 self.parse_if_stmt()
             } else {
                 if self.at(&TokenKind::LBraceColon) || self.at(&TokenKind::LBrace) {
-                    self.parse_attributes();
+                    self.parse_unused_attributes();
                 } else {
                     self.invalid("IfStmt");
                 }
@@ -669,7 +669,7 @@ impl Parser<'_> {
         while self.eat(&TokenKind::Comma) {
             vars.push(self.parse_ident_type_optional());
         }
-        self.parse_attributes();
+        self.parse_unused_attributes();
         self.expect(&TokenKind::ColonBar);
         let op_span = self.prev_span();
         if let Some(last) = vars.last_mut() {
@@ -687,7 +687,7 @@ impl Parser<'_> {
         let mut cases = Vec::new();
         while self.at(&TokenKind::KwCase) {
             let start = self.advance().span;
-            self.parse_attributes();
+            self.parse_unused_attributes();
             let (guard_vars, guard) = if allow_binding_guards && self.at_binding_guard() {
                 self.parse_binding_guard(false)
             } else {
@@ -717,7 +717,7 @@ impl Parser<'_> {
 
     fn parse_while_stmt(&mut self) -> Stmt {
         let start = self.advance().span; // while
-        self.parse_attributes();
+        self.parse_unused_attributes();
         let at_loop_spec = matches!(
             self.peek_kind(0),
             TokenKind::KwInvariant | TokenKind::KwDecreases | TokenKind::KwModifies
@@ -818,7 +818,7 @@ impl Parser<'_> {
 
     fn parse_match_stmt(&mut self) -> Stmt {
         let start = self.advance().span; // match
-        self.parse_attributes();
+        self.parse_unused_attributes();
         let scrutinee = self.parse_expr_with(true, true);
         let braced = self.eat(&TokenKind::LBrace);
         let mut cases = Vec::new();
@@ -953,7 +953,7 @@ impl Parser<'_> {
 
     pub(crate) fn parse_calc_stmt(&mut self) -> Stmt {
         let start = self.advance().span; // calc
-        self.parse_attributes();
+        self.parse_unused_attributes();
         let op_span = self.la_span();
         let (op, op_k) = self.parse_calc_op();
         // The operator between the first line and the current one.

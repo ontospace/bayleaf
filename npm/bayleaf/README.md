@@ -66,6 +66,24 @@ if (!status.complete) throw new Error(status.diagnostics[0]?.message)
 
 A program can also be too large for the 4 GB of WebAssembly memory. Then the function throws an `Error` that says so, with the WebAssembly trap in `cause`. In Node, Bun and Workers the next call uses a new instance. In a browser bundle, load the module again (for example in a new Web Worker).
 
+## Program facts
+
+`programFacts` parses a source and describes it, for tools that look for assumptions and empty proofs. It is in `@ontoapp/bayleaf` and in `@ontoapp/bayleaf/node`. All facts come from the syntax tree, so comments and strings have no effect.
+
+```ts
+import { programFacts } from "@ontoapp/bayleaf"
+
+const facts = programFacts("lemma {:axiom} L(x: int) requires false ensures x > 0", "model.dfy")
+if (!facts.ok) throw new Error(facts.diagnostics[0]?.message)
+facts.members[0].has_body // false
+facts.members[0].attributes[0].name // "axiom"
+facts.members[0].requires[0].literal // false
+facts.members[0].ensures[0].tree // { kind: "binary", op: ">", left: { kind: "term", text: "x" }, right: { kind: "int", value: "0" } }
+facts.statements.filter((s) => s.kind === "assume") // []
+```
+
+`facts.loops` has the invariants, `facts.blocks` has the `ensures` clauses of `forall` statements and `opaque` blocks, and `facts.attributes` has each attribute in the source. A source with syntax errors gives only `ok: false` and `diagnostics`. The function does not resolve names and does not read included files. For UTF-16 characters, pass `{ unicode_char: false }`, or `{ unicodeChar: false }` in `@ontoapp/bayleaf/node`. The function in `@ontoapp/bayleaf/node` is synchronous and throws if the native addon is not on disk yet.
+
 ## Native verification in Node and Bun
 
 Use `verifyDafny` with the native addon to check a complete Dafny program. By default, each character represents one Unicode scalar value. For JavaScript string lengths and indexing, pass `unicodeChar: false` to use UTF-16 code units. This option also applies when extracting a counterexample.

@@ -123,6 +123,7 @@ pub(crate) struct Parser<'a> {
     /// Position of the last syntax error, reported or not (Coco's `errDist`).
     pub(crate) last_syn_err: Option<usize>,
     pub(crate) reported_tokens: ReportedTokens,
+    unused_attrs: Vec<Attribute>,
 }
 
 impl<'a> Parser<'a> {
@@ -142,6 +143,7 @@ impl<'a> Parser<'a> {
             assign_ops: std::collections::HashMap::new(),
             last_syn_err: None,
             reported_tokens: ReportedTokens::default(),
+            unused_attrs: Vec::new(),
         }
     }
 
@@ -421,6 +423,12 @@ impl<'a> Parser<'a> {
         attrs
     }
 
+    /// Attributes in a place where Dafny accepts them, but where they have no effect.
+    pub(crate) fn parse_unused_attributes(&mut self) {
+        let attrs = self.parse_attributes();
+        self.unused_attrs.extend(attrs);
+    }
+
     /// `{ "@" Expression }`, where the expression must be a name or a call of a name; only
     /// declarations take these.
     pub(crate) fn parse_at_attributes(&mut self) -> Vec<Attribute> {
@@ -502,6 +510,7 @@ impl<'a> Parser<'a> {
             wildcards,
             null_operators: self.null_operators(),
             precedence_warnings: Vec::new(),
+            unused_attrs: std::mem::take(&mut self.unused_attrs),
             reported_tokens: std::mem::take(&mut self.reported_tokens),
             span: start.merge(end),
         }

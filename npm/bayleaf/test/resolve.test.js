@@ -25,6 +25,7 @@ assert.ok(!wasmEntry.includes("WebAssembly.compile"), "wasm entry must not call 
 assert.ok(wasmEntry.includes("export function compileToVcsBatched"), "wasm entry must export compileToVcsBatched")
 assert.ok(wasmEntry.includes("export function compileToVcsSession"), "wasm entry must export compileToVcsSession")
 assert.ok(wasmEntry.includes("export function compileToVcsSessionParts"), "wasm entry must export compileToVcsSessionParts")
+assert.ok(wasmEntry.includes("export function programFacts"), "wasm entry must export programFacts")
 assert.ok(existsSync(join(here, "../wasm/pkg/bayleaf_wasm_bg.wasm")), "built bayleaf_wasm_bg.wasm must exist")
 
 console.log("resolve.test.js: PASS")
