@@ -34,7 +34,8 @@ fn assert_golden(src: &str, expected: &str) {
 
 /// The golden text was captured before well-formedness lowering shared the lowered left operand,
 /// updated when guarded well-formedness obligations switched to `if (cond)` blocks, and has a
-/// check for each part of a postcondition.
+/// check for each part of a postcondition. The Even predicate uses the same Mod
+/// symbol for a ground witness as for a symbolic divisor, like the pinned nightly.
 /// Fresh-name numbers and emitted declarations are part of the comparison.
 #[test]
 fn chains_lower_to_the_golden_text() {
