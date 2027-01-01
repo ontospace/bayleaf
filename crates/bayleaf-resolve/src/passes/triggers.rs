@@ -148,6 +148,55 @@ fn for_each_set(from: usize, vars: &[BTreeSet<LocalId>], found: &mut dyn FnMut(&
     });
 }
 
+/// Minimal trigger covers when each term mentions exactly one binder.
+///
+/// Grouping the alternatives avoids enumerating the subsets of a unique cover.
+pub fn singleton_covers<T: Clone>(
+    count: usize,
+    terms: impl Iterator<Item = (LocalId, T)>,
+) -> Vec<Vec<T>> {
+    const MAX_PRODUCT_TERMS: usize = 4096;
+    let mut slots = HashMap::default();
+    let mut choices: Vec<Vec<T>> = Vec::new();
+    for (binder, term) in terms {
+        let index = *slots.entry(binder).or_insert_with(|| {
+            choices.push(Vec::new());
+            choices.len() - 1
+        });
+        choices[index].push(term);
+    }
+    if count == 0 || choices.len() != count {
+        return Vec::new();
+    }
+    // Cloning the product into the VC is exponential in the number of
+    // binders. Retain a single complete cover for very large products.
+    // This affects instantiation only, never the body of the quantifier.
+    let size = choices
+        .iter()
+        .try_fold(count, |n, terms| n.checked_mul(terms.len()));
+    if size.is_none_or(|n| n > MAX_PRODUCT_TERMS) {
+        return vec![
+            choices
+                .into_iter()
+                .filter_map(|terms| terms.into_iter().next())
+                .collect(),
+        ];
+    }
+    let mut groups = vec![Vec::new()];
+    for terms in choices {
+        let mut next = Vec::new();
+        for group in &groups {
+            for term in &terms {
+                let mut extended = group.clone();
+                extended.push(term.clone());
+                next.push(extended);
+            }
+        }
+        groups = next;
+    }
+    groups
+}
+
 /// One part of a split quantifier.
 #[derive(Clone)]
 struct Part {
@@ -415,6 +464,15 @@ impl Pool {
             })
             .collect();
         let count = part.bound.iter().collect::<BTreeSet<_>>().len();
+        if count > 1 && vars.iter().all(|v| v.len() == 1) {
+            let indexed = vars
+                .iter()
+                .zip(terms)
+                .rev()
+                .filter_map(|(v, term)| Some((*v.first()?, term.clone())));
+            part.candidates = singleton_covers(count, indexed);
+            return;
+        }
         let mut candidates = Vec::new();
         for_each_set(0, &vars, &mut |set| {
             if set.vars.len() == count && count > 0 {

@@ -204,6 +204,48 @@ fn lifted_array_reads_keep_every_distinct_trigger_pair() {
 }
 
 #[test]
+fn each_read_of_one_of_three_indices_can_supply_the_trigger() {
+    let source = r"method Reads(a: array<int>, b: array<int>, c: array<int>)
+  requires 0 < a.Length && 0 < b.Length && 1 < c.Length
+  requires c[0] == 7
+  requires forall k, i, j ::
+    0 <= k < 1 && 1 <= i < c.Length && 0 <= j < b.Length && i - j == 1 ==>
+    c[i] == b[j] && c[k] == a[k]
+{
+  assert c[1] == b[0];
+}
+";
+    let bpl = lowered(source);
+    let precondition = bpl
+        .lines()
+        .find(|line| line.contains("assume (forall ") && line.contains(":: { read("))
+        .expect("quantified array precondition");
+    assert_eq!(precondition.matches("{ read(").count(), 2, "{precondition}");
+    assert_eq!(precondition.matches(", read(").count(), 4, "{precondition}");
+    let success = "\nDafny program verifier finished with 2 verified, 0 errors\n";
+    check(source, ExitValue::Success, success);
+    check(&source.replace("c[0]", "a[0]"), ExitValue::Success, success);
+    let error = r"<stdin>(8,2): Error: assertion could not be proved
+  |
+8 |   assert c[1] == b[0];
+  |   ^^^^^^
+
+
+Dafny program verifier finished with 1 verified, 1 error
+";
+    check(
+        &source.replace("k < 1", "k < 0"),
+        ExitValue::VerificationError,
+        error,
+    );
+    check(
+        &source.replace("c[1] == ", "c[1] != "),
+        ExitValue::VerificationError,
+        &error.replace("==", "!="),
+    );
+}
+
+#[test]
 fn a_shift_by_the_width_fits_but_loses_the_low_bit() {
     let source = r"lemma Shift(n: nat)
   requires n < 10
@@ -441,4 +483,42 @@ Dafny program verifier finished with 1 verified, 1 error
         ExitValue::Success,
         "\nDafny program verifier finished with 2 verified, 0 errors\n",
     );
+}
+
+#[test]
+fn many_independent_alternative_reads_keep_a_complete_cover() {
+    // Two reads per index produce 65,536 minimal covers and over a million
+    // terms. Both warning analysis and lowering must avoid expanding them.
+    let indices: Vec<_> = (0..16).map(|k| format!("i{k}")).collect();
+    let range = indices
+        .iter()
+        .map(|i| format!("0 <= {i} < a.Length"))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let sum = indices
+        .iter()
+        .map(|i| format!("a[{i}] + b[{i}]"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let source = format!(
+        "method Check(a: array<int>, b: array<int>)\n  requires a.Length == b.Length\n  requires forall {} :: {range} ==> {sum} >= 0\n{{}}\n",
+        indices.join(", ")
+    );
+    let bpl = lowered(&source);
+    let precondition = bpl
+        .lines()
+        .find(|line| line.contains("assume (forall ") && line.contains(":: { read("))
+        .expect("array precondition");
+    assert_eq!(precondition.matches("{ read(").count(), 1, "{precondition}");
+    let (vars, rest) = precondition.split_once(" :: { ").expect("binders");
+    let (trigger, _) = rest.split_once(" }").expect("trigger");
+    let (_, binders) = vars.split_once("forall ").expect("quantified indices");
+    assert_eq!(binders.split(", ").count(), indices.len());
+    for binder in binders.split(", ") {
+        let (name, _) = binder.split_once(':').expect("type");
+        assert!(
+            trigger.contains(&format!("IndexField({name})")),
+            "{trigger}"
+        );
+    }
 }

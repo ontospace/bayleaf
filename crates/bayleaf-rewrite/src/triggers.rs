@@ -4355,37 +4355,46 @@ fn select_trigger_groups(
     Vec::new()
 }
 
+/// A minimal trigger needs one term for each binder.
+///
+/// Keep alternative reads because a caller can supply only one of them.
+fn singleton_trigger_covers(
+    bound: &HashSet<LocalId>,
+    active: &[(usize, &(TypedExpr, HashSet<LocalId>))],
+    lifted_vars: &HashSet<LocalId>,
+) -> Option<Vec<Vec<TypedExpr>>> {
+    let mut seen = HashSet::default();
+    let mut terms: Vec<_> = active
+        .iter()
+        .rev()
+        .filter_map(|(_, (term, vars))| {
+            let binder = *vars.iter().next()?;
+            seen.insert(canonical_expr_key(term))
+                .then_some((binder, term))
+        })
+        .collect();
+    // Keep reverse source order, starting with fresh matching-loop binders.
+    terms.sort_by_key(|(v, _)| !lifted_vars.contains(v));
+    let groups =
+        bayleaf_resolve::passes::triggers::singleton_covers(bound.len(), terms.into_iter());
+    if groups.is_empty() {
+        return None;
+    }
+    Some(
+        groups
+            .into_iter()
+            .map(|group| group.into_iter().cloned().collect())
+            .collect(),
+    )
+}
+
 fn greedy_trigger_cover(
     bound: &HashSet<LocalId>,
     active: &[(usize, &(TypedExpr, HashSet<LocalId>))],
     lifted_vars: &HashSet<LocalId>,
 ) -> Option<Vec<Vec<TypedExpr>>> {
-    // When rewriting a matching loop introduces a second index, either
-    // index may occur in several different reads. Dafny keeps every minimal
-    // pair. Keeping only one misses instances when that read is guarded.
-    if bound.len() == 2
-        && lifted_vars.len() == 1
-        && active.iter().all(|(_, (_, vars))| vars.len() == 1)
-    {
-        let mut seen = HashSet::default();
-        let mut original = Vec::new();
-        let mut lifted = Vec::new();
-        for (_, (term, vars)) in active {
-            if seen.insert(canonical_expr_key(term)) {
-                if vars.is_disjoint(lifted_vars) {
-                    original.push(term);
-                } else {
-                    lifted.push(term);
-                }
-            }
-        }
-        let mut groups = Vec::new();
-        for left in lifted.into_iter().rev() {
-            for right in original.iter().rev() {
-                groups.push(vec![left.clone(), (*right).clone()]);
-            }
-        }
-        return (!groups.is_empty()).then_some(groups);
+    if active.iter().all(|(_, (_, vars))| vars.len() == 1) {
+        return singleton_trigger_covers(bound, active, lifted_vars);
     }
     let mut covered = HashSet::default();
     let mut selected = Vec::new();
