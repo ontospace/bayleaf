@@ -2307,6 +2307,9 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
     assert_fuel: &BoogieExpr,
     mut inlined: Option<&mut Vec<DefId>>,
 ) -> BoogieExpr {
+    // Keep the source connective until split_goal has paired each operand
+    // with its position. Simplifying true && p or true ==> p here would
+    // also lose the assertion batch for a true conjunct.
     match &expr.kind {
         TypedExprKind::Binary {
             op: BinOp::And,
@@ -2315,7 +2318,7 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
         } => {
             let l = lower_assert_expr_inner(ctx, left, env, assert_fuel, inlined.as_deref_mut());
             let r = lower_assert_expr_inner(ctx, right, env, assert_fuel, inlined);
-            BoogieExpr::and(l, r)
+            BoogieExpr::bin(BBinOp::And, l, r)
         }
         TypedExprKind::Binary {
             op: BinOp::Implies,
@@ -2324,7 +2327,7 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
         } => {
             let l = lower_expr(ctx, left, env, Some(assert_fuel.clone()));
             let r = lower_assert_expr_inner(ctx, right, env, assert_fuel, inlined);
-            BoogieExpr::implies(l, r)
+            BoogieExpr::bin(BBinOp::Implies, l, r)
         }
         TypedExprKind::Binary {
             op: BinOp::Explies,
@@ -2333,7 +2336,7 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
         } => {
             let r = lower_expr(ctx, right, env, Some(assert_fuel.clone()));
             let l = lower_assert_expr_inner(ctx, left, env, assert_fuel, inlined);
-            BoogieExpr::implies(r, l)
+            BoogieExpr::bin(BBinOp::Implies, r, l)
         }
         TypedExprKind::If {
             cond,
@@ -11004,35 +11007,41 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
     ) {
         ctx.in_codatatype_ctor = false;
     }
-    let check_nat = ctx.prog.program.nat_synonym_checks.contains(&expr.span);
-    if check_nat
+    let subset = ctx.operation_subset(expr);
+    if let Some(ty) = subset
         && let TypedExprKind::Unary {
             op: UnOp::Neg,
             expr: operand,
         } = &expr.kind
         && !ctx.prog.program.signed_integers.contains(&operand.span)
+        && !ctx.prog.program.signed_decimals.contains(&expr.span)
     {
         // Non-literal negation is the subtraction 0 - operand. The zero
         // has the same inferred type as the result.
-        let zero = BoogieExpr::app("LitInt", vec![BoogieExpr::int(0)]);
-        wf_nat_operation(ctx, expr, &zero, out);
+        let zero = if matches!(ty.unwrap_subset_base(), Ty::Real) {
+            BoogieExpr::RealLit("0.0".to_owned())
+        } else {
+            BoogieExpr::int(0)
+        };
+        wf_subset_operation(ctx, expr, ty, &ctx.lit_wrap(zero, ty), out);
     }
     wf_expr_inner_body(ctx, expr, env, current_fn, fuel, out);
-    if check_nat {
+    if let Some(ty) = subset {
         let value = lower_expr(ctx, expr, env, fuel.cloned());
-        wf_nat_operation(ctx, expr, &value, out);
+        wf_subset_operation(ctx, expr, ty, &value, out);
     }
     ctx.in_codatatype_ctor = prev_co;
     ctx.in_precondition = in_precondition;
 }
 
-fn wf_nat_operation(
+fn wf_subset_operation(
     ctx: &LowerCtx<'_>,
     expr: &TypedExpr,
+    ty: &Ty,
     value: &BoogieExpr,
     out: &mut Vec<WfItem>,
 ) {
-    if let Some(constraint) = ctx.type_constraint(value, &Ty::Nat) {
+    if let Some(constraint) = ctx.type_constraint(value, ty) {
         let span = if matches!(expr.kind, TypedExprKind::Unary { op: UnOp::Neg, .. }) {
             Span::new(expr.span.file, expr.span.start, expr.span.start + 1)
         } else {
@@ -11040,8 +11049,7 @@ fn wf_nat_operation(
         };
         out.push(WfItem::AssertType(
             span,
-            "result of operation could not be proved to satisfy subset type constraint for 'nat'"
-                .to_owned(),
+            format!("result of operation could not be proved to satisfy subset type constraint for '{ty}'"),
             constraint,
         ));
     }

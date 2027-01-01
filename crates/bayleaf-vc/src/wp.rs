@@ -340,7 +340,10 @@ fn plans_of_part(
         has_open_check,
         all_track_ids,
     } = definitions(dsa, focus, split_goals, &kept);
-    if !has_open_check {
+    // Without an open check the driver can report the whole procedure as
+    // one success. Isolated assertions still need their individual plans
+    // even when every condition is the literal true.
+    if !has_open_check && division != Division::Assertions {
         return Vec::new();
     }
 

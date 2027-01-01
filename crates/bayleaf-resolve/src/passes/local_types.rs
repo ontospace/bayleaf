@@ -1233,6 +1233,9 @@ fn part_type_of_kind(ctx: &ResolverCtx, value: &TypedExpr, ty: &Ty) -> Ty {
                 join(vec![part(left), part(right)])
             }
         }
+        // A legacy negation shares the operand's type. Unlike a binary
+        // operation, it does not introduce a fresh type variable.
+        TypedExprKind::Unary { op: UnOp::Neg, .. } if !ctx.type_system_refresh => ty.clone(),
         _ if is_arithmetic(value) && !ctx.type_system_refresh && has_kept_type(ctx, value) => {
             arithmetic_type(ctx, value, ty)
         }

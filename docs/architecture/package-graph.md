@@ -152,10 +152,10 @@ flowchart TD
 | `crates/bayleaf-codegen` | L6 `backends` | 29 | 46553 | 2 | 3 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
 | `crates/bayleaf-prover` | L6 `backends` | 6 | 5695 | 2 | 3 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-vc` |
 | `crates/bayleaf-smt` | L6 `backends` | 14 | 6897 | 3 | 3 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-vc` |
-| `crates/bayleaf-vc` | L5 `vc` | 13 | 7388 | 6 | 2 | `bayleaf-boogie`, `bayleaf-core` |
-| `crates/bayleaf-boogie` | L4 `boogie` | 20 | 46063 | 7 | 4 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax` |
+| `crates/bayleaf-vc` | L5 `vc` | 13 | 7391 | 6 | 2 | `bayleaf-boogie`, `bayleaf-core` |
+| `crates/bayleaf-boogie` | L4 `boogie` | 20 | 46096 | 7 | 4 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax` |
 | `crates/bayleaf-rewrite` | L3 `rewrite` | 4 | 9435 | 5 | 3 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
-| `crates/bayleaf-resolve` | L2 `resolve` | 62 | 59785 | 8 | 2 | `bayleaf-core`, `bayleaf-syntax` |
+| `crates/bayleaf-resolve` | L2 `resolve` | 62 | 59810 | 8 | 2 | `bayleaf-core`, `bayleaf-syntax` |
 | `crates/bayleaf-syntax` | L1 `syntax` | 18 | 13102 | 9 | 1 | `bayleaf-core` |
 | `crates/bayleaf-core` | L0 `core` | 13 | 4996 | 15 | 0 | — |
 

@@ -2325,6 +2325,15 @@ fn resolve_unary_expr(
         });
     }
     let ty = match (&op, &operand) {
+        // The legacy resolver gives negation exactly the operand's type
+        // before desugaring to zero minus that operand. A declared subset
+        // survives, whereas literals and computed sums can have a wider type.
+        (UnOp::Neg, ty)
+            if !ctx.type_system_refresh
+                && matches!(ty.unwrap_subset_base(), Ty::Int | Ty::Nat | Ty::Real) =>
+        {
+            inferred_type(ctx, &r)
+        }
         (UnOp::Neg, Ty::Nat) => Ty::Int,
         _ => operand,
     };
@@ -8786,7 +8795,7 @@ fn resolve_binary(
 
     r_left.ty = ctx.unifier.resolve(&r_left.ty);
     r_right.ty = ctx.unifier.resolve(&r_right.ty);
-    TypedExpr {
+    let mut value = TypedExpr {
         kind: TypedExprKind::Binary {
             op,
             left: Box::new(r_left),
@@ -8794,7 +8803,20 @@ fn resolve_binary(
         },
         ty: ctx.unifier.resolve(&out_ty),
         span,
+    };
+    // In the legacy resolver the operation's type variable can retain a
+    // subset from inferred inputs such as sequence elements. Check it even
+    // when an enclosing expression or assignment has a wider type.
+    if !ctx.type_system_refresh
+        && matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+        )
+        && matches!(value.ty.unwrap_subset_base(), Ty::Nat | Ty::Int | Ty::Real)
+    {
+        value.ty = inferred_type(ctx, &value);
     }
+    value
 }
 
 fn unify_bin_operands(ctx: &mut ResolverCtx, lhs: &Ty, rhs: &Ty) -> bool {

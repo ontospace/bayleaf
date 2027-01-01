@@ -2905,6 +2905,31 @@ impl<'a> LowerCtx<'a> {
             && self.has_checked_type(left)
     }
 
+    /// Numeric operations with their own subset proof, independent of the
+    /// type of the target to which their value may later be assigned.
+    fn operation_subset<'e>(&self, e: &'e TypedExpr) -> Option<&'e Ty> {
+        use bayleaf_syntax::{BinOp, UnOp};
+
+        if self.prog.program.nat_synonym_checks.contains(&e.span) {
+            return Some(&Ty::Nat);
+        }
+        if !self.prog.program.type_system_refresh
+            && matches!(
+                e.kind,
+                TypedExprKind::Unary { op: UnOp::Neg, .. }
+                    | TypedExprKind::Binary {
+                        op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+                        ..
+                    }
+            )
+            && matches!(e.ty, Ty::Nat | Ty::Subset { .. })
+            && matches!(e.ty.unwrap_subset_base(), Ty::Nat | Ty::Int | Ty::Real)
+        {
+            return Some(&e.ty);
+        }
+        None
+    }
+
     /// The value of `e` has type `e.ty` because of checks at other places: where a variable or a field
     /// gets its value, at the result of a function, or at the arguments of a call. The type of
     /// arithmetic comes from the context, so it is not in this list.
@@ -2913,7 +2938,7 @@ impl<'a> LowerCtx<'a> {
     /// type in the resolver must give a check that fails, and never a check that is missing.
     #[allow(clippy::too_many_lines)]
     pub(super) fn has_checked_type(&self, e: &TypedExpr) -> bool {
-        if self.prog.program.nat_synonym_checks.contains(&e.span) {
+        if self.operation_subset(e).is_some() {
             return true;
         }
         if self.map_removal_preserves_type(e) {
@@ -3195,8 +3220,8 @@ impl<'a> LowerCtx<'a> {
     /// The type of `e`. As in Dafny, the clauses of a lambda expression and of a function decide
     /// the kind of its arrow type; the resolver gives them a fixed kind.
     pub(super) fn own_type<'e>(&self, e: &'e TypedExpr) -> std::borrow::Cow<'e, Ty> {
-        if self.prog.program.nat_synonym_checks.contains(&e.span) {
-            return std::borrow::Cow::Owned(Ty::Nat);
+        if let Some(ty) = self.operation_subset(e) {
+            return std::borrow::Cow::Borrowed(ty);
         }
         if let Some(ty) = self.own_object_type(e) {
             return std::borrow::Cow::Owned(ty);
