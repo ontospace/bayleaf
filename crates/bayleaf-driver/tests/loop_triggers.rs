@@ -204,6 +204,43 @@ fn lifted_array_reads_keep_every_distinct_trigger_pair() {
 }
 
 #[test]
+fn a_shift_by_the_width_fits_but_loses_the_low_bit() {
+    let source = r"lemma Shift(n: nat)
+  requires n < 10
+  ensures ((1 as bv10) << n) >> n == 1
+{}
+";
+    let bpl = lowered(source);
+    // Both shifts use the checked four-bit amount, zero extended to ten bits.
+    assert!(
+        bpl.matches("bv_zero_extend(6, int2bv4(").count() >= 2,
+        "{bpl}"
+    );
+    check(
+        source,
+        ExitValue::Success,
+        "\nDafny program verifier finished with 2 verified, 0 errors\n",
+    );
+    check(
+        &source.replace("n < 10", "n <= 10"),
+        ExitValue::VerificationError,
+        r"<stdin>(4,0): Error: a postcondition could not be proved on this return path
+  |
+4 | {}
+  | ^
+
+<stdin>(3,34): Related location: this is the postcondition that could not be proved
+  |
+3 |   ensures ((1 as bv10) << n) >> n == 1
+  |                                   ^^
+
+
+Dafny program verifier finished with 1 verified, 1 error
+",
+    );
+}
+
+#[test]
 fn recursive_array_reader_uses_distinct_body_and_assertion_fuel() {
     let bpl = lowered(PACK);
     // A literal index alone cannot fix the contents of a mutable array.
@@ -308,5 +345,100 @@ fn a_recursive_contract_does_not_prove_the_opposite_bit() {
 
 Dafny program verifier finished with 2 verified, 1 error
 ",
+    );
+}
+
+// Retain the local declarations in this reduced solver regression. The
+// pinned verifier's instantiations are sensitive to declaration order.
+#[test]
+fn lifted_postcondition_uses_the_checked_witness() {
+    let solo = r"method SumDigits(x: array<bool>, y: array<bool>) returns (bits: seq<bool>)
+  requires x.Length == 10 && y.Length == 10
+  ensures |bits| == 10
+  ensures forall k :: 0 <= k && k < |bits| ==> bits[k] == ((x[k] != y[k]) != (k > 0 && ((x[k-1] || y[k-1]) && !(bits[k-1] && (x[k-1] != y[k-1])))))
+{
+  var saved := false;
+  var carry := false;
+  var out := new bool[10];
+  var pos := 0;
+  while pos < out.Length
+    invariant 0 <= pos <= out.Length
+    invariant carry == (pos > 0 && ((x[pos-1] || y[pos-1]) && !(out[pos-1] && (x[pos-1] != y[pos-1]))))
+    invariant forall j :: 0 <= j < pos ==> out[j] == ((x[j] != y[j]) != (j > 0 && ((x[j-1] || y[j-1]) && !(out[j-1] && (x[j-1] != y[j-1])))))
+  {
+    out[pos] := (x[pos] != y[pos]) != carry;
+    carry := (x[pos] || y[pos]) && !(out[pos] && (x[pos] != y[pos]));
+    pos := pos + 1;
+  }
+  bits := out[..];
+}
+";
+    let shared = solo.replace("\n{\n", "\n  ensures bits == bits\n{\n");
+    let unproved = r"<stdin>(6,0): Error: a postcondition could not be proved on this return path
+  |
+6 | {
+  | ^
+
+<stdin>(4,10): Related location: this is the postcondition that could not be proved
+  |
+4 |   ensures forall k :: 0 <= k && k < |bits| ==> bits[k] == ((x[k] != y[k]) != (k > 0 && ((x[k-1] || y[k-1]) && !(bits[k-1] && (x[k-1] != y[k-1])))))
+  |           ^^^^^^
+
+
+Dafny program verifier finished with 1 verified, 1 error
+";
+
+    check(
+        solo,
+        ExitValue::Success,
+        "\nDafny program verifier finished with 2 verified, 0 errors\n",
+    );
+    // In Boogie's combined proof the first universal also becomes a
+    // premise for the second postcondition. Its proof is incomplete.
+    check(&shared, ExitValue::VerificationError, unproved);
+    // Changing the low bit claim is wrong even without the second post.
+    let wrong = |text: &str| text.replace("bits[k] ==", "bits[k] !=");
+    check(
+        &wrong(&shared),
+        ExitValue::VerificationError,
+        &wrong(unproved),
+    );
+    check(
+        &wrong(solo),
+        ExitValue::VerificationError,
+        &wrong(unproved)
+            .replace("(6,0)", "(5,0)")
+            .replace("6 | {", "5 | {"),
+    );
+}
+
+#[test]
+fn a_lifted_fact_from_another_branch_cannot_supply_a_premise() {
+    let source = r"method Branch(a: array<int>, b: bool)
+  requires a.Length == 1
+{
+  if b && a[0] == 0 {
+    assert forall i, j {:trigger a[i], a[j]} :: j == i - 1 ==> 0 <= i < 1 ==> a[i] == 0;
+  }
+  assert forall i, j {:trigger a[i], a[j]} :: j == i - 1 ==> 0 <= i < 1 ==> a[i] == a[i];
+  assert a[0] == 0;
+}
+";
+    check(
+        source,
+        ExitValue::VerificationError,
+        r"<stdin>(8,2): Error: assertion could not be proved
+  |
+8 |   assert a[0] == 0;
+  |   ^^^^^^
+
+
+Dafny program verifier finished with 1 verified, 1 error
+",
+    );
+    check(
+        &source.replace("a.Length == 1", "a.Length == 1 && a[0] == 0"),
+        ExitValue::Success,
+        "\nDafny program verifier finished with 2 verified, 0 errors\n",
     );
 }

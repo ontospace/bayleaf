@@ -10,6 +10,9 @@ use crate::reveal::{FirstBranch, RevealedState, revealed_at_assertions};
 
 use crate::wp_guards as guards;
 
+#[path = "wp_lifted.rs"]
+mod lifted;
+
 #[derive(Debug, Clone)]
 pub struct VcPlan {
     pub bool_defs: Vec<(String, BoogieExpr)>,
@@ -544,12 +547,15 @@ fn build_sliced_plan(
         }
     }
 
-    let bool_defs: Vec<(String, BoogieExpr)> = all_bool_defs
+    let mut bool_defs: Vec<(String, BoogieExpr)> = all_bool_defs
         .iter()
         .enumerate()
         .filter(|&(i, _)| needed_defs[i])
         .map(|(_, def)| def.clone())
         .collect();
+    if all_track_ids.is_empty() {
+        lifted::instantiate(&mut bool_defs);
+    }
     let dsa_vars: Vec<(String, BoogieSort)> = all_dsa_vars
         .iter()
         .filter(|(name, _)| referenced_vars.contains(name.as_str()))

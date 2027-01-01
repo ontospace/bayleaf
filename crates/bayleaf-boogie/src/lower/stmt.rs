@@ -35,8 +35,6 @@ use crate::lower::reads::{ReadsFrame, check_callee_frame};
 
 #[path = "iterator.rs"]
 mod iterator;
-#[path = "loop_invariants.rs"]
-mod loop_invariants;
 
 pub use iterator::lower_iterator;
 
@@ -10625,13 +10623,9 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     for inv in invariants {
         let high = lower_expr(pb.ctx, &inv.expr, &pb.env, fuel.clone());
         let low = lower_expr(pb.ctx, &inv.expr, &pb.env, one_step_fuel.clone());
-        let fact = loop_invariants::lower_bound_instance(&high).map_or_else(
-            || high.clone(),
-            |instance| BoogieExpr::and(high.clone(), instance),
-        );
         head.push(
             pb.ctx
-                .tracked_assume(inv.expr.span, ProofDepKind::Invariant, fact),
+                .tracked_assume(inv.expr.span, ProofDepKind::Invariant, high.clone()),
         );
         if low != high {
             head.push(BoogieCmd::Assume(low));

@@ -3021,7 +3021,7 @@ pub(super) fn combine_binary(
         if *w > 0
             && let Some(bv_op) = bv_binary_op(op)
         {
-            return lower_bv_binary(op, bv_op, *w, ll, lr, right_ty);
+            return lower_bv_binary(ctx, op, bv_op, *w, ll, lr, right_ty);
         }
     }
     match op {
@@ -3098,7 +3098,7 @@ fn coerce_bv_width(expr: BoogieExpr, from_ty: &Ty, to_w: u32) -> BoogieExpr {
     }
 }
 
-fn coerce_bv_shift_amt(expr: BoogieExpr, rhs_ty: &Ty, w: u32) -> BoogieExpr {
+fn coerce_bv_shift_amt(ctx: &LowerCtx<'_>, expr: BoogieExpr, rhs_ty: &Ty, w: u32) -> BoogieExpr {
     if w == 0 {
         return BoogieExpr::app("LitInt", vec![BoogieExpr::int(0)]);
     }
@@ -3109,12 +3109,11 @@ fn coerce_bv_shift_amt(expr: BoogieExpr, rhs_ty: &Ty, w: u32) -> BoogieExpr {
     if let BoogieExpr::IntLit(s) = &inner {
         return BoogieExpr::BvLit(s.clone(), w);
     }
-    // Unify shift amounts across bv8..bv128 onto int2bv(8) so mixed widths share one encoding.
-    let k = if (8..=255).contains(&w) {
-        8
-    } else {
-        w.bit_width().min(w).max(1)
-    };
+    // Use the bits needed to represent the width itself, including a shift by w.
+    // In mixed-width proofs share the conversion for the same amount wherever
+    // it fits. The individual checks in wf_shift_amount still require 0 <= n <= w.
+    let widest = ctx.bv_widths.last().copied().unwrap_or(w).max(w);
+    let k = widest.bit_width().min(w);
     let narrow = BoogieExpr::IntToBv(k, Box::new(inner));
     if k < w {
         BoogieExpr::BvZeroExtend(w - k, Box::new(narrow))
@@ -3171,6 +3170,7 @@ const fn bv_binary_op(op: BinOp) -> Option<BBinOp> {
 }
 
 fn lower_bv_binary(
+    ctx: &LowerCtx<'_>,
     op: BinOp,
     bv_op: BBinOp,
     w: u32,
@@ -3197,7 +3197,7 @@ fn lower_bv_binary(
         );
     }
     let rhs = if matches!(op, BinOp::ShiftLeft | BinOp::ShiftRight) {
-        coerce_bv_shift_amt(lr, rhs_ty, w)
+        coerce_bv_shift_amt(ctx, lr, rhs_ty, w)
     } else {
         lr
     };
