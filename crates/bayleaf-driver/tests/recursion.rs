@@ -376,3 +376,82 @@ fn earlier_decrease_discharges_a_later_unbounded_component() {
     let out = run("function F(n: int): int decreases n { if n <= 0 then 0 else F(n-1) }");
     assert!(out.contains("1 verified, 0 errors"), "{out}");
 }
+
+/// Exact self-calls still require a valid invocation. Only their values denote
+/// the arbitrary result when checking the well-formedness of a postcondition.
+fn check_own_post(source: &str, verified: usize, failure: Option<&str>) {
+    use bayleaf_core::ExitValue;
+    let args = [
+        "verify",
+        "--stdin",
+        "--no-cache",
+        "--cores:1",
+        "--isolate-assertions",
+        "--show-snippets:false",
+    ];
+    let (exit, output) = cli(&args, Some(source));
+    let (expected, errors) = if failure.is_some() {
+        (ExitValue::VerificationError, "1 error")
+    } else {
+        (ExitValue::Success, "0 errors")
+    };
+    assert_eq!(exit, expected, "{output}");
+    assert_eq!(
+        output,
+        format!(
+            "{}\nDafny program verifier finished with {verified} verified, {errors}\n",
+            failure.unwrap_or_default()
+        )
+    );
+}
+
+#[test]
+fn own_invocation_checks_the_argument_bound_and_recursion() {
+    let source = "function Plus(x: int): int
+  ensures Plus(x) == x + 1
+{ x + 1 }
+";
+    check_own_post(source, 3, None);
+    check_own_post(
+        &source.replace("{ x + 1 }", "{ x }"),
+        2,
+        Some(
+            "<stdin>(3,2): Error: a postcondition could not be proved on this return path\n\
+              <stdin>(2,18): Related location: this is the postcondition that could not be proved\n",
+        ),
+    );
+}
+
+#[test]
+fn own_invocation_also_checks_the_precondition() {
+    let source = "class Limit {
+  ghost predicate Check(x: int)
+    requires x >= 0
+    ensures Check(x) ==> x > 0
+  { x > 0 }
+}
+";
+    check_own_post(source, 4, None);
+    check_own_post(
+        &source.replace("{ x > 0 }", "{ x >= 0 }"),
+        3,
+        Some(
+            "<stdin>(5,6): Error: a postcondition could not be proved on this return path\n\
+              <stdin>(4,27): Related location: this is the postcondition that could not be proved\n",
+        ),
+    );
+}
+
+#[test]
+fn own_invocation_does_not_assume_a_nonzero_result() {
+    let source = "function Test(x: int): int
+  ensures Test(x) != 0 ==> 4 / Test(x) == 4 / Test(x)
+{ 1 }
+";
+    check_own_post(source, 9, None);
+    check_own_post(
+        &source.replace("Test(x) != 0 ==> ", ""),
+        6,
+        Some("<stdin>(2,12): Error: possible division by zero\n"),
+    );
+}

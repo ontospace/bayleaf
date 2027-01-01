@@ -1148,6 +1148,18 @@ fn lower_function_call<S: BuildHasher + Clone>(
             .map(|rec| (lower_expr(ctx, rec, env, fuel.cloned()), &rec.ty));
         return lower_function_handle(ctx, f, owner_args, type_args, lrec);
     }
+    if let Some((caller, result)) = ctx.checking_result
+        && caller == *func
+        && super::stmt::passes_own_parameters(
+            receiver.as_deref(),
+            args,
+            f.this_param.iter().chain(&f.params).map(|p| p.id),
+            f.this_param.is_some(),
+        )
+        && let Some(value) = env.get(&result)
+    {
+        return value.clone();
+    }
     let wrap_lit =
         in_same_rec_scc(f, ctx.lit_unroll_scc) || (ctx.lit_unroll_all_rec && f.is_recursive);
     let is_twostate = crate::lower::decls::is_twostate_fn(f);
@@ -10537,7 +10549,9 @@ fn wf_check_callee_decreases<S: BuildHasher + Clone>(
     } else {
         callee.scc_id
     };
-    if !measure.is_recursive_call(scc_id)
+    let own_postcondition =
+        measure.part == crate::lower::stmt::CallerPart::Postcondition && measure.id() == callee.id;
+    if (!own_postcondition && !measure.is_recursive_call(scc_id))
         || (prefix_k.is_none()
             && matches!(
                 callee.kind,

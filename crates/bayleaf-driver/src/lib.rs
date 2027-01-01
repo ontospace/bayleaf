@@ -826,7 +826,11 @@ fn verify_boogie_collecting_logs_with_deps(
         if vc_idxs.iter().all(|&idx| vcs[idx].isolated) {
             vc_idxs.sort_by_key(|&idx| {
                 let at = sources.reported(task_location(&vcs[idx]));
-                (at.file.source(), at.start)
+                let depth = vcs[idx]
+                    .assertions
+                    .first()
+                    .map_or(0, report_order::exit_depth);
+                (at.file.source(), at.start, depth)
             });
         }
         // Branches of `if *` and blocks of a quantified loop can use

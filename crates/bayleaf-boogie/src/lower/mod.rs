@@ -117,6 +117,8 @@ pub struct LowerCtx<'a> {
     pub instantiated_dt_specs: Vec<(DefId, Vec<Ty>, String)>,
     /// The member whose procedure is lowered, if its calls can need a termination check.
     pub caller: Option<std::rc::Rc<stmt::CallerMeasure>>,
+    /// While checking a postcondition, an exact self-call denotes the arbitrary result local.
+    pub checking_result: Option<(DefId, LocalId)>,
     pub def_rec_scc: Option<(Option<usize>, DefId)>,
     pub prefix_pred_ctx: Option<(Option<usize>, DefId, BoogieExpr)>,
     pub focal_body_preds: Option<(HashSet<DefId>, BoogieExpr)>,
@@ -746,6 +748,7 @@ impl<'a> LowerCtx<'a> {
             instantiated_dt_is: HashMap::new(),
             instantiated_dt_specs: Vec::new(),
             caller: None,
+            checking_result: None,
             def_rec_scc: None,
             prefix_pred_ctx: None,
             focal_body_preds: None,

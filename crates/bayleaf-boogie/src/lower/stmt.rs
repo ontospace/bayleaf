@@ -1343,7 +1343,12 @@ fn check_ensures_for_each_result(
         env.insert(result_id, result.clone());
         let mut obs = Vec::new();
         let current = Some((f.id, measure, types));
-        wf_expr_with_callee_decreases(ctx, &clause, &env, current, None, &mut obs);
+        // Walk the actual calls for preconditions, argument checks and termination.
+        // Only their values are replaced by the result local. In particular, a
+        // guard on the result cannot assume the function's own postcondition.
+        let previous = ctx.checking_result.replace((f.id, result_id));
+        wf_expr_with_callee_decreases(ctx, &ens.expr, &env, current, None, &mut obs);
+        ctx.checking_result = previous;
         emit_wf_cmds(ctx, obs, out);
         out.push(BoogieCmd::Assume(lower_expr(ctx, &clause, &env, None)));
     }
@@ -2295,6 +2300,27 @@ pub fn lower_function_by_method(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     lower_method_impl_inner(ctx, &synthetic, true);
 }
 
+/// Does the invocation pass exactly the current function's receiver and parameters?
+pub(super) fn passes_own_parameters(
+    receiver: Option<&TypedExpr>,
+    args: &[TypedExpr],
+    mut params: impl Iterator<Item = LocalId>,
+    has_this_param: bool,
+) -> bool {
+    for (idx, arg) in receiver.into_iter().chain(args).enumerate() {
+        let Some(param) = params.next() else {
+            return false;
+        };
+        if idx == 0 && has_this_param && matches!(arg.kind, TypedExprKind::This) {
+            continue;
+        }
+        if !matches!(arg.kind, TypedExprKind::Local(id, _) if id == param) {
+            return false;
+        }
+    }
+    params.next().is_none()
+}
+
 #[allow(clippy::too_many_lines)]
 fn replace_exact_self_calls(
     expr: &mut TypedExpr,
@@ -2310,23 +2336,12 @@ fn replace_exact_self_calls(
             args,
             ..
         } if *func == fn_id => {
-            let all_args: Vec<&TypedExpr> =
-                receiver.as_deref().into_iter().chain(args.iter()).collect();
-            if all_args.len() == param_ids.len()
-                && all_args
-                    .iter()
-                    .zip(param_ids.iter())
-                    .enumerate()
-                    .all(|(idx, (a, pid))| {
-                        (idx == 0
-                            && has_this_param
-                            && matches!(&a.kind, bayleaf_resolve::TypedExprKind::This))
-                            || matches!(
-                                &a.kind,
-                                bayleaf_resolve::TypedExprKind::Local(id, _) if *id == *pid
-                            )
-                    })
-            {
+            if passes_own_parameters(
+                receiver.as_deref(),
+                args,
+                param_ids.iter().copied(),
+                has_this_param,
+            ) {
                 expr.kind = bayleaf_resolve::TypedExprKind::Local(rep_id, "$res".to_owned());
                 return;
             }
@@ -6739,7 +6754,7 @@ pub enum CallerPart {
 #[derive(Debug, Clone)]
 pub struct CallerMeasure {
     id: DefId,
-    scc_id: usize,
+    scc_id: Option<usize>,
     decreases: Vec<TypedDecreases>,
     reads: Vec<TypedExpr>,
     /// Without a frame for the default clause, as for a method.
@@ -6766,9 +6781,21 @@ impl CallerMeasure {
         env: &HashMap<LocalId, BoogieExpr>,
     ) -> Option<Self> {
         let is_star = (decreases.iter()).any(|d| matches!(d, TypedDecreases::Star(_)));
+        // A function's postcondition may mention its own result without
+        // making the definition recursive. Such calls still check the
+        // bound and descent, with the same-arguments exception.
+        if is_star
+            || (scc_id.is_none()
+                && ctx
+                    .functions_by_id
+                    .get(&id)
+                    .is_none_or(|f| f.ensures.is_empty()))
+        {
+            return None;
+        }
         Some(Self {
             id,
-            scc_id: scc_id.filter(|_| !is_star)?,
+            scc_id,
             decreases: decreases.to_vec(),
             reads: frame.unwrap_or_default().to_vec(),
             has_no_frame: frame.is_none(),
@@ -6802,7 +6829,7 @@ impl CallerMeasure {
 
     /// Whether a call of a member in the component `scc_id` needs a check.
     pub(crate) fn is_recursive_call(&self, scc_id: Option<usize>) -> bool {
-        scc_id == Some(self.scc_id)
+        scc_id.is_some() && scc_id == self.scc_id
     }
 
     /// Whether the check stays an obligation if the call is in a copy of a refined declaration.

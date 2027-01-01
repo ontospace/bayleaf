@@ -136,13 +136,16 @@ fn early_constructor_return_must_prove_validity_and_freshness_without_ghost_upda
     let error = "<stdin>(7,4): Error: a postcondition could not be proved on this return path\n\
                  <stdin>(4,14): Related location: this is the postcondition that could not be proved\n";
     let nested = "<stdin>(3,18): Related location: this proposition could not be proved\n";
-    check(
-        &source,
-        ExitValue::VerificationError,
-        &format!(
-            "{error}{error}{nested}{error}{nested}{error}{nested}\nDafny program verifier finished with 3 verified, 4 errors\n"
-        ),
-    );
+    for (flags, verified) in [(&[][..], 3), (&["--isolate-assertions"][..], 28)] {
+        check_with(
+            flags,
+            &source,
+            ExitValue::VerificationError,
+            &format!(
+                "{error}{error}{nested}{error}{nested}{error}{nested}\nDafny program verifier finished with {verified} verified, 4 errors\n"
+            ),
+        );
+    }
 }
 
 #[test]

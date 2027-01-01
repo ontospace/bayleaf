@@ -41,6 +41,16 @@ fn module_offset(
         .map(|m| sources.reported(*m).start)
 }
 
+/// Direct failures come before nested predicate failures at the same return position,
+/// including when each assertion has its own verification task.
+pub fn exit_depth(meta: &AssertMeta) -> usize {
+    if meta.is_at_exit() {
+        meta.nested.len()
+    } else {
+        0
+    }
+}
+
 /// Sorts the numbers of the assertions that failed by position. At the same position, an error on
 /// a shorter path comes first, and then the order is that of the messages.
 pub fn sort_failures(failing: &mut [usize], assertions: &[AssertMeta], sources: &SourceMap) {
@@ -50,13 +60,7 @@ pub fn sort_failures(failing: &mut [usize], assertions: &[AssertMeta], sources: 
             let is_at_end = ["this invariant could not", "a postcondition could not"]
                 .iter()
                 .any(|text| meta.message.starts_with(text));
-            // A direct failure precedes failures inside a called predicate
-            // at the same return position and with the same message.
-            let depth = if meta.is_at_exit() {
-                meta.nested.len()
-            } else {
-                0
-            };
+            let depth = exit_depth(meta);
             (
                 at.file.source(),
                 at.start,
