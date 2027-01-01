@@ -40,7 +40,7 @@ function _module.__default.Even#canCall(v_3: int): bool;
 function _module.__default.Even#requires(v_3: int): bool;
 axiom (forall v_3: int :: { _module.__default.Even#requires(v_3) } (_module.__default.Even#requires(v_3) == true));
 axiom (forall v_3: int :: { _module.__default.Even#requires(v_3) } (_module.__default.Even#requires(v_3) ==> _module.__default.Even#canCall(v_3)));
-hideable axiom (forall v_3: int :: { _module.__default.Even(v_3) } (_module.__default.Even#canCall(v_3) ==> (_module.__default.Even(v_3) == ((v_3 mod 2) == LitInt(0)))));
+hideable axiom (forall v_3: int :: { _module.__default.Even(v_3) } (_module.__default.Even#canCall(v_3) ==> (_module.__default.Even(v_3) == (Mod(v_3, 2) == LitInt(0)))));
 function _module.__default.PlainAnd(v_4: Seq, v_5: int, v_6: int): bool;
 function _module.__default.PlainAnd#canCall(v_4: Seq, v_5: int, v_6: int): bool;
 function _module.__default.PlainAnd#requires(v_4: Seq, v_5: int, v_6: int): bool;
@@ -313,7 +313,7 @@ procedure {:verboseName "Even (well-formedness)"} CheckWellformed$$_module.__def
 {
   var res_3: bool;
   assert {:msg "possible division by zero"} (LitInt(2) != 0);
-  res_3 := ((v_3 mod 2) == LitInt(0));
+  res_3 := (Mod(v_3, 2) == LitInt(0));
   assume (_module.__default.Even(v_3) == res_3);
 }
 
