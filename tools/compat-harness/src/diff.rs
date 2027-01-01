@@ -470,6 +470,7 @@ fn write_json_report(path: &Path, records: &[DiffRecord]) -> std::io::Result<()>
         DiffOutcome::BayleafCrash,
         DiffOutcome::ExitDiff,
         DiffOutcome::CountDiff,
+        DiffOutcome::KnownDiff,
         DiffOutcome::UpstreamCrash,
         DiffOutcome::Timeout,
         DiffOutcome::Missing,
@@ -1699,7 +1700,9 @@ fn effective_job_timeout(args: &[String], base: Duration) -> Duration {
         }
         i += 1;
     }
-    base.max(Duration::from_secs(vtl.saturating_mul(2).saturating_add(30)))
+    base.max(Duration::from_secs(
+        vtl.saturating_mul(2).saturating_add(30),
+    ))
 }
 
 fn run_mutant_profile(
@@ -1718,7 +1721,11 @@ fn run_mutant_profile(
     let tmp_s = tmp.to_string_lossy().into_owned();
     let vtl = (timeout.as_secs() / 2).clamp(5, 15);
     let vtl_flag = format!("--verification-time-limit:{vtl}");
-    let mut b_args = vec!["verify".to_owned(), "--no-cache".to_owned(), vtl_flag.clone()];
+    let mut b_args = vec![
+        "verify".to_owned(),
+        "--no-cache".to_owned(),
+        vtl_flag.clone(),
+    ];
     b_args.extend(flags.iter().copied().map(str::to_owned));
     b_args.push(tmp_s.clone());
     let mut d_args = vec!["verify".to_owned(), vtl_flag];

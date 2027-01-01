@@ -1,6 +1,6 @@
 # bayleaf
 
-A pure-Rust, drop-in replacement for upstream Dafny nightly (currently pinned to `nightly-2026-12-28-60a6cc8` in [.dafny-version](.dafny-version)) with `#![forbid(unsafe_code)]`. It runs in **Cloudflare Workers and any environment** via WebAssembly (`@ontoapp/bayleaf`), with single-binary native builds (statically bundled Z3 and the pinned Dafny nightly standard library) when supported.
+A pure-Rust, drop-in replacement for upstream Dafny nightly (currently pinned to `nightly-2026-12-28-60a6cc8` in [.dafny-version](.dafny-version)) with `#![forbid(unsafe_code)]`. Across the 950-job external Dafny proof corpus (`DafnyBench`, `HumanEval-Dafny`, `e-voting`, `DafnyMPI`), cold `bayleaf` achieves a **`12.71x` geometric mean speedup** (`21.57x` median across the `831` matched jobs, **`0` timeouts**, **`0` crashes**; see [Benchmarks](#benchmarks)). It runs in **Cloudflare Workers and any environment** via WebAssembly (`@ontoapp/bayleaf`), with single-binary native builds (statically bundled Z3 and the pinned Dafny nightly standard library) when supported.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Playground](https://img.shields.io/badge/playground-try%20in%20browser-10b981.svg)](https://ontospace.github.io/bayleaf/)
@@ -164,6 +164,31 @@ PATH="$PWD/.cache/bayleaf-bin:$PATH" lsc check --backend=dafny path/to/file.ts
 - Release builds use fat LTO (`lto = "fat"`, `codegen-units = 1`) and Profile-Guided Optimization (`just build-pgo`), plus an `Unsat`-only shared-preamble Z3 fast path and bounded pure-Rust prover slicing (explicit `{:rlimit}` VCs always go to Z3).
 
 ## Benchmarks
+
+### External 950-job Dafny proof corpus (cold vs pinned upstream nightly)
+
+Measured with `./target/release/compat-harness --diff-corpus --cold` (`workers=6`, default `--verification-time-limit:30`, release build with statically bundled Z3 `5.4.1`) against pinned upstream Dafny nightly `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc8`) on Apple M2 Max (12 cores, 64 GiB RAM, macOS 27.0.1). Note: concurrent local TypeScript verification work was running on the same machine, so this is not an isolated/uncontended run.
+
+- **All `949` timed jobs** (`950` total, `1` upstream Dafny crash, **`0` timeouts**, **`0` `bayleaf` crashes**, **`0` missing**): **`12.71x` geometric mean speedup** (`847/949` / `89.3%` are `>= 2x` faster; `56` in `1.0x..2.0x`; `46` `< 1.0x`).
+- **`831` exact-match jobs**: `823.69 s` (`bayleaf`) vs `2,137.40 s` (Dafny) — **`2.59x` aggregate total-time speedup**, **`15.41x` geometric mean**, **`21.57x` median**, **`48.69x` p90**.
+
+Per-suite breakdown across the `848` non-`known_diff` timed jobs:
+
+| Suite | Timed jobs | Upstream Dafny total | `bayleaf` total | Aggregate | Geometric mean | Median |
+|---|---:|---:|---:|---:|---:|---:|
+| `DafnyBench` | `714` | `2,024.15 s` | `969.60 s` | `2.09x` | **`15.96x`** | `22.73x` |
+| `HumanEval-Dafny` | `109` | `272.01 s` | `165.45 s` | `1.64x` | **`9.13x`** | `14.19x` |
+| `e-voting` | `20` | `245.10 s` | `343.40 s` | `0.71x` | **`3.40x`** | `5.11x` |
+| `DafnyMPI` | `5` | `58.37 s` | `1.32 s` | `44.31x` | **`44.98x`** | `40.24x` |
+| **Non-`known_diff` total** | **`848`** | **`2,599.63 s`** | **`1,479.77 s`** | **`1.76x`** | **`14.41x`** | **`20.91x`** |
+| **All timed jobs (incl. `101` `known_diff`)** | **`949`** | — | — | — | **`12.71x`** | — |
+
+Reproduce:
+
+```bash
+just setup-dafny && just setup-dafny-corpus && cargo build --release --bin bayleaf --bin compat-harness
+./target/release/compat-harness --diff-corpus --cold
+```
 
 Measured sequentially with `--release` builds on Apple Silicon (`Darwin arm64`), `rustc 1.100.1`, and statically bundled Z3 `5.4.1`:
 
