@@ -9,7 +9,7 @@ use bayleaf_vc::{PreparedVerification, PrunedDecls, VcPlan, VerificationConditio
 
 use crate::pool::{
     CachedSolveOutcome, SolveReport, StructuralCacheCtx, can_use_ast_path, parallel_map_with,
-    solve_vc_batches, solve_vcs_cached_with, solve_vcs_detailed,
+    solve_prepared_queries, solve_vc_batches, solve_vcs_cached_with, solve_vcs_detailed,
 };
 use crate::{SolverVerdict, VcSolveResult, Z3Status};
 
@@ -95,7 +95,7 @@ pub fn solve_prepared_vcs_partial(
             }
             finalize_solve_report(results)
         } else {
-            solve_vcs_detailed(&prepared.vcs, opts)
+            solve_prepared_queries(prepared, opts)
         };
         stats.fallback_solve_us = started.elapsed().as_micros();
         return (report, stats);

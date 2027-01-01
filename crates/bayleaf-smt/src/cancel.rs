@@ -234,7 +234,7 @@ mod tests {
             cancel_during(|started| {
                 started();
                 let next = AtomicUsize::new(0);
-                run_vc_worker(&[vc], &[0], &next, &slots, &cache, None, &opts);
+                run_vc_worker((&[vc], &[]), &[0], &next, &slots, &cache, None, &opts);
             });
             let status = slots[0].get().map(|result| result.status);
             assert!(

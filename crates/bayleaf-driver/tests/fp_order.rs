@@ -1,0 +1,178 @@
+//! IEEE comparison proofs and counterexamples through the public driver.
+
+use bayleaf_core::{ExitValue, parse_cli_args};
+use bayleaf_driver::run_with_options;
+
+fn verify(source: &str, extra: &[&str]) -> (ExitValue, String) {
+    let mut args = vec!["verify", "--stdin", "--no-cache", "--show-snippets:false"];
+    args.extend_from_slice(extra);
+    let opts = parse_cli_args(args).expect("verify options");
+    let mut out = Vec::new();
+    let status = run_with_options(&opts, Some(source.to_owned()), &mut out);
+    (status, String::from_utf8(out).expect("diagnostics"))
+}
+
+fn succeeds(source: &str, count: usize) {
+    assert_eq!(
+        verify(source, &[]),
+        (
+            ExitValue::Success,
+            format!("\nDafny program verifier finished with {count} verified, 0 errors\n")
+        )
+    );
+}
+
+fn rejects(source: &str, position: &str) {
+    assert_eq!(
+        verify(source, &[]),
+        (
+            ExitValue::VerificationError,
+            format!(
+                "<stdin>({position}): Error: assertion could not be proved\n\nDafny program verifier finished with 0 verified, 1 error\n"
+            )
+        )
+    );
+}
+
+#[test]
+fn lower_bound_is_proved_for_either_precision_and_both_wrong_bounds_fail() {
+    let lower = "method Lower(a:fp64,b:fp64) returns (v:fp64)
+  ensures !a.IsNaN && !b.IsNaN ==> fp64.LessOrEqual(v,a) && fp64.LessOrEqual(v,b)
+{ v := if a.IsNaN || fp64.Less(a,b) || (fp64.Equal(a,b) && a.IsNegative) then a else b; }
+";
+    succeeds(lower, 1);
+    succeeds(
+        &lower
+            .replace("fp64", "fp32")
+            .replace("Less(a,b)", "Greater(b,a)"),
+        1,
+    );
+    let upper = lower.replace("then a else b", "then b else a");
+    let (status, out) = verify(&upper, &[]);
+    assert_eq!(status, ExitValue::VerificationError, "{out}");
+    assert_eq!(
+        out,
+        "<stdin>(3,0): Error: a postcondition could not be proved on this return path
+<stdin>(2,51): Related location: this is the postcondition that could not be proved
+<stdin>(3,0): Error: a postcondition could not be proved on this return path
+<stdin>(2,76): Related location: this is the postcondition that could not be proved
+
+Dafny program verifier finished with 0 verified, 2 errors
+"
+    );
+}
+
+#[test]
+fn ordered_branch_guards_an_array_access() {
+    let source = "method Read(a:array<int>, lo:fp64, hi:fp64) returns (v:int)
+  requires a.Length == 1
+  requires fp64.Less(lo,hi)
+{ v := a[if fp64.GreaterOrEqual(lo,hi) then 1 else 0]; }
+";
+    succeeds(source, 2);
+    let wrong = source.replace("GreaterOrEqual(lo,hi)", "GreaterOrEqual(hi,lo)");
+    assert_eq!(
+        verify(&wrong, &[]),
+        (ExitValue::VerificationError, "<stdin>(4,8): Error: index out of range\n\nDafny program verifier finished with 1 verified, 1 error\n".to_owned())
+    );
+}
+
+#[test]
+fn nan_signed_zeros_and_infinities_preserve_ieee_semantics() {
+    let edges = "method Boundaries() {
+  var n:fp64 := fp64.NaN;
+  var z:fp64 := -0.0;
+  var p:fp64 := 0.0;
+  assert !fp64.Less(n,p) && !fp64.GreaterOrEqual(n,p) && !fp64.Equal(n,n);
+  assert fp64.Equal(z,p) && z.IsNegative && !p.IsNegative;
+  assert fp64.Less(fp64.NegativeInfinity,z) && fp64.Less(p,fp64.PositiveInfinity);
+}
+";
+    succeeds(edges, 1);
+    rejects(
+        &edges.replace("!fp64.Equal(n,n)", "fp64.Equal(n,n)"),
+        "5,67",
+    );
+    rejects(&edges.replace("!p.IsNegative", "p.IsNegative"), "6,46");
+    rejects(&edges.replace("Less(p,", "Greater(p,"), "7,59");
+}
+
+#[test]
+fn a_negated_strict_comparison_needs_ordered_operands() {
+    let comparison = "  assert !fp64.Less(x,y) ==> fp64.GreaterOrEqual(x,y);";
+    succeeds(
+        &format!(
+            "method Ordered(x:fp64,y:fp64) requires !x.IsNaN && !y.IsNaN {{\n{comparison}\n}}"
+        ),
+        1,
+    );
+    rejects(
+        &format!("method Unordered(x:fp64,y:fp64) {{\n{comparison}\n}}"),
+        "2,48",
+    );
+}
+
+#[test]
+fn exact_arithmetic_decides_rounding_after_an_inconclusive_order_check() {
+    let source = "method Rounded() {
+  var one:fp64 := 1.0;
+  var big:fp64 := 9007199254740992.0;
+  assert fp64.Less(one,big);
+  assert fp64.Equal(fp64.Add(big,one),big);
+}
+";
+    succeeds(source, 1);
+    rejects(&source.replace("fp64.Equal", "fp64.Greater"), "5,2");
+}
+
+#[test]
+fn literal_propagation_preserves_parallel_assignments_and_control_flow() {
+    let source = "method Move(flip:bool) {
+  var x:fp64 := -0.0;
+  var y:fp64 := 1.0;
+  x, y := y, x;
+  assert !x.IsNegative && y.IsNegative;
+  if flip { y := 0.0; }
+  assert y.IsNegative == !flip;
+}
+";
+    succeeds(source, 1);
+    rejects(&source.replace("== !flip", "== flip"), "7,2");
+}
+
+#[test]
+fn solver_log_keeps_the_complete_ieee_query_for_replay() {
+    let path = std::env::temp_dir().join(format!("bayleaf-fp-order-{}.smt2", std::process::id()));
+    let source = "method Lex(a:fp32,b:fp32,x:fp64,y:fp64) {
+  assert fp32.Greater(a,b) ==> !fp32.LessOrEqual(a,b);
+  assert fp64.Greater(x,y) ==> !fp64.LessOrEqual(x,y);
+}
+";
+    let (status, out) = verify(source, &["--solver-log", &path.to_string_lossy()]);
+    assert_eq!(status, ExitValue::Success, "{out}");
+    let script = std::fs::read_to_string(&path).expect("solver log");
+    std::fs::remove_file(path).expect("clean solver log");
+    let (order, native) = script.split_once("(reset)").expect("both queries");
+    assert!(order.contains("(push 1)"));
+    for prefix in ["fp32", "fp64"] {
+        assert!(order.contains(&format!("|{prefix} numeric rank|")));
+        assert!(order.contains(&format!("(not (|{prefix} unordered| x))")));
+        assert!(order.contains(&format!("(not (|{prefix} unordered| y))")));
+    }
+    assert!(native.contains("(fp.gt x y)"));
+    assert!(native.contains("(not (fp.gt x y))"));
+    assert!(!native.contains("numeric rank"));
+}
+
+#[test]
+fn a_selected_missing_solver_cannot_be_bypassed_by_an_order_proof() {
+    let path = std::env::temp_dir().join(format!("bayleaf-missing-z3-{}", std::process::id()));
+    let source = "method Steps(x:fp64,y:fp64,z:fp64) {
+  assert fp64.Less(x,y) && fp64.LessOrEqual(y,z) ==> fp64.Less(x,z);
+}
+";
+    let (status, out) = verify(source, &["--solver-path", &path.to_string_lossy()]);
+    assert_eq!(status, ExitValue::VerificationError, "{out}");
+    assert!(out.contains("Z3 executable not found"), "{out}");
+    assert!(out.ends_with("0 verified, 1 error\n"), "{out}");
+}

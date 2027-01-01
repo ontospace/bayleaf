@@ -4,6 +4,7 @@ pub mod focus;
 pub mod prune;
 pub mod reveal;
 pub mod smt2;
+mod smt2_fp;
 mod smt2_order;
 mod smt2_witness;
 pub mod wp;
@@ -447,6 +448,13 @@ impl<'a> PreparedVerification<'a> {
         smt2::emit_wp_smt2_cached(plan, pruned, &self.decl_cache, opts)
     }
 
+    /// A proof-only order abstraction. A model of this query cannot refute a VC.
+    #[must_use]
+    pub fn vc_fp_order_smt2(&self, vc_idx: usize, opts: &DafnyOptions) -> Option<String> {
+        let (plan, pruned) = self.plan_and_pruned(vc_idx)?;
+        smt2::fp_order_wp(plan, pruned, &self.decl_cache, opts)
+    }
+
     /// A control-flow label query for ordering errors of an already failed condition.
     #[must_use]
     pub fn diagnostic_smt2(
@@ -836,7 +844,7 @@ fn prepare_vcs_batched_inner<'a, S: std::hash::BuildHasher>(
     skip_proc_names: Option<&HashSet<String, S>>,
 ) -> PreparedVerification<'a> {
     let division = division(opts);
-    let retain_ast_plans = skip_proc_names.is_some();
+    let retain_ast_plans = skip_proc_names.is_some() || opts.solver_log.is_some();
     let allow_batching = !opts.strict_fresh_solver
         && !opts.needs_unsat_cores()
         && opts.solver_log.is_none()

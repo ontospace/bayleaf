@@ -90,6 +90,10 @@ pub fn passify_cfg(
     }
     // The incarnations that are the literal `true`.
     let mut known_true: HashSet<String> = HashSet::new();
+    // Boogie propagates assigned literals. Keep the exact bits of a float so
+    // Z3 can fold concrete IEEE operations before bit-blasting. Key by the
+    // fresh version, never by the variable, to keep joins and havocs distinct.
+    let mut fp_literals = HashMap::new();
     let mut has_check = false;
     let mut left_out: Vec<(usize, usize, DsaCmd)> = Vec::new();
     let mut dsa_blocks: Vec<DsaBlock> = (0..n)
@@ -123,7 +127,7 @@ pub fn passify_cfg(
                     exit_maps[*p].clone()
                 }
                 .unwrap_or_default();
-                guards.push(guard.as_ref().map(|e| subst_vars(e, &map)));
+                guards.push(guard.as_ref().map(|e| subst_vars(e, &map, &fp_literals)));
                 pred_maps.push(map);
             }
 
@@ -173,17 +177,20 @@ pub fn passify_cfg(
         for cmd in &cfg[bb_id].cmds {
             match cmd {
                 FlatCmd::Assume(e) => {
-                    dsa_blocks[bb_id]
-                        .cmds
-                        .push(DsaCmd::Assume(subst_vars(e, &cur_map)));
+                    dsa_blocks[bb_id].cmds.push(DsaCmd::Assume(subst_vars(
+                        e,
+                        &cur_map,
+                        &fp_literals,
+                    )));
                 }
                 FlatCmd::TrackedAssume(id, e) => {
-                    dsa_blocks[bb_id]
-                        .cmds
-                        .push(DsaCmd::TrackedAssume(id.clone(), subst_vars(e, &cur_map)));
+                    dsa_blocks[bb_id].cmds.push(DsaCmd::TrackedAssume(
+                        id.clone(),
+                        subst_vars(e, &cur_map, &fp_literals),
+                    ));
                 }
                 FlatCmd::Assert(meta, e) => {
-                    let check = subst_vars(e, &cur_map);
+                    let check = subst_vars(e, &cur_map, &fp_literals);
                     let needs_tracking = meta.track_id.is_some() && !meta.is_definite_assignment();
                     let is_known = !needs_tracking && follows_from_literals(&check, &known_true);
                     let cmds = &mut dsa_blocks[bb_id].cmds;
@@ -196,8 +203,8 @@ pub fn passify_cfg(
                     }
                 }
                 FlatCmd::Goal(whole, parts) => {
-                    let whole = subst_vars(whole, &cur_map);
-                    let mut parts = passify_parts(parts, &cur_map);
+                    let whole = subst_vars(whole, &cur_map, &fp_literals);
+                    let mut parts = passify_parts(parts, &cur_map, &fp_literals);
                     let needs_tracking = |meta: &AssertMeta| {
                         meta.track_id.is_some() && !meta.is_definite_assignment()
                     };
@@ -229,7 +236,7 @@ pub fn passify_cfg(
                 FlatCmd::Assign(pairs) => {
                     let evaluated: Vec<(String, BoogieExpr)> = pairs
                         .iter()
-                        .map(|(lhs, rhs)| (lhs.clone(), subst_vars(rhs, &cur_map)))
+                        .map(|(lhs, rhs)| (lhs.clone(), subst_vars(rhs, &cur_map, &fp_literals)))
                         .collect();
                     for (lhs, rhs_val) in evaluated {
                         let next_inc = next_incarnation(&mut versions, &lhs);
@@ -241,6 +248,11 @@ pub fn passify_cfg(
                         Rc::make_mut(&mut cur_map).insert(lhs, next_inc.clone());
                         if rhs_val == BoogieExpr::BoolLit(true) {
                             known_true.insert(next_inc.clone());
+                        } else if matches!(
+                            &rhs_val,
+                            BoogieExpr::Fp32Lit(_) | BoogieExpr::Fp64Lit(_)
+                        ) {
+                            fp_literals.insert(next_inc.clone(), rhs_val.clone());
                         }
                         dsa_blocks[bb_id].cmds.push(DsaCmd::Assume(BoogieExpr::eq(
                             BoogieExpr::var(next_inc),
@@ -283,13 +295,20 @@ pub fn passify_cfg(
     }
 }
 
-fn passify_parts(parts: &[FlatCmd], incarnations: &HashMap<String, String>) -> Vec<DsaCmd> {
+fn passify_parts(
+    parts: &[FlatCmd],
+    incarnations: &HashMap<String, String>,
+    fp_literals: &HashMap<String, BoogieExpr>,
+) -> Vec<DsaCmd> {
     let passify = |part: &FlatCmd| match part {
-        FlatCmd::Assert(meta, e) => Some(DsaCmd::Assert(meta.clone(), subst_vars(e, incarnations))),
-        FlatCmd::Assume(e) => Some(DsaCmd::Assume(subst_vars(e, incarnations))),
+        FlatCmd::Assert(meta, e) => Some(DsaCmd::Assert(
+            meta.clone(),
+            subst_vars(e, incarnations, fp_literals),
+        )),
+        FlatCmd::Assume(e) => Some(DsaCmd::Assume(subst_vars(e, incarnations, fp_literals))),
         FlatCmd::TrackedAssume(id, e) => Some(DsaCmd::TrackedAssume(
             id.clone(),
-            subst_vars(e, incarnations),
+            subst_vars(e, incarnations, fp_literals),
         )),
         _ => None,
     };
@@ -357,21 +376,31 @@ fn infer_fallback_sort(expr: &BoogieExpr) -> BoogieSort {
     }
 }
 
-fn subst_vars(expr: &BoogieExpr, map: &HashMap<String, String>) -> BoogieExpr {
-    let mut shadowed = Vec::new();
-    subst_vars_inner(expr, map, &mut shadowed)
+fn subst_vars(
+    expr: &BoogieExpr,
+    incarnations: &HashMap<String, String>,
+    fp_literals: &HashMap<String, BoogieExpr>,
+) -> BoogieExpr {
+    let replace = |name: &str| {
+        let version = incarnations.get(name)?;
+        Some(
+            fp_literals
+                .get(version)
+                .cloned()
+                .unwrap_or_else(|| BoogieExpr::Var(version.clone())),
+        )
+    };
+    subst_vars_inner(expr, &replace, &mut Vec::new())
 }
 
 fn subst_vars_inner<'a>(
     expr: &'a BoogieExpr,
-    map: &HashMap<String, String>,
+    map: &impl Fn(&str) -> Option<BoogieExpr>,
     shadowed: &mut Vec<&'a str>,
 ) -> BoogieExpr {
     match expr {
         BoogieExpr::Var(name) if shadowed.contains(&name.as_str()) => expr.clone(),
-        BoogieExpr::Var(name) => map
-            .get(name)
-            .map_or_else(|| expr.clone(), |rep| BoogieExpr::Var(rep.clone())),
+        BoogieExpr::Var(name) => map(name).unwrap_or_else(|| expr.clone()),
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
@@ -480,6 +509,7 @@ mod tests {
         locals: &[(String, BoogieSort)],
     ) -> DsaResult {
         let n = cfg.len();
+        let fp_literals = HashMap::new();
         // Ordered by name so join blocks number their phi variables deterministically.
         let mut base_sorts: BTreeMap<String, BoogieSort> = BTreeMap::new();
         let mut declared_vars: Vec<(String, BoogieSort)> = Vec::new();
@@ -570,7 +600,9 @@ mod tests {
                 };
 
                 for ((p, guard), phi_eqs) in pred_list.iter().zip(edge_eqs) {
-                    let g_subst = guard.as_ref().map(|e| subst_vars(e, &block_exit_maps[*p]));
+                    let g_subst = guard
+                        .as_ref()
+                        .map(|e| subst_vars(e, &block_exit_maps[*p], &fp_literals));
                     dsa_blocks[bb_id].incoming.push(DsaIncomingEdge {
                         pred: *p,
                         guard: g_subst,
@@ -583,30 +615,37 @@ mod tests {
             for cmd in &cfg[bb_id].cmds {
                 match cmd {
                     FlatCmd::Assume(e) => {
-                        dsa_blocks[bb_id]
-                            .cmds
-                            .push(DsaCmd::Assume(subst_vars(e, &cur_map)));
+                        dsa_blocks[bb_id].cmds.push(DsaCmd::Assume(subst_vars(
+                            e,
+                            &cur_map,
+                            &fp_literals,
+                        )));
                     }
                     FlatCmd::TrackedAssume(id, e) => {
-                        dsa_blocks[bb_id]
-                            .cmds
-                            .push(DsaCmd::TrackedAssume(id.clone(), subst_vars(e, &cur_map)));
+                        dsa_blocks[bb_id].cmds.push(DsaCmd::TrackedAssume(
+                            id.clone(),
+                            subst_vars(e, &cur_map, &fp_literals),
+                        ));
                     }
                     FlatCmd::Assert(meta, e) => {
-                        dsa_blocks[bb_id]
-                            .cmds
-                            .push(DsaCmd::Assert(meta.clone(), subst_vars(e, &cur_map)));
+                        dsa_blocks[bb_id].cmds.push(DsaCmd::Assert(
+                            meta.clone(),
+                            subst_vars(e, &cur_map, &fp_literals),
+                        ));
                     }
                     FlatCmd::Goal(whole, parts) => {
-                        let parts = passify_parts(parts, &cur_map);
-                        dsa_blocks[bb_id]
-                            .cmds
-                            .push(DsaCmd::Goal(subst_vars(whole, &cur_map), parts));
+                        let parts = passify_parts(parts, &cur_map, &fp_literals);
+                        dsa_blocks[bb_id].cmds.push(DsaCmd::Goal(
+                            subst_vars(whole, &cur_map, &fp_literals),
+                            parts,
+                        ));
                     }
                     FlatCmd::Assign(pairs) => {
                         let evaluated: Vec<(String, BoogieExpr)> = pairs
                             .iter()
-                            .map(|(lhs, rhs)| (lhs.clone(), subst_vars(rhs, &cur_map)))
+                            .map(|(lhs, rhs)| {
+                                (lhs.clone(), subst_vars(rhs, &cur_map, &fp_literals))
+                            })
                             .collect();
                         for (lhs, rhs_val) in evaluated {
                             let next_inc = next_incarnation(&mut versions, &lhs);

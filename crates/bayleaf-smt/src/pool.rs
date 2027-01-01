@@ -189,14 +189,42 @@ pub fn active_z3_version(opts: &DafnyOptions) -> String {
 /// Solve verification conditions in parallel (LPT longest-VC-first) using a warm Z3 worker pool
 /// and sound `unsat`-only disk cache.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) -> SolveReport {
+    solve_queries(vcs, &[], opts)
+}
+
+/// With a solver log, emit the same order proof attempt as the lazy path.
+/// Log the complete native script as well for counterexample replay.
+pub(super) fn solve_prepared_queries(
+    prepared: &bayleaf_vc::PreparedVerification<'_>,
+    opts: &DafnyOptions,
+) -> SolveReport {
+    if opts.solver_log.is_none() || !can_use_inproc_wp(opts) {
+        return solve_vcs_detailed(&prepared.vcs, opts);
+    }
+    let orders: Vec<_> = (0..prepared.vcs.len())
+        .map(|idx| prepared.vc_fp_order_smt2(idx, opts))
+        .collect();
+    solve_queries(&prepared.vcs, &orders, opts)
+}
+
+fn solve_queries(
+    vcs: &[VerificationCondition],
+    orders: &[Option<String>],
+    opts: &DafnyOptions,
+) -> SolveReport {
     if let Some(log_path) = &opts.solver_log {
         let mut combined = String::new();
-        for vc in vcs {
+        for (idx, vc) in vcs.iter().enumerate() {
             combined.push_str("; --- ");
             combined.push_str(&vc.name);
             combined.push_str(" ---\n");
+            if let Some(Some(order)) = orders.get(idx) {
+                combined
+                    .push_str("; Floating-point order projection, only unsat proves the goal\n");
+                combined.push_str(order);
+                combined.push_str("(reset)\n; Complete IEEE query\n");
+            }
             combined.push_str(&vc.smt2);
             combined.push('\n');
         }
@@ -247,7 +275,15 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
     let slots = vec![OnceLock::new(); vcs.len()];
     let ext_path = external_z3.as_deref();
     run_workers(worker_count, || {
-        run_vc_worker(vcs, &order, &next_pos, &slots, &cache, ext_path, opts);
+        run_vc_worker(
+            (vcs, orders),
+            &order,
+            &next_pos,
+            &slots,
+            &cache,
+            ext_path,
+            opts,
+        );
     });
 
     let mut results = Vec::with_capacity(vcs.len());
@@ -274,9 +310,47 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
     }
 }
 
+/// Check one proof-only query without constructing a model. A failed attempt
+/// leaves the exact solver the remainder of this VC's original time budget.
+fn check_wp(
+    script: &str,
+    opts: &DafnyOptions,
+    time_limit: Option<u64>,
+    vc_index: usize,
+    started: Instant,
+) -> Option<VcSolveResult> {
+    let rlimit = opts
+        .resource_limit
+        .and_then(|r| (r > 0).then(|| u32::try_from(r).unwrap_or(u32::MAX)))
+        .unwrap_or(WP_FAST_RLIMIT);
+    let cap = opts
+        .effective_verification_time_limit(time_limit)
+        .map_or(WP_FAST_TIMEOUT_MS, |s| {
+            u32::try_from(s.saturating_mul(1000))
+                .unwrap_or(u32::MAX)
+                .min(WP_FAST_TIMEOUT_MS)
+        });
+    let limits = QueryLimits {
+        rlimit,
+        timeout_ms: Some(cap),
+    };
+    let (status, resource_count) =
+        with_batch_z3_context(|| InProcZ3Worker::check_batch(script, limits));
+    (status == Z3Status::Unsat && !is_cancelled()).then(|| VcSolveResult {
+        vc_index,
+        status,
+        failing_assertions: Vec::new(),
+        duration_micros: elapsed_micros(started),
+        resource_count,
+        error_detail: None,
+        counterexample: None,
+        unsat_core: Vec::new(),
+    })
+}
+
 /// Drain `order`, answering each VC from the cache, external Z3, or in-process Z3.
 pub(crate) fn run_vc_worker(
-    vcs: &[VerificationCondition],
+    (vcs, projections): (&[VerificationCondition], &[Option<String>]),
     order: &[usize],
     next_pos: &AtomicUsize,
     slots: &[OnceLock<VcSolveResult>],
@@ -299,6 +373,13 @@ pub(crate) fn run_vc_worker(
             let _ = slots[vc_idx].set(res);
             continue;
         }
+        let projection = projections.get(vc_idx).and_then(Option::as_deref);
+        if let Some(script) = projection
+            && let Some(result) = check_wp(script, opts, vc.time_limit, vc_idx, started)
+        {
+            let _ = slots[vc_idx].set(result);
+            continue;
+        }
         let parts_smt2 = || (!vc.parts.smt2.is_empty()).then(|| vc.parts.smt2.clone());
         let checks = Checks::with_parts(&vc.flag_names, &vc.parts, &parts_smt2);
         let eval = ext_path.map_or_else(
@@ -306,10 +387,11 @@ pub(crate) fn run_vc_worker(
                 // Fresh context per VC keeps Z3 search deterministic regardless of
                 // worker scheduling and avoids re-running non-Unsat VCs twice.
                 Ok(with_dafny_z3_context(|| {
-                    InProcZ3Worker::new().eval_checks(
+                    InProcZ3Worker::new().eval_checks_with_started(
                         &vc.smt2,
                         &checks,
                         opts.extract_counterexample,
+                        projection.map_or_else(Instant::now, |_| started),
                     )
                 }))
             },
@@ -553,10 +635,13 @@ pub fn store_structural_vc_unsat(
 /// Whether the options allow the default path: in-process Z3 and the structural cache.
 #[must_use]
 pub fn can_use_ast_path(opts: &DafnyOptions) -> bool {
+    opts.solver_log.is_none() && can_use_inproc_wp(opts)
+}
+
+fn can_use_inproc_wp(opts: &DafnyOptions) -> bool {
     explicit_external_z3(opts).is_none()
         && !opts.strict_fresh_solver
         && !opts.needs_unsat_cores()
-        && opts.solver_log.is_none()
         && opts.solver_options.is_empty()
         && opts.boogie_options.is_empty()
         && opts.resource_limit.is_none()
@@ -799,42 +884,20 @@ pub fn solve_vcs_cached_with(
             // Fast path: try the polarity-pure backward WP query first with a bounded cap and
             // no model generation. Only `Unsat` short-circuits; anything else falls back to
             // `strategy::solve` so assertion splitting and user limits keep exact Dafny semantics.
-            let wp_rlimit = opts
-                .resource_limit
-                .and_then(|r| (r > 0).then(|| u32::try_from(r).unwrap_or(u32::MAX)))
-                .unwrap_or(WP_FAST_RLIMIT);
-            let wp_timeout_ms = Some(
-                opts.effective_verification_time_limit(plan.time_limit)
-                    .map_or(WP_FAST_TIMEOUT_MS, |s| {
-                        u32::try_from(s.saturating_mul(1000))
-                            .unwrap_or(u32::MAX)
-                            .min(WP_FAST_TIMEOUT_MS)
-                    }),
-            );
-            let wp_result = prepared.vc_wp_smt2(vc_idx, opts).map(|wp_smt2| {
-                let limits = QueryLimits {
-                    rlimit: wp_rlimit,
-                    timeout_ms: wp_timeout_ms,
-                };
-                with_batch_z3_context(|| InProcZ3Worker::check_batch(&wp_smt2, limits))
-            });
-            if let Some((Z3Status::Unsat, wp_rlimit)) = wp_result {
+            let wp = prepared
+                .vc_fp_order_smt2(vc_idx, opts)
+                .or_else(|| prepared.vc_wp_smt2(vc_idx, opts));
+            if let Some(result) = wp
+                .as_deref()
+                .and_then(|script| check_wp(script, opts, plan.time_limit, vc_idx, started))
+            {
                 ok_cnt.fetch_add(1, Ordering::Relaxed);
                 if let Some(k) = cache_key
                     && !is_cancelled()
                 {
-                    cache_ctx.cache.store_unsat(k, wp_rlimit);
+                    cache_ctx.cache.store_unsat(k, result.resource_count);
                 }
-                let _ = slots[local_idx].set(VcSolveResult {
-                    vc_index: vc_idx,
-                    status: Z3Status::Unsat,
-                    failing_assertions: Vec::new(),
-                    duration_micros: elapsed_micros(started),
-                    resource_count: wp_rlimit,
-                    error_detail: None,
-                    counterexample: None,
-                    unsat_core: Vec::new(),
-                });
+                let _ = slots[local_idx].set(result);
                 continue;
             }
             let parts_smt2 = || prepared.parts_smt2(vc_idx, opts);

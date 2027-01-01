@@ -584,10 +584,21 @@ impl InProcZ3Worker {
         if solver.set_params(&params).is_err() {
             return (Z3Status::Unknown, 0);
         }
-        if !vc_tail_has_exists(&parsed.body) {
+        // A typed proof query can select incremental mode explicitly. Run
+        // its scope command through the API before loading the declarations.
+        let body = if let Some(rest) = parsed
+            .body
+            .strip_prefix(bayleaf_vc::smt2::INCREMENTAL_SCOPE)
+        {
             solver.push();
-        }
-        if solver.load_smtlib2(parsed.body.as_bytes()).is_err() {
+            rest
+        } else {
+            if !vc_tail_has_exists(&parsed.body) {
+                solver.push();
+            }
+            parsed.body.as_ref()
+        };
+        if solver.load_smtlib2(body.as_bytes()).is_err() {
             return (Z3Status::Unknown, 0);
         }
         (check_status(&solver), read_rlimit_count(&solver))

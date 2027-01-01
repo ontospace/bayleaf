@@ -6,6 +6,7 @@ use bayleaf_boogie::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
 use bayleaf_core::DafnyOptions;
 
 use crate::prune::PrunedDecls;
+use crate::smt2_fp::FloatOrder;
 use crate::wp::VcPlan;
 
 use crate::smt2_witness;
@@ -371,8 +372,24 @@ fn render_single_decl(decl: &BoogieDecl) -> String {
     out
 }
 
+/// A logged query that starts an incremental solver scope before loading its declarations.
+pub const INCREMENTAL_SCOPE: &str = "(push 1)\n";
+
+#[derive(Clone, Copy)]
+enum QueryMode {
+    Single,
+    Incremental,
+    Batch,
+}
+
 fn write_header_options(out: &mut String, plan: &VcPlan, opts: &DafnyOptions) {
-    write_header_options_inner(out, plan, opts, plan_uses_int_to_bv(plan), false);
+    write_header_options_inner(
+        out,
+        plan,
+        opts,
+        plan_uses_int_to_bv(plan),
+        QueryMode::Single,
+    );
 }
 
 fn write_header_options_inner(
@@ -380,8 +397,9 @@ fn write_header_options_inner(
     plan: &VcPlan,
     opts: &DafnyOptions,
     uses_int_to_bv: bool,
-    for_batch: bool,
+    mode: QueryMode,
 ) {
+    let for_batch = matches!(mode, QueryMode::Batch);
     out.push_str(if for_batch {
         BASE_Z3_BATCH_OPTIONS
     } else {
@@ -459,6 +477,9 @@ fn write_header_options_inner(
         out.push_str("(set-option :smt.arith.solver 2)\n");
     }
     out.push('\n');
+    if matches!(mode, QueryMode::Incremental) {
+        out.push_str(INCREMENTAL_SCOPE);
+    }
     out.push_str(CORE_SORTS_HEADER);
 }
 
@@ -889,12 +910,48 @@ pub fn emit_wp_smt2_cached(
         return None;
     }
     let wp_goal = plan.wp_goal.as_ref()?;
-    let (mut out, start) = query_prefix(plan, pruned, cache, opts);
+    let prefix = query_prefix(plan, pruned, cache, opts);
+    Some(finish_wp(prefix, wp_goal))
+}
+
+/// Project only the comparison theory of the same backward WP. The complete
+/// VC and every counterexample query always use the original declarations.
+pub(super) fn fp_order_wp(
+    plan: &VcPlan,
+    pruned: &PrunedDecls<'_>,
+    cache: &DeclSmtCache<'_>,
+    opts: &DafnyOptions,
+) -> Option<String> {
+    if !plan.track_ids.is_empty()
+        || plan.resource_limit.is_some()
+        || !pruned.decls.iter().any(|decl| FloatOrder::needed(decl))
+    {
+        return None;
+    }
+    let goal = plan.wp_goal.as_ref()?;
+    let mut projection = FloatOrder::default();
+    let decls: Vec<_> = pruned
+        .indices
+        .iter()
+        .zip(&pruned.decls)
+        .map(|(&idx, &decl)| (decl, projection.render(decl, cache.get(idx))))
+        .collect();
+    // The prelude can have existential witnesses for sets and maps even
+    // when the program has none. Select the solver mode from the typed VC.
+    let mode = if crate::wp::plan_has_exists(plan) {
+        QueryMode::Single
+    } else {
+        QueryMode::Incremental
+    };
+    Some(finish_wp(prefix_with_decls(plan, &decls, opts, mode), goal))
+}
+
+fn finish_wp((mut out, start): (String, usize), wp_goal: &BoogieExpr) -> String {
     out.push_str("(assert ");
     write_smt_expr(&mut out, wp_goal);
     out.push_str(")\n(check-sat)\n");
     insert_map_theories(&mut out, start);
-    Some(out)
+    out
 }
 
 pub(super) fn query_prefix(
@@ -903,16 +960,25 @@ pub(super) fn query_prefix(
     cache: &DeclSmtCache<'_>,
     opts: &DafnyOptions,
 ) -> (String, usize) {
-    let mut out = String::with_capacity(32_768);
-    write_header_options(&mut out, plan, opts);
-    let start = out.len();
     let decls: Vec<_> = pruned
         .indices
         .iter()
         .zip(&pruned.decls)
         .map(|(&idx, &decl)| (decl, cache.get(idx)))
         .collect();
-    write_decls(&mut out, &decls);
+    prefix_with_decls(plan, &decls, opts, QueryMode::Single)
+}
+
+fn prefix_with_decls<T: AsRef<str>>(
+    plan: &VcPlan,
+    decls: &[(&BoogieDecl, T)],
+    opts: &DafnyOptions,
+    mode: QueryMode,
+) -> (String, usize) {
+    let mut out = String::with_capacity(32_768);
+    write_header_options_inner(&mut out, plan, opts, plan_uses_int_to_bv(plan), mode);
+    let start = out.len();
+    write_decls(&mut out, decls);
     for (vname, vsort) in &plan.dsa_vars {
         out.push_str("(declare-const ");
         write_smt_sym(&mut out, vname);
@@ -987,7 +1053,7 @@ pub fn emit_batched_smt2(
     debug_assert!(!items.is_empty());
     let mut out = String::with_capacity(65_536);
     let any_int_to_bv = items.iter().any(|(p, _)| plan_uses_int_to_bv(p));
-    write_header_options_inner(&mut out, items[0].0, opts, any_int_to_bv, true);
+    write_header_options_inner(&mut out, items[0].0, opts, any_int_to_bv, QueryMode::Batch);
     let start = out.len();
 
     let mut decl_members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -1621,9 +1687,15 @@ fn fp_smt_define_fun(name: &str) -> Option<String> {
         }
         "equal" => format!("((x {sort}) (y {sort})) Bool (fp.eq x y)"),
         "lt" => format!("((x {sort}) (y {sort})) Bool (fp.lt x y)"),
-        "le" => format!("((x {sort}) (y {sort})) Bool (fp.leq x y)"),
         "gt" => format!("((x {sort}) (y {sort})) Bool (fp.gt x y)"),
-        "ge" => format!("((x {sort}) (y {sort})) Bool (fp.geq x y)"),
+        // Share each strict comparison with its opposite branch. Its
+        // complement is non-strict only when both inputs are ordered.
+        "le" | "ge" => {
+            let strict = if op == "le" { "fp.gt" } else { "fp.lt" };
+            format!(
+                "((x {sort}) (y {sort})) Bool (and (not (fp.isNaN x)) (not (fp.isNaN y)) (not ({strict} x y)))"
+            )
+        }
         "add" => format!("((x {sort}) (y {sort})) {sort} (fp.add RNE x y)"),
         "sub" => format!("((x {sort}) (y {sort})) {sort} (fp.sub RNE x y)"),
         "mul" => format!("((x {sort}) (y {sort})) {sort} (fp.mul RNE x y)"),
