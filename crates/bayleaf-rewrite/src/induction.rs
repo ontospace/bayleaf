@@ -4,7 +4,7 @@ use bayleaf_core::Span;
 use bayleaf_resolve::{
     DefId, FunctionHir, LocalId, MethodHir, ResolvedProgram, Ty, TypedAssignLhs, TypedAssignRhs,
     TypedDecreases, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
-    VarDeclHir,
+    VarDeclHir, has_induction_trigger,
 };
 use bayleaf_syntax::{BinOp, MethodKind, QuantKind};
 
@@ -35,7 +35,8 @@ pub(crate) fn inject_lemma_induction_with_id(
         .filter(|d| d.is_codatatype)
         .map(|d| d.id)
         .collect();
-    for m in &mut prog.methods {
+    let mut hypotheses = Vec::new();
+    for (index, m) in prog.methods.iter().enumerate() {
         if m.kind != MethodKind::Lemma
             || m.induction_disabled
             || m.ensures.is_empty()
@@ -50,10 +51,8 @@ pub(crate) fn inject_lemma_induction_with_id(
         }
         if !m.induction_vars.is_empty() {
             let patterns = prog.induction_triggers.get(&m.id).map(Vec::as_slice);
-            if let Some(ih) = named_induction(m, patterns, next_id)
-                && let Some(body) = &mut m.body
-            {
-                body.insert(0, ih);
+            if let Some(ih) = named_induction(m, patterns, next_id) {
+                hypotheses.push((index, ih));
             }
             continue;
         }
@@ -90,17 +89,30 @@ pub(crate) fn inject_lemma_induction_with_id(
         if !force_all && !has_rec_call {
             continue;
         }
+        // Implicit induction requires a trigger over the actual induction variables.
+        // Patterns that need a fresh matching-loop variable cannot instantiate the hypothesis.
+        let may_infer = |binders: &[LocalId]| {
+            prog.requested_induction.contains(&m.id)
+                || has_induction_trigger(prog, binders, &m.requires, &m.ensures)
+        };
         if let Some(ih) = build_induction_assumption(
             m,
             &recursive_fns,
             &codatatypes,
-            &prefix_k_locals,
-            &rec_arg_locals,
+            &InductionLocals {
+                prefix: &prefix_k_locals,
+                recursive_args: &rec_arg_locals,
+            },
             force_all,
             next_id,
-        ) && let Some(body) = &mut m.body
-        {
-            body.insert(0, ih);
+            may_infer,
+        ) {
+            hypotheses.push((index, ih));
+        }
+    }
+    for (index, hypothesis) in hypotheses {
+        if let Some(body) = &mut prog.methods[index].body {
+            body.insert(0, hypothesis);
         }
     }
 }
@@ -1344,10 +1356,9 @@ fn build_multi_param_induction_assumption(
     metric: &InductionMetric,
     lex_indices: &[usize],
     next_id: &mut u32,
+    may_infer: impl FnOnce(&[LocalId]) -> bool,
 ) -> Option<TypedStmt> {
     let sp = m.span;
-    let mut binders = Vec::with_capacity(m.params.len());
-    let mut sub_map = HashMap::new();
     let quantify_only_lex = lex_indices.len() >= 2
         && lex_indices.iter().any(|&i| {
             matches!(
@@ -1355,16 +1366,26 @@ fn build_multi_param_induction_assumption(
                 Ty::Set(_) | Ty::MultiSet(_) | Ty::Bool | Ty::Map(..)
             )
         });
-    for (i, p) in m.params.iter().enumerate() {
-        if quantify_only_lex && !lex_indices.contains(&i) {
-            continue;
-        }
-        if matches!(p.ty.unwrap_subset_base(), Ty::Arrow { .. })
-            && p.id != param.id
-            && !lex_indices.iter().any(|&j| m.params[j].id == p.id)
-        {
-            continue;
-        }
+    let params: Vec<_> = m
+        .params
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let in_measure = lex_indices.contains(i);
+            in_measure
+                || (!quantify_only_lex
+                    && (p.id == param.id || !matches!(p.ty.unwrap_subset_base(), Ty::Arrow { .. })))
+        })
+        .map(|(_, p)| p)
+        .collect();
+    let selected: Vec<_> = params.iter().map(|p| p.id).collect();
+    if !may_infer(&selected) {
+        return None;
+    }
+
+    let mut binders = Vec::with_capacity(params.len());
+    let mut sub_map = HashMap::new();
+    for p in params {
         let pid = LocalId(*next_id);
         *next_id = next_id.saturating_add(1);
         let pvar = ghost_var(pid, format!("_ind_{}", p.name), p.ty.clone(), sp);
@@ -1592,21 +1613,40 @@ fn sequence_lengths(expr: &TypedExpr, target: LocalId, direct: &mut bool, expand
     });
 }
 
+struct InductionLocals<'a> {
+    prefix: &'a HashSet<LocalId>,
+    recursive_args: &'a HashSet<LocalId>,
+}
+
 fn build_induction_assumption(
     m: &MethodHir,
     rec_fns: &HashSet<DefId>,
     codatatypes: &HashSet<DefId>,
-    prefix_k_locals: &HashSet<LocalId>,
-    rec_arg_locals: &HashSet<LocalId>,
+    locals: &InductionLocals<'_>,
     force_all: bool,
     next_id: &mut u32,
+    may_infer: impl FnOnce(&[LocalId]) -> bool,
 ) -> Option<TypedStmt> {
+    let InductionLocals {
+        prefix: prefix_k_locals,
+        recursive_args: rec_arg_locals,
+    } = locals;
     let sp = m.span;
     let (idx, metric) = select_induction_param_and_lt(m, prefix_k_locals, rec_arg_locals)?;
     let param = &m.params[idx];
     if should_use_multi_param_induction(m, codatatypes, rec_arg_locals, force_all) {
         let lex_indices = lex_induction_indices(m, prefix_k_locals, rec_arg_locals);
-        return build_multi_param_induction_assumption(m, param, &metric, &lex_indices, next_id);
+        return build_multi_param_induction_assumption(
+            m,
+            param,
+            &metric,
+            &lex_indices,
+            next_id,
+            may_infer,
+        );
+    }
+    if !may_infer(&[param.id]) {
+        return None;
     }
 
     let prime_id = LocalId(*next_id);

@@ -1690,7 +1690,11 @@ fn resolve_lemma_induction(
     let Some(attr) = decl.attrs.iter().find(|a| a.name == "induction") else {
         return Vec::new();
     };
-    if !m.is_ghost || !m.returns.is_empty() || attr.args.is_empty() {
+    if !m.is_ghost || !m.returns.is_empty() {
+        return Vec::new();
+    }
+    if attr.args.is_empty() || matches!(attr.args.as_slice(), [Expr::BoolLit(true, _)]) {
+        ctx.program.requested_induction.insert(m.id);
         return Vec::new();
     }
     let mut params = m.params.iter();
@@ -1717,7 +1721,7 @@ fn resolve_lemma_induction(
             })
             .collect();
         ctx.program.induction_triggers.insert(m.id, groups);
-    } else if !super::triggers::has_induction_trigger(ctx, &binders, requires, ensures) {
+    } else if !super::triggers::has_induction_trigger(&ctx.program, &binders, requires, ensures) {
         ctx.program.induction_triggers.insert(m.id, Vec::new());
         if !has_attr(&decl.attrs, "nowarn") {
             let span = decl.name.as_ref().map_or(decl.span, |n| n.span);

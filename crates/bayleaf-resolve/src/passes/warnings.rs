@@ -9,8 +9,8 @@ use bayleaf_syntax::{
 };
 
 use crate::model::hir::{
-    FieldHir, FunctionHir, MethodHir, SpecClauseHir, TypedDecreases, TypedExpr, TypedExprKind,
-    TypedStmt, TypedStmtKind, VarDeclHir,
+    FieldHir, FunctionHir, MethodHir, ResolvedProgram, SpecClauseHir, TypedDecreases, TypedExpr,
+    TypedExprKind, TypedStmt, TypedStmtKind, VarDeclHir,
 };
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
@@ -570,7 +570,7 @@ impl Finder<'_> {
             ),
             _ => return,
         };
-        let mut free = FreeVars::new(self.ctx);
+        let mut free = FreeVars::new(&self.ctx.program);
         bounds
             .into_iter()
             .flatten()
@@ -754,7 +754,7 @@ impl HirVisitor for Finder<'_> {
             (triggers.iter().flatten()).for_each(|e| self.visit_expr(e));
         }
         if let TypedExprKind::Old { expr: value, .. } = &expr.kind
-            && !reads_heap(self.ctx, value)
+            && !reads_heap(&self.ctx.program, value)
         {
             self.found.linter.push(Diagnostic::warning(
                 keyword(expr.span, "old"),
@@ -827,25 +827,31 @@ pub fn has_known_conclusion(body: &BlockStmt) -> bool {
 }
 
 /// Is this a field that `var` declares? A constant and a part of a datatype do not change.
-fn is_mutable_field(ctx: &ResolverCtx, receiver: &Ty, owner: Option<DefId>, name: &str) -> bool {
+fn is_mutable_field(
+    program: &ResolvedProgram,
+    receiver: &Ty,
+    owner: Option<DefId>,
+    name: &str,
+) -> bool {
     let owner = owner.or(match receiver {
         Ty::Class { id, .. } | Ty::Trait { id, .. } => Some(*id),
         _ => None,
     });
     let has = |fields: &[FieldHir]| fields.iter().any(|field| field.name == name);
-    if let Some(class) = owner.and_then(|id| ctx.class_decl(id))
+    if let Some(class) = owner.and_then(|id| program.find_class(id))
         && has(&class.fields)
     {
         return !class.immutable_fields.iter().any(|field| field == name);
     }
-    let is_reference = |id: &DefId| ctx.class_decl(*id).is_some() || ctx.trait_decl(*id).is_some();
-    owner.as_ref().is_some_and(is_reference) && ctx.program.traits.iter().any(|t| has(&t.fields))
+    let is_reference =
+        |id: &DefId| program.find_class(*id).is_some() || program.find_trait(*id).is_some();
+    owner.as_ref().is_some_and(is_reference) && program.traits.iter().any(|t| has(&t.fields))
 }
 
 /// Does the value of an expression in `old` depend on the heap?
 #[must_use]
-pub fn reads_heap(ctx: &ResolverCtx, value: &TypedExpr) -> bool {
-    let mut free = FreeVars::new(ctx);
+pub fn reads_heap(program: &ResolvedProgram, value: &TypedExpr) -> bool {
+    let mut free = FreeVars::new(program);
     free.has_statements = true;
     free.visit_expr(value);
     free.uses_heap
@@ -855,16 +861,16 @@ pub fn reads_heap(ctx: &ResolverCtx, value: &TypedExpr) -> bool {
 struct FreeVars<'a> {
     /// Whether to look at the statements in expressions.
     has_statements: bool,
-    ctx: &'a ResolverCtx,
+    program: &'a ResolvedProgram,
     vars: Vec<(LocalId, String)>,
     uses_heap: bool,
 }
 
 impl<'a> FreeVars<'a> {
-    const fn new(ctx: &'a ResolverCtx) -> Self {
+    const fn new(program: &'a ResolvedProgram) -> Self {
         Self {
             has_statements: false,
-            ctx,
+            program,
             vars: Vec::new(),
             uses_heap: false,
         }
@@ -884,7 +890,7 @@ impl HirVisitor for FreeVars<'_> {
                 receiver,
                 owner,
                 field,
-            } => self.uses_heap |= is_mutable_field(self.ctx, &receiver.ty, *owner, field),
+            } => self.uses_heap |= is_mutable_field(self.program, &receiver.ty, *owner, field),
             TypedExprKind::MemLoc { .. }
             | TypedExprKind::Apply { .. }
             | TypedExprKind::ArrowRequires { .. }
@@ -895,8 +901,8 @@ impl HirVisitor for FreeVars<'_> {
             | TypedExprKind::Slice { receiver, .. }
             | TypedExprKind::IndexUpdate { receiver, .. } => self.uses_heap |= is_array(receiver),
             TypedExprKind::FunctionCall { func, .. } => {
-                self.uses_heap |=
-                    (self.ctx.function(*func)).is_none_or(|f| f.reads_star || !f.reads.is_empty());
+                self.uses_heap |= (self.program.find_function(*func))
+                    .is_none_or(|f| f.reads_star || !f.reads.is_empty());
             }
             TypedExprKind::Old { .. } => {
                 // The value inside is that of another heap.

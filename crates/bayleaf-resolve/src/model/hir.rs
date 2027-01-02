@@ -1177,6 +1177,8 @@ pub struct ResolvedProgram {
     /// must be emitted without patterns, even when normal quantifier rewriting could
     /// introduce new bound variables to obtain one.
     pub induction_triggers: std::collections::HashMap<DefId, Vec<Vec<TypedExpr>>>,
+    /// Lemmas that request automatic selection with an empty or true induction attribute.
+    pub requested_induction: std::collections::HashSet<DefId>,
     pub type_param_bounds: std::collections::HashMap<u32, Vec<Ty>>,
     pub type_param_variances: std::collections::HashMap<u32, bayleaf_syntax::TypeVariance>,
     /// The traits whose values are not all references. They are not subtypes of `object`.
@@ -1315,6 +1317,7 @@ macro_rules! find_declaration {
 
 find_declaration! {
     find_class, classes, ClassHir;
+    find_function, functions, FunctionHir;
     find_trait, traits, TraitHir;
     find_datatype, datatypes, DatatypeHir;
     find_newtype, newtypes, NewtypeHir;

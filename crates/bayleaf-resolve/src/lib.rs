@@ -17,6 +17,7 @@ use passes::decl_resolve::{
     resolve_type_synonyms_and_subsets,
 };
 use passes::stmt_resolve::resolve_all_bodies;
+pub use passes::triggers::has_induction_trigger;
 pub use passes::{decl_resolve, expr_resolve, pretype, stmt_resolve};
 
 fn new_context(opts: &DafnyOptions) -> ResolverCtx {

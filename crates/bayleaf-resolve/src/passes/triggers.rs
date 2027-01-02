@@ -14,8 +14,9 @@ use bayleaf_syntax::{BinOp, CompKind, FunctionKind, MethodKind, QuantKind, UnOp}
 
 use super::warnings::reads_heap;
 use crate::model::hir::{
-    MapMemberKind, MethodHir, SpecClauseHir, TypedAssignLhs, TypedAssignRhs, TypedCalcLine,
-    TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+    MapMemberKind, MethodHir, ResolvedProgram, SpecClauseHir, TypedAssignLhs, TypedAssignRhs,
+    TypedCalcLine, TypedExpr, TypedExprKind, TypedPattern, TypedStmt, TypedStmtKind, TypedVarInit,
+    VarDeclHir,
 };
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, LocalId, Ty};
@@ -691,7 +692,7 @@ const fn is_integer(ty: &Ty) -> bool {
 
 /// Makes the nodes of expressions.
 struct Builder<'a, 'p> {
-    ctx: &'a ResolverCtx,
+    program: &'a ResolvedProgram,
     pool: &'p mut Pool,
     /// The values of the variables of `var x := e; ...`, which Dafny puts in their places.
     values: HashMap<LocalId, Id>,
@@ -839,7 +840,7 @@ impl Builder<'_, '_> {
                 self.build_parts(expr, Head::Cast(to.clone()), class)
             }
             K::Old { at_label, expr } => {
-                let class = if reads_heap(self.ctx, expr) {
+                let class = if reads_heap(self.program, expr) {
                     Class::Old
                 } else {
                     Class::Killer
@@ -1116,7 +1117,7 @@ impl<'a> Finder<'a> {
         }
         let mut pool = Pool::default();
         let mut builder = Builder {
-            ctx: self.ctx,
+            program: &self.ctx.program,
             pool: &mut pool,
             values: HashMap::default(),
             parts: Vec::new(),
@@ -1586,14 +1587,14 @@ fn forall_assign_terms(binders: &[VarDeclHir], body: &[TypedStmt]) -> Vec<TypedE
 /// rejects patterns that need fresh binders from a matching-loop rewrite.
 #[must_use]
 pub fn has_induction_trigger(
-    ctx: &ResolverCtx,
+    program: &ResolvedProgram,
     binders: &[LocalId],
     requires: &[SpecClauseHir],
     ensures: &[SpecClauseHir],
 ) -> bool {
     let mut pool = Pool::default();
     let mut builder = Builder {
-        ctx,
+        program,
         pool: &mut pool,
         values: HashMap::default(),
         parts: Vec::new(),
