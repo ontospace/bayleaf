@@ -99,6 +99,8 @@ pub struct LowerCtx<'a> {
     handle_types: Vec<(String, i64)>,
     uses_lambda_facts: std::cell::Cell<bool>,
     pub reads_arities: BTreeSet<usize>,
+    /// Handle constructors emitted for first-class `f.reads` and `f.requires`.
+    member_handles: BTreeSet<String>,
     pub(crate) cur_reads_frames: Option<Rc<reads::ReadsFrame>>,
     pub cur_reads_star_star: bool,
     /// In the postcondition of a function with a body, where Dafny does not check `reads`.
@@ -734,6 +736,7 @@ impl<'a> LowerCtx<'a> {
             handle_types: Vec::new(),
             uses_lambda_facts: std::cell::Cell::new(false),
             reads_arities: BTreeSet::new(),
+            member_handles: BTreeSet::new(),
             cur_reads_frames: None,
             cur_reads_star_star: false,
             skips_reads_checks: false,

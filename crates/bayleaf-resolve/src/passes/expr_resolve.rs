@@ -1084,7 +1084,10 @@ fn resolve_expr_inner(
             open,
             span,
         } => {
-            if callee_name(callee).is_some() {
+            if let Expr::Paren(_, at) = callee.as_ref() {
+                ctx.call_tokens
+                    .insert(*span, Span::new(at.file, at.start, at.start + 1));
+            } else if callee_name(callee).is_some() {
                 ctx.call_tokens.insert(*span, *open);
             }
             let value = resolve_apply_expr(ctx, scope, callee, args, *span, expected);

@@ -2750,6 +2750,13 @@ fn lower_slice_expr<S: BuildHasher + Clone>(
     }
 }
 
+fn arrow_member_arity(ty: &Ty, field: &str) -> Option<usize> {
+    match ty.unwrap_subset_base() {
+        Ty::Arrow { params, .. } if matches!(field, "reads" | "requires") => Some(params.len()),
+        _ => None,
+    }
+}
+
 fn lower_field_read_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr_ty: &Ty,
@@ -2760,15 +2767,14 @@ fn lower_field_read_expr<S: BuildHasher + Clone>(
     fuel: Option<BoogieExpr>,
 ) -> BoogieExpr {
     let lr = lower_expr(ctx, receiver, env, fuel);
-    if matches!(receiver.ty.unwrap_subset_base(), Ty::Arrow { .. }) && field == "reads" {
-        return if matches!(expr_ty.unwrap_subset_base(), Ty::Set(_) | Ty::ISet(_)) {
-            BoogieExpr::app(
+    if let Some(arity) = arrow_member_arity(&receiver.ty, field) {
+        if field == "reads" && matches!(expr_ty.unwrap_subset_base(), Ty::Set(_) | Ty::ISet(_)) {
+            return BoogieExpr::app(
                 ensure_reads_decl(ctx, 0),
                 vec![ctx.arrow_heap(receiver), lr],
-            )
-        } else {
-            lr
-        };
+            );
+        }
+        return lower_member_handle(ctx, arity, field, lr);
     }
     if matches!(receiver.ty.unwrap_newtype_and_subset_base(), Ty::Ordinal) {
         return match field {
@@ -3368,6 +3374,73 @@ pub(crate) fn ensure_reads_decl(ctx: &mut LowerCtx<'_>, arity: usize) -> String 
     )
 }
 
+/// The value of `f.requires` or `f.reads` captures the function, not the
+/// current heap. Each application supplies its own heap and arguments.
+fn lower_member_handle(
+    ctx: &mut LowerCtx<'_>,
+    arity: usize,
+    member: &str,
+    value: BoogieExpr,
+) -> BoogieExpr {
+    let is_requires = member == "requires";
+    let selector = if is_requires { "Requires" } else { "Reads" };
+    let name = format!("{selector}{arity}#Handle");
+    let result = BoogieExpr::app(&name, vec![value]);
+    if !ctx.member_handles.insert(name.clone()) {
+        return result;
+    }
+    let apply = ensure_apply_decl(ctx, arity);
+    let requires = ensure_requires_decl(ctx, arity);
+    let reads = ensure_reads_decl(ctx, arity);
+    ctx.decls.push(BoogieDecl::Function {
+        name: name.clone(),
+        params: vec![("f".to_owned(), BoogieSort::Handle)],
+        ret: BoogieSort::Handle,
+        body: None,
+        uses: vec![name.clone()],
+    });
+    let mut vars = vec![
+        ("$heap".to_owned(), BoogieSort::Heap),
+        ("$f".to_owned(), BoogieSort::Handle),
+    ];
+    let mut base = vec![BoogieExpr::var("$heap"), BoogieExpr::var("$f")];
+    for i in 0..arity {
+        let formal = format!("$arg{i}");
+        base.push(BoogieExpr::var(&formal));
+        vars.push((formal, BoogieSort::Box));
+    }
+    let mut projected = base.clone();
+    projected[1] = BoogieExpr::app(&name, vec![base[1].clone()]);
+    let pre = BoogieExpr::app(&requires, base.clone());
+    let frame = BoogieExpr::app(&reads, base);
+    let (output, domain) = if is_requires {
+        (
+            ctx.box_expr(pre.clone(), &Ty::Bool),
+            BoogieExpr::BoolLit(true),
+        )
+    } else {
+        let set = Ty::Set(Box::new(Ty::Object { nullable: true }));
+        (ctx.box_expr(frame.clone(), &set), pre.clone())
+    };
+    for (symbol, value) in [(&apply, output), (&requires, domain), (&reads, frame)] {
+        let lhs = BoogieExpr::app(symbol, projected.clone());
+        let equality = BoogieExpr::eq(lhs.clone(), value);
+        // The projected function's read set is specified only inside
+        // the original function's domain, even for f.requires.
+        let body = if symbol == &reads {
+            BoogieExpr::implies(pre.clone(), equality)
+        } else {
+            equality
+        };
+        ctx.decls.push(BoogieDecl::GatedAxiom {
+            expr: BoogieExpr::forall(vars.clone(), vec![vec![lhs]], None, body),
+            gate: name.clone(),
+            uses: vec![symbol.clone()],
+        });
+    }
+    result
+}
+
 fn is_fresh_ref_expr(old_h: &BoogieExpr, r: BoogieExpr) -> BoogieExpr {
     BoogieExpr::and(
         BoogieExpr::neq(r.clone(), BoogieExpr::var("null")),
@@ -3576,6 +3649,7 @@ fn emit_handle_reads_axiom<S: BuildHasher + Clone>(
     reads_arity: usize,
     qvars: Vec<(String, BoogieSort)>,
     apply_args: Vec<BoogieExpr>,
+    precondition: &BoogieExpr,
     reads: &[TypedExpr],
     reads_star: bool,
     axiom_env: &HashMap<LocalId, BoogieExpr, S>,
@@ -3588,6 +3662,16 @@ fn emit_handle_reads_axiom<S: BuildHasher + Clone>(
         return;
     }
     let reads_call = BoogieExpr::app(&reads_fn, apply_args);
+    // A declared frame can itself read mutable fields. Its expression
+    // was checked only under the function's precondition. Defining it in
+    // every heap can contradict frame stability when the call is invalid.
+    let define = |fact| {
+        if reads.is_empty() || matches!(precondition, BoogieExpr::BoolLit(true)) {
+            fact
+        } else {
+            BoogieExpr::implies(precondition.clone(), fact)
+        }
+    };
     let frames: Vec<(BoogieExpr, Ty)> = reads
         .iter()
         .map(|r| lower_frame_expr(ctx, r, axiom_env, fuel.cloned()))
@@ -3598,7 +3682,7 @@ fn emit_handle_reads_axiom<S: BuildHasher + Clone>(
                 qvars,
                 vec![vec![reads_call.clone()]],
                 None,
-                BoogieExpr::eq(reads_call, set_expr),
+                define(BoogieExpr::eq(reads_call, set_expr)),
             ),
             uses: base_uses,
         });
@@ -3615,7 +3699,11 @@ fn emit_handle_reads_axiom<S: BuildHasher + Clone>(
                 rq,
                 vec![vec![mem.clone()]],
                 None,
-                BoogieExpr::bin(BBinOp::Equiv, mem, obj_in_lowered_frames(ctx, &o, &frames)),
+                define(BoogieExpr::bin(
+                    BBinOp::Equiv,
+                    mem,
+                    obj_in_lowered_frames(ctx, &o, &frames),
+                )),
             ),
             uses: base_uses,
         });
@@ -3716,7 +3804,7 @@ fn emit_fn_handle_member_axioms(
             qvars.clone(),
             vec![vec![req_call.clone()]],
             None,
-            BoogieExpr::eq(req_call, f_req_call),
+            BoogieExpr::eq(req_call, f_req_call.clone()),
         ),
         uses: req_uses,
     });
@@ -3726,6 +3814,7 @@ fn emit_fn_handle_member_axioms(
         f.params.len(),
         qvars,
         apply_args,
+        &f_req_call,
         &f.reads,
         f.reads_star,
         param_env,
@@ -4564,7 +4653,7 @@ fn emit_lambda_member_axioms<S: BuildHasher + Clone>(
             qvars.clone(),
             vec![vec![req_call.clone()]],
             None,
-            BoogieExpr::implies(req_expr, req_call),
+            BoogieExpr::implies(req_expr.clone(), req_call),
         ),
         uses: req_uses,
     });
@@ -4574,6 +4663,7 @@ fn emit_lambda_member_axioms<S: BuildHasher + Clone>(
         params.len(),
         qvars,
         apply_args,
+        &req_expr,
         reads,
         reads_star,
         &inner_env,
@@ -10802,7 +10892,16 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
     fuel: Option<&BoogieExpr>,
     out: &mut Vec<WfItem>,
 ) {
-    if let Some(call) = function_member_call(expr) {
+    // A parenthesized callee starts at its own opening parenthesis.
+    let parenthesis = ctx
+        .prog
+        .program
+        .call_tokens
+        .get(&expr.span)
+        .copied()
+        .filter(|token| token.start == expr.span.start);
+    if let Some(mut call) = function_member_call(expr) {
+        call.span = parenthesis.unwrap_or(call.span);
         wf_function_member_call(ctx, &call, env, current_fn, fuel, out);
         return;
     }
@@ -10810,7 +10909,7 @@ fn wf_apply_expr<S: BuildHasher + Clone>(
         return;
     };
     // Dafny reports the call of a function value at the function.
-    let sp = callee.span;
+    let sp = parenthesis.unwrap_or(callee.span);
     wf_application_parts(ctx, callee, args, env, current_fn, fuel, out);
     if let Ty::Arrow { kind, params, .. } = ctx.own_type(callee).unwrap_subset_base()
         && !matches!(kind, ArrowKind::Pure)
@@ -11259,7 +11358,7 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
             field,
         } => {
             wf_expr_inner(ctx, receiver, env, current_fn, fuel, out);
-            if matches!(receiver.ty.unwrap_subset_base(), Ty::Arrow { .. }) && field == "reads" {
+            if arrow_member_arity(&receiver.ty, field).is_some() {
                 return;
             }
             if matches!(receiver.ty.unwrap_newtype_and_subset_base(), Ty::Ordinal) {

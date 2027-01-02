@@ -57,7 +57,11 @@ method Star() { var x:nat := -(1+1); }
         let mut expected = String::new();
         let mut expect = |line, column, ty: &str| {
             use std::fmt::Write as _;
-            writeln!(expected, "<stdin>({line},{column}): Error: value does not satisfy the subset constraints of '{ty}'").unwrap();
+            writeln!(
+                expected,
+                "<stdin>({line},{column}): Error: value does not satisfy the subset constraints of '{ty}'"
+            )
+            .expect("diagnostic");
         };
         expect(6, 35, "nat");
         expect(8, 20, "nat");
@@ -77,13 +81,9 @@ method Star() { var x:nat := -(1+1); }
         expect(21, 28, "N");
         expect(23, 29, "nat");
         expected.push_str(if legacy {
-            "
-Dafny program verifier finished with 8 verified, 13 errors
-"
+            "\nDafny program verifier finished with 8 verified, 13 errors\n"
         } else {
-            "
-Dafny program verifier finished with 10 verified, 11 errors
-"
+            "\nDafny program verifier finished with 10 verified, 11 errors\n"
         });
         check(source, legacy, &expected);
     }
