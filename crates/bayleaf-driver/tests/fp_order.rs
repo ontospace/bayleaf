@@ -173,6 +173,116 @@ fn real_literal_casts_leave_contextual_negative_zero_unchanged() {
 }
 
 #[test]
+fn real_zero_spellings_normalize_before_the_ieee_conversion_only() {
+    for (target, zero) in [
+        ("fp32", "0.00"),
+        ("fp64", "00.000e0"),
+        ("fp32", "0_0.00_0"),
+        ("fp64", "0.00e-5100"),
+    ] {
+        let source = |guard| {
+            format!(
+                "method Example() {{
+  var p := ((-{zero}) as {target});
+  var n:{target} := -{zero};
+  assert {guard};
+}}
+"
+            )
+        };
+        succeeds(&source("n.IsNegative"), 1);
+        rejects(&source("!n.IsNegative"), "4,2");
+        // The pinned solver cannot prove the sign of the converted real.
+        rejects(&source("!p.IsNegative"), "4,2");
+    }
+}
+
+#[test]
+fn incomplete_casts_do_not_emit_partial_assignments_as_witnesses() {
+    // The cast is applied to a mathematical zero. A negative zero
+    // reported by a partial model violates that assignment. Both signs
+    // are unresolved by the pinned solver, even with model extraction.
+    for test in ["!p.IsNegative", "p.IsNegative"] {
+        let source =
+            format!("method Zero() {{\n  var p := ((-0.0) as fp32);\n  assert {test};\n}}\n");
+        assert_eq!(
+            verify(&source, &["--extract-counterexample"]),
+            (
+                ExitValue::VerificationError,
+                "<stdin>(3,2): Error: assertion could not be proved\n\nDafny program verifier finished with 0 verified, 1 error\n".to_owned()
+            )
+        );
+    }
+}
+
+#[test]
+fn labelled_casts_keep_the_false_sign_and_individual_conjuncts() {
+    let path = std::env::temp_dir().join(format!("bayleaf-cast-{}.smt2", std::process::id()));
+    let log = format!("--solver-log={}", path.display());
+    let source = "method Mixed() {
+  var half := (0.5 as fp32);
+  var p := ((-0.0) as fp32);
+  var n := -(0.0 as fp32);
+  assert fp32.Equal(half, 0.5);
+  assert fp32.Equal(p, n) && p.IsNegative && n.IsNegative;
+}
+";
+    let expected = (
+        ExitValue::VerificationError,
+        "<stdin>(5,2): Error: assertion could not be proved
+<stdin>(6,31): Error: assertion could not be proved
+<stdin>(6,47): Error: assertion could not be proved
+
+Dafny program verifier finished with 0 verified, 3 errors
+"
+        .to_owned(),
+    );
+    // The unlogged path can eliminate one duplicate well-formedness
+    // obligation. It must retain the same assertion numbering.
+    assert_eq!(verify(source, &[]), expected);
+    assert_eq!(
+        verify(source, &["--solver-option=O:smt.arith.solver=2", &log]),
+        expected
+    );
+    let script = std::fs::read_to_string(&path).expect("solver log");
+    std::fs::remove_file(path).expect("clean solver log");
+    let (labelled, complete) = script.split_once("(reset)").expect("both queries");
+    assert!(labelled.contains("(push 1)"));
+    assert!(labelled.contains("(declare-fun ControlFlow (Int Int) Int)"));
+    assert!(labelled.contains("(set-option :smt.arith.solver 2)"));
+    assert!(complete.contains("(set-option :smt.arith.solver 6)"));
+    for query in [labelled, complete] {
+        assert!(query.contains("fp.isNegative"));
+        assert!(query.contains("LitReal"));
+    }
+}
+
+#[test]
+fn native_solver_six_keeps_direct_ieee_casts() {
+    let path =
+        std::env::temp_dir().join(format!("bayleaf-native-cast-{}.smt2", std::process::id()));
+    let mut opts = parse_cli_args(["verify", "--stdin", "--no-cache", "--show-snippets:false"])
+        .expect("verify options");
+    opts.solver_log = Some(path.clone());
+    opts.solver_options.push("smt.arith.solver=6".into());
+    for (guard, expected) in [
+        ("z.IsNegative", ExitValue::Success),
+        ("!z.IsNegative", ExitValue::VerificationError),
+    ] {
+        let source = format!(
+            "method Convert() returns (r:fp64) {{\n  r := (0.5 as fp64);\n  var z:fp64 := -0.0;\n  assert {guard};\n}}\n"
+        );
+        let mut out = Vec::new();
+        assert_eq!(run_with_options(&opts, Some(source), &mut out), expected);
+        let script = std::fs::read_to_string(&path).expect("solver log");
+        std::fs::remove_file(&path).expect("clean solver log");
+        assert!(!script.contains("(declare-fun ControlFlow"));
+        assert!(script.contains("(set-option :smt.arith.solver 6)"));
+        assert!(script.contains("fp.to_real"));
+    }
+}
+
+#[test]
 fn exact_arithmetic_decides_rounding_after_an_inconclusive_order_check() {
     let source = "method Rounded() {
   var one:fp64 := 1.0;

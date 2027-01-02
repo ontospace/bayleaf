@@ -248,7 +248,13 @@ fn solve_without_z3(
                 {
                     proved_entries.push((vc_idx, 0));
                     results[vc_idx] = Some(unsat_result(vc_idx, 0, 0));
-                } else if mask.iter().any(|&ok| ok) {
+                } else if mask.iter().any(|&ok| ok)
+                    // The labelled check needs every guard, including any
+                    // repeated ones already discharged by the prover. Removing
+                    // one would change the assertion edges and the terms used
+                    // to instantiate the real-literal identity.
+                    && prepared.cast_control_query(vc_idx, opts).is_none()
+                {
                     prepared.narrow_proved_assertions(vc_idx, &mask);
                 }
             }

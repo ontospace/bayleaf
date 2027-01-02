@@ -129,6 +129,7 @@ dependencies = [
  "bayleaf-core",
  "bayleaf-vc",
  "z3",
+ "z3-src",
 ]
 
 [[package]]
@@ -497,9 +498,9 @@ dependencies = [
 
 [[package]]
 name = "z3-src"
-version = "504.1.0"
+version = "416.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fac5ca92a7c69b2aa3359eff9745299b6c53921abe376c5d2a92353c771d5dde"
+checksum = "f2af0c6527de39877cf55cb87f233016573eeeb7cf77afdc1469e4b32faef832"
 dependencies = [
  "cmake",
 ]
@@ -511,5 +512,4 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c38c58e9de00b081506ec9266daccca60bfb315d0fdd8d709317cc1b835d81c"
 dependencies = [
  "pkg-config",
- "z3-src",
 ]

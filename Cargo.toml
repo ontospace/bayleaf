@@ -55,7 +55,7 @@ bayleaf-smt = { path = "crates/bayleaf-smt", version = "0.10.4" }
 bayleaf-codegen = { path = "crates/bayleaf-codegen", version = "0.10.4" }
 bayleaf-lsp = { path = "crates/bayleaf-lsp", version = "0.10.4" }
 bayleaf-driver = { path = "crates/bayleaf-driver", version = "0.10.4" }
-z3 = { version = "0.25.2", features = ["vendored"] }
+z3 = "=0.25.2"
 
 [workspace.lints.rust]
 warnings = { level = "deny", priority = -2 }

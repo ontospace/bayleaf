@@ -2676,10 +2676,19 @@ fn lower_unary_expr<S: BuildHasher + Clone>(
         UnOp::Neg => match inner.ty.unwrap_newtype_and_subset_base() {
             Ty::Fp32 => BoogieExpr::app("fp32_neg", vec![li]),
             Ty::Fp64 => BoogieExpr::app("fp64_neg", vec![li]),
-            Ty::Real if is_lit_real(&li) => BoogieExpr::app(
-                "LitReal",
-                vec![BoogieExpr::Unary(BUnOp::Neg, Box::new(unwrap_lit_real(li)))],
-            ),
+            Ty::Real if is_lit_real(&li) => {
+                // Mathematical reals have only one zero. Preserve the IEEE
+                // negations above when the conversion precedes the minus.
+                // lower_real_lit strips digit separators and expand_real_decimal
+                // canonicalizes every all-zero mantissa, regardless of exponent.
+                let value = unwrap_lit_real(li);
+                let negated = if matches!(&value, BoogieExpr::RealLit(s) if s == "0.0") {
+                    value
+                } else {
+                    BoogieExpr::Unary(BUnOp::Neg, Box::new(value))
+                };
+                BoogieExpr::app("LitReal", vec![negated])
+            }
             _ => BoogieExpr::Unary(if is_bv { BUnOp::BvNeg } else { BUnOp::Neg }, Box::new(li)),
         },
         UnOp::BitNot => {

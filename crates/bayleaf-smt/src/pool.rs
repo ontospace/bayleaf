@@ -194,29 +194,45 @@ pub fn solve_vcs_detailed(vcs: &[VerificationCondition], opts: &DafnyOptions) ->
     solve_queries(vcs, &[], opts)
 }
 
-/// With a solver log, emit the same order proof attempt as the lazy path.
-/// Log the complete native script as well for counterexample replay.
+pub(crate) struct Projections {
+    order: Option<String>,
+    control: Option<bayleaf_vc::smt2_control::Query>,
+}
+
+/// Use the same diagnostic query with and without a solver log. Keep the
+/// order-only proof attempt and the complete replay query separate.
 pub(super) fn solve_prepared_queries(
     prepared: &bayleaf_vc::PreparedVerification<'_>,
     opts: &DafnyOptions,
 ) -> SolveReport {
-    if opts.solver_log.is_none() || !can_use_inproc_wp(opts) {
+    if !can_use_cast_control(opts) {
         return solve_vcs_detailed(&prepared.vcs, opts);
     }
-    let orders: Vec<_> = (0..prepared.vcs.len())
-        .map(|idx| prepared.vc_fp_order_smt2(idx, opts))
+    let use_order = opts.solver_log.is_some() && can_use_inproc_wp(opts);
+    let projections: Vec<_> = (0..prepared.vcs.len())
+        .map(|idx| Projections {
+            order: use_order
+                .then(|| prepared.vc_fp_order_smt2(idx, opts))
+                .flatten(),
+            control: prepared.cast_control_query(idx, opts),
+        })
         .collect();
-    solve_queries(&prepared.vcs, &orders, opts)
+    solve_queries(&prepared.vcs, &projections, opts)
 }
 
-fn log_queries(vcs: &[VerificationCondition], orders: &[Option<String>], opts: &DafnyOptions) {
+fn log_queries(vcs: &[VerificationCondition], projections: &[Projections], opts: &DafnyOptions) {
     if let Some(log_path) = &opts.solver_log {
         let mut combined = String::new();
         for (idx, vc) in vcs.iter().enumerate() {
             combined.push_str("; --- ");
             combined.push_str(&vc.name);
             combined.push_str(" ---\n");
-            if let Some(Some(order)) = orders.get(idx) {
+            if let Some(query) = projections.get(idx).and_then(|p| p.control.as_ref()) {
+                combined.push_str("; Labelled IEEE condition for unresolved assertions\n");
+                combined.push_str(&query.script);
+                combined.push_str("(reset)\n; Complete IEEE query\n");
+            }
+            if let Some(order) = projections.get(idx).and_then(|p| p.order.as_ref()) {
                 combined
                     .push_str("; Floating-point order projection, only unsat proves the goal\n");
                 combined.push_str(order);
@@ -236,10 +252,10 @@ fn log_queries(vcs: &[VerificationCondition], orders: &[Option<String>], opts: &
 
 fn solve_queries(
     vcs: &[VerificationCondition],
-    orders: &[Option<String>],
+    projections: &[Projections],
     opts: &DafnyOptions,
 ) -> SolveReport {
-    log_queries(vcs, orders, opts);
+    log_queries(vcs, projections, opts);
     if vcs.is_empty() {
         return SolveReport {
             verdict: SolverVerdict::Unsat,
@@ -303,7 +319,7 @@ fn solve_queries(
     let ext_path = external_z3.as_deref();
     run_workers(worker_count, || {
         run_vc_worker(
-            (vcs, orders),
+            (vcs, projections),
             &order,
             &next_pos,
             &slots,
@@ -351,13 +367,19 @@ fn check_wp(
         .resource_limit
         .and_then(|r| (r > 0).then(|| u32::try_from(r).unwrap_or(u32::MAX)))
         .unwrap_or(WP_FAST_RLIMIT);
+    // A diagnostic attempt on this same VC may already have spent
+    // part of the user's deadline.
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let cap = opts
         .effective_verification_time_limit(time_limit)
         .map_or(WP_FAST_TIMEOUT_MS, |s| {
-            u32::try_from(s.saturating_mul(1000))
+            u32::try_from(s.saturating_mul(1000).saturating_sub(elapsed_ms))
                 .unwrap_or(u32::MAX)
                 .min(WP_FAST_TIMEOUT_MS)
         });
+    if cap == 0 {
+        return None;
+    }
     let limits = QueryLimits {
         rlimit,
         timeout_ms: Some(cap),
@@ -378,7 +400,7 @@ fn check_wp(
 
 /// Drain `order`, answering each VC from the cache, external Z3, or in-process Z3.
 pub(crate) fn run_vc_worker(
-    (vcs, projections): (&[VerificationCondition], &[Option<String>]),
+    (vcs, projections): (&[VerificationCondition], &[Projections]),
     order: &[usize],
     next_pos: &AtomicUsize,
     slots: &[OnceLock<VcSolveResult>],
@@ -401,7 +423,14 @@ pub(crate) fn run_vc_worker(
             let _ = slots[vc_idx].set(res);
             continue;
         }
-        let projection = projections.get(vc_idx).and_then(Option::as_deref);
+        let control = projections.get(vc_idx).and_then(|p| p.control.as_ref());
+        if let Some(query) = control
+            && let Some(result) = crate::inproc_control::unresolved(query, vc_idx, started)
+        {
+            let _ = slots[vc_idx].set(result);
+            continue;
+        }
+        let projection = projections.get(vc_idx).and_then(|p| p.order.as_deref());
         if let Some(script) = projection
             && let Some(result) = check_wp(script, opts, vc.time_limit, vc_idx, started)
         {
@@ -419,7 +448,11 @@ pub(crate) fn run_vc_worker(
                         &vc.smt2,
                         &checks,
                         opts.extract_counterexample,
-                        projection.map_or_else(Instant::now, |_| started),
+                        if projection.is_some() || control.is_some() {
+                            started
+                        } else {
+                            Instant::now()
+                        },
                     )
                 }))
             },
@@ -667,16 +700,33 @@ pub fn can_use_ast_path(opts: &DafnyOptions) -> bool {
 }
 
 fn can_use_inproc_wp(opts: &DafnyOptions) -> bool {
-    explicit_external_z3(opts).is_none()
-        && opts.solver_option_error.is_none()
-        && !opts.strict_fresh_solver
-        && !opts.needs_unsat_cores()
+    can_project(opts)
         // The WP, batch and complete scripts all emit this setting. CLI
         // parsing strips O:, while API callers may supply it directly.
         // Check every option, including earlier overridden settings.
         && opts.solver_options.iter().all(|option| {
             matches!(option.as_str(), "smt.arith.solver=6" | "O:smt.arith.solver=6")
         })
+}
+
+fn can_use_cast_control(opts: &DafnyOptions) -> bool {
+    can_project(opts)
+        && opts.solver_options.iter().all(|option| {
+            matches!(
+                option.as_str(),
+                "smt.arith.solver=2"
+                    | "O:smt.arith.solver=2"
+                    | "smt.arith.solver=6"
+                    | "O:smt.arith.solver=6"
+            )
+        })
+}
+
+fn can_project(opts: &DafnyOptions) -> bool {
+    explicit_external_z3(opts).is_none()
+        && opts.solver_option_error.is_none()
+        && !opts.strict_fresh_solver
+        && !opts.needs_unsat_cores()
         && opts.boogie_options.is_empty()
         && opts.resource_limit.is_none()
 }
@@ -918,6 +968,13 @@ pub fn solve_vcs_cached_with(
                 miss_cnt.fetch_add(1, Ordering::Relaxed);
             }
             let vc = &prepared.vcs[vc_idx];
+            if let Some(query) = prepared.cast_control_query(vc_idx, opts)
+                && let Some(result) = crate::inproc_control::unresolved(&query, vc_idx, started)
+            {
+                ok_cnt.fetch_add(1, Ordering::Relaxed);
+                let _ = slots[local_idx].set(result);
+                continue;
+            }
             // Fast path: try the polarity-pure backward WP query first with a bounded cap and
             // no model generation. Only `Unsat` short-circuits; anything else falls back to
             // `strategy::solve` so assertion splitting and user limits keep exact Dafny semantics.

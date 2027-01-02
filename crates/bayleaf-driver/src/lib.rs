@@ -916,7 +916,8 @@ fn verify_boogie_collecting_logs_with_deps(
                 .map(|a| format_assert_desc(a, sources))
                 .collect();
 
-            let mut failing: Vec<usize> = if res.status != Z3Status::Sat {
+            let unresolved = res.status == Z3Status::Unknown && !res.failing_assertions.is_empty();
+            let mut failing: Vec<usize> = if res.status != Z3Status::Sat && !unresolved {
                 Vec::new()
             } else if res.failing_assertions.is_empty() {
                 (0..vc.assertions.len().min(1)).collect()
@@ -933,7 +934,16 @@ fn verify_boogie_collecting_logs_with_deps(
 
             let outcome = match res.status {
                 Z3Status::Unsat => LogMemberOutcome::Correct,
-                Z3Status::Sat => {
+                Z3Status::Unknown if !unresolved => {
+                    error_count += 1;
+                    let msg = res
+                        .error_detail
+                        .clone()
+                        .unwrap_or_else(|| "Verification inconclusive".to_owned());
+                    task_diags.push(Diagnostic::error(task_location(vc), msg));
+                    LogMemberOutcome::Inconclusive
+                }
+                Z3Status::Sat | Z3Status::Unknown => {
                     if opts.error_limit == 0 || proc_errors < opts.error_limit {
                         let mut vc_errors = 0_usize;
                         let selected = bayleaf_smt::limited_failures(
@@ -993,7 +1003,11 @@ fn verify_boogie_collecting_logs_with_deps(
                             examples.push(ce);
                         }
                     }
-                    LogMemberOutcome::Errors
+                    if unresolved {
+                        LogMemberOutcome::Inconclusive
+                    } else {
+                        LogMemberOutcome::Errors
+                    }
                 }
                 Z3Status::TimedOut => {
                     timeout_count += 1;
@@ -1008,15 +1022,6 @@ fn verify_boogie_collecting_logs_with_deps(
                     let msg = format!("Verification out of resource ({})", vc.member_name);
                     task_diags.push(Diagnostic::error(task_location(vc), msg));
                     LogMemberOutcome::OutOfResource
-                }
-                Z3Status::Unknown => {
-                    error_count += 1;
-                    let msg = res
-                        .error_detail
-                        .clone()
-                        .unwrap_or_else(|| "Verification inconclusive".to_owned());
-                    task_diags.push(Diagnostic::error(task_location(vc), msg));
-                    LogMemberOutcome::Inconclusive
                 }
             };
 

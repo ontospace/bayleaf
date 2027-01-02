@@ -1,0 +1,5 @@
+[env]
+# bayleaf-smt builds and links Z3. Do not also link a locally installed
+# Z3 or select version-gated bindings based on a different executable.
+Z3_NO_PKG_CONFIG = { value = "1", force = true }
+Z3_SYS_Z3_VERSION = { value = "4.16.0", force = true }

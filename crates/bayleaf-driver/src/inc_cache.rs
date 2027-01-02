@@ -83,7 +83,7 @@ impl ProgramCache {
     #[must_use]
     pub fn program_key(opts: &DafnyOptions, z3_version: &str) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-prog-v48");
+        h.update_str("bayleaf-prog-v49");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
@@ -196,7 +196,7 @@ impl MemberCache {
     #[must_use]
     pub fn with_dir(dir: PathBuf, z3_version: &str, opts: &DafnyOptions) -> Self {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-member-v10");
+        h.update_str("bayleaf-member-v11");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
@@ -658,6 +658,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         TempDir(dir)
+    }
+
+    #[test]
+    fn solver_version_is_part_of_program_and_member_keys() {
+        let dir = temp_dir("version");
+        let opts = DafnyOptions::default();
+        let keys = |version| {
+            let member = MemberCache::with_dir(dir.join("member"), version, &opts);
+            (
+                ProgramCache::program_key(&opts, version),
+                member.key_for("A", "Impl", "hash", None),
+            )
+        };
+        let (old_program, old_member) = keys("5.4.1.0");
+        let (program, member) = keys("4.16.0.0");
+        assert_ne!(program, old_program);
+        assert_ne!(member, old_member);
     }
 
     #[test]

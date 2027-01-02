@@ -52,7 +52,7 @@ pub fn emit(
             || (matches!(assertion, BoogieExpr::BoolLit(true))
                 && matches!(here, BoogieExpr::Var(v) if v == next))
     });
-    let (mut out, start) = query_prefix(plan, pruned, cache, opts);
+    let (mut out, start) = query_prefix(plan, pruned, cache, opts, crate::smt2::QueryMode::Single);
     // The forward reachability predicates encode the paths, so we need
     // one control-flow block. Negative destinations label failed checks.
     let count = i64::try_from(checks.len()).ok()?;

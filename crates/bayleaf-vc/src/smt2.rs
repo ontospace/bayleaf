@@ -108,6 +108,11 @@ const ARRAY_MAPS: &str = "\
 /// Writes the definitions of the maps at `start` if the text after it uses them. The other queries
 /// stay without them: an unused axiom or symbol changes the order of the proof search.
 pub(super) fn insert_map_theories(out: &mut String, start: usize) {
+    insert_theories(out, start);
+    select_arithmetic_solver(out, false);
+}
+
+pub(super) fn insert_theories(out: &mut String, start: usize) {
     let uses = |name| out.get(start..).is_some_and(|text| text.contains(name));
     let (uses_heap, uses_sets, uses_multisets, uses_maps) = (
         uses("DafnyHeap"),
@@ -136,7 +141,6 @@ pub(super) fn insert_map_theories(out: &mut String, start: usize) {
         }
         out.insert_str(start, &prefix);
     }
-    select_arithmetic_solver(out, false);
 }
 
 /// Solver 2 can return a false UNSAT for nonlinear integer VCs with
@@ -145,30 +149,33 @@ pub(super) fn insert_map_theories(out: &mut String, start: usize) {
 /// fp.to_real + to_int, which can hit a solver 2 assertion. This selection
 /// changes no formula. It must include local goals and shared declarations.
 fn needs_robust_arithmetic(text: &str) -> bool {
-    text.contains("(_ FloatingPoint")
-        || (text.len() >= WIDE_NUMERAL_DIGITS
-            && (
-                // A numeral in a quoted symbol or a long numeric suffix in a
-                // member name does not change the arithmetic of the query.
-                text.as_bytes()
-                    .split(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')'))
-                    .any(|token| {
-                        if token.len() < WIDE_NUMERAL_DIGITS {
-                            return false;
-                        }
-                        let token = token.strip_prefix(b"-").unwrap_or(token);
-                        token.iter().all(|b| b.is_ascii_digit() || *b == b'.')
-                            && token
-                                .split(|b| *b == b'.')
-                                .any(|n| n.len() >= WIDE_NUMERAL_DIGITS)
-                    })
-                    || text.split("(_ bv").skip(1).any(|suffix| {
-                        suffix
-                            .as_bytes()
-                            .get(..WIDE_NUMERAL_DIGITS)
-                            .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
-                    })
-            ))
+    text.contains("(_ FloatingPoint") || has_wide_numeral(text)
+}
+
+pub(super) fn has_wide_numeral(text: &str) -> bool {
+    text.len() >= WIDE_NUMERAL_DIGITS
+        && (
+            // A numeral in a quoted symbol or a long numeric suffix in a
+            // member name does not change the arithmetic of the query.
+            text.as_bytes()
+                .split(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')'))
+                .any(|token| {
+                    if token.len() < WIDE_NUMERAL_DIGITS {
+                        return false;
+                    }
+                    let token = token.strip_prefix(b"-").unwrap_or(token);
+                    token.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+                        && token
+                            .split(|b| *b == b'.')
+                            .any(|n| n.len() >= WIDE_NUMERAL_DIGITS)
+                })
+                || text.split("(_ bv").skip(1).any(|suffix| {
+                    suffix
+                        .as_bytes()
+                        .get(..WIDE_NUMERAL_DIGITS)
+                        .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+                })
+        )
 }
 
 fn float_sort(sort: &BoogieSort) -> bool {
@@ -419,7 +426,7 @@ fn render_single_decl(decl: &BoogieDecl) -> String {
 pub const INCREMENTAL_SCOPE: &str = "(push 1)\n";
 
 #[derive(Clone, Copy)]
-enum QueryMode {
+pub(super) enum QueryMode {
     Single,
     Incremental,
     Batch,
@@ -966,7 +973,7 @@ pub fn emit_wp_smt2_cached(
         return None;
     }
     let wp_goal = plan.wp_goal.as_ref()?;
-    let prefix = query_prefix(plan, pruned, cache, opts);
+    let prefix = query_prefix(plan, pruned, cache, opts, QueryMode::Single);
     Some(finish_wp(prefix, wp_goal))
 }
 
@@ -1015,6 +1022,7 @@ pub(super) fn query_prefix(
     pruned: &PrunedDecls<'_>,
     cache: &DeclSmtCache<'_>,
     opts: &DafnyOptions,
+    mode: QueryMode,
 ) -> (String, usize) {
     let decls: Vec<_> = pruned
         .indices
@@ -1022,7 +1030,7 @@ pub(super) fn query_prefix(
         .zip(&pruned.decls)
         .map(|(&idx, &decl)| (decl, cache.get(idx)))
         .collect();
-    prefix_with_decls(plan, &decls, opts, QueryMode::Single)
+    prefix_with_decls(plan, &decls, opts, mode)
 }
 
 fn prefix_with_decls<T: AsRef<str>>(

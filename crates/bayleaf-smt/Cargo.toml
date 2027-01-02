@@ -16,5 +16,8 @@ bayleaf-core.workspace = true
 bayleaf-vc.workspace = true
 z3.workspace = true
 
+[build-dependencies]
+z3-src = "=416.0.2"
+
 [lints]
 workspace = true

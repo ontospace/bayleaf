@@ -3,6 +3,7 @@ pub mod cancel;
 pub mod checks;
 pub mod cleanup;
 pub mod inproc;
+mod inproc_control;
 mod inproc_order;
 pub mod pool;
 pub mod prepared;
@@ -137,7 +138,10 @@ mod tests {
     #[test]
     fn inproc_z3_solves_without_external_binary() {
         let ver = inproc::inproc_z3_version();
-        assert_ne!(ver, "");
+        assert_eq!(
+            ver, "4.16.0.0",
+            "the native solver must match the Dafny pin"
+        );
         let out = inproc::with_dafny_z3_context(|| {
             let mut w = inproc::InProcZ3Worker::new();
             w.eval_vc(

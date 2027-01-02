@@ -4,6 +4,7 @@ pub mod focus;
 pub mod prune;
 pub mod reveal;
 pub mod smt2;
+pub mod smt2_control;
 mod smt2_fp;
 mod smt2_order;
 mod smt2_witness;
@@ -490,6 +491,18 @@ impl<'a> PreparedVerification<'a> {
         } else {
             smt2_order::emit(plan, pruned, &self.decl_cache, opts)
         }
+    }
+
+    /// Boogie's labelled check for mixed real and IEEE arithmetic. An
+    /// unsatisfiable response still requires the regular robust proof.
+    #[must_use]
+    pub fn cast_control_query(
+        &self,
+        vc_idx: usize,
+        opts: &DafnyOptions,
+    ) -> Option<smt2_control::Query> {
+        let (plan, decls) = self.plan_and_pruned(vc_idx)?;
+        smt2_control::emit(plan, decls, &self.decl_cache, opts)
     }
 
     /// The standalone SMT-LIB2 script of one VC.

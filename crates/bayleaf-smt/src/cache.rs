@@ -90,9 +90,9 @@ impl UnsatCache {
             && opts.solver_log.is_none();
         let mut prefix_key = String::new();
         prefix_key.push_str(if opts.prover_arithmetic_option {
-            "bayleaf-vc-v5-prover-arithmetic-"
+            "bayleaf-vc-v6-prover-arithmetic-"
         } else {
-            "bayleaf-vc-v5-"
+            "bayleaf-vc-v6-"
         });
         prefix_key.push_str(env!("CARGO_PKG_VERSION"));
         prefix_key.push('\0');
@@ -620,6 +620,10 @@ mod tests {
         let k2 = cache.structural_key_for(&p2, &pruned, &dh);
         assert_eq!(k1a, k1b);
         assert_ne!(k1a, k2);
+
+        let pinned = UnsatCache::with_dir(dir1.0.clone(), "4.16.0.0", &opts);
+        assert_ne!(cache.key_for("query"), pinned.key_for("query"));
+        assert_ne!(k1a, pinned.structural_key_for(&p1, &pruned, &dh));
 
         let mut annotated = p1.clone();
         annotated.arithmetic_solver = Some(2);
