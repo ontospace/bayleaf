@@ -3351,6 +3351,20 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
     let is_least_lemma = matches!(m.kind, bayleaf_syntax::MethodKind::LeastLemma);
     let is_prefix_lemma = is_greatest_lemma || is_least_lemma;
     let mut pre_cmds = Vec::new();
+    // Only (0) and (00) promise a value without an input or a premise.
+    let owner = m
+        .enclosing_datatype
+        .map_or(&[][..], |id| ctx.type_params_of(id));
+    for p in owner.iter().chain(&m.type_params) {
+        if (p.is_auto_init || p.is_nonempty)
+            && let Some(inhabited) = ctx.param_inhabited(&Ty::TypeParam {
+                id: p.id,
+                name: p.name.clone(),
+            })
+        {
+            pre_cmds.push(BoogieCmd::Assume(inhabited));
+        }
+    }
     let k_param_ref = if is_prefix_lemma {
         let k_id = m.k_param.unwrap_or(LocalId(9_500_000 + m.id.0));
         let kv = format!("v_{}", k_id.0);
@@ -9953,18 +9967,24 @@ fn lower_if_stmt(
     let lcond = cond.and_then(|c| {
         pb.emit_wf(c, out);
         let guard = lower_expr(pb.ctx, c, &pb.env, fuel);
-        let Some(witness) = binding_guard(pb, c, &guard, then_branch, &mut t_cmds, out) else {
+        let Some(choice) = existential_guard(pb, c, &guard, then_branch, &mut t_cmds, out) else {
             return Some(guard);
         };
-        // As in Boogie, choose nondeterministically between a satisfying
-        // witness and no possible witness. The quantified guard already
-        // checked the predicate for every typed tuple, so its synthetic
-        // declaration has no further well-formedness obligations.
-        then_body = &then_branch[1..];
-        t_cmds.push(BoogieCmd::Assume(witness.clone()));
-        e_cmds.push(BoogieCmd::Assume(BoogieExpr::not(guard)));
-        e_cmds.push(BoogieCmd::Assume(BoogieExpr::not(witness)));
-        None
+        let branch = if choice.binds {
+            // The quantified guard checked the synthetic declaration. Only
+            // the body runs with the satisfying values on this edge.
+            then_body = &then_branch[1..];
+            t_cmds.push(BoogieCmd::Assume(choice.witness.clone()));
+            e_cmds.push(BoogieCmd::Assume(BoogieExpr::not(guard)));
+            None
+        } else {
+            Some(guard)
+        };
+        if choice.instantiate {
+            // !exists x. P(x) entails !P(w), including the domain test.
+            e_cmds.push(BoogieCmd::Assume(BoogieExpr::not(choice.witness)));
+        }
+        branch
     });
     for s in then_body {
         lower_stmt(pb, s, &mut t_cmds);
@@ -9985,33 +10005,30 @@ fn lower_if_stmt(
     });
 }
 
-/// Choose an arbitrary tuple w before a binding guard. The true edge
+struct GuardChoice {
+    witness: BoogieExpr,
+    binds: bool,
+    instantiate: bool,
+}
+
+/// Choose an arbitrary tuple w before an existential guard. The true edge
 /// executes with w when P(w). The false edge requires !exists x. P(x),
-/// which implies !P(w) and exposes a ground instance of the guard. Keep
-/// domain tests in P so that an empty subtype can take the false branch.
-fn binding_guard(
+/// with the domain tests in P so an empty subtype can take the false branch.
+fn existential_guard(
     pb: &mut ProcBuilder<'_, '_>,
     cond: &TypedExpr,
     guard: &BoogieExpr,
     then_branch: &[TypedStmt],
     then_cmds: &mut Vec<BoogieCmd>,
     out: &mut Vec<BoogieCmd>,
-) -> Option<BoogieExpr> {
+) -> Option<GuardChoice> {
     let TypedExprKind::Quantifier { binders, .. } = &cond.kind else {
-        return None;
-    };
-    let TypedStmtKind::VarDecl {
-        vars,
-        init: Some(TypedVarInit::SuchThat {
-            has_assume: true, ..
-        }),
-    } = &then_branch.first()?.kind
-    else {
         return None;
     };
     let BoogieExpr::Quant {
         is_forall: false,
         vars: quantified,
+        triggers,
         body,
         ..
     } = guard
@@ -10020,8 +10037,27 @@ fn binding_guard(
     };
     // wrap_guard_vars_branch reuses the bound IDs. An ordinary existential
     // and a declaration in its branch have different IDs, even if shadowed.
+    let binds = matches!(
+        then_branch.first().map(|s| &s.kind),
+        Some(TypedStmtKind::VarDecl {
+            vars,
+            init: Some(TypedVarInit::SuchThat { has_assume: true, .. }),
+            ..
+        }) if binders.iter().map(|b| b.id).eq(vars.iter().map(|v| v.id))
+    );
+    // Seed a ground read when the only map select is under a quantifier.
+    // Avoid manufacturing new constructor or function applications for
+    // triggers. Untriggered arithmetic can be instantiated directly.
+    let instantiate = triggers.is_empty()
+        || triggers
+            .iter()
+            .flatten()
+            .any(|t| matches!(t, BoogieExpr::Select(..)));
+    if !binds && !instantiate {
+        return None;
+    }
+    let vars = binders;
     if vars.is_empty()
-        || !binders.iter().map(|b| b.id).eq(vars.iter().map(|v| v.id))
         || !vars
             .iter()
             .map(|v| pb.ctx.sort_of_ty(&v.ty))
@@ -10035,19 +10071,34 @@ fn binding_guard(
     for (v, (q, _)) in vars.iter().zip(quantified) {
         let name = pb.register_local(v.id, &v.ty);
         let value = BoogieExpr::var(&name);
-        assume_var_and_alloc_constraints(
-            pb.ctx,
-            uses_heap,
-            &value,
-            &v.ty,
-            &pb.ctx.cur_heap,
-            then_cmds,
-        );
+        if binds {
+            assume_var_and_alloc_constraints(
+                pb.ctx,
+                uses_heap,
+                &value,
+                &v.ty,
+                &pb.ctx.cur_heap,
+                then_cmds,
+            );
+        }
         bindings.push((q.clone(), value));
         names.push(name);
     }
     out.push(BoogieCmd::Havoc(names));
-    Some(BoogieExpr::Let(bindings, body.clone()))
+    // If T has no values we can still test the false edge with an
+    // arbitrary carrier element. Inhabited types supply typed witnesses.
+    for (v, (_, value)) in vars.iter().zip(&bindings) {
+        if let Some(domain) = pb.ctx.param_domain(value, &v.ty)
+            && let Some(inhabited) = pb.ctx.param_inhabited(&v.ty)
+        {
+            out.push(BoogieCmd::Assume(BoogieExpr::implies(inhabited, domain)));
+        }
+    }
+    Some(GuardChoice {
+        witness: BoogieExpr::Let(bindings, body.clone()),
+        binds,
+        instantiate,
+    })
 }
 
 struct WhileSpec<'a> {

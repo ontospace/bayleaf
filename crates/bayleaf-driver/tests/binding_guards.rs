@@ -4,8 +4,13 @@ use bayleaf_core::{ExitValue, parse_cli_args};
 use bayleaf_driver::run_with_options;
 
 fn verify(source: &str) -> (ExitValue, String) {
-    let opts = parse_cli_args(["verify", "--stdin", "--no-cache", "--show-snippets:false"])
-        .expect("verify options");
+    verify_with(source, &[])
+}
+
+fn verify_with(source: &str, extra: &[&str]) -> (ExitValue, String) {
+    let args = ["verify", "--stdin", "--no-cache", "--show-snippets:false"];
+    let opts =
+        parse_cli_args(args.into_iter().chain(extra.iter().copied())).expect("verify options");
     let mut out = Vec::new();
     let status = run_with_options(&opts, Some(source.to_owned()), &mut out);
     (status, String::from_utf8(out).expect("diagnostics"))
@@ -122,4 +127,117 @@ fn predicate_must_be_well_defined_for_every_typed_choice() {
 ";
     rejects(guard, "(2,17): Error: possible division by zero");
     succeeds(&guard.replace("5 / q", "q != 0 && 5 / q"), 1);
+}
+
+#[test]
+fn an_empty_type_argument_preserves_the_negative_edge() {
+    // A generic T has no implicit witness. The caller can instantiate T
+    // at the empty subset, so the lemma body must fail verification.
+    let claim = "type Empty = v: int | false witness *
+lemma NoChoice<T>()
+  ensures exists x: T :: true
+{
+  if y: T :| true {} else { assert false; }
+}
+lemma Contradiction() {
+  NoChoice<Empty>();
+  assert false;
+}
+";
+    for (source, failure, count) in [
+        (
+            claim.to_owned(),
+            "(5,28): Error: assertion could not be proved",
+            1,
+        ),
+        (
+            claim
+                .replace("x: T :: true", "x: T :: x in [x]")
+                .replace("y: T :| true", "y: T :| y in [y]"),
+            "(5,32): Error: assertion could not be proved",
+            1,
+        ),
+        (
+            "lemma Arbitrary<T>() ensures exists x: T :: true\n{}\n".to_owned(),
+            "(2,0): Error: a postcondition could not be proved on this return path",
+            0,
+        ),
+        (
+            "lemma Choice<T, U>(witnessT: T) {
+  if x: T, y: U :| true {} else { assert false; }
+}
+"
+            .to_owned(),
+            "(2,34): Error: assertion could not be proved",
+            0,
+        ),
+        (
+            "lemma FromCollection<T>(xs:seq<T>)
+  requires |xs| >= 0
+{
+  if y: T :| true {} else { assert false; }
+}
+"
+            .to_owned(),
+            "(4,28): Error: assertion could not be proved",
+            0,
+        ),
+    ] {
+        let (status, text) = verify_with(&source, &["--allow-warnings"]);
+        assert_eq!(status, ExitValue::VerificationError, "{text}");
+        assert!(text.contains(&format!("<stdin>{failure}")), "{text}");
+        assert!(
+            text.ends_with(&format!("finished with {count} verified, 1 error\n")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn generic_witnesses_require_evidence() {
+    let source = "lemma FromValue<T>(x: T) {
+  if y: T :| true {} else { assert false; }
+}
+lemma FromInput<T>(xs: seq<T>)
+  requires |xs| > 0
+{
+  if y: T :| true {} else { assert false; }
+}
+lemma Nonempty<T(00)>() {
+  if y: T :| true {} else { assert false; }
+}
+lemma FromAssumption<T>()
+  requires exists x: T :: true
+{
+  if y: T :| true {} else { assert false; }
+}
+";
+    let (status, text) = verify_with(source, &["--allow-warnings"]);
+    assert_eq!(status, ExitValue::Success, "{text}");
+    assert!(
+        text.ends_with("finished with 4 verified, 0 errors\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_ordinary_existential_read_is_not_a_binding_declaration() {
+    let source = "lemma Existential<U>(xs: seq<U>)
+  requires 0 < |xs|
+  ensures exists y :: multiset(xs)[y] > 0
+{
+  if exists x :: multiset(xs)[x] == 0 {}
+}
+";
+    succeeds(source, 1);
+    let (status, text) = verify(&source.replace("[y] > 0", "[y] > 1"));
+    assert_eq!(status, ExitValue::VerificationError, "{text}");
+    assert!(
+        text.contains("Related location: this is the postcondition that could not be proved"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("finished with 0 verified, 1 error\n"),
+        "{text}"
+    );
 }

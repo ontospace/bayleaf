@@ -269,6 +269,29 @@ impl LowerCtx<'_> {
         }
     }
 
+    /// The SMT carrier Box is nonempty. A fixed type parameter denotes an
+    /// arbitrary subset of it, including the empty set and singletons.
+    /// Instantiated quantifiers already use the actual argument's sort.
+    pub(super) fn param_domain(&self, value: &BoogieExpr, ty: &Ty) -> Option<BoogieExpr> {
+        let Ty::TypeParam { id, .. } = ty else {
+            return None;
+        };
+        (self.constant_type_params.contains(id) && !self.active_type_param_tys.contains_key(id))
+            .then(|| self.unprovable_type_test(value, ty))
+    }
+
+    pub(super) fn param_inhabited(&self, ty: &Ty) -> Option<BoogieExpr> {
+        let var = "$element";
+        let domain = self.param_domain(&BoogieExpr::var(var), ty)?;
+        Some(BoogieExpr::Quant {
+            is_forall: false,
+            vars: vec![(var.to_owned(), BoogieSort::Box)],
+            triggers: Vec::new(),
+            weight: None,
+            body: Box::new(domain),
+        })
+    }
+
     /// The bounds of a type parameter hold for each of its values.
     pub(super) fn type_param_constraint(
         &self,
@@ -282,8 +305,10 @@ impl LowerCtx<'_> {
         if self.strict_type_tests.get() || depth > 3 {
             return self.inexpressible(expr, ty);
         }
-        let bounds = self.prog.program.type_param_bounds.get(id)?;
-        let mut acc = None;
+        let mut acc = self.param_domain(expr, ty);
+        let Some(bounds) = self.prog.program.type_param_bounds.get(id) else {
+            return acc;
+        };
         for bound in bounds {
             let value = self.coerce_to_expected_sort(expr.clone(), ty, bound);
             if let Some(c) = self.unboxed_from(&value, bound) {

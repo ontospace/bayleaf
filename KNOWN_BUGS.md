@@ -7,6 +7,7 @@ The [current pin](.dafny-version) is `nightly-2026-12-28-60a6cc8`. The January 2
 | Bug | Kind | bayleaf | Dafny nightly (`4.11.1+97b3bc0`) | Upstream issue |
 | --- | --- | --- | --- | --- |
 | [Binding guard over an empty subtype](#binding-guard-over-an-empty-subtype) | unsound | rejects the reachable assertion | `4.11.1+60a6cc8` verifies both assertions | not filed |
+| [Binding guard over a type parameter](#binding-guard-over-a-type-parameter) | unsound | rejects the assertion in the generic lemma | `4.11.1+60a6cc8` verifies a contradiction | not filed |
 | [Timeout on a floating-point maximum with arithmetic solver 6](#timeout-on-a-floating-point-maximum-with-arithmetic-solver-6) | timeout | proves the bound | `4.11.1+60a6cc8` times out | not filed |
 | [False proofs with wide integer constants](#false-proofs-with-wide-integer-constants) | unsound | rejects all 54 false assertions | 15 false assertions accepted in a batched run (`4.11.1+60a6cc8`) | unfiled, solver-sensitive |
 | [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
@@ -801,3 +802,26 @@ Dafny program verifier finished with 0 verified, 1 error
 The constraint `false` excludes every integer. The declaration permits an empty type with `witness *`. No value can satisfy the guard, so the first assertion is unreachable and the second assertion always fails. The pinned Boogie output assumes the subtype constraint on a fresh variable before the choice, which makes both branches unreachable. Bayleaf checks the domain as part of the witness condition and requires absence of a witness on the false branch.
 
 Change only the second assertion to `assert true;`. Both verifiers exit 0 with `1 verified, 0 errors`. The [binding guard tests](crates/bayleaf-driver/tests/binding_guards.rs) check both versions.
+
+## Binding guard over a type parameter
+
+Observed on 2027-01-02 with `nightly-2026-12-28-60a6cc8`. Save this as `only.dfy`.
+
+```dafny
+type Empty = v: int | false witness *
+lemma NoChoice<T>()
+  ensures exists x: T :: true
+{
+  if y: T :| true {} else { assert false; }
+}
+lemma Contradiction() {
+  NoChoice<Empty>();
+  assert false;
+}
+```
+
+Run `dafny verify --allow-warnings --show-snippets:false only.dfy`. The option permits two missing-trigger warnings. The verifier exits 0 with `2 verified, 0 errors`. The caller has proved `false` without a precondition.
+
+A type parameter without a nonemptiness requirement may denote an empty type. No value of `Empty` satisfies the choice, so execution reaches the failing assertion. Bayleaf exits 4 with `only.dfy(5,28): Error: assertion could not be proved` and `1 verified, 1 error`. It represents membership in each type parameter separately from the nonempty solver carrier.
+
+The [binding guard tests](crates/bayleaf-driver/tests/binding_guards.rs) also cover mixed tuples and a possibly empty sequence. A value of `T`, a nonempty `seq<T>`, a nonemptiness premise, or the declaration `T(00)` supplies a witness. Both verifiers accept those four controls.

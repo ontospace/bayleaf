@@ -3623,12 +3623,19 @@ impl<'a> LowerCtx<'a> {
                 let elem_c = self.boxed_constraint_at(&index, inner, depth + 1)?;
                 let range =
                     expr::index_in_range(idx, BoogieExpr::app("Seq#Length", vec![expr.clone()]));
-                Some(each_element(
-                    &(idx_name, BoogieSort::Int),
-                    &index,
-                    &range,
-                    elem_c,
-                ))
+                let elements = each_element(&(idx_name, BoogieSort::Int), &index, &range, elem_c);
+                // Even when no index is read, a nonempty sequence supplies
+                // a value of its element type. This follows by taking i=0.
+                if let Some(inhabited) = self.param_inhabited(inner) {
+                    let length = BoogieExpr::app("Seq#Length", vec![expr.clone()]);
+                    let nonempty = BoogieExpr::bin(BBinOp::Lt, BoogieExpr::int(0), length);
+                    Some(BoogieExpr::and(
+                        elements,
+                        BoogieExpr::implies(nonempty, inhabited),
+                    ))
+                } else {
+                    Some(elements)
+                }
             }
             Ty::Datatype { id, args, .. } => self.datatypes_by_id.get(id).map(|dt| {
                 if !args.is_empty()
