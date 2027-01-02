@@ -425,6 +425,7 @@ procedure {:verboseName "SuchThatFirst (well-formedness)"} CheckWellformed$$_mod
 {
   var res_33: bool;
   assert {:msg "cannot establish the existence of LHS values that satisfy the such-that predicate. Note, no trigger was found for the such-that predicate, which may be the reason the proof failed. To give a trigger explicitly, use the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual."} ((v_64 < (v_64 + 1)) || ((v_64 < 0) || (exists wst_108: int :: (v_64 < wst_108))));
+  assume ((v_64 < (v_64 + 1)) || ((v_64 < 0) || (exists wst_108: int :: (v_64 < wst_108))));
   assume (($LetST_7#canCall(v_64) && _module.__default.P#canCall(LetST_7(v_64))) && (_module.__default.P(LetST_7(v_64)) ==> (_module.__default.P#canCall(v_64) && (_module.__default.P(v_64) ==> (_module.__default.P#canCall(v_65) && (_module.__default.P(v_65) ==> (_module.__default.F#canCall(v_64) && _module.__default.P#canCall(_module.__default.F(v_64)))))))));
   res_33 := (((_module.__default.P(LetST_7(v_64)) && _module.__default.P(v_64)) && _module.__default.P(v_65)) && _module.__default.P(_module.__default.F(v_64)));
   assume (_module.__default.SuchThatFirst(v_64, v_65) == res_33);
@@ -435,6 +436,8 @@ procedure {:verboseName "SuchThatMiddle (well-formedness)"} CheckWellformed$$_mo
   var res_34: bool;
   assume _module.__default.P#canCall(v_66);
   assert {:msg "cannot establish the existence of LHS values that satisfy the such-that predicate. Note, no trigger was found for the such-that predicate, which may be the reason the proof failed. To give a trigger explicitly, use the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual."} (!(_module.__default.P(v_66)) ==> ((v_66 < (v_66 + 1)) || ((v_66 < 0) || (exists wst_109: int :: (v_66 < wst_109)))));
+  assume _module.__default.P#canCall(v_66);
+  assume (!(_module.__default.P(v_66)) ==> ((v_66 < (v_66 + 1)) || ((v_66 < 0) || (exists wst_109: int :: (v_66 < wst_109)))));
   assume (_module.__default.P#canCall(v_66) && (!(_module.__default.P(v_66)) ==> (($LetST_8#canCall(v_66) && _module.__default.P#canCall(LetST_8(v_66))) && (!(_module.__default.P(LetST_8(v_66))) ==> (_module.__default.P#canCall(v_67) && (!(_module.__default.P(v_67)) ==> ((_module.__default.F#canCall(v_66) && _module.__default.P#canCall(_module.__default.F(v_66))) && (!(_module.__default.P(_module.__default.F(v_66))) ==> (_module.__default.F#canCall(v_67) && _module.__default.P#canCall(_module.__default.F(v_67)))))))))));
   res_34 := ((((_module.__default.P(v_66) || _module.__default.P(LetST_8(v_66))) || _module.__default.P(v_67)) || _module.__default.P(_module.__default.F(v_66))) || _module.__default.P(_module.__default.F(v_67)));
   assume (_module.__default.SuchThatMiddle(v_66, v_67) == res_34);

@@ -95,18 +95,20 @@ pub fn unresolved(query: &Query, vc_index: usize, started: Instant) -> Option<Vc
             match ask() {
                 Answer::Incomplete => (),
                 Answer::Sat if !selected.is_empty() => (),
-                Answer::Unsat | Answer::Cut => break,
-                Answer::Sat | Answer::Failed(_) => return None,
+                Answer::Unsat => break,
+                // Never return a partial failing-assertion list when the
+                // search is cut short or yields no concrete control-flow path.
+                Answer::Cut | Answer::Sat | Answer::Failed(_) => return None,
             }
             let Some(idx) = solver
                 .get_model()
                 .and_then(|model| select(&model, &control, &query.labels))
             else {
-                break;
+                return None;
             };
             let check = query.labels[idx].check;
             if selected.contains(&check) {
-                break;
+                return None;
             }
             let others: Vec<_> = blocked
                 .iter()
@@ -120,8 +122,7 @@ pub fn unresolved(query: &Query, vc_index: usize, started: Instant) -> Option<Vc
             match isolated {
                 Answer::Sat | Answer::Incomplete => selected.push(check),
                 Answer::Unsat => (),
-                Answer::Cut => break,
-                Answer::Failed(_) => return None,
+                Answer::Cut | Answer::Failed(_) => return None,
             }
             solver.assert(&blocked[idx]);
         }

@@ -584,7 +584,8 @@ procedure {:verboseName "SuchThatFirst (well-formedness)"} CheckWellformed$$_mod
   var res_17: bool;
   assume (forall $idx_0: int :: { Seq#Index(v_40, $idx_0) } (((0 <= $idx_0) && ($idx_0 < Seq#Length(v_40))) ==> (Box_Int(Unbox_Int(Seq#Index(v_40, $idx_0))) == Seq#Index(v_40, $idx_0))));
   assert {:msg "cannot establish the existence of LHS values that satisfy the such-that predicate. Note, no trigger was found for the such-that predicate, which may be the reason the proof failed. To give a trigger explicitly, use the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual."} ((v_41 < (v_41 + 1)) || ((v_41 < 0) || (exists wst_103: int :: (v_41 < wst_103))));
-  assert {:msg "possible division by zero"} (forall wst_103: int :: ((v_41 < wst_103) ==> (v_41 != 0)));
+  assume ((v_41 < (v_41 + 1)) || ((v_41 < 0) || (exists wst_103: int :: (v_41 < wst_103))));
+  assert {:msg "possible division by zero"} (v_41 != 0);
   assume $LetST_0#canCall(v_41);
   assert {:msg "index out of range"} ((LitInt(0) < Div(LetST_0(v_41), v_41)) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_40))));
   assume $LetST_0#canCall(v_41);
@@ -610,7 +611,8 @@ procedure {:verboseName "SuchThatMiddle (well-formedness)"} CheckWellformed$$_mo
   assert {:msg "index out of range"} ((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) ==> ((0 <= LitInt(1)) && (LitInt(1) < Seq#Length(v_42))));
   if (((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1)))))) {
     assert {:msg "cannot establish the existence of LHS values that satisfy the such-that predicate. Note, no trigger was found for the such-that predicate, which may be the reason the proof failed. To give a trigger explicitly, use the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual."} ((v_43 < (v_43 + 1)) || ((v_43 < 0) || (exists wst_104: int :: (v_43 < wst_104))));
-    assert {:msg "possible division by zero"} (forall wst_104: int :: ((v_43 < wst_104) ==> (v_43 != 0)));
+    assume ((v_43 < (v_43 + 1)) || ((v_43 < 0) || (exists wst_104: int :: (v_43 < wst_104))));
+    assert {:msg "possible division by zero"} (v_43 != 0);
   }
   assume ((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) ==> ((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1)))) ==> $LetST_1#canCall(v_43)));
   if ((((v_43 < Unbox_Int(Seq#Index(v_42, LitInt(0)))) && (v_43 < Unbox_Int(Seq#Index(v_42, LitInt(1))))) && (LitInt(0) < Div(LetST_1(v_43), v_43)))) {
@@ -640,7 +642,8 @@ procedure {:verboseName "SuchThatLast (well-formedness)"} CheckWellformed$$_modu
   assume (!((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0))))) ==> (!((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))) ==> _module.__default.P#canCall(Unbox_Int(Seq#Index(v_44, LitInt(2))))));
   if (!((((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0)))) || (v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))) || _module.__default.P(Unbox_Int(Seq#Index(v_44, LitInt(2))))))) {
     assert {:msg "cannot establish the existence of LHS values that satisfy the such-that predicate. Note, no trigger was found for the such-that predicate, which may be the reason the proof failed. To give a trigger explicitly, use the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual."} ((v_45 < (v_45 + 1)) || ((v_45 < 0) || (exists wst_105: int :: (v_45 < wst_105))));
-    assert {:msg "possible division by zero"} (forall wst_105: int :: ((v_45 < wst_105) ==> (v_45 != 0)));
+    assume ((v_45 < (v_45 + 1)) || ((v_45 < 0) || (exists wst_105: int :: (v_45 < wst_105))));
+    assert {:msg "possible division by zero"} (v_45 != 0);
   }
   assume (!((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0))))) ==> (!((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))) ==> (_module.__default.P#canCall(Unbox_Int(Seq#Index(v_44, LitInt(2)))) && (!(_module.__default.P(Unbox_Int(Seq#Index(v_44, LitInt(2))))) ==> $LetST_2#canCall(v_45)))));
   res_19 := ((((v_45 < Unbox_Int(Seq#Index(v_44, LitInt(0)))) || (v_45 < Unbox_Int(Seq#Index(v_44, LitInt(1))))) || _module.__default.P(Unbox_Int(Seq#Index(v_44, LitInt(2))))) || (LitInt(0) < Div(LetST_2(v_45), v_45)));
