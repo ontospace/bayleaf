@@ -13,6 +13,82 @@ fn verify(source: &str, flags: &[&str]) -> (ExitValue, String) {
 
 const METHOD: &str = "method Ready(x: int) { assert x + 1 > x; }";
 
+fn arithmetic_query(
+    source: &str,
+    flags: &[&str],
+    direct: bool,
+) -> (ExitValue, String, Vec<String>) {
+    let mut args = vec!["verify", "--stdin", "--no-cache", "--show-snippets:false"];
+    args.extend_from_slice(flags);
+    let mut options = parse_cli_args(args).expect("options");
+    if direct {
+        // N-API and WebAssembly set this parameter on the options object.
+        options.solver_options.push("smt.arith.solver=6".into());
+    }
+    let path = std::env::temp_dir().join(format!("bayleaf-arithmetic-{}.smt2", std::process::id()));
+    options.solver_log = Some(path.clone());
+    let mut output = Vec::new();
+    let code = run_with_options(&options, Some(source.to_owned()), &mut output);
+    let script = std::fs::read_to_string(&path).expect("solver log");
+    std::fs::remove_file(path).expect("clean solver log");
+    let settings = script
+        .lines()
+        .filter_map(|line| line.strip_prefix("(set-option :smt.arith.solver "))
+        .map(|value| value.trim_end_matches(')').to_owned())
+        .collect();
+    (code, String::from_utf8(output).expect("output"), settings)
+}
+
+#[test]
+fn implementation_defaults_follow_prover_options_and_precede_native_overrides() {
+    for (flags, direct, expected) in [
+        (
+            vec!["--solver-option=O:smt.arith.solver=6"],
+            false,
+            ["6", "2"],
+        ),
+        (
+            vec!["--boogie=/proverOpt:O:smt.arith.solver=6"],
+            false,
+            ["6", "2"],
+        ),
+        (vec![], true, ["2", "6"]),
+    ] {
+        let (code, out, settings) = arithmetic_query(METHOD, &flags, direct);
+        assert_eq!(code, ExitValue::Success, "{out}");
+        assert_eq!(
+            out,
+            "\nDafny program verifier finished with 1 verified, 0 errors\n"
+        );
+        assert_eq!(settings, expected);
+        let bad = METHOD.replace("> x", "== x");
+        let (code, out, settings) = arithmetic_query(&bad, &flags, direct);
+        assert_eq!(code, ExitValue::VerificationError, "{out}");
+        assert_eq!(
+            out,
+            "<stdin>(1,23): Error: assertion could not be proved\n\nDafny program verifier finished with 0 verified, 1 error\n"
+        );
+        assert_eq!(settings, expected);
+    }
+
+    // Solver 2 is unsound on very wide integers. The safety selection must
+    // replace both the prover setting and the implementation default.
+    let wide = format!(
+        "method Size(x: int) {{ assert x * {} != 0; }}",
+        "9".repeat(330)
+    );
+    for flags in [
+        vec![],
+        vec!["--solver-option=O:smt.arith.solver=2"],
+        vec!["--solver-option=O:smt.arith.solver=6"],
+    ] {
+        let (code, out, settings) = arithmetic_query(&wide, &flags, false);
+        assert_eq!(code, ExitValue::VerificationError, "{out}");
+        assert!(out.ends_with("0 verified, 1 error\n"), "{out}");
+        assert_eq!(settings, vec!["6"; flags.len() + 1]);
+    }
+}
+
 #[test]
 fn smt_module_names_require_a_prover_option_prefix() {
     let flags = ["--solver-option=smt.arith.solver=6"];

@@ -17,6 +17,8 @@ pub const DIAGNOSTIC_LABEL: &str = "ControlFlow";
 /// then visits preceding assertions in reverse order.
 pub const DIAGNOSTIC_BLOCK: i64 = 2;
 
+const DEFAULT_ARITHMETIC: &str = "(set-option :smt.arith.solver 2)\n";
+
 const BASE_Z3_OPTIONS: &str = "\
 (set-option :print-success false)
 (set-info :smt-lib-version 2.6)
@@ -400,11 +402,18 @@ fn write_header_options_inner(
     mode: QueryMode,
 ) {
     let for_batch = matches!(mode, QueryMode::Batch);
-    out.push_str(if for_batch {
+    let header = if for_batch {
         BASE_Z3_BATCH_OPTIONS
     } else {
         BASE_Z3_OPTIONS
-    });
+    };
+    // Dafny's AddImplementationWithAttributes applies its arithmetic solver
+    // after the global prover options. Keep direct embedding overrides last.
+    if opts.prover_arithmetic_option {
+        out.push_str(header.trim_end_matches(DEFAULT_ARITHMETIC));
+    } else {
+        out.push_str(header);
+    }
     if !for_batch && opts.needs_unsat_cores() && !plan.track_ids.is_empty() {
         out.push_str("(set-option :produce-unsat-cores true)\n");
     }
@@ -473,8 +482,8 @@ fn write_header_options_inner(
             let _ = writeln!(out, "(set-option :{sopt} true)");
         }
     }
-    if uses_int_to_bv && !has_arith_solver_opt {
-        out.push_str("(set-option :smt.arith.solver 2)\n");
+    if opts.prover_arithmetic_option || (uses_int_to_bv && !has_arith_solver_opt) {
+        out.push_str(DEFAULT_ARITHMETIC);
     }
     out.push('\n');
     if matches!(mode, QueryMode::Incremental) {

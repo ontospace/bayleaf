@@ -126,6 +126,9 @@ pub struct DafnyOptions {
     /// A CLI prover option missing the SMT-LIB option prefix. The prover
     /// reports it at the first selected task, after resolution.
     pub solver_option_error: Option<String>,
+    /// A Dafny prover option is applied before the implementation's solver
+    /// setting. Native callers can instead supply a direct solver override.
+    pub prover_arithmetic_option: bool,
     pub solver_options: Vec<String>,
     pub boogie_options: Vec<String>,
     pub bprint: Option<PathBuf>,
@@ -238,6 +241,7 @@ impl Default for DafnyOptions {
             solver_path: None,
             solver_log: None,
             solver_option_error: None,
+            prover_arithmetic_option: false,
             solver_options: Vec::new(),
             boogie_options: Vec::new(),
             bprint: None,
@@ -504,6 +508,7 @@ impl DafnyOptions {
                 let v = flag.value()?;
                 let stripped = v.trim_matches('"');
                 if let Some(option) = stripped.strip_prefix("O:") {
+                    opts.prover_arithmetic_option |= option.starts_with("smt.arith.solver=");
                     // Keep the prefix when a solver parameter happens to have
                     // the name of a prover setting.
                     let name = if is_prover_setting(option) {
@@ -528,7 +533,12 @@ impl DafnyOptions {
                         .get_or_insert_with(|| format!("Unrecognised prover option: {stripped}"));
                 }
             }
-            "boogie" => opts.boogie_options.push(flag.value()?),
+            "boogie" => {
+                let raw = flag.value()?;
+                opts.prover_arithmetic_option |= raw.starts_with("/proverOpt:O:smt.arith.solver=")
+                    || raw.starts_with("-proverOpt:O:smt.arith.solver=");
+                opts.boogie_options.push(raw);
+            }
             "bprint" => opts.bprint = Some(flag.path()?),
             "prelude" => opts.prelude = Some(flag.path()?),
             "library" => opts.libraries.push(flag.path()?),

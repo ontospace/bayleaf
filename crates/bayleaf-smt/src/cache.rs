@@ -89,7 +89,11 @@ impl UnsatCache {
             && !opts.needs_unsat_cores()
             && opts.solver_log.is_none();
         let mut prefix_key = String::new();
-        prefix_key.push_str("bayleaf-vc-v3-");
+        prefix_key.push_str(if opts.prover_arithmetic_option {
+            "bayleaf-vc-v3-prover-arithmetic-"
+        } else {
+            "bayleaf-vc-v3-"
+        });
         prefix_key.push_str(env!("CARGO_PKG_VERSION"));
         prefix_key.push('\0');
         prefix_key.push_str(z3_version);
@@ -565,6 +569,22 @@ mod tests {
             track_ids: Vec::new(),
             visible_fn_dep_ids: Vec::new(),
         }
+    }
+
+    #[test]
+    fn direct_and_prover_arithmetic_options_do_not_share_vc_keys() {
+        let dir = test_temp_dir("arithmetic");
+        let cli = bayleaf_core::parse_cli_args([
+            "verify",
+            "--solver-option=O:smt.arith.solver=6",
+            "input.dfy",
+        ])
+        .expect("options");
+        let mut native = cli.clone();
+        native.prover_arithmetic_option = false;
+        let direct = UnsatCache::with_dir(dir.0.clone(), "z3", &native);
+        let prover = UnsatCache::with_dir(dir.0.clone(), "z3", &cli);
+        assert_ne!(direct.key_for("query"), prover.key_for("query"));
     }
 
     #[test]

@@ -310,6 +310,9 @@ fn hash_verification_options(h: &mut Sha256, opts: &DafnyOptions) {
     if !opts.solver_options.is_empty() || !opts.boogie_options.is_empty() {
         h.update_str("checked-smtlib-parameters");
     }
+    if opts.prover_arithmetic_option {
+        h.update_str("dafny-prover-arithmetic");
+    }
     hash_str_slice(h, &opts.solver_options);
     hash_str_slice(h, &opts.boogie_options);
 }
@@ -648,6 +651,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         TempDir(dir)
+    }
+
+    #[test]
+    fn direct_and_prover_arithmetic_options_do_not_share_program_and_member_keys() {
+        let dir = temp_dir("arithmetic");
+        let cli = bayleaf_core::parse_cli_args([
+            "verify",
+            "--solver-option=O:smt.arith.solver=6",
+            "input.dfy",
+        ])
+        .expect("options");
+        let mut native = cli.clone();
+        native.prover_arithmetic_option = false;
+        assert_ne!(
+            ProgramCache::program_key(&cli, "z3"),
+            ProgramCache::program_key(&native, "z3")
+        );
+        let direct = MemberCache::with_dir(dir.join("direct"), "z3", &native);
+        let prover = MemberCache::with_dir(dir.join("prover"), "z3", &cli);
+        assert_ne!(
+            direct.key_for("A", "Impl", "hash"),
+            prover.key_for("A", "Impl", "hash")
+        );
     }
 
     #[test]
