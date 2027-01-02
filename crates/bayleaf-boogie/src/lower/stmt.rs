@@ -4227,10 +4227,13 @@ fn emit_heap_frame_preservation(
             Box::new(BoogieExpr::var("alloc")),
         )],
     );
-    let guard = BoogieExpr::and(
-        BoogieExpr::and(BoogieExpr::neq(o, BoogieExpr::var("null")), was_alloc),
-        BoogieExpr::not(skip_cond),
-    );
+    let allocated = BoogieExpr::and(BoogieExpr::neq(o, BoogieExpr::var("null")), was_alloc);
+    let guard = if matches!(skip_cond, BoogieExpr::BoolLit(false)) {
+        // An empty modifies clause preserves every previously allocated object.
+        allocated
+    } else {
+        BoogieExpr::and(allocated, BoogieExpr::not(skip_cond))
+    };
     out.push(BoogieCmd::Assume(BoogieExpr::forall(
         vec![("$o".to_owned(), BoogieSort::Ref)],
         vec![vec![cur_sel.clone()]],
@@ -7591,6 +7594,7 @@ fn prepare_and_havoc_call_heap(
     saved: &SavedCallState,
     sp: Span,
     out: &mut Vec<BoogieCmd>,
+    heap_post: &mut Vec<BoogieCmd>,
 ) -> Option<BoogieExpr> {
     let this_uses_heap = method_uses_heap(pb.ctx, pb.method.id);
     let advances_heap =
@@ -7603,10 +7607,6 @@ fn prepare_and_havoc_call_heap(
     let pre_h_e = BoogieExpr::var(pb.bind_local("call_h", BoogieSort::Heap, heap, out));
     assert_callee_modifies(pb, callee, c_env, saved, fuel.as_ref(), sp, out);
     out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
-    out.push(BoogieCmd::Assume(BoogieExpr::and(
-        BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
-        BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
-    )));
     out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
     let cur_h = pb.ctx.cur_heap.clone();
     let fields = fields_in_modifies(pb.ctx, callee);
@@ -7615,10 +7615,17 @@ fn prepare_and_havoc_call_heap(
         let frames = frames_with(pb.ctx, callee, target);
         obj_in_frame_expr(pb.ctx, &o, &frames, c_env, pre_h_e.clone(), fuel.as_ref())
     };
-    assume_frame_preservation(&pre_h_e, &cur_h, &fields, is_in_frame, out);
+    // Build the frame from the captured inputs before binding results.
+    // The call procedure puts its frame and heap succession clauses after
+    // the user's ensures, before any result is written back to the caller.
+    assume_frame_preservation(&pre_h_e, &cur_h, &fields, is_in_frame, heap_post);
     if callee.is_ghost && !callee.modifies.is_empty() {
-        assume_only_ghost_fields_change(&pre_h_e, &cur_h, out);
+        assume_only_ghost_fields_change(&pre_h_e, &cur_h, heap_post);
     }
+    heap_post.push(BoogieCmd::Assume(BoogieExpr::and(
+        BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
+        BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
+    )));
     Some(std::mem::replace(&mut pb.ctx.old_heap, pre_h_e))
 }
 
@@ -7790,7 +7797,9 @@ fn lower_method_call_stmt(
         bind_method_call_inputs(pb, callee, site, call_k_callee_expr.as_ref(), out);
     let prepared_outs = prepare_parallel_lhs(pb, site.outs, Some(&fuel), out);
     check_callee_reads(pb, callee, &c_env, site.span, out);
-    let pre_h_opt = prepare_and_havoc_call_heap(pb, callee, &c_env, &saved, site.span, out);
+    let mut heap_post = Vec::new();
+    let pre_h_opt =
+        prepare_and_havoc_call_heap(pb, callee, &c_env, &saved, site.span, out, &mut heap_post);
     // The previous `old_heap` is in `pre_h_opt`; `old_heap` is now the heap before the call.
     let call_pre_heap = pre_h_opt.as_ref().map(|_| pb.ctx.old_heap.clone());
     let prev_old_opt = pre_h_opt.or_else(|| {
@@ -7837,6 +7846,7 @@ fn lower_method_call_stmt(
             lowered_ens,
         ));
     }
+    out.extend(heap_post);
     let callee_old = prev_old_opt.map(|prev| std::mem::replace(&mut pb.ctx.old_heap, prev));
     if let Some(prev_old) = twostate_label_prev_old {
         pb.ctx.old_heap = prev_old;

@@ -305,6 +305,11 @@ fn hash_verification_options(h: &mut Sha256, opts: &DafnyOptions) {
     h.update_bool(opts.referrers);
     h.update_bool(opts.optimize_erasable_datatype_wrappers);
     hash_opt_path(h, opts.solver_path.as_deref());
+    // Older cache entries can reflect solver-local aliases accepted as
+    // global parameters. Revalidate any program with custom settings.
+    if !opts.solver_options.is_empty() || !opts.boogie_options.is_empty() {
+        h.update_str("checked-smtlib-parameters");
+    }
     hash_str_slice(h, &opts.solver_options);
     hash_str_slice(h, &opts.boogie_options);
 }

@@ -114,7 +114,7 @@ const arithmetic = await verifyDafny(modules, {
 })
 assert.equal(arithmetic.status, "Errors", JSON.stringify(arithmetic))
 assert.equal(arithmetic.members.length, 3)
-for (const arithmeticSolver of [2, 6.5, "6", null]) {
+for (const arithmeticSolver of [2, 6.5, "6", null, "arith.solver=6", "O:arith.solver=6"]) {
   const result = await verifyDafny(modules, { arithmeticSolver })
   assert.equal(result.status, "Error", JSON.stringify(result))
 }

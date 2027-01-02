@@ -63,3 +63,50 @@ Dafny program verifier finished with 0 verified, 1 error
 ",
     );
 }
+
+#[test]
+fn quantified_array_bounds_and_membership_establish_the_maximum_after_a_call() {
+    let source = r"method Peak(xs: array<nat>) returns (n: int)
+  requires xs.Length > 0
+  ensures forall j :: 0 <= j < xs.Length ==> n >= xs[j]
+  ensures n in xs[..]
+{
+  n := xs[0];
+  var i := 0;
+  while i < xs.Length
+    invariant 0 <= i <= xs.Length
+    invariant forall j :: 0 <= j < i ==> n >= xs[j]
+    invariant n in xs[..]
+  {
+    if n < xs[i] { n := xs[i]; }
+    i := i + 1;
+  }
+}
+
+method Check() {
+  var xs := new nat[][1,2,3,50,5,51];
+  var n := Peak(xs);
+  assert n == 51;
+}
+";
+    check(
+        source,
+        ExitValue::Success,
+        "\nDafny program verifier finished with 3 verified, 0 errors\n",
+    );
+    check(
+        &source
+            .replace("1,2,3,50,5,51", "2,11")
+            .replace("n == 51", "n == 11"),
+        ExitValue::Success,
+        "\nDafny program verifier finished with 3 verified, 0 errors\n",
+    );
+    check(
+        &source.replace("n == 51", "n == 50"),
+        ExitValue::VerificationError,
+        r"<stdin>(21,2): Error: assertion could not be proved
+
+Dafny program verifier finished with 2 verified, 1 error
+",
+    );
+}

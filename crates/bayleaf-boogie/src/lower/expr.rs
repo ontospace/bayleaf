@@ -2818,6 +2818,15 @@ fn lower_order_rel(
 ) -> BoogieExpr {
     let (ll, l_ty) = left;
     let (lr, r_ty) = right;
+    // TranslateBinaryExpr keeps the operands and literal markers of >=.
+    // Reversing them can change quantifier instantiation on numeric bounds.
+    if is_gt
+        && !is_strict
+        && matches!(l_ty.unwrap_subset_base(), Ty::Int | Ty::Nat | Ty::Real)
+        && matches!(r_ty.unwrap_subset_base(), Ty::Int | Ty::Nat | Ty::Real)
+    {
+        return BoogieExpr::bin(BBinOp::Ge, ll, lr);
+    }
     let (small, large, small_ty, large_ty) = if is_gt {
         (lr, ll, r_ty, l_ty)
     } else {

@@ -37,6 +37,7 @@ use crate::{SolverVerdict, VcSolveResult};
 pub struct SolveReport {
     pub verdict: SolverVerdict,
     pub results: Vec<VcSolveResult>,
+    pub parameter_errors: Vec<crate::prover_options::ParameterError>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -208,11 +209,7 @@ pub(super) fn solve_prepared_queries(
     solve_queries(&prepared.vcs, &orders, opts)
 }
 
-fn solve_queries(
-    vcs: &[VerificationCondition],
-    orders: &[Option<String>],
-    opts: &DafnyOptions,
-) -> SolveReport {
+fn log_queries(vcs: &[VerificationCondition], orders: &[Option<String>], opts: &DafnyOptions) {
     if let Some(log_path) = &opts.solver_log {
         let mut combined = String::new();
         for (idx, vc) in vcs.iter().enumerate() {
@@ -235,11 +232,19 @@ fn solve_queries(
             );
         }
     }
+}
 
+fn solve_queries(
+    vcs: &[VerificationCondition],
+    orders: &[Option<String>],
+    opts: &DafnyOptions,
+) -> SolveReport {
+    log_queries(vcs, orders, opts);
     if vcs.is_empty() {
         return SolveReport {
             verdict: SolverVerdict::Unsat,
             results: Vec::new(),
+            parameter_errors: Vec::new(),
         };
     }
 
@@ -247,6 +252,7 @@ fn solve_queries(
     if let Some(error) = &opts.solver_option_error {
         return SolveReport {
             verdict: SolverVerdict::Unknown,
+            parameter_errors: Vec::new(),
             results: (0..vcs.len())
                 .map(|idx| VcSolveResult::unsolved(idx, error.clone(), 0))
                 .collect(),
@@ -266,9 +272,22 @@ fn solve_queries(
         return SolveReport {
             verdict: SolverVerdict::Unknown,
             results,
+            parameter_errors: Vec::new(),
         };
     }
 
+    if external_z3.is_none() {
+        let parameter_errors = crate::prover_options::validate(opts);
+        if let Some(error) = parameter_errors.first() {
+            return SolveReport {
+                verdict: SolverVerdict::Unknown,
+                results: (0..vcs.len())
+                    .map(|idx| VcSolveResult::unsolved(idx, error.detail.clone(), 0))
+                    .collect(),
+                parameter_errors,
+            };
+        }
+    }
     let z3_version = external_z3
         .as_deref()
         .map_or_else(inproc_z3_version, query_z3_version);
@@ -315,6 +334,7 @@ fn solve_queries(
     SolveReport {
         verdict: overall,
         results,
+        parameter_errors: Vec::new(),
     }
 }
 
@@ -671,7 +691,10 @@ pub fn solve_vc_batches(
 ) -> Vec<BatchSolveResult> {
     let batches = prepared.batches.as_slice();
     let external_z3 = explicit_external_z3(opts);
-    if external_z3.as_ref().is_some_and(|path| !path.exists()) {
+    if external_z3.as_ref().is_some_and(|path| !path.exists())
+        || opts.solver_option_error.is_some()
+        || (external_z3.is_none() && !crate::prover_options::validate(opts).is_empty())
+    {
         return vec![BatchSolveResult::UNSOLVED; batches.len()];
     }
     map_on_workers(

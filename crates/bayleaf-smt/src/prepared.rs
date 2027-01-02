@@ -324,5 +324,9 @@ fn finalize_solve_report(results: Vec<Option<VcSolveResult>>) -> SolveReport {
     } else {
         SolverVerdict::Unknown
     };
-    SolveReport { verdict, results }
+    SolveReport {
+        verdict,
+        results,
+        parameter_errors: Vec::new(),
+    }
 }

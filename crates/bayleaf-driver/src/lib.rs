@@ -12,6 +12,7 @@ mod inputs;
 mod pipeline;
 mod progress;
 mod proof_dependencies;
+mod prover_options;
 mod report_order;
 mod smt;
 mod task_names;
@@ -720,6 +721,24 @@ fn verify_boogie_collecting_logs_with_deps(
             }
         });
     let vcs = prepared.vcs.as_slice();
+    if !report.parameter_errors.is_empty()
+        && let Some(first) = vcs.first()
+    {
+        prover_options::report(&report.parameter_errors, vcs, boogie, diag_out);
+        let message =
+            "Prover died with no further output, perhaps it ran out of memory or was killed.";
+        write_diagnostic(
+            &Diagnostic::error(first.span, message),
+            sources,
+            opts,
+            diag_out,
+        );
+        return (
+            ExitValue::VerificationError,
+            format_verify_summary(0, 0),
+            Vec::new(),
+        );
+    }
     retry_timed_out_large_vcs_isolated(boogie, vcs, &mut report.results, opts);
 
     // Persist newly solved deterministic Correct procs into Tier 2.

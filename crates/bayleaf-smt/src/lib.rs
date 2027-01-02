@@ -6,6 +6,7 @@ pub mod inproc;
 mod inproc_order;
 pub mod pool;
 pub mod prepared;
+pub mod prover_options;
 pub mod raw_smt;
 pub mod reachability;
 pub mod solver;

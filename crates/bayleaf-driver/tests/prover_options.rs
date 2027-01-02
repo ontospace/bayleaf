@@ -72,3 +72,51 @@ fn prover_namespace_keeps_settings_separate_from_solver_parameters() {
     }
     assert_eq!(verify(METHOD, &["--solver-option=SOLVER=no"]), (ExitValue::VerificationError, "<stdin>(1,7): Error: Invalid SOLVER value; must be 'Z3' or 'CVC5' or 'Yices2' or 'noop'\n\nDafny program verifier finished with 0 verified, 0 errors\n".to_owned()));
 }
+
+#[test]
+fn smt_module_alias_cannot_bypass_the_native_parser_or_a_sibling_setting() {
+    let alias = "--solver-option=O:arith.solver=6";
+    let canonical = "--solver-option=O:smt.arith.solver=6";
+    let expected = |startup, task| {
+        (
+            ExitValue::VerificationError,
+            format!(
+                "Prover error: line {startup} column 26: invalid parameter, unknown module 'arith'
+
+Prover error: line {task} column 26: invalid parameter, unknown module 'arith'
+
+<stdin>(1,7): Error: Prover died with no further output, perhaps it ran out of memory or was killed.
+
+Dafny program verifier finished with 0 verified, 0 errors
+"
+            ),
+        )
+    };
+    assert_eq!(verify(METHOD, &[alias]), expected(9, 105));
+    assert_eq!(
+        verify("method Long(xs:seq<int>) { assert |xs| > 1; }", &[alias]),
+        expected(9, 164)
+    );
+    let (exit, message) = expected(9, 124);
+    assert_eq!(
+        verify("function Id(x:int):(r:int) ensures r == x { x }", &[alias]),
+        (exit, message.replace("(1,7)", "(1,9)"))
+    );
+    assert_eq!(verify(METHOD, &[canonical, alias]), expected(10, 107));
+    assert_eq!(verify(METHOD, &[alias, canonical]), expected(9, 106));
+    assert_eq!(
+        verify("method Diff(x:int,y:int) { assert x != y; }", &[alias]),
+        expected(9, 106)
+    );
+    assert_eq!(
+        verify("method None() { assert false; }", &[alias]),
+        expected(9, 111)
+    );
+    assert_eq!(
+        verify("method Empty() {}", &[alias]),
+        (
+            ExitValue::Success,
+            "\nDafny program verifier finished with 0 verified, 0 errors\n".to_owned()
+        )
+    );
+}
