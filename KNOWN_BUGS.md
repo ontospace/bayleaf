@@ -4,12 +4,13 @@
 
 The [current pin](.dafny-version) is `nightly-2026-12-28-60a6cc8`. The January 2027 entries use that pin. Earlier entries were tested on 2026-12-27 against the previous Dafny nightly (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) and audited against `dafny-lang/dafny` `origin/master` (`2f03ebe9`) and existing upstream issues, except the December entries marked `4.11.1+60a6cc8`, which were added and verified on 2026-12-31 against `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc87c54eda7cdecd982ab7fb5ca1f8f7107e`). Six entries fixed upstream were removed (five fixed on nightly, plus `match` statement in an iterator fixed on `origin/master` by [#6886](https://github.com/dafny-lang/dafny/pull/6886) / [#6871](https://github.com/dafny-lang/dafny/issues/6871)). The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`), so the five C# entries were verified from `dafny translate cs` output and `origin/master` source.
 
-| Bug | Kind | bayleaf | Dafny nightly (`4.11.1+97b3bc0`) | Upstream issue |
+| Bug | Kind | bayleaf | Dafny nightly (see pin above) | Upstream issue |
 | --- | --- | --- | --- | --- |
 | [Binding guard over an empty subtype](#binding-guard-over-an-empty-subtype) | unsound | rejects the reachable assertion | `4.11.1+60a6cc8` verifies both assertions | not filed |
 | [Binding guard over a type parameter](#binding-guard-over-a-type-parameter) | unsound | rejects the assertion in the generic lemma | `4.11.1+60a6cc8` verifies a contradiction | not filed |
 | [Read frame outside a function's domain](#read-frame-outside-a-functions-domain) | unsound | rejects the reachable `assert false` | `4.11.1+60a6cc8` verifies it | not filed |
 | [Timeout on a floating-point maximum with arithmetic solver 6](#timeout-on-a-floating-point-maximum-with-arithmetic-solver-6) | timeout | proves the bound | `4.11.1+60a6cc8` times out | not filed |
+| [An invalid candidate model for a real to fp32 cast](#an-invalid-candidate-model-for-a-real-to-fp32-cast) | incomplete solver model | does not report the invalid assignment as a witness | `4.11.1+60a6cc8` | not filed |
 | [False proofs with wide integer constants](#false-proofs-with-wide-integer-constants) | unsound | rejects all 54 false assertions | 15 false assertions accepted in a batched run (`4.11.1+60a6cc8`) | unfiled, solver-sensitive |
 | [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
 | [Postcondition of an iterator whose body has no assertion](#postcondition-of-an-iterator-whose-body-has-no-assertion) | historical false proof | rejects | `4.11.1+60a6cc8` rejects | [#6888](https://github.com/dafny-lang/dafny/issues/6888) |
@@ -802,6 +803,48 @@ Dafny reported `Verification of 'SpFpMaximum' timed out after 30 seconds.` at `(
 The postcondition excludes NaNs. For ordered values the function picks the greater operand, and either operand satisfies the bound on a tie, including opposite signed zeros. Bayleaf checks the weakest precondition with an order abstraction that admits every IEEE comparison. Only an unsatisfiable violation query proves the bound. All other answers require the complete IEEE query.
 
 Replace `Greater(x,y)` with `Less(x,y)` in the body. Both verifiers report errors at `(4,74)` and `(4,81)` and finish with `0 verified, 2 errors` (exit 4). The [driver regression](crates/bayleaf-driver/tests/fp_order.rs) checks both variants and both SMT queries with solver 6.
+
+## An invalid candidate model for a real to fp32 cast
+
+Save the following as `sign.dfy`.
+
+```dafny
+method Zero() {
+  var p := ((-0.0) as fp32);
+  assert !p.IsNegative;
+}
+```
+
+```sh
+.dafny-bin/dafny/dafny verify --allow-warnings --unicode-char:false --allow-deprecation \
+  --solver-option=O:smt.arith.solver=6 --verification-time-limit 9 --solver-log=sign.smt2 sign.dfy
+```
+
+Dafny 4.11.1+60a6cc8 reports `sign.dfy(3,2): Error: assertion could not be proved` with exit 4. Changing just the assertion to `assert p.IsNegative;` gives the same diagnostic. The final arithmetic solver setting in the log is 2. The first check returns `unknown` with reason `incomplete quantifiers`. The partial model sets `p` to negative zero in the first case and positive zero in the second case.
+
+The assignment converts a mathematical real. Negating a real zero leaves zero, and the IEEE conversion produces positive zero. In contrast, negating the floating-point result of `0.0 as fp32` produces negative zero. The first model violates the assignment itself. Run this reduction of the logged query with the pinned Z3 4.16.0.
+
+```sh
+.dafny-bin/dafny/z3/bin/z3-4.16.0 -in -smt2 <<'SMT'
+(set-option :auto_config false)
+(set-option :smt.mbqi false)
+(set-option :smt.arith.solver 2)
+(set-option :timeout 9000)
+(declare-fun LitReal (Real) Real)
+(assert (forall ((x Real)) (! (= (LitReal x) x) :pattern ((LitReal x)))))
+(push 1)
+(declare-const p (_ FloatingPoint 8 24))
+(assert (= p ((_ to_fp 8 24) RNE (LitReal 0.0))))
+(assert (fp.isNegative p))
+(check-sat)
+(get-info :reason-unknown)
+(get-value (p (= p ((_ to_fp 8 24) RNE (LitReal 0.0))) (fp.isNegative p)))
+SMT
+```
+
+The three values are `(_ -zero 8 24)`, `false`, and `true`. Replace the declaration and axiom of `LitReal` with the equivalent definition `(define-fun LitReal ((x Real)) Real x)` and stop after `check-sat`. The result is `unsat`. Negating the final sign test gives `sat`.
+
+This limitation concerns only a candidate model after an incomplete check. Dafny warns that extracted counterexamples may be invalid. Its normal diagnostic states that it could not prove the assertion. This example grants no exception to compatibility checks.
 
 ## Binding guard over an empty subtype
 
