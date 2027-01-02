@@ -1185,6 +1185,9 @@ pub struct ResolvedProgram {
     pub module_order: Vec<Span>,
     /// The whole text of each module declaration.
     pub module_spans: Vec<Span>,
+    /// Explicit `{:z3ArithmeticSolver n}` settings by resolved module path.
+    /// A nested module starts with its own default.
+    pub module_arithmetic_solvers: std::collections::HashMap<Vec<String>, u32>,
     /// The names of the functions and methods with a parameter of a subset type.
     pub subset_inputs: std::collections::HashSet<Span>,
     /// The names of the functions and methods with a result of a subset type.

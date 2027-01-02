@@ -83,7 +83,7 @@ impl ProgramCache {
     #[must_use]
     pub fn program_key(opts: &DafnyOptions, z3_version: &str) -> String {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-prog-v40");
+        h.update_str("bayleaf-prog-v41");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
@@ -196,7 +196,7 @@ impl MemberCache {
     #[must_use]
     pub fn with_dir(dir: PathBuf, z3_version: &str, opts: &DafnyOptions) -> Self {
         let mut h = Sha256::new();
-        h.update_str("bayleaf-member-v7");
+        h.update_str("bayleaf-member-v8");
         h.update_str(env!("CARGO_PKG_VERSION"));
         h.update_str(z3_version);
         hash_verification_options(&mut h, opts);
@@ -213,12 +213,19 @@ impl MemberCache {
     }
 
     #[must_use]
-    pub fn key_for(&self, proc_name: &str, proc_kind: &str, member_dep_hash: &str) -> String {
+    pub fn key_for(
+        &self,
+        proc_name: &str,
+        proc_kind: &str,
+        member_dep_hash: &str,
+        arithmetic_solver: Option<u32>,
+    ) -> String {
         let mut h = Sha256::new();
         h.update(&self.prefix);
         h.update_str(proc_name);
         h.update_str(proc_kind);
         h.update_str(member_dep_hash);
+        hash_opt_u64(&mut h, arithmetic_solver.map(u64::from));
         h.finish_hex()
     }
 
@@ -671,9 +678,12 @@ mod tests {
         let direct = MemberCache::with_dir(dir.join("direct"), "z3", &native);
         let prover = MemberCache::with_dir(dir.join("prover"), "z3", &cli);
         assert_ne!(
-            direct.key_for("A", "Impl", "hash"),
-            prover.key_for("A", "Impl", "hash")
+            direct.key_for("A", "Impl", "hash", None),
+            prover.key_for("A", "Impl", "hash", None)
         );
+        let module_key = |n| prover.key_for("A", "Impl", "hash", n);
+        assert_ne!(module_key(None), module_key(Some(2)));
+        assert_ne!(module_key(Some(2)), module_key(Some(6)));
     }
 
     #[test]
@@ -717,7 +727,7 @@ mod tests {
         let dir = temp_dir("member");
         let opts = DafnyOptions::default();
         let cache = MemberCache::with_dir(dir.join("member-v1"), "5.4.1.0", &opts);
-        let key = cache.key_for("Impl$$_module.M", "correctness", "deadbeef");
+        let key = cache.key_for("Impl$$_module.M", "correctness", "deadbeef", None);
         cache.store_correct(&key, 999);
         assert_eq!(cache.lookup_correct(&key), Some(999));
         fs::write(cache.entry_path(&key), b"corrupt").expect("corrupt");

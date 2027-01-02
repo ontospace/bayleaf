@@ -933,6 +933,14 @@ impl<'a> LowerCtx<'a> {
             .is_some_and(|path| *path == callee.module_path)
     }
 
+    fn arithmetic_solver(&self, module_path: &[String]) -> Option<u32> {
+        self.prog
+            .program
+            .module_arithmetic_solvers
+            .get(module_path)
+            .copied()
+    }
+
     /// Adds a procedure to verify. Dafny does not verify a declaration that a module inherits.
     pub fn push_proc(&mut self, mut proc: BoogieProc) {
         let mut proc_deps = std::mem::take(&mut self.cur_proc_deps);

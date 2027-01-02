@@ -656,7 +656,12 @@ fn verify_boogie_collecting_logs_with_deps(
         let dep_hashes = MemberDepHashes::compute_for(&rewritten.program, opts, &needed_names);
         for proc_decl in candidates {
             if let Some(dep_hash) = dep_hashes.lookup_proc(&proc_decl.name) {
-                let mkey = mcache.key_for(&proc_decl.name, proc_decl.kind, dep_hash);
+                let mkey = mcache.key_for(
+                    &proc_decl.name,
+                    proc_decl.kind,
+                    dep_hash,
+                    proc_decl.arithmetic_solver,
+                );
                 if let Some(rlimit) = mcache.lookup_correct(&mkey) {
                     tier2_hits.insert(proc_decl.name.clone(), rlimit);
                 } else {

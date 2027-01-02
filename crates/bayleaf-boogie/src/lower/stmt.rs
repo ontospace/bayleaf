@@ -1905,6 +1905,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
             kind: "well-formedness",
             file_id: f.file_id,
             is_included: f.is_included,
+            arithmetic_solver: ctx.arithmetic_solver(&f.module_path),
             resource_limit: f.resource_limit,
             isolate_assertions: f.isolate_assertions,
             time_limit: f.time_limit,
@@ -3587,6 +3588,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
             kind: "override check",
             file_id: m.file_id,
             is_included: m.is_included,
+            arithmetic_solver: ctx.arithmetic_solver(&m.module_path),
             resource_limit: m.resource_limit,
             isolate_assertions: m.isolate_assertions,
             time_limit: m.time_limit,
@@ -3705,7 +3707,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
     }
     if let Some(wf_cmds) = wf_cmds {
         if !suppressed && (ctx.has_call || wf_cmds.iter().any(cmd_has_assert)) {
-            let proc = method_wf_proc(m, &params, &wf_locals, wf_cmds, ctx.has_call);
+            let proc = method_wf_proc(m, &params, &wf_locals, wf_cmds, ctx);
             ctx.push_member_proc(proc);
         }
         ctx.has_call = false;
@@ -3900,6 +3902,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
                     kind: "correctness",
                     file_id: m.file_id,
                     is_included: m.is_included,
+                    arithmetic_solver: pb.ctx.arithmetic_solver(&m.module_path),
                     resource_limit: m.resource_limit,
                     isolate_assertions: m.isolate_assertions,
                     time_limit: m.time_limit,
@@ -3921,6 +3924,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
                 kind: "correctness",
                 file_id: m.file_id,
                 is_included: m.is_included,
+                arithmetic_solver: pb.ctx.arithmetic_solver(&m.module_path),
                 resource_limit: m.resource_limit,
                 isolate_assertions: m.isolate_assertions,
                 time_limit: m.time_limit,
@@ -3935,8 +3939,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
             });
         }
     } else if !suppressed && pre_cmds.iter().any(cmd_has_assert) {
-        let has_call = pb.ctx.has_call;
-        let proc = method_wf_proc(m, &params, &pb.locals, pre_cmds, has_call);
+        let proc = method_wf_proc(m, &params, &pb.locals, pre_cmds, pb.ctx);
         pb.ctx.push_member_proc(proc);
     }
     ctx.cur_this = None;
@@ -3953,7 +3956,7 @@ fn method_wf_proc(
     params: &[(String, BoogieSort)],
     locals: &[(String, BoogieSort)],
     body: Vec<BoogieCmd>,
-    has_call: bool,
+    ctx: &LowerCtx<'_>,
 ) -> BoogieProc {
     BoogieProc {
         name: format!("CheckWellformed$${}", m.boogie_name),
@@ -3962,6 +3965,7 @@ fn method_wf_proc(
         kind: "well-formedness",
         file_id: m.file_id,
         is_included: m.is_included,
+        arithmetic_solver: ctx.arithmetic_solver(&m.module_path),
         resource_limit: m.resource_limit,
         isolate_assertions: m.isolate_assertions,
         time_limit: m.time_limit,
@@ -3969,7 +3973,7 @@ fn method_wf_proc(
         params: params.to_vec(),
         locals: locals.to_vec(),
         body,
-        has_call,
+        has_call: ctx.has_call,
         proof_deps: Vec::new(),
         is_method_or_ctor: false,
         body_start: m.body_start.unwrap_or(m.span),
@@ -7035,6 +7039,7 @@ pub fn emit_ctor_defaults_wf(
             kind: "well-formedness",
             file_id: dt.span.file,
             is_included,
+            arithmetic_solver: ctx.arithmetic_solver(&dt.module_path),
             resource_limit: None,
             isolate_assertions: false,
             time_limit: None,

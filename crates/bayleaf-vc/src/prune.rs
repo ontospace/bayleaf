@@ -492,6 +492,7 @@ mod tests {
             parts: None,
             time_limit: None,
             revealed: None,
+            arithmetic_solver: None,
             resource_limit: None,
             track_ids: Vec::new(),
             visible_fn_dep_ids: Vec::new(),

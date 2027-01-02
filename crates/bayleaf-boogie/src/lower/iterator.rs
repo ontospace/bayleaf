@@ -643,7 +643,6 @@ fn in_iterator_proc(
         iterator: Some(state.clone()),
     };
     if let Some(spec) = lower(&mut pb, cls, members, pre) {
-        let locals = pb.locals;
         pb.ctx.push_proc(BoogieProc {
             name: spec.name,
             verbose_name: spec.verbose_name,
@@ -651,12 +650,13 @@ fn in_iterator_proc(
             kind: spec.kind,
             file_id: method.file_id,
             is_included: method.is_included,
+            arithmetic_solver: pb.ctx.arithmetic_solver(&cls.module_path),
             resource_limit: method.resource_limit,
             isolate_assertions: method.isolate_assertions,
             time_limit: method.time_limit,
             span: cls.span,
             params,
-            locals,
+            locals: pb.locals,
             body: spec.body,
             has_call: pb.ctx.has_call,
             proof_deps: Vec::new(),

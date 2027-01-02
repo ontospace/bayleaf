@@ -58,9 +58,13 @@ pub fn format_boogie_program(prog: &BoogieProgram) -> String {
     }
 
     for proc_decl in &prog.procs {
+        out.push_str("\nprocedure ");
+        if let Some(n) = proc_decl.arithmetic_solver {
+            let _ = write!(out, "{{:smt_option \"smt.arith.solver\", \"{n}\"}} ");
+        }
         let _ = write!(
             out,
-            "\nprocedure {{:verboseName \"{}\"}} {}({})\n{{\n",
+            "{{:verboseName \"{}\"}} {}({})\n{{\n",
             escape_boogie_str(&proc_decl.verbose_name),
             proc_decl.name,
             fmt_params(&proc_decl.params)

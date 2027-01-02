@@ -121,7 +121,7 @@ impl UnsatCache {
             prefix_key.push_str("no-nl;");
         }
         let mut ir_prefix_sha = Sha256::new();
-        ir_prefix_sha.update_str("ir-v3");
+        ir_prefix_sha.update_str("ir-v4");
         ir_prefix_sha.update_str(&prefix_key);
         Self {
             dir,
@@ -157,6 +157,7 @@ impl UnsatCache {
         let mut h = self.ir_prefix_sha.clone();
         hash_opt_u64(&mut h, plan.time_limit);
         hash_opt_u64(&mut h, plan.resource_limit);
+        hash_opt_u64(&mut h, plan.arithmetic_solver.map(u64::from));
         h.update_usize(pruned.indices.len());
         for &idx in &pruned.indices {
             h.update(&decl_hashes.hash_of(idx));
@@ -565,6 +566,7 @@ mod tests {
             parts: None,
             time_limit: None,
             revealed: None,
+            arithmetic_solver: None,
             resource_limit: None,
             track_ids: Vec::new(),
             visible_fn_dep_ids: Vec::new(),
@@ -618,6 +620,14 @@ mod tests {
         let k2 = cache.structural_key_for(&p2, &pruned, &dh);
         assert_eq!(k1a, k1b);
         assert_ne!(k1a, k2);
+
+        let mut annotated = p1.clone();
+        annotated.arithmetic_solver = Some(2);
+        let two = cache.structural_key_for(&annotated, &pruned, &dh);
+        annotated.arithmetic_solver = Some(6);
+        let six = cache.structural_key_for(&annotated, &pruned, &dh);
+        assert_ne!(two, k1a);
+        assert_ne!(two, six);
 
         let mut opts_boogie = opts;
         opts_boogie

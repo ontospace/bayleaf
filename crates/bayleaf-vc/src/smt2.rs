@@ -186,6 +186,10 @@ fn robust_term(term: &BoogieExpr) -> bool {
 pub(crate) fn robust_batch(plans: &[(VcPlan, PrunedDecls<'_>)], cache: &DeclSmtCache<'_>) -> bool {
     let mut seen = HashSet::new();
     plans.iter().any(|(plan, p)| {
+        // An annotated module cannot use the default shared preamble.
+        if plan.arithmetic_solver.is_some() {
+            return false;
+        }
         p.indices
             .iter()
             .any(|&i| seen.insert(i) && needs_robust_arithmetic(cache.get(i)))
@@ -413,6 +417,9 @@ fn write_header_options_inner(
         out.push_str(header.trim_end_matches(DEFAULT_ARITHMETIC));
     } else {
         out.push_str(header);
+        if let Some(n) = plan.arithmetic_solver {
+            let _ = writeln!(out, "(set-option :smt.arith.solver {n})");
+        }
     }
     if !for_batch && opts.needs_unsat_cores() && !plan.track_ids.is_empty() {
         out.push_str("(set-option :produce-unsat-cores true)\n");
@@ -482,7 +489,10 @@ fn write_header_options_inner(
             let _ = writeln!(out, "(set-option :{sopt} true)");
         }
     }
-    if opts.prover_arithmetic_option || (uses_int_to_bv && !has_arith_solver_opt) {
+    if opts.prover_arithmetic_option {
+        let n = plan.arithmetic_solver.unwrap_or(2);
+        let _ = writeln!(out, "(set-option :smt.arith.solver {n})");
+    } else if uses_int_to_bv && !has_arith_solver_opt && plan.arithmetic_solver.is_none() {
         out.push_str(DEFAULT_ARITHMETIC);
     }
     out.push('\n');
@@ -1800,6 +1810,7 @@ mod tests {
                 BoogieExpr::bin(BBinOp::Eq, BoogieExpr::var("x__0"), BoogieExpr::var("x__0")),
             ),
             wp_goal: None,
+            arithmetic_solver: None,
             resource_limit: None,
             time_limit: None,
             revealed: None,
@@ -1816,6 +1827,7 @@ mod tests {
             parts: None,
             goal_formula: BoogieExpr::var("bayleaf_fail_0"),
             wp_goal: None,
+            arithmetic_solver: None,
             resource_limit: None,
             time_limit: None,
             revealed: None,
@@ -1866,6 +1878,7 @@ mod tests {
             parts: None,
             goal_formula: BoogieExpr::BoolLit(true),
             wp_goal: None,
+            arithmetic_solver: None,
             resource_limit: None,
             time_limit: None,
             revealed: None,
@@ -1879,6 +1892,7 @@ mod tests {
             parts: None,
             goal_formula: BoogieExpr::BoolLit(true),
             wp_goal: None,
+            arithmetic_solver: None,
             resource_limit: None,
             time_limit: None,
             revealed: None,

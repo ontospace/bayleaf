@@ -26,6 +26,8 @@ pub struct VcPlan {
     /// bi-implication trigger blowup, while `sat` falls back to `bool_defs` + `goal_formula`
     /// to localize exact failing assertions and counterexamples.
     pub wp_goal: Option<BoogieExpr>,
+    /// The solver requested by the enclosing module, before embedding overrides.
+    pub arithmetic_solver: Option<u32>,
     pub resource_limit: Option<u64>,
     pub time_limit: Option<u64>,
     /// The definitions that the plan can use. `None` if it can use all.
@@ -108,6 +110,7 @@ pub struct PartsPlan {
     dsa: Arc<DsaResult>,
     focus: Option<FocusPart>,
     revealed: Option<RevealedState>,
+    pub(crate) arithmetic_solver: Option<u32>,
     plan: OnceLock<VcPlan>,
 }
 
@@ -132,6 +135,7 @@ impl PartsPlan {
             dsa,
             focus,
             revealed,
+            arithmetic_solver: None,
             plan: OnceLock::new(),
         }
     }
@@ -143,6 +147,7 @@ impl PartsPlan {
             let defs = definitions(&self.dsa, self.focus.as_ref(), true, &HashSet::new());
             VcPlan {
                 revealed: self.revealed.clone(),
+                arithmetic_solver: self.arithmetic_solver,
                 ..plan_of_flags(
                     &defs.bool_defs,
                     &self.dsa.vars,
@@ -637,6 +642,7 @@ fn build_sliced_plan(
         parts: None,
         goal_formula,
         wp_goal: None,
+        arithmetic_solver: None,
         resource_limit: None,
         time_limit: None,
         revealed: None,

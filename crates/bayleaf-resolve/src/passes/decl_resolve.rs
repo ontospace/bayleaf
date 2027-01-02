@@ -367,6 +367,11 @@ fn register_module(
     let segs: Vec<String> = m.name.iter().map(|i| i.name.clone()).collect();
     let child_mod = ctx.get_or_create_module(parent_mod, &segs);
     pending.module_spans.declare(m.span, child_mod);
+    if let Some(solver) = module_arithmetic_solver(&m.attrs) {
+        ctx.program
+            .module_arithmetic_solvers
+            .insert(ctx.modules[child_mod].path.clone(), solver);
+    }
     let has_prefix = segs.len() > 1;
     if let Some(first) = pending.declared_modules.get_mut(&child_mod) {
         if !is_included {
@@ -483,6 +488,20 @@ fn isolates_assertions(attrs: &[Attribute]) -> bool {
                 "isolate_assertions" | "IsolateAssertions" | "vcs_split_on_every_assert"
             )
     })
+}
+
+/// Dafny's ArithmeticSolver uses the last attribute and its first argument.
+/// A nonliteral selects 0. A missing argument or Int32 overflow uses the default.
+fn module_arithmetic_solver(attrs: &[Attribute]) -> Option<u32> {
+    let attr = attrs.iter().rfind(|a| a.name == "z3ArithmeticSolver")?;
+    let Expr::IntLit(raw, _) = attr.args.first()? else {
+        return Some(0);
+    };
+    let digits = raw.replace('_', "");
+    let value = digits
+        .strip_prefix("0x")
+        .map_or_else(|| digits.parse::<i32>(), |hex| i32::from_str_radix(hex, 16));
+    u32::try_from(value.ok()?).ok()
 }
 
 fn extract_resource_limit(attrs: &[Attribute], opts: &DafnyOptions) -> Option<u64> {

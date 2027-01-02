@@ -3444,6 +3444,7 @@ fn emit_subsets(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         define_constraint(ctx, &pred_fn, &params, &body);
         emit_witness_wf_proc(
             ctx,
+            &sub.module_path,
             &sub.name,
             &format!("Subset#{}", sub.boogie_name),
             Some(&pred_fn),
@@ -3516,6 +3517,7 @@ fn emit_newtypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
         };
         emit_witness_wf_proc(
             ctx,
+            &nt.module_path,
             &nt.name,
             &format!("Newtype#{}", nt.boogie_name),
             pred_fn.as_deref(),
@@ -3602,6 +3604,7 @@ fn default_witness_expr(ctx: &LowerCtx<'_>, ty: &Ty) -> DefaultWitness {
 #[allow(clippy::too_many_arguments)]
 fn emit_witness_wf_proc(
     ctx: &mut LowerCtx<'_>,
+    module_path: &[String],
     display_name: &str,
     boogie_prefix: &str,
     pred_fn: Option<&str>,
@@ -3698,6 +3701,7 @@ fn emit_witness_wf_proc(
         kind: "well-formedness",
         file_id,
         is_included,
+        arithmetic_solver: ctx.arithmetic_solver(module_path),
         resource_limit: None,
         isolate_assertions: false,
         time_limit: None,
@@ -3917,6 +3921,7 @@ fn emit_const_wf_proc(
             kind: "well-formedness",
             file_id: c.file_id,
             is_included: c.is_included,
+            arithmetic_solver: ctx.arithmetic_solver(&c.module_path),
             resource_limit: None,
             isolate_assertions: false,
             time_limit: None,

@@ -18,6 +18,7 @@ fn arithmetic_query(
     flags: &[&str],
     direct: bool,
 ) -> (ExitValue, String, Vec<String>) {
+    static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut args = vec!["verify", "--stdin", "--no-cache", "--show-snippets:false"];
     args.extend_from_slice(flags);
     let mut options = parse_cli_args(args).expect("options");
@@ -25,7 +26,11 @@ fn arithmetic_query(
         // N-API and WebAssembly set this parameter on the options object.
         options.solver_options.push("smt.arith.solver=6".into());
     }
-    let path = std::env::temp_dir().join(format!("bayleaf-arithmetic-{}.smt2", std::process::id()));
+    let id = ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "bayleaf-arithmetic-{}-{id}.smt2",
+        std::process::id()
+    ));
     options.solver_log = Some(path.clone());
     let mut output = Vec::new();
     let code = run_with_options(&options, Some(source.to_owned()), &mut output);
@@ -87,6 +92,111 @@ fn implementation_defaults_follow_prover_options_and_precede_native_overrides() 
         assert!(out.ends_with("0 verified, 1 error\n"), "{out}");
         assert_eq!(settings, vec!["6"; flags.len() + 1]);
     }
+}
+
+#[test]
+fn modules_choose_solvers_after_global_options_and_before_embedding_overrides() {
+    let source = r"module {:z3ArithmeticSolver 6} A {
+  method Check(x: int) { assert x + 1 > x; }
+  module Inner { method Check(x: int) { assert x + 4 > x; } }
+}
+module {:z3ArithmeticSolver 2} B { method Check(x: int) { assert x + 2 > x; } }
+module C { method Check(x: int) { assert x + 3 > x; } }
+method Top(x: int) { assert x + 5 > x; }";
+    for (flags, direct, expected) in [
+        (vec![], false, vec!["2", "6", "2", "2", "2", "2", "2"]),
+        (
+            vec!["--solver-option=O:smt.arith.solver=6"],
+            false,
+            vec!["6", "6", "6", "2", "6", "2", "6", "2", "6", "2"],
+        ),
+        (
+            vec![],
+            true,
+            vec!["2", "6", "6", "2", "6", "2", "2", "6", "2", "6", "2", "6"],
+        ),
+    ] {
+        let (code, out, settings) = arithmetic_query(source, &flags, direct);
+        assert_eq!(code, ExitValue::Success, "{out}");
+        assert_eq!(
+            out,
+            "\nDafny program verifier finished with 5 verified, 0 errors\n"
+        );
+        assert_eq!(settings, expected);
+        let bad = source.replace("> x", "== x");
+        let (code, out, settings) = arithmetic_query(&bad, &flags, direct);
+        assert_eq!(code, ExitValue::VerificationError, "{out}");
+        assert_eq!(settings, expected);
+        assert_eq!(
+            out,
+            "\
+<stdin>(7,21): Error: assertion could not be proved\n\
+<stdin>(2,25): Error: assertion could not be proved\n\
+<stdin>(3,40): Error: assertion could not be proved\n\
+<stdin>(5,58): Error: assertion could not be proved\n\
+<stdin>(6,34): Error: assertion could not be proved\n\n\
+Dafny program verifier finished with 0 verified, 5 errors\n"
+        );
+    }
+}
+
+#[test]
+fn solver_attribute_uses_the_last_literal_in_the_signed_integer_range() {
+    for (arguments, expected) in [
+        (" 2} {:z3ArithmeticSolver 0x6", "6"),
+        (" true", "0"),
+        (" -1", "0"),
+        (" 2_147_483_648", "2"),
+        ("", "2"),
+    ] {
+        let source = format!("module {{:z3ArithmeticSolver{arguments}}} M {{ {METHOD} }}");
+        let (code, out, settings) = arithmetic_query(&source, &[], false);
+        assert_eq!(code, ExitValue::Success, "{out}");
+        assert_eq!(settings.last().expect("arithmetic solver"), expected);
+    }
+}
+
+#[test]
+fn module_solver_applies_to_contracts_witnesses_and_iterator_bodies() {
+    let source = r"module {:z3ArithmeticSolver 6} Math {
+  const Positive: nat := 1
+  type NonNeg = i: int | 0 <= i witness 1
+  newtype Count = i: int | 0 <= i witness 2
+  function Add(n: nat): nat { n + 1 }
+  lemma Next(n: nat) ensures Add(n) == n + 1 { }
+  method Ratio(x: real) returns (r:real)
+    requires x > 0.0
+    ensures r == 1.0 / x
+  { r := 1.0 / x; }
+  iterator Values(n: int) yields (x: int) yield ensures x == n { yield n; }
+}";
+    for (program, expected) in [
+        (source.to_owned(), ExitValue::Success),
+        (
+            source.replace("yield n;", "yield n+1;"),
+            ExitValue::VerificationError,
+        ),
+    ] {
+        let (code, out, settings) = arithmetic_query(&program, &[], false);
+        assert_eq!(code, expected, "{out}");
+        assert!(settings.len() >= 16);
+        assert!(
+            settings.chunks(2).all(|pair| pair == ["2", "6"]),
+            "{settings:?}"
+        );
+    }
+}
+
+#[test]
+fn module_solver_cannot_reenable_unsafe_wide_arithmetic() {
+    let wide = format!(
+        "module {{:z3ArithmeticSolver 2}} M {{ method Size(x: int) {{ assert x * {} != 0; }} }}",
+        "9".repeat(330)
+    );
+    let (code, out, settings) = arithmetic_query(&wide, &[], false);
+    assert_eq!(code, ExitValue::VerificationError, "{out}");
+    assert!(out.ends_with("0 verified, 1 error\n"), "{out}");
+    assert_eq!(settings, ["6", "6"]);
 }
 
 #[test]

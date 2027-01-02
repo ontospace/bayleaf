@@ -506,6 +506,8 @@ pub struct BoogieProc {
     pub kind: &'static str,
     pub file_id: FileId,
     pub is_included: bool,
+    /// Explicit arithmetic solver of the module that owns the implementation.
+    pub arithmetic_solver: Option<u32>,
     pub resource_limit: Option<u64>,
     /// `{:isolate_assertions}`: each assertion is a verification condition of its own.
     pub isolate_assertions: bool,

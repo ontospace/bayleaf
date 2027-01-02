@@ -108,6 +108,10 @@ fn lower_proc_plans<'a>(
         .into_iter()
         .enumerate()
         .map(|(idx, mut plan)| {
+            plan.arithmetic_solver = proc_decl.arithmetic_solver;
+            if let Some(parts) = &mut plan.parts {
+                parts.arithmetic_solver = proc_decl.arithmetic_solver;
+            }
             plan.resource_limit = proc_decl.resource_limit;
             plan.time_limit = proc_decl.time_limit;
             let pruned = prune_decls_with_index(decls, trigger_index, &plan);
@@ -593,13 +597,15 @@ fn compute_shared_decls(
     if custom_opts || plans.len() < 2 {
         return nothing_shared();
     }
+    // A delta has no solver options of its own. Only the default arithmetic
+    // setting can share this preamble, including for lazy session emission.
+    let compatible = |p: &VcPlan| {
+        p.arithmetic_solver.is_none() && p.resource_limit.is_none() && !plan_has_exists(p)
+    };
     let candidate_idxs: Vec<usize> = plans
         .iter()
         .enumerate()
-        .filter_map(|(i, (p, pruned))| {
-            (p.resource_limit.is_none() && pruned.indices.len() >= 16 && !plan_has_exists(p))
-                .then_some(i)
-        })
+        .filter_map(|(i, (p, pruned))| (pruned.indices.len() >= 16 && compatible(p)).then_some(i))
         .collect();
     if candidate_idxs.len() < 2 {
         return nothing_shared();
@@ -654,10 +660,7 @@ fn compute_shared_decls(
     let eligible: Vec<bool> = plans
         .iter()
         .map(|(p, pruned)| {
-            if p.resource_limit.is_some()
-                || pruned.indices.len() < shared_set.len()
-                || plan_has_exists(p)
-            {
+            if pruned.indices.len() < shared_set.len() || !compatible(p) {
                 return false;
             }
             is_sorted_subset(&pruned.indices, &shared_vec)
@@ -965,7 +968,7 @@ fn batch_plans<'a>(
         .iter()
         .map(|(plan, _)| plan_has_exists(plan))
         .collect();
-    let mut groups: BTreeMap<(Option<u64>, Option<u64>, u8), Vec<usize>> = BTreeMap::new();
+    let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
     let mut batch_groups: Vec<Vec<usize>> = Vec::new();
     for (idx, (plan, _)) in plans.iter().enumerate() {
         let vc = &vcs[idx];
@@ -982,7 +985,12 @@ fn batch_plans<'a>(
         let plan = &plans[idx].0;
         let kind_bucket = u8::from(vc.kind != "well-formedness");
         groups
-            .entry((plan.time_limit, plan.resource_limit, kind_bucket))
+            .entry((
+                plan.time_limit,
+                plan.resource_limit,
+                plan.arithmetic_solver,
+                kind_bucket,
+            ))
             .or_default()
             .push(idx);
     }
@@ -1047,7 +1055,7 @@ fn batch_plans<'a>(
     } else {
         base_max_batches
     };
-    for ((_, _, kind_bucket), mut idxs) in groups {
+    for ((_, _, _, kind_bucket), mut idxs) in groups {
         idxs.sort_by_key(|&i| {
             let p = &plans[i].0;
             std::cmp::Reverse(p.bool_defs.len() + p.assertions.len())
@@ -1354,6 +1362,7 @@ mod tests {
             kind: "correctness",
             file_id: FileId(0),
             is_included: false,
+            arithmetic_solver: None,
             resource_limit: None,
             isolate_assertions: false,
             time_limit: None,
@@ -1409,6 +1418,60 @@ mod tests {
         assert_eq!(vcs.len(), 1);
         assert!(vcs[0].smt2.contains("(check-sat)"));
         assert!(vcs[0].smt2.contains("bayleaf_fail_0"));
+    }
+
+    #[test]
+    fn module_arithmetic_solvers_partition_batches_and_default_sessions() {
+        let opts = DafnyOptions::default();
+        let mut sources = SourceMap::new();
+        let file = sources.add_file("solver.dfy", false, "x\n".repeat(9));
+        let mut bpl = BoogieProgram::default();
+        let mut template = nonnegative_proc();
+        template.kind = "well-formedness";
+        // Make the same declarations eligible for sharing by all procedures.
+        let mut facts = BoogieExpr::BoolLit(true);
+        for i in 0..18 {
+            let name = format!("a{i}");
+            facts = BoogieExpr::and(facts, BoogieExpr::var(&name));
+            bpl.decls.push(BoogieDecl::Const {
+                name,
+                sort: BoogieSort::Bool,
+                unique: false,
+                uses: Vec::new(),
+            });
+        }
+        template.body.insert(0, BoogieCmd::Assume(facts));
+        let settings = [Some(6), None, Some(2)].repeat(3);
+        for (i, &setting) in (0_u32..).zip(&settings) {
+            let mut proc = template.clone();
+            proc.name = format!("CheckWellformed$$Check{i}");
+            proc.member_name = format!("Check{i}");
+            proc.file_id = file;
+            proc.span = Span::new(file, i * 2, i * 2 + 1);
+            proc.arithmetic_solver = setting;
+            bpl.procs.push(proc);
+        }
+        let prepared = prepare_vcs_for_ast_subset(&bpl, &opts, &sources, &HashSet::new());
+        assert_eq!(prepared.vcs.len(), settings.len());
+        assert!(!prepared.ensure_shared_preamble(&opts).is_empty());
+        for (i, &setting) in settings.iter().enumerate() {
+            let (plan, _) = prepared.plan_and_pruned(i).expect("lowered plan");
+            assert_eq!(plan.arithmetic_solver, setting);
+            assert_eq!(prepared.vc_delta_smt2(i).is_some(), setting.is_none());
+        }
+        assert_eq!(prepared.batches.len(), 3);
+        for batch in &prepared.batches {
+            let indices = &batch.vc_indices;
+            let setting = settings[indices[0]];
+            assert_eq!(indices.len(), 3);
+            assert!(indices.iter().all(|&idx| settings[idx] == setting));
+            let script = prepared.batch_smt2(batch, &opts).expect("batch script");
+            let last = script.lines().rfind(|s| s.contains(":smt.arith.solver "));
+            assert_eq!(
+                last.expect("arithmetic solver"),
+                format!("(set-option :smt.arith.solver {})", setting.unwrap_or(2))
+            );
+        }
     }
 
     #[test]
@@ -1510,6 +1573,7 @@ mod tests {
             kind: "correctness",
             file_id: fid,
             is_included: false,
+            arithmetic_solver: None,
             resource_limit: None,
             isolate_assertions: false,
             time_limit: None,
@@ -1587,6 +1651,7 @@ mod tests {
             kind: "correctness",
             file_id: fid,
             is_included: false,
+            arithmetic_solver: None,
             resource_limit: None,
             isolate_assertions: false,
             time_limit: None,
