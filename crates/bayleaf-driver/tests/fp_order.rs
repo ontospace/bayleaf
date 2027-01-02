@@ -165,6 +165,56 @@ fn solver_log_keeps_the_complete_ieee_query_for_replay() {
 }
 
 #[test]
+fn explicit_solver_six_keeps_the_order_proof_and_native_counterexamples() {
+    let source = "function SpFpMaximum(x:fp64, y:fp64):fp64
+  ensures !x.IsNaN && !y.IsNaN ==> fp64.GreaterOrEqual(SpFpMaximum(x,y),x) && fp64.GreaterOrEqual(SpFpMaximum(x,y),y)
+{
+  if x.IsNaN || fp64.Greater(x,y) || (fp64.Equal(x,y) && !x.IsNegative) then x else y }
+";
+    let flags = [
+        "--unicode-char:false",
+        "--allow-deprecation",
+        "--solver-option=O:smt.arith.solver=6",
+    ];
+    let success = (
+        ExitValue::Success,
+        "\nDafny program verifier finished with 1 verified, 0 errors\n".to_owned(),
+    );
+    assert_eq!(verify(source, &flags), success);
+
+    let path = std::env::temp_dir().join(format!("bayleaf-solver-six-{}.smt2", std::process::id()));
+    let mut logged = flags.to_vec();
+    let name = path.to_string_lossy();
+    logged.extend(["--solver-log", name.as_ref()]);
+    assert_eq!(verify(source, &logged), success);
+    let script = std::fs::read_to_string(&path).expect("solver log");
+    std::fs::remove_file(path).expect("clean solver log");
+    let (order, ieee) = script.split_once("(reset)").expect("both queries");
+    for query in [order, ieee] {
+        assert!(query.contains("(set-option :smt.arith.solver 6)"));
+        assert!(!query.contains("(set-option :smt.arith.solver 2)"));
+    }
+    assert!(order.contains("|fp64 numeric rank|"));
+    assert!(ieee.contains("(fp.gt "));
+
+    let reversed = source.replace("Greater(x,y)", "Less(x,y)");
+    assert_eq!(
+        verify(&reversed, &flags),
+        (
+            ExitValue::VerificationError,
+            "<stdin>(4,74): Error: a postcondition could not be proved on this return path
+<stdin>(2,97): Related location: this is the postcondition that could not be proved
+<stdin>(4,81): Error: a postcondition could not be proved on this return path
+<stdin>(2,54): Related location: this is the postcondition that could not be proved
+
+Dafny program verifier finished with 0 verified, 2 errors
+"
+            .to_owned()
+        )
+    );
+}
+
+#[test]
 fn a_selected_missing_solver_cannot_be_bypassed_by_an_order_proof() {
     let path = std::env::temp_dir().join(format!("bayleaf-missing-z3-{}", std::process::id()));
     let source = "method Steps(x:fp64,y:fp64,z:fp64) {

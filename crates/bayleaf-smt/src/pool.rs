@@ -642,7 +642,12 @@ fn can_use_inproc_wp(opts: &DafnyOptions) -> bool {
     explicit_external_z3(opts).is_none()
         && !opts.strict_fresh_solver
         && !opts.needs_unsat_cores()
-        && opts.solver_options.is_empty()
+        // The WP, batch and complete scripts all emit this setting. CLI
+        // parsing strips O:, while API callers may supply it directly.
+        // Check every option, including earlier overridden settings.
+        && opts.solver_options.iter().all(|option| {
+            matches!(option.as_str(), "smt.arith.solver=6" | "O:smt.arith.solver=6")
+        })
         && opts.boogie_options.is_empty()
         && opts.resource_limit.is_none()
 }
@@ -956,6 +961,67 @@ pub fn solve_vcs_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_solver_six_preserves_the_wp_gate_and_user_options() {
+        let mut opts = bayleaf_core::parse_cli_args([
+            "verify",
+            "--unicode-char:false",
+            "--allow-deprecation",
+            "--solver-option=O:smt.arith.solver=6",
+            "sample.dfy",
+        ])
+        .expect("ordinary verification flags");
+        let inproc = explicit_external_z3(&opts).is_none();
+        assert_eq!(can_use_ast_path(&opts), inproc);
+        assert_eq!(opts.solver_options, ["smt.arith.solver=6"]);
+        opts.solver_options.push("O:smt.arith.solver=6".into());
+        assert_eq!(can_use_ast_path(&opts), inproc);
+        opts.solver_log = Some("queries.smt2".into());
+        assert_eq!(can_use_inproc_wp(&opts), inproc);
+        assert!(!can_use_ast_path(&opts));
+
+        for other in [
+            "smt.arith.solver=2",
+            "O:smt.arith.solver=3",
+            "arith.solver=6",
+            "smt.arith.solver=60",
+            "smt.random_seed=7",
+            "rlimit=3",
+            "timeout=1",
+            "unknown",
+            "",
+        ] {
+            opts.solver_options = vec![other.into()];
+            assert!(!can_use_inproc_wp(&opts), "{other}");
+            opts.solver_options.push("smt.arith.solver=6".into());
+            assert!(!can_use_inproc_wp(&opts), "{other} before solver 6");
+            opts.solver_options.reverse();
+            assert!(!can_use_inproc_wp(&opts), "{other} after solver 6");
+        }
+    }
+
+    #[test]
+    fn explicit_solver_six_cannot_bypass_other_verification_modes() {
+        let mut opts = DafnyOptions {
+            solver_options: vec!["smt.arith.solver=6".into()],
+            ..DafnyOptions::default()
+        };
+        opts.strict_fresh_solver = true;
+        assert!(!can_use_inproc_wp(&opts));
+        opts.strict_fresh_solver = false;
+        opts.warn_contradictory_assumptions = true;
+        assert!(!can_use_inproc_wp(&opts));
+        opts.warn_contradictory_assumptions = false;
+        opts.resource_limit = Some(1);
+        assert!(!can_use_inproc_wp(&opts));
+        opts.resource_limit = None;
+        opts.boogie_options.push("/randomSeed:5".into());
+        assert!(!can_use_inproc_wp(&opts));
+        opts.boogie_options.clear();
+        opts.solver_path = Some("explicit-z3".into());
+        assert!(!can_use_inproc_wp(&opts));
+    }
 
     #[test]
     fn parallel_map_keeps_index_order_and_honors_cores() {
