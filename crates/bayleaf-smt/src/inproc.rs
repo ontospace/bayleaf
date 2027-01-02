@@ -476,6 +476,11 @@ fn check_smt2_with_arith_solver_6(
         if solver.set_params(&params).is_err() {
             return false;
         }
+        // Use Z3's incremental engine for this optional second arithmetic
+        // strategy. The one-shot preprocessing path can spend the entire
+        // deadline on nonlinear lemmas before reaching its resource limit.
+        // Load exactly the same assertions and keep both user limits.
+        solver.push();
         if solver.load_smtlib2(body.as_bytes()).is_err() {
             return false;
         }
@@ -1107,6 +1112,33 @@ mod tests {
             assert!(rendered.contains("solver2_unknown 0"), "params={rendered}");
             assert!(rendered.contains("timeout 2000"), "params={rendered}");
         });
+    }
+
+    #[test]
+    fn alternate_real_arithmetic_checks_the_selected_goal_and_both_signs() {
+        // Squaring a nonzero real gives a positive value, but a square
+        // without that restriction can be zero. Each flag names a violation.
+        let base = r"(declare-const x Real)
+(declare-const negative Bool)
+(declare-const zero Bool)
+(assert (= negative (< (* x x) 0.0)))
+(assert (= zero (= (* x x) 0.0)))
+";
+        let check = |text: &str, flag| check_smt2_with_arith_solver_6(text, &[], 0, flag);
+        assert!(check(base, Some("negative")));
+        assert!(!check(base, Some("zero")));
+        assert!(check(
+            &format!("{base}(assert (distinct x 0.0))"),
+            Some("zero")
+        ));
+        assert!(!check(&format!("{base}(assert (or negative zero))"), None));
+        assert!(check(&format!("{base}(assert negative)"), None));
+        assert!(!check_smt2_with_arith_solver_6(
+            base,
+            &[("rlimit", "1")],
+            0,
+            Some("negative"),
+        ));
     }
 
     #[test]
