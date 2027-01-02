@@ -1,10 +1,23 @@
 //! Quantified well-formedness checks often repeat exactly the guard that
-//! permits an access. Prove only conjunction elimination and implication
-//! introduction inside a single binder. Leave all other formulas to Z3.
+//! permits an access. Eliminate conjunctions inside one binder, then
+//! instantiate complete display domains. Leave the remaining checks to Z3.
+
+use std::borrow::Cow;
 
 use bayleaf_boogie::{BBinOp, BoogieExpr};
 
-pub fn reduce(expr: &BoogieExpr) -> &BoogieExpr {
+#[path = "wp_display.rs"]
+mod display;
+
+/// Keep the quantified input until WP generation has determined whether
+/// this is a local definedness check. Such a check must never become a
+/// hypothesis for the next assertion merely because we expanded it.
+pub fn for_solver(expr: &BoogieExpr) -> Cow<'_, BoogieExpr> {
+    let reduced = reduce(expr);
+    display::instantiate(reduced).map_or(Cow::Borrowed(reduced), Cow::Owned)
+}
+
+fn reduce(expr: &BoogieExpr) -> &BoogieExpr {
     if let BoogieExpr::Quant {
         is_forall: true,
         body,

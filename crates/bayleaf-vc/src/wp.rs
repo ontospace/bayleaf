@@ -269,7 +269,8 @@ fn definitions(
             };
             // Retain original flags, locations, and procedure accounting even
             // when conjunction elimination proves the check.
-            let condition = guards::reduce(assumed);
+            let lowered = guards::for_solver(assumed);
+            let condition = lowered.as_ref();
             if let Some(first) = checks.first() {
                 let is_wf = first.kind == "well-formedness";
                 let is_reads_only = first.kind == AssertMeta::READS_CHECK_ONLY;
@@ -759,7 +760,7 @@ fn build_backward_wp(
             match cmd {
                 DsaCmd::TrackedAssume(..) => return None,
                 DsaCmd::Assume(e) => {
-                    wp = wp_implies(guards::reduce(e).clone(), wp);
+                    wp = wp_implies(guards::for_solver(e).into_owned(), wp);
                 }
                 DsaCmd::Assert(meta, e) => {
                     if meta.track_id.is_some() {
@@ -772,9 +773,9 @@ fn build_backward_wp(
                     // Emit the assumption only for a non-target assertion.
                     if !is_assumed && target_ids.contains(&meta.id) {
                         saw_target = true;
-                        wp = wp_and(guards::reduce(e).clone(), wp);
+                        wp = wp_and(guards::for_solver(e).into_owned(), wp);
                     } else if assume_after {
-                        wp = wp_implies(guards::reduce(e).clone(), wp);
+                        wp = wp_implies(guards::for_solver(e).into_owned(), wp);
                     }
                 }
                 DsaCmd::Goal(whole, parts) => {
@@ -802,9 +803,9 @@ fn build_backward_wp(
                     let assume_after = !(is_reads_only || (is_wf && contains_quant(whole, false)));
                     if !is_assumed && is_target {
                         saw_target = true;
-                        wp = wp_and(guards::reduce(whole).clone(), wp);
+                        wp = wp_and(guards::for_solver(whole).into_owned(), wp);
                     } else if assume_after {
-                        wp = wp_implies(guards::reduce(whole).clone(), wp);
+                        wp = wp_implies(guards::for_solver(whole).into_owned(), wp);
                     }
                 }
                 DsaCmd::Holds(_) | DsaCmd::Reveal(_) => {}
