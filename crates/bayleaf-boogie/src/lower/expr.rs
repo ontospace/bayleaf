@@ -6782,6 +6782,20 @@ pub(crate) fn collect_such_that_candidates<S: BuildHasher + Clone>(
         }
         Ty::MultiSet(_) => out.push(empty(ctx, TypedExprKind::MultiSetDisplay(Vec::new()))),
         Ty::Seq(_) => out.push(empty(ctx, TypedExprKind::SeqDisplay(Vec::new()))),
+        Ty::Datatype { id, .. } => {
+            // A nullary constructor is a closed candidate for a choice, even
+            // if no constructor occurs in the predicate. Never synthesize a
+            // payload. The resulting disjunct must still satisfy the type
+            // constraints of each binder and the full predicate.
+            if let Some(dt) = ctx.datatypes_by_id.get(id).copied() {
+                for (idx, ctor) in dt.ctors.iter().enumerate() {
+                    if ctor.params.is_empty() {
+                        let term = lower_datatype_ctor_expr(ctx, *id, idx, &[], env, fuel);
+                        out.push(term);
+                    }
+                }
+            }
+        }
         Ty::BitVec(w) if *w > 0 => out.push(BoogieExpr::BvLit("0".to_owned(), *w)),
         _ => {}
     }

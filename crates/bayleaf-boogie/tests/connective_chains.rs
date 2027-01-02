@@ -36,6 +36,9 @@ fn assert_golden(src: &str, expected: &str) {
 /// updated when guarded well-formedness obligations switched to `if (cond)` blocks, and has a
 /// check for each part of a postcondition. The Even predicate uses the same Mod
 /// symbol for a ground witness as for a symbolic divisor, like the pinned nightly.
+/// The correctness procedure for M keeps the forall and its guarded
+/// instance at the literal endpoint from |s| > 5. The well-formedness
+/// procedure must still establish the precondition before assuming it.
 /// Fresh-name numbers and emitted declarations are part of the comparison.
 #[test]
 fn chains_lower_to_the_golden_text() {
