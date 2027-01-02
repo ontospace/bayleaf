@@ -9,6 +9,7 @@ mod intervals;
 pub mod lambda_canon;
 mod loop_measure;
 mod reads;
+mod sequence_instances;
 pub mod stmt;
 
 use std::borrow::Cow;
@@ -1774,12 +1775,7 @@ impl<'a> LowerCtx<'a> {
             Ty::Set(_) | Ty::ISet(_) => BoogieExpr::app("Set#Equal", vec![left, right]),
             Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Equal", vec![left, right]),
             Ty::Map(_, _) | Ty::IMap(_, _) => BoogieExpr::app("Map#Equal", vec![left, right]),
-            Ty::Datatype { id, .. }
-                if self
-                    .datatypes_by_id
-                    .get(id)
-                    .is_some_and(|d| d.is_codatatype) =>
-            {
+            Ty::Datatype { id, .. } if self.datatypes_by_id.contains_key(id) => {
                 let bname = &self.datatypes_by_id[id].boogie_name;
                 BoogieExpr::app(format!("{bname}#Equal"), vec![left, right])
             }

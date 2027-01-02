@@ -2435,13 +2435,48 @@ fn emit_datatypes(ctx: &mut LowerCtx<'_>, reachable: &ReachableDefs) {
             );
         }
         emit_datatype_exhaustiveness_axioms(ctx, dt, &is_name, &dt_uses, &ctor_names, &disc_names);
-        super::coinduction::emit_codatatype_eq_decls(ctx, dt, &dt_uses);
+        if dt.is_codatatype {
+            super::coinduction::emit_codatatype_eq_decls(ctx, dt, &dt_uses);
+        } else {
+            emit_inductive_equality(ctx, dt);
+        }
         if ctx.alloc_datatypes.contains(&dt.id) {
             emit_datatype_alloc_axioms(ctx, dt, &ctor_names, &disc_names, &all_fields);
         }
     }
     ctx.instantiated_dt_specs.clone_from(&instantiated_specs);
     emit_instantiated_datatype_predicates(ctx, &instantiated_specs);
+}
+
+/// Keep operands visible to E-matching, including a sequence selection in
+/// a reflexive comparison. Encoding this as native equality at the call
+/// site lets simplification erase the selection before triggers see it.
+/// For inductive datatypes the comparison is exactly value equality.
+fn emit_inductive_equality(ctx: &mut LowerCtx<'_>, dt: &DatatypeHir) {
+    let name = format!("{}#Equal", dt.boogie_name);
+    let vars = vec![
+        ("a".to_owned(), BoogieSort::Datatype),
+        ("b".to_owned(), BoogieSort::Datatype),
+    ];
+    ctx.decls.push(BoogieDecl::Function {
+        name: name.clone(),
+        params: vars.clone(),
+        ret: BoogieSort::Bool,
+        body: None,
+        uses: vec![name.clone()],
+    });
+    let a = BoogieExpr::var("a");
+    let b = BoogieExpr::var("b");
+    let equal = BoogieExpr::app(&name, vec![a.clone(), b.clone()]);
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vars,
+            vec![vec![equal.clone()]],
+            None,
+            BoogieExpr::eq(equal, BoogieExpr::eq(a, b)),
+        ),
+        uses: vec![name],
+    });
 }
 
 #[allow(clippy::type_complexity)]

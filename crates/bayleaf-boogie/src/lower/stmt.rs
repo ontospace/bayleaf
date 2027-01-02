@@ -1632,6 +1632,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     check_default_values(ctx, default_values(&f.params), &env, None, &mut body);
     check_trait_override_function_requires(ctx, f, &env, &mut body);
     let mut reads_checks = Vec::new();
+    let mut direct_requires = Vec::new();
     for req in &f.requires {
         let mut req_obs = Vec::new();
         wf_precondition(ctx, &req.expr, &env, None, &mut req_obs);
@@ -1659,9 +1660,11 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
                 req_expr,
             )));
         } else {
+            direct_requires.push(body.len());
             body.push(BoogieCmd::Assume(req_expr));
         }
     }
+    super::sequence_instances::instantiate(&mut body, &direct_requires);
     emit_wf_cmds(ctx, reads_checks, &mut body);
     // The preconditions are known in the `reads` clause.
     if uses_heap && !f.reads_star {
@@ -3509,6 +3512,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
     }
     let mut seen_reveal_lbls = HashSet::new();
     let mut reads_checks = Vec::new();
+    let mut direct_requires = Vec::new();
     for req in &m.requires {
         let eff_req = if is_least_lemma && let Some((_, _, k_ref)) = &k_param_ref {
             crate::lower::coinduction::rewrite_least_focal(ctx, &req.expr, k_ref)
@@ -3530,6 +3534,9 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
             }
             req_expr = BoogieExpr::implies(BoogieExpr::var(rev_var), req_expr);
         }
+        if req.label.is_none() {
+            direct_requires.push(pre_cmds.len());
+        }
         if wf_cmds.is_some() {
             let req_span = if ctx.track_proof_deps {
                 requires_dep_span(&req.expr)
@@ -3541,6 +3548,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
             pre_cmds.push(BoogieCmd::Assume(req_expr));
         }
     }
+    super::sequence_instances::instantiate(&mut pre_cmds, &direct_requires);
     if uses_heap && ctx.opts.reads_clauses_on_methods {
         ctx.cur_reads_star_star = m.reads_star_star;
     }
