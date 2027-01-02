@@ -2918,6 +2918,9 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
     let vx3 = BoogieExpr::var("x");
     let va2 = BoogieExpr::var("a");
     let vb2 = BoogieExpr::var("b");
+    // As in DafnyPrelude.bpl, instantiate cardinality laws on an observed
+    // cardinality. A bag used only for a membership or equality check
+    // should not introduce cardinalities and new element witnesses.
     let uone2 = BoogieExpr::app("MultiSet#UnionOne", vec![vm3.clone(), vx3]);
     let u2 = BoogieExpr::app("MultiSet#Union", vec![va2.clone(), vb2.clone()]);
     let diff2 = BoogieExpr::app("MultiSet#Difference", vec![va2.clone(), vb2.clone()]);
@@ -2927,7 +2930,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 ("m".to_owned(), BoogieSort::MultiSet),
                 ("x".to_owned(), BoogieSort::Box),
             ],
-            vec![vec![uone2.clone()]],
+            vec![vec![mcard(uone2.clone())]],
             None,
             BoogieExpr::eq(
                 mcard(uone2),
@@ -2942,7 +2945,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 ("a".to_owned(), BoogieSort::MultiSet),
                 ("b".to_owned(), BoogieSort::MultiSet),
             ],
-            vec![vec![u2.clone()]],
+            vec![vec![mcard(u2.clone())]],
             None,
             BoogieExpr::eq(
                 mcard(u2),
@@ -2957,7 +2960,7 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
                 ("a".to_owned(), BoogieSort::MultiSet),
                 ("b".to_owned(), BoogieSort::MultiSet),
             ],
-            vec![vec![diff2.clone()]],
+            vec![vec![mcard(diff2.clone())]],
             None,
             BoogieExpr::and(
                 BoogieExpr::bin(BBinOp::Le, mcard(diff2.clone()), mcard(va2.clone())),

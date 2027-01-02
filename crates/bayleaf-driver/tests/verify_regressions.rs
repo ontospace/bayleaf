@@ -3734,6 +3734,63 @@ method CheckMultiSets(a: multiset<int>, b: multiset<int>) {
 }
 
 #[test]
+fn finite_multiset_observations_keep_duplicates_copies_and_saturation() {
+    let src = r"method Observe() {
+  var x := multiset{0, -2, -2};
+  var saved := x;
+  x := x + multiset{0, 9};
+  assert saved[-2] == 2 && saved[0] == 1;
+  assert multiset{0, 0} <= x;
+  assert x - multiset{0, -2, -2, -2} == multiset{9, 0};
+  assert saved * x == multiset{-2, 0, -2};
+  assert (x - saved) !! multiset{-2};
+}";
+    assert_verify_ok(&[], src, "project multiplicities on both finite supports");
+    let bad = src.replace("multiset{9, 0}", "multiset{9, 0, 7}");
+    let (exit, out) = verify_src(&[], &bad);
+    assert_eq!(exit, ExitValue::VerificationError, "{out}");
+    assert!(
+        out.contains("<stdin>(7,2): Error: assertion could not be proved"),
+        "{out}"
+    );
+    assert!(out.contains("0 verified, 1 error"), "{out}");
+}
+
+#[test]
+fn finite_multiset_observations_do_not_replace_symbolic_values() {
+    for (src, line) in [
+        (
+            r"method Replace(change: bool, i: int) {
+  var bag := multiset{3};
+  if change { bag := multiset{i}; }
+  assert bag == multiset{3};
+}",
+            4,
+        ),
+        (
+            r"method Counts(a: multiset<int>, b: multiset<int>)
+  requires a == multiset{7} && b == multiset{7}
+{
+  var ms := multiset{1, 1, 1};
+  assert ms - multiset{1} == multiset{1, 1};
+  assert |a - b| + |b - a| + 3 * |a * b| == |a + b|;
+}",
+            6,
+        ),
+    ] {
+        let (exit, out) = verify_src(&[], src);
+        assert_eq!(exit, ExitValue::VerificationError, "{out}");
+        assert!(
+            out.contains(&format!(
+                "<stdin>({line},2): Error: assertion could not be proved"
+            )),
+            "{out}"
+        );
+        assert!(out.contains("0 verified, 1 error"), "{out}");
+    }
+}
+
+#[test]
 fn runtime_ref_type_tags_and_opaque_param_soundness() {
     let ok_src = r"
 class Node {}

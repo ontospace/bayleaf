@@ -5,6 +5,9 @@ use bayleaf_boogie::{AssertMeta, BBinOp, BoogieExpr, BoogieSort, RevealCmd};
 
 use crate::cfg::{BasicBlock, FlatCmd, Terminator};
 
+#[path = "dsa_multiset.rs"]
+mod multiset;
+
 #[derive(Debug, Clone)]
 pub enum DsaCmd {
     Assume(BoogieExpr),
@@ -94,6 +97,7 @@ pub fn passify_cfg(
     // Z3 can fold concrete IEEE operations before bit-blasting. Key by the
     // fresh version, never by the variable, to keep joins and havocs distinct.
     let mut fp_literals = HashMap::new();
+    let mut bags = multiset::Literals::default();
     let mut has_check = false;
     let mut left_out: Vec<(usize, usize, DsaCmd)> = Vec::new();
     let mut dsa_blocks: Vec<DsaBlock> = (0..n)
@@ -244,6 +248,9 @@ pub fn passify_cfg(
                             .entry(lhs.clone())
                             .or_insert_with(|| infer_fallback_sort(&rhs_val))
                             .clone();
+                        if sort == BoogieSort::MultiSet {
+                            bags.assign(&next_inc, &rhs_val);
+                        }
                         declared_vars.push((next_inc.clone(), sort));
                         Rc::make_mut(&mut cur_map).insert(lhs, next_inc.clone());
                         if rhs_val == BoogieExpr::BoolLit(true) {
@@ -286,6 +293,10 @@ pub fn passify_cfg(
         for (bb_id, at, assertion) in left_out.into_iter().rev() {
             dsa_blocks[bb_id].cmds.insert(at, assertion);
         }
+    }
+
+    for block in &mut dsa_blocks {
+        bags.lower_commands(&mut block.cmds);
     }
 
     DsaResult {
