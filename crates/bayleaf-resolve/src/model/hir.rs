@@ -982,6 +982,8 @@ pub const REVEAL_ALL: &str = "$all";
 pub enum AssumeOrigin {
     User,
     AssumedAssert,
+    /// The overall relation of a calculation after checking its steps.
+    CalcConclusion,
     Synthetic,
     /// A recursive lemma call. Lowering must restrict this quantifier to smaller calls.
     NamedInduction,

@@ -1129,6 +1129,7 @@ impl<'a> HashCtx<'a> {
                     bayleaf_resolve::AssumeOrigin::AssumedAssert => 1,
                     bayleaf_resolve::AssumeOrigin::Synthetic => 2,
                     bayleaf_resolve::AssumeOrigin::NamedInduction => 3,
+                    bayleaf_resolve::AssumeOrigin::CalcConclusion => 4,
                 });
             }
             TypedStmtKind::AssumeWf { expr } => {

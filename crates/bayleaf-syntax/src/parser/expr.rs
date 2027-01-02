@@ -282,8 +282,15 @@ impl Parser<'_> {
     }
 
     fn parse_relational_expr(&mut self) -> Expr {
+        let start = self.la_span();
         let first = self.parse_shift_expr();
         let Some((token, op, k)) = self.parse_rel_op() else {
+            // Dafny sets the center token here. A quantified operand below
+            // this production retains its full range. Parentheses start
+            // another expression and hence another relational expression.
+            if let Expr::Quantifier { span, .. } | Expr::SetComprehension { span, .. } = &first {
+                self.reported_tokens.record_range(*span, start);
+            }
             return first;
         };
         let rhs = self.parse_shift_expr();
@@ -1900,7 +1907,6 @@ impl Parser<'_> {
         let body =
             self.parse_expr_flags(self.allow_stmt_expr_semi, self.allow_unparen_lambda, true);
         let span = start.merge(expr_span(&body));
-        self.reported_tokens.record_range(span, start);
         Expr::Quantifier {
             kind: if is_forall {
                 QuantKind::Forall

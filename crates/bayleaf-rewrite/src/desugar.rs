@@ -1292,7 +1292,14 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     last.expr.clone(),
                     sp,
                 );
-                stmts.push(assume_stmt(goal, sp));
+                stmts.push(TypedStmt {
+                    kind: TypedStmtKind::Assume {
+                        expr: goal,
+                        assume_wf: false,
+                        origin: AssumeOrigin::CalcConclusion,
+                    },
+                    span: sp,
+                });
             }
             *stmt = TypedStmt {
                 kind: TypedStmtKind::Block(stmts),

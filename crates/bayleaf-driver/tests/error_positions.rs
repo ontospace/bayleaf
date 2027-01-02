@@ -236,3 +236,40 @@ method Rejected(i:int) { var a:map<nat,nat> := map[0:=i]; }
         "{out}"
     );
 }
+
+/// The assertion or calculation must itself hold. Its conclusion is a
+/// premise only when splitting the goal, never a fact about a stored value.
+#[test]
+fn split_statement_expressions_preserve_obligations_and_actual_arguments() {
+    let source = include_str!("fixtures/statement_conclusions.dfy");
+    assert_eq!(
+        verify(source, &["--show-snippets:false"]),
+        "<stdin>(3,45): Error: a postcondition could not be proved on this return path
+<stdin>(3,39): Related location: this is the postcondition that could not be proved
+<stdin>(3,42): Related location: this proposition could not be proved
+<stdin>(4,38): Error: the calculation step between the previous line and this line could not be proved
+<stdin>(7,49): Error: assertion could not be proved
+<stdin>(8,31): Error: assertion could not be proved
+
+Dafny program verifier finished with 2 verified, 4 errors
+"
+    );
+}
+
+#[test]
+fn quantified_operands_retain_their_source_range_until_parenthesized() {
+    let source = "predicate P(s:set<int>,n:int)
+  requires s == set x | 0 <= x < n
+  requires s == (set x | 0 <= x < n)
+  requires true == forall i :: i > n ==> i >= n
+  requires true ==> forall i :: i > n ==> i >= n
+{ true }
+";
+    let output = verify(source, &["--allow-warnings"]);
+    let markers: Vec<_> = output
+        .lines()
+        .filter(|line| line.ends_with('^'))
+        .map(|line| line.chars().filter(|ch| *ch == '^').count())
+        .collect();
+    assert_eq!(markers, [18, 3, 28, 6], "{output}");
+}

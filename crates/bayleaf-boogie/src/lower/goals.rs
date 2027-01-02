@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use bayleaf_core::Span;
-use bayleaf_resolve::{FunctionHir, Ty, TypedExpr, TypedExprKind};
+use bayleaf_resolve::{FunctionHir, LocalId, Ty, TypedExpr, TypedExprKind};
 use bayleaf_syntax::{BinOp, UnOp};
 
 use crate::ir::ast::{AssertMeta, BBinOp, BUnOp, BoogieCmd, BoogieExpr};
@@ -45,7 +45,11 @@ pub struct GoalError<'a> {
 pub(super) fn split_goal(ctx: &LowerCtx<'_>, expr: &TypedExpr, check: BoogieExpr) -> Goal {
     let mut parts = Vec::new();
     let whole = check.clone();
-    let is_split = Splitter { ctx }.split(expr, check, true, &|cond| cond, &mut parts);
+    let is_split = Splitter {
+        ctx,
+        actuals: HashMap::new(),
+    }
+    .split(expr, check, true, &|cond| cond, &mut parts);
     Goal {
         whole,
         parts,
@@ -128,6 +132,9 @@ impl GoalPart {
 
 struct Splitter<'c, 'p> {
     ctx: &'c LowerCtx<'p>,
+    // Dafny substitutes actuals before splitting an inlined predicate.
+    // A leaf that is exactly a formal inherits the argument's origin.
+    actuals: HashMap<LocalId, Span>,
 }
 
 type Wrap<'w> = &'w dyn Fn(BoogieExpr) -> BoogieExpr;
@@ -240,6 +247,14 @@ impl Splitter<'_, '_> {
                 wrap,
                 out,
             ),
+            (
+                K::StmtExpr { stmt, expr: inner },
+                BoogieExpr::Binary(BBinOp::Implies, premise, goal),
+            ) if positive && super::expr::statement_conclusion(stmt).is_some() => {
+                let wrap = |c| wrap(BoogieExpr::implies((*premise).clone(), c));
+                self.split(inner, *goal, positive, &wrap, out);
+                true
+            }
             (K::StmtExpr { expr: inner, .. }, check) => {
                 self.split(inner, check, positive, wrap, out);
                 true
@@ -301,7 +316,20 @@ impl Splitter<'_, '_> {
                     let part = BoogieExpr::and((*can_call).clone(), c);
                     wrap(BoogieExpr::or((*call).clone(), part))
                 };
-                self.split(body, *low, true, &wrap, &mut parts);
+                let actuals = match (&expr.kind, callee) {
+                    (TypedExprKind::FunctionCall { args, .. }, Some(f)) => f
+                        .params
+                        .iter()
+                        .zip(args)
+                        .map(|(p, a)| (p.id, self.origin(a)))
+                        .collect(),
+                    _ => HashMap::new(),
+                };
+                Self {
+                    ctx: self.ctx,
+                    actuals,
+                }
+                .split(body, *low, true, &wrap, &mut parts);
                 for mut part in parts {
                     part.nested.insert(0, part.at);
                     part.at = expr.span;
@@ -315,6 +343,13 @@ impl Splitter<'_, '_> {
         }
         self.whole(expr, wrap(check), out);
         true
+    }
+
+    fn origin(&self, expr: &TypedExpr) -> Span {
+        if let TypedExprKind::Local(id, _) = &expr.kind {
+            return self.actuals.get(id).copied().unwrap_or(expr.span);
+        }
+        expr.span
     }
 
     /// Keeps `expr` in one piece. Dafny then only changes how far recursive functions unfold.
@@ -336,7 +371,7 @@ impl Splitter<'_, '_> {
         // Dafny reports the call of a function value at the function.
         let at = match &origin.kind {
             TypedExprKind::Apply { callee, .. } => callee.span,
-            _ => origin.span,
+            _ => self.origin(origin),
         };
         out.push(GoalPart {
             error_message: None,

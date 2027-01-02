@@ -2320,6 +2320,31 @@ fn lower_assert_let<S: BuildHasher + Clone>(
     }
 }
 
+/// In a split goal, `S; E` can use S's conclusion. Well-formedness
+/// still checks S separately. A desugared calculation or `assert by`
+/// exports only the final result, never facts from isolated proof branches.
+pub(super) fn statement_conclusion(stmt: &TypedStmt) -> Option<&TypedExpr> {
+    use TypedStmtKind as S;
+    use bayleaf_resolve::AssumeOrigin;
+    match &stmt.kind {
+        S::Assert { expr, .. } | S::Assume { expr, .. } | S::Expect { expr, .. } => Some(expr),
+        S::Block(body) => match &body.last()?.kind {
+            S::Assume {
+                expr,
+                origin: AssumeOrigin::CalcConclusion | AssumeOrigin::AssumedAssert,
+                ..
+            }
+            | S::Assert {
+                expr,
+                from_by_block: true,
+                ..
+            } => Some(expr),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn lower_assert_expr_inner<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -2331,6 +2356,16 @@ fn lower_assert_expr_inner<S: BuildHasher + Clone>(
     // with its position. Simplifying true && p or true ==> p here would
     // also lose the assertion batch for a true conjunct.
     match &expr.kind {
+        TypedExprKind::StmtExpr { stmt, expr: inner } => {
+            let guard = statement_conclusion(stmt)
+                .map(|pred| lower_expr(ctx, pred, env, Some(assert_fuel.clone())));
+            let goal = lower_assert_expr_inner(ctx, inner, env, assert_fuel, inlined);
+            if let Some(guard) = guard {
+                BoogieExpr::bin(BBinOp::Implies, guard, goal)
+            } else {
+                goal
+            }
+        }
         TypedExprKind::Binary {
             op: BinOp::And,
             left,

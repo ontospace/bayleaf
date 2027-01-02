@@ -1295,7 +1295,7 @@ impl HirVisitor for Finder<'_> {
                 body,
                 ..
             } => self.search(&Search {
-                span: keyword_span(expr.span, 6),
+                span: expr.span,
                 kind: Some(*kind),
                 binders: binders.iter().map(|v| v.id).collect(),
                 range: range.as_deref(),
@@ -1304,20 +1304,13 @@ impl HirVisitor for Finder<'_> {
                 call: None,
             }),
             TypedExprKind::SetComprehension {
-                kind,
                 binders,
                 range,
                 term,
                 map_val,
                 ..
             } => self.search(&Search {
-                span: keyword_span(
-                    expr.span,
-                    match kind {
-                        CompKind::Set | CompKind::Map => 3,
-                        CompKind::Iset | CompKind::Imap => 4,
-                    },
-                ),
+                span: expr.span,
                 kind: None,
                 binders: binders.iter().map(|v| v.id).collect(),
                 range: range.as_deref(),
@@ -1587,15 +1580,6 @@ fn forall_assign_terms(binders: &[VarDeclHir], body: &[TypedStmt]) -> Vec<TypedE
         }
     }
     terms
-}
-
-/// Span covering just the leading keyword of a quantifier or comprehension expression.
-fn keyword_span(span: Span, len: u32) -> Span {
-    Span::new(
-        span.file,
-        span.start,
-        span.start.saturating_add(len).min(span.end),
-    )
 }
 
 /// Search the whole lemma contract as one quantifier. Dafny's GetTriggers(false)

@@ -8265,6 +8265,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                     le,
                 ),
                 bayleaf_resolve::AssumeOrigin::Synthetic
+                | bayleaf_resolve::AssumeOrigin::CalcConclusion
                 | bayleaf_resolve::AssumeOrigin::NamedInduction => BoogieCmd::Assume(le),
             };
             out.push(cmd);
