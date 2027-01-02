@@ -289,7 +289,7 @@ pub struct ResolverCtx {
     pub unifier: TypeUnifier,
     pub program: ResolvedProgram,
     pub diagnostics: Vec<Diagnostic>,
-    pub(crate) ordering_phases: HashMap<(Span, String), OrderingPhase>,
+    pub(crate) ordering_phases: HashMap<(Span, String), (OrderingPhase, usize)>,
     legacy_pass: Option<usize>,
     pub warnings: Vec<Diagnostic>,
     pub deferred_members: Vec<DeferredMemberCheck>,
@@ -663,7 +663,15 @@ impl ResolverCtx {
     }
 
     pub(crate) fn operand_error(&mut self, span: Span, msg: String, phase: OrderingPhase) {
-        self.ordering_phases.insert((span, msg.clone()), phase);
+        // A confirmation known immediately precedes the next deferred check.
+        // Keep that registration order even if a later use fixes an operand type.
+        let index = if self.type_system_refresh && phase == OrderingPhase::Confirmation {
+            self.deferred_operands.len()
+        } else {
+            0
+        };
+        self.ordering_phases
+            .insert((span, msg.clone()), (phase, index));
         self.diagnostics.push(Diagnostic::error(span, msg));
     }
 

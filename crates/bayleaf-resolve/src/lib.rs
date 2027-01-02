@@ -99,10 +99,14 @@ pub fn resolve_units(
     check_extends_and_overrides(&mut ctx);
     let signature_errors = ctx.diagnostics.len();
     resolve_all_bodies(&mut ctx, &pending, opts);
-    let body_errors = signature_errors..ctx.diagnostics.len();
+    let mut body_errors = signature_errors..ctx.diagnostics.len();
     passes::pretype::solve_deferred_members(&mut ctx);
     ctx.unifier.bind_open_reals();
     passes::operands::check_deferred_operands(&mut ctx);
+    if ctx.type_system_refresh {
+        // The refreshed resolver confirms operands within their enclosing member.
+        body_errors.end = ctx.diagnostics.len();
+    }
     ctx.program.included_files.clone_from(&ctx.included_files);
     ctx.program.next_local_id = ctx.next_local_id();
     passes::expr_resolve::infer_remaining_cast_types(&mut ctx);

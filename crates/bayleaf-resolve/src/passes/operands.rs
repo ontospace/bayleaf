@@ -181,90 +181,102 @@ pub fn check_deferred_operands(ctx: &mut ResolverCtx) {
             ctx.unifier.unify(operand, &Ty::Bool);
         }
     }
-    for check in checks {
-        let (op, left, right, is_open, span) = match check {
-            OperandCheck::Subtraction { .. } => continue,
-            OperandCheck::Unary { op, operand, span } => {
-                check_unary(ctx, op, &operand, span);
-                continue;
-            }
-            OperandCheck::Arithmetic { op, result, span } => {
-                check_arithmetic(ctx, op, &result, span);
-                continue;
-            }
-            OperandCheck::Literal { kind, target, span } => {
-                let target = inferred(&resolve_failed_ty(&ctx.unifier, &target));
-                ctx.error(span, format!("{kind} used as if it had type {target}"));
-                continue;
-            }
-            OperandCheck::Binary {
-                op,
-                left,
-                right,
-                is_open,
-                span,
-            } => (op, left, right, is_open, span),
-        };
-        if matches!(op, BinOp::Eq | BinOp::Neq) {
-            let left = resolve_failed_ty(&ctx.unifier, &left);
-            let right = resolve_failed_ty(&ctx.unifier, &right);
-            if !is_open && !is_comparable(&ctx.program, ctx.type_system_refresh, &left, &right) {
-                ctx.error(
-                    span,
-                    format!("arguments must have comparable types (got {left} and {right})"),
+    for (index, check) in checks.into_iter().enumerate() {
+        let start = ctx.diagnostics.len();
+        check_operand(ctx, check);
+        if ctx.type_system_refresh {
+            for error in &ctx.diagnostics[start..] {
+                ctx.ordering_phases.insert(
+                    (error.span, error.message.clone()),
+                    (OrderingPhase::Confirmation, index),
                 );
             }
-            continue;
         }
-        if matches!(op, BinOp::In | BinOp::NotIn) {
-            check_membership(ctx, op, &left, &right, span);
-            continue;
+    }
+    for map in maps {
+        map.confirm(ctx);
+    }
+}
+
+fn check_operand(ctx: &mut ResolverCtx, check: OperandCheck) {
+    let (op, left, right, is_open, span) = match check {
+        OperandCheck::Subtraction { .. } => return,
+        OperandCheck::Unary { op, operand, span } => {
+            check_unary(ctx, op, &operand, span);
+            return;
         }
-        let symbol = match op {
-            BinOp::ShiftLeft => "<<",
-            BinOp::ShiftRight => ">>",
-            BinOp::BitAnd => "&",
-            BinOp::BitOr => "|",
-            BinOp::BitXor => "^",
-            _ => continue,
-        };
-        let is_shift = matches!(op, BinOp::ShiftLeft | BinOp::ShiftRight);
+        OperandCheck::Arithmetic { op, result, span } => {
+            check_arithmetic(ctx, op, &result, span);
+            return;
+        }
+        OperandCheck::Literal { kind, target, span } => {
+            let target = inferred(&resolve_failed_ty(&ctx.unifier, &target));
+            ctx.error(span, format!("{kind} used as if it had type {target}"));
+            return;
+        }
+        OperandCheck::Binary {
+            op,
+            left,
+            right,
+            is_open,
+            span,
+        } => (op, left, right, is_open, span),
+    };
+    if matches!(op, BinOp::Eq | BinOp::Neq) {
         let left = resolve_failed_ty(&ctx.unifier, &left);
         let right = resolve_failed_ty(&ctx.unifier, &right);
-        let is_known = |ty: &Ty| !matches!(ty, Ty::Error | Ty::Proxy(_));
-        let is_bitvector = |ty: &Ty| matches!(ty.unwrap_newtype_and_subset_base(), Ty::BitVec(_));
-        if is_known(&left) && !is_bitvector(&left) {
-            let left = operand_type(&left);
-            if ctx.type_system_refresh {
-                let message =
-                    format!("type of {symbol} must be of a bitvector type (instead got {left})");
+        if !is_open && !is_comparable(&ctx.program, ctx.type_system_refresh, &left, &right) {
+            ctx.error(
+                span,
+                format!("arguments must have comparable types (got {left} and {right})"),
+            );
+        }
+        return;
+    }
+    if matches!(op, BinOp::In | BinOp::NotIn) {
+        check_membership(ctx, op, &left, &right, span);
+        return;
+    }
+    let symbol = match op {
+        BinOp::ShiftLeft => "<<",
+        BinOp::ShiftRight => ">>",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        _ => return,
+    };
+    let is_shift = matches!(op, BinOp::ShiftLeft | BinOp::ShiftRight);
+    let left = resolve_failed_ty(&ctx.unifier, &left);
+    let right = resolve_failed_ty(&ctx.unifier, &right);
+    let is_known = |ty: &Ty| !matches!(ty, Ty::Error | Ty::Proxy(_));
+    let is_bitvector = |ty: &Ty| matches!(ty.unwrap_newtype_and_subset_base(), Ty::BitVec(_));
+    if is_known(&left) && !is_bitvector(&left) {
+        let left = operand_type(&left);
+        if ctx.type_system_refresh {
+            let message =
+                format!("type of {symbol} must be of a bitvector type (instead got {left})");
+            ctx.error(span, message);
+        } else if is_shift {
+            let message = format!("type of {symbol} must be a bitvector type (instead got {left})");
+            ctx.error(span, message);
+        } else {
+            for argument in ["first", "second"] {
+                let message = format!(
+                    "{argument} argument to {symbol} must be of a bitvector type (instead got {left})"
+                );
                 ctx.error(span, message);
-            } else if is_shift {
-                let message =
-                    format!("type of {symbol} must be a bitvector type (instead got {left})");
-                ctx.error(span, message);
-            } else {
-                for argument in ["first", "second"] {
-                    let message = format!(
-                        "{argument} argument to {symbol} must be of a bitvector type (instead got {left})"
-                    );
-                    ctx.error(span, message);
-                }
             }
         }
-        let is_amount = is_bitvector(&right)
-            || matches!(right.unwrap_newtype_and_subset_base(), Ty::Int | Ty::Nat);
-        if is_shift && is_known(&right) && !is_amount {
-            ctx.error(
+    }
+    let is_amount =
+        is_bitvector(&right) || matches!(right.unwrap_newtype_and_subset_base(), Ty::Int | Ty::Nat);
+    if is_shift && is_known(&right) && !is_amount {
+        ctx.error(
                 span,
                 format!(
                     "type of right argument to {symbol} ({right}) must be an integer-numeric or bitvector type"
                 ),
             );
-        }
-    }
-    for map in maps {
-        map.confirm(ctx);
     }
 }
 

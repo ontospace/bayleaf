@@ -1,0 +1,76 @@
+interleaved.dfy(4,14): Error: RHS (of type string) not assignable to LHS (of type bool)
+  |
+4 |   var r: bool := -s;
+  |               ^^
+
+interleaved.dfy(6,14): Error: RHS (of type int) not assignable to LHS (of type bool)
+  |
+6 |   var u: bool := -i;
+  |               ^^
+
+interleaved.dfy(2,17): Error: boolean literal used as if it had type int
+  |
+2 |   var p: int := !false;
+  |                  ^^^^^
+
+interleaved.dfy(2,16): Error: logical/bitwise negation expects a boolean or bitvector argument (instead got int)
+  |
+2 |   var p: int := !false;
+  |                 ^
+
+interleaved.dfy(3,11): Error: logical/bitwise negation expects a boolean or bitvector argument (instead got int)
+  |
+3 |   var q := !2;
+  |            ^
+
+interleaved.dfy(4,18): Error: type of unary - must be of a numeric or bitvector type (instead got string)
+  |
+4 |   var r: bool := -s;
+  |                   ^
+
+interleaved.dfy(5,19): Error: integer literal used as if it had type bool
+  |
+5 |   var t: bool := -(4 + 5);
+  |                    ^
+
+interleaved.dfy(5,23): Error: integer literal used as if it had type bool
+  |
+5 |   var t: bool := -(4 + 5);
+  |                        ^
+
+interleaved.dfy(5,21): Error: type of + must be of a numeric type, a bitvector type, ORDINAL, char, a sequence type, or a set-like or map-like type (instead got bool)
+  |
+5 |   var t: bool := -(4 + 5);
+  |                      ^
+
+interleaved.dfy(5,18): Error: type of unary - must be of a numeric or bitvector type (instead got bool)
+  |
+5 |   var t: bool := -(4 + 5);
+  |                   ^
+
+interleaved.dfy(10,14): Error: RHS (of type int) not assignable to LHS (of type bool)
+   |
+10 |   var m: bool := -x;
+   |               ^^
+
+interleaved.dfy(9,18): Error: integer literal used as if it had type bool
+  |
+9 |   var k: bool := -6;
+  |                   ^
+
+interleaved.dfy(9,18): Error: type of unary - must be of a numeric or bitvector type (instead got bool)
+  |
+9 |   var k: bool := -6;
+  |                   ^
+
+interleaved.dfy(11,18): Error: decimal literal used as if it had type bool
+   |
+11 |   var n: bool := -1.5;
+   |                   ^^^
+
+interleaved.dfy(11,18): Error: type of unary - must be of a numeric or bitvector type (instead got bool)
+   |
+11 |   var n: bool := -1.5;
+   |                   ^^^
+
+15 resolution/type errors detected in interleaved.dfy

@@ -38,6 +38,12 @@ fn literal_recovery_preserves_enclosing_assignment_diagnostics() {
 }
 
 #[test]
+fn confirmations_follow_registration_in_each_member_after_late_operand_inference() {
+    check("interleaved", ExitValue::DafnyError);
+    check("constrained", ExitValue::Success);
+}
+
+#[test]
 fn bitvector_literals_must_fit_before_applying_the_operator() {
     check("unary-range", ExitValue::DafnyError);
 }
