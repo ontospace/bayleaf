@@ -622,3 +622,75 @@ Dafny program verifier finished with 1 verified, 1 error
 ",
     );
 }
+
+#[test]
+fn complete_direct_read_cover_precedes_an_inferred_offset() {
+    fn patterns(bpl: &str) -> &str {
+        bpl.lines()
+            .find(|line| {
+                line.contains("assert {:msg \"a postcondition")
+                    && line.contains("forall ")
+                    && line.contains("Seq#Index")
+            })
+            .and_then(|line| line.split_once(" :: { "))
+            .and_then(|(_, group)| group.rsplit_once(" } "))
+            .map(|(patterns, _)| patterns)
+            .expect("trigger on quantified postcondition")
+    }
+    let source = "function Tail(s:seq<int>): (r:seq<int>)
+  requires 0 < |s|
+  ensures |r| == |s|-1
+  ensures forall i,j :: 0 <= i < j < |s| && s[i] == 7 ==> s[j] == r[j-1]
+{
+  s[1..]
+}
+";
+    let auto = lowered(source);
+    let inferred = patterns(&auto);
+    assert_eq!(inferred.matches("Seq#Index(").count(), 2, "{inferred}");
+    assert!(!inferred.contains(" - 1"), "{inferred}");
+    let explicit = lowered(&source.replace("i,j ::", "i,j {:trigger s[i], r[j-1]} ::"));
+    assert!(patterns(&explicit).contains(" - 1"));
+    let shifted = lowered(&source.replace("s[j] == r[j-1]", "r[j-1] == s[j-1+1]"));
+    assert!(patterns(&shifted).contains(" - 1"));
+}
+
+#[test]
+fn deletion_preserves_the_order_after_the_removed_item() {
+    let source = "function Delete(xs:seq<int>, key:int): (rest:seq<int>)
+  requires multiset(xs)[key] <= 1
+  ensures key !in xs ==> rest == xs
+  ensures key in xs ==> |rest| == |xs| - 1
+  ensures forall i,j :: 0 <= i < j < |xs| <= |rest|+1 && xs[i] == key ==> xs[j] == rest[j-1]
+  decreases |xs|
+{
+  if key !in xs then xs
+  else if xs[0] == key then xs[1..]
+  else
+    assert xs == [xs[0]] + xs[1..];
+    [xs[0]] + Delete(xs[1..], key)
+}
+";
+    check(
+        source,
+        ExitValue::Success,
+        "\nDafny program verifier finished with 1 verified, 0 errors\n",
+    );
+    check(
+        &source.replace("then xs[1..]", "then xs[..|xs|-1]"),
+        ExitValue::VerificationError,
+        "<stdin>(9,30): Error: a postcondition could not be proved on this return path
+  |
+9 |   else if xs[0] == key then xs[..|xs|-1]
+  |                               ^
+
+<stdin>(5,10): Related location: this is the postcondition that could not be proved
+  |
+5 |   ensures forall i,j :: 0 <= i < j < |xs| <= |rest|+1 && xs[i] == key ==> xs[j] == rest[j-1]
+  |           ^^^^^^
+
+
+Dafny program verifier finished with 0 verified, 1 error
+",
+    );
+}

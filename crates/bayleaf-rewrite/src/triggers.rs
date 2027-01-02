@@ -4365,6 +4365,22 @@ fn select_trigger_groups(
         .filter(|(i, _)| !looping[*i])
         .collect();
 
+    // Apply the same arithmetic preference as for single-term triggers
+    // to complete multi-term covers. In particular a pattern on r[j-1]
+    // can feed the recursive consequence axiom back into itself when
+    // the direct reads s[i] and s[j] already cover the quantifier.
+    // Retain all direct alternatives and fall back to the original terms
+    // if any binder cannot be covered without arithmetic.
+    let direct: Vec<_> = non_looping
+        .iter()
+        .copied()
+        .filter(|(i, _)| !has_arith[*i])
+        .collect();
+    if direct.len() != non_looping.len()
+        && let Some(groups) = greedy_trigger_cover(bound, &direct, lifted_vars)
+    {
+        return groups;
+    }
     if let Some(groups) = greedy_trigger_cover(bound, &non_looping, lifted_vars) {
         return groups;
     }
