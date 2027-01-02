@@ -1069,6 +1069,7 @@ fn resolve_expr_inner(
             if let Some(name) = callee_name(callee) {
                 if matches!(call.kind, TypedExprKind::DatatypeCtor { .. }) {
                     ctx.member_tokens.insert(*span, name.span);
+                    ctx.program.constructor_tokens.insert(call.span, name.span);
                 }
                 let is_unqualified = !type_args.is_empty() && matches!(&**callee, Expr::Ident(_));
                 let written = is_unqualified.then(|| resolve_type_args(ctx, scope, type_args));
@@ -1094,6 +1095,7 @@ fn resolve_expr_inner(
                 (&value.kind, callee_name(callee))
             {
                 ctx.member_tokens.insert(*span, name.span);
+                ctx.program.constructor_tokens.insert(value.span, name.span);
             }
             value
         }

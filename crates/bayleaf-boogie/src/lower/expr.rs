@@ -10227,7 +10227,7 @@ fn wf_argument_type(
                     c.constraint,
                 )])
             } else {
-                WfItem::AssertType(a.value_span(), message, c.constraint)
+                WfItem::AssertType(ctx.value_span(a), message, c.constraint)
             }
         });
     }

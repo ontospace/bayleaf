@@ -463,9 +463,13 @@ impl BodyResult {
 }
 
 /// The results of `body`, which `lowered` is the translation of.
-pub(super) fn body_results(body: &TypedExpr, lowered: &BoogieExpr) -> Vec<BodyResult> {
+pub(super) fn body_results(
+    ctx: &LowerCtx<'_>,
+    body: &TypedExpr,
+    lowered: &BoogieExpr,
+) -> Vec<BodyResult> {
     let mut results = Vec::new();
-    collect_results(body, lowered, &mut Vec::new(), &mut results);
+    collect_results(ctx, body, lowered, &mut Vec::new(), &mut results);
     if let [only] = results.as_mut_slice() {
         only.path.clear();
     }
@@ -473,6 +477,7 @@ pub(super) fn body_results(body: &TypedExpr, lowered: &BoogieExpr) -> Vec<BodyRe
 }
 
 fn collect_results(
+    ctx: &LowerCtx<'_>,
     expr: &TypedExpr,
     lowered: &BoogieExpr,
     path: &mut Vec<PathStep>,
@@ -489,11 +494,11 @@ fn collect_results(
             BoogieExpr::Ite(test, then, other),
         ) => {
             path.push(PathStep::If((**test).clone()));
-            collect_results(then_branch, then, path, out);
+            collect_results(ctx, then_branch, then, path, out);
             path.truncate(depth);
             let not = BoogieExpr::Unary(BUnOp::Not, test.clone());
             path.push(PathStep::If(not));
-            collect_results(else_branch, other, path, out);
+            collect_results(ctx, else_branch, other, path, out);
         }
         (
             TypedExprKind::Let {
@@ -514,13 +519,13 @@ fn collect_results(
                 path.push(PathStep::Let(elems.clone()));
                 low = inner;
             }
-            collect_results(body, low, path, out);
+            collect_results(ctx, body, low, path, out);
         }
         (TypedExprKind::StmtExpr { expr: inner, .. }, _) => {
-            collect_results(inner, lowered, path, out);
+            collect_results(ctx, inner, lowered, path, out);
         }
         _ => out.push(BodyResult {
-            at: expr.value_span(),
+            at: ctx.value_span(expr),
             path: path.clone(),
         }),
     }

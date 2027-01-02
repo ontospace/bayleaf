@@ -1254,6 +1254,8 @@ pub struct ResolvedProgram {
     pub by_method_calls: std::collections::HashSet<Span>,
     /// The token at which Dafny reports a call, for the span of each call statement and `new`.
     pub call_tokens: std::collections::HashMap<Span, Span>,
+    /// The constructor identifier, without its qualifier or argument list.
+    pub constructor_tokens: std::collections::HashMap<Span, Span>,
     /// The opening parenthesis of a grouped measure. The resolved inner
     /// expression keeps its own span for well-formedness checks.
     pub decreases_tokens: std::collections::HashMap<Span, Span>,

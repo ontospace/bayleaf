@@ -1749,7 +1749,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         // Bind body result to check postconditions + return type constraint
         ctx.def_rec_scc = f.is_recursive.then_some((f.scc_id, f.id));
         let raw_lowered = lower_expr(ctx, fbody, &env, fuel);
-        let results = body_results(fbody, &raw_lowered);
+        let results = body_results(ctx, fbody, &raw_lowered);
         let lowered_body = ctx.coerce_to_expected_sort(raw_lowered, &fbody.ty, &f.return_ty);
         ctx.def_rec_scc = None;
         body.push(BoogieCmd::Assign(vec![(ret_var.clone(), lowered_body)]));
@@ -8423,7 +8423,7 @@ fn check_assigned_type(
     if matches!(ty.unwrap_subset_base(), Ty::Arrow { .. }) {
         // As in CheckWellformedWithResult, each possible function value
         // must satisfy the target precondition on the path that selects it.
-        let results = body_results(val, coerced);
+        let results = body_results(ctx, val, coerced);
         check_result_paths(ctx, &results, fits, &message, out);
     } else {
         let meta = ctx.alloc_assert(val.display_span(), None, message, AssertMeta::TYPE_CHECK);

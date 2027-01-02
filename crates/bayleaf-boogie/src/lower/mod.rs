@@ -912,6 +912,17 @@ impl<'a> LowerCtx<'a> {
         (self.prog.program.call_tokens.get(&span).copied()).unwrap_or(span)
     }
 
+    /// Dafny reports a constructed value at the constructor name. Synthetic
+    /// expressions without an identifier retain their original location.
+    pub(super) fn value_span(&self, expr: &TypedExpr) -> Span {
+        if matches!(expr.kind, TypedExprKind::DatatypeCtor { .. })
+            && let Some(&token) = self.prog.program.constructor_tokens.get(&expr.span)
+        {
+            return token;
+        }
+        expr.value_span()
+    }
+
     /// Whether the inherited call at `at` calls a method of the refining module. That module can
     /// change what the preconditions mean, so Dafny proves them again.
     pub fn is_refining_callee(&self, callee: &MethodHir, at: Span) -> bool {
