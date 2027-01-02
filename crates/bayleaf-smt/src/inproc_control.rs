@@ -100,12 +100,9 @@ pub fn unresolved(query: &Query, vc_index: usize, started: Instant) -> Option<Vc
                 // search is cut short or yields no concrete control-flow path.
                 Answer::Cut | Answer::Sat | Answer::Failed(_) => return None,
             }
-            let Some(idx) = solver
+            let idx = solver
                 .get_model()
-                .and_then(|model| select(&model, &control, &query.labels))
-            else {
-                return None;
-            };
+                .and_then(|model| select(&model, &control, &query.labels))?;
             let check = query.labels[idx].check;
             if selected.contains(&check) {
                 return None;
