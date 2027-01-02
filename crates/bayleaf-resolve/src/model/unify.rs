@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use crate::model::types::{DefId, Ty, deep_base_type};
+use bayleaf_syntax::ArrowKind;
+
+use crate::model::types::{DefId, Ty};
 
 /// Union-find type unification engine matching Dafny's legacy `TypeProxy` semantics.
 #[derive(Debug, Default, Clone)]
@@ -9,6 +11,8 @@ pub struct TypeUnifier {
     numeric_proxies: HashSet<u32>,
     /// Unannotated binders in the refreshed type system infer a base type.
     bound_proxies: HashSet<u32>,
+    /// Positions where pre-type inference can drop the subset constraints of a type argument.
+    pub(super) variant_type_arguments: HashSet<(DefId, usize)>,
     /// The numeric proxies that come from real literals.
     real_proxies: HashSet<u32>,
     /// The numeric proxies that come from approximate `~` floating-point literals.
@@ -55,6 +59,40 @@ impl TypeUnifier {
             self.mark_bound(id);
         }
         proxy
+    }
+
+    /// Erase constraints in the domain inferred for an unannotated binder.
+    /// A class, array, or invariant argument keeps its exact type arguments.
+    fn binder_base_type(&self, ty: &Ty) -> Ty {
+        let mut base = match ty {
+            Ty::Nat => Ty::Int,
+            Ty::Subset { base, .. } => self.binder_base_type(base),
+            Ty::Class { .. } | Ty::Trait { .. } | Ty::Array { .. } | Ty::Newtype { .. } => {
+                ty.clone()
+            }
+            Ty::Datatype { id, .. } | Ty::Opaque { id, .. } => {
+                let mut position = 0;
+                ty.map_children(&mut |arg| {
+                    let index = position;
+                    position += 1;
+                    if self.variant_type_arguments.contains(&(*id, index)) {
+                        self.binder_base_type(arg)
+                    } else {
+                        arg.clone()
+                    }
+                })
+            }
+            _ => ty.map_children(&mut |part| self.binder_base_type(part)),
+        };
+        match &mut base {
+            Ty::Class { nullable, .. } | Ty::Array { nullable, .. } | Ty::Object { nullable } => {
+                *nullable = true;
+            }
+            Ty::Trait { id, nullable, .. } if !self.value_traits.contains(id) => *nullable = true,
+            Ty::Arrow { kind, .. } => *kind = ArrowKind::Total,
+            _ => {}
+        }
+        base
     }
 
     fn mark_bound(&mut self, id: u32) {
@@ -295,7 +333,7 @@ impl TypeUnifier {
                 // A pre-type forgets subset constraints on the arguments
                 // too. In particular, a use against seq<nat> does not
                 // exclude negative entries from an implicit binder.
-                base => return self.set_binding(id, deep_base_type(base)),
+                base => return self.set_binding(id, self.binder_base_type(base)),
             }
         }
         self.set_binding(id, resolved_target)

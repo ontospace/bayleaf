@@ -286,3 +286,44 @@ method Unsound(xs:List<int>) requires xs.Node? {
         3,
     );
 }
+
+#[test]
+fn implicit_reference_domains_are_nullable_except_in_invariant_arguments() {
+    check(
+        r"class Link { }
+class Box<T> { }
+datatype Data<T> = Make(x: T)
+datatype Covariant<+T> = Pack(x: T)
+predicate Node(p: Link) { true }
+predicate SeqNode(p: seq<Link>) { true }
+predicate ArrayNode(p: array<Link>) { true }
+predicate BoxNode(p: Box<Link>) { true }
+predicate DataNode(p: Data<Link>) { true }
+predicate CovariantNode(p: Covariant<Link>) { true }
+
+lemma Domains() {
+  assert forall x :: Node(x);
+  assert forall x :: SeqNode(x);
+  assert forall x :: ArrayNode(x);
+  assert forall x :: BoxNode(x);
+  assert forall x :: DataNode(x);
+  assert forall x :: CovariantNode(x);
+}
+lemma MemberDomain(s: set<Link>) {
+  assert forall x | x in s :: Node(x);
+  assert forall x <- s :: Node(x);
+}
+lemma TakesNodes(s: seq<Link>) ensures |s| >= 0 {}
+lemma Call() { forall s { TakesNodes(s); } }
+lemma TypedCall() { forall s: seq<Link> { TakesNodes(s); } }
+lemma CheckConclusion() {
+  forall t ensures Node(t) { assume {:axiom} false; }
+}
+lemma GuardConclusion() {
+  forall t | t != null ensures Node(t) {}
+}
+",
+        &[13, 14, 15, 16, 18, 25, 28],
+        4,
+    );
+}

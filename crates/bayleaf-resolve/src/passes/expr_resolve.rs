@@ -9385,13 +9385,15 @@ pub fn resolve_bound_vars_with_domains(
             resolve_local_type_expr(ctx, scope.mod_idx, &scope.type_params, te)
         } else {
             declare_open_var(ctx, scope, id, bv.name.span);
-            dom_ty.unwrap_or_else(|| {
-                if ctx.type_system_refresh {
-                    ctx.unifier.fresh_bound_proxy()
-                } else {
-                    ctx.unifier.fresh_proxy()
+            if ctx.type_system_refresh {
+                let binder = ctx.unifier.fresh_bound_proxy();
+                if let Some(domain) = dom_ty {
+                    let _ = ctx.unifier.unify(&binder, &domain);
                 }
-            })
+                binder
+            } else {
+                dom_ty.unwrap_or_else(|| ctx.unifier.fresh_proxy())
+            }
         };
         ctx.check_new_name(scope, kind, &bv.name.name, bv.name.span);
         scope.insert(

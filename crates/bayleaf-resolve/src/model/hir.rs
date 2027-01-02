@@ -984,6 +984,8 @@ pub enum AssumeOrigin {
     AssumedAssert,
     /// The overall relation of a calculation after checking its steps.
     CalcConclusion,
+    /// The quantified result of the well-formedness and proof branch of a forall statement.
+    ForallConclusion,
     Synthetic,
     /// A recursive lemma call. Lowering must restrict this quantifier to smaller calls.
     NamedInduction,

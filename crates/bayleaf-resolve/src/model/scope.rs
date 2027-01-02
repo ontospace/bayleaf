@@ -6,7 +6,7 @@ use bayleaf_syntax::{BinOp, ExportDecl, UnOp};
 
 use crate::model::hir::{
     ClassHir, ConstHir, DatatypeHir, FunctionHir, MethodHir, NewtypeHir, OpaqueTypeHir,
-    ResolvedProgram, SubsetTypeHir, TraitHir,
+    ResolvedProgram, SubsetTypeHir, TraitHir, TypeParamHir,
 };
 use crate::model::types::{DefId, LocalId, Ty};
 use crate::model::unify::TypeUnifier;
@@ -531,7 +531,16 @@ impl ResolverCtx {
         self.next_local_id
     }
 
+    fn register_type_variance(&mut self, id: DefId, params: &[TypeParamHir]) {
+        let variant_args = params.iter().enumerate().filter_map(|(index, param)| {
+            let variance = self.program.type_param_variances.get(&param.id)?;
+            (*variance != bayleaf_syntax::TypeVariance::Invariant).then_some((id, index))
+        });
+        self.unifier.variant_type_arguments.extend(variant_args);
+    }
+
     pub fn push_datatype(&mut self, item: DatatypeHir) {
+        self.register_type_variance(item.id, &item.type_params);
         let idx = self.program.datatypes.len();
         self.datatype_idx.insert(item.id, idx);
         self.program.datatypes.push(item);
@@ -562,6 +571,7 @@ impl ResolverCtx {
     }
 
     pub fn push_opaque(&mut self, item: OpaqueTypeHir) {
+        self.register_type_variance(item.id, &item.type_params);
         let idx = self.program.opaques.len();
         self.opaque_idx.insert(item.id, idx);
         self.program.opaques.push(item);

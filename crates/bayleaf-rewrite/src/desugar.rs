@@ -1378,20 +1378,26 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                 if let Some(r) = range {
                     check_branch.push(assume_stmt(r.clone(), r.span));
                 }
+                // The conclusion must be well-formed without facts established in the body.
+                let conclusion_checks = ensures
+                    .iter()
+                    .map(|ens| assume_stmt(ens.clone(), ens.span))
+                    .collect::<Vec<_>>();
                 if let Some(b) = body {
+                    if !conclusion_checks.is_empty() {
+                        check_branch.push(isolated_branch(conclusion_checks, sp));
+                    }
                     check_branch.extend(b.clone());
-                }
-                for ens in &effective_ensures {
-                    // Without a body, only the well-formedness of the conclusion is checked.
-                    check_branch.push(if body.is_some() {
-                        assert_stmt(
+                    // A forall call establishes the callee's already checked postconditions.
+                    for ens in ensures {
+                        check_branch.push(assert_stmt(
                             ens.clone(),
                             ens.span,
                             Some("possible violation of postcondition of forall statement"),
-                        )
-                    } else {
-                        assume_stmt(ens.clone(), ens.span)
-                    });
+                        ));
+                    }
+                } else {
+                    check_branch.extend(conclusion_checks);
                 }
                 out.push(isolated_branch(check_branch, sp));
             }
@@ -1413,7 +1419,14 @@ fn desugar_stmt(ctx: &mut DesugarCtx<'_>, stmt: &mut TypedStmt) {
                     ty: Ty::Bool,
                     span: ens.span,
                 };
-                out.push(assume_stmt(quant, ens.span));
+                out.push(TypedStmt {
+                    kind: TypedStmtKind::Assume {
+                        expr: quant,
+                        assume_wf: false,
+                        origin: AssumeOrigin::ForallConclusion,
+                    },
+                    span: ens.span,
+                });
             }
             *stmt = TypedStmt {
                 kind: TypedStmtKind::Block(out),

@@ -8209,6 +8209,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             origin,
         } => {
             let named_induction = *origin == bayleaf_resolve::AssumeOrigin::NamedInduction;
+            let forall_conclusion = *origin == bayleaf_resolve::AssumeOrigin::ForallConclusion;
             let is_synth_induction = named_induction
                 || matches!(
                     &expr.kind,
@@ -8221,7 +8222,7 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
             pb.ctx.in_ghost_wf = true;
             if *assume_wf {
                 pb.emit_wf_assumed(expr, out);
-            } else if !is_synth_induction {
+            } else if !is_synth_induction && !forall_conclusion {
                 pb.emit_wf_condition(expr, out);
             }
             let eff_fuel = if is_synth_induction {
@@ -8264,6 +8265,12 @@ fn lower_stmt_spec(pb: &mut ProcBuilder<'_, '_>, stmt: &TypedStmt, out: &mut Vec
                     },
                     le,
                 ),
+                bayleaf_resolve::AssumeOrigin::ForallConclusion => {
+                    if let Some(can_calls) = pb.ctx.can_call.assumption(&le) {
+                        out.push(BoogieCmd::Assume(can_calls));
+                    }
+                    BoogieCmd::Assume(le)
+                }
                 bayleaf_resolve::AssumeOrigin::Synthetic
                 | bayleaf_resolve::AssumeOrigin::CalcConclusion
                 | bayleaf_resolve::AssumeOrigin::NamedInduction => BoogieCmd::Assume(le),
