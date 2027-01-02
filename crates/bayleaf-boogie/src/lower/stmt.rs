@@ -19,10 +19,10 @@ use crate::ir::ast::{
 use crate::ir::proof_dep::ProofDepKind;
 use crate::lower::LowerCtx;
 use crate::lower::expr::{
-    TerminationSite, WfItem, array_dim_length_fn, array_index_field, close_wf_items, emit_wf_cmds,
-    forget_reads_checks, lower_assert_expr, lower_expr, lower_fact_expr, lower_frame_expr,
-    mark_branch, obj_in_lowered_frames, postpone_reads_checks, wf_expr,
-    wf_expr_with_callee_decreases, wf_precondition,
+    TerminationSite, WfItem, array_dim_length_fn, array_index_error, array_index_field,
+    close_wf_items, emit_wf_cmds, forget_reads_checks, lower_assert_expr, lower_expr,
+    lower_fact_expr, lower_frame_expr, mark_branch, obj_in_lowered_frames, postpone_reads_checks,
+    wf_expr, wf_expr_with_callee_decreases, wf_precondition,
 };
 use crate::lower::goals::{
     BodyResult, Goal, GoalError, GoalPart, body_results, push_goal, split_goal,
@@ -853,7 +853,7 @@ fn check_trait_override_function_contracts<S: BuildHasher + Clone>(
             let meta = ctx.alloc_assert(
                 f.span,
                 Some(p_hir.span),
-                "function's postcondition might not imply the trait's postcondition",
+                "the function must provide an equal or more detailed postcondition than in its parent trait",
                 "well-formedness",
             );
             check_cmds.push(BoogieCmd::Assert(meta, cond));
@@ -954,7 +954,7 @@ fn check_trait_override_function_requires<S: BuildHasher + Clone>(
         let meta = ctx.alloc_assert(
             f.span,
             None,
-            "function's precondition might not be weaker than or equal to the trait's precondition",
+            "the function must provide an equal or more permissive precondition than in its parent trait",
             "well-formedness",
         );
         body.push(BoogieCmd::Assert(meta, cond));
@@ -994,7 +994,7 @@ fn check_trait_override_method_requires<S: BuildHasher + Clone>(
         let meta = ctx.alloc_assert(
             m.span,
             None,
-            "method's precondition might not be weaker than or equal to the trait's precondition",
+            "the method must provide an equal or more permissive precondition than in its parent trait",
             "well-formedness",
         );
         pre_cmds.push(BoogieCmd::Assert(meta, cond));
@@ -1088,7 +1088,7 @@ fn check_trait_override_method_contracts<S: BuildHasher + Clone>(
             let meta = ctx.alloc_assert(
                 m.span,
                 Some(psp),
-                "method's postcondition might not imply the trait's postcondition",
+                "the method must provide an equal or more detailed postcondition than in its parent trait",
                 "well-formedness",
             );
             branch.push(BoogieCmd::Assert(meta, pe));
@@ -1809,7 +1809,14 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         body.extend(fact.map(BoogieCmd::Assume));
         if let Some(tc) = ctx.result_constraint(&result_expr, fbody, &f.return_ty) {
             let message = ctx.type_check_message(&ctx.own_type(fbody), &f.return_ty);
-            check_result_paths(ctx, &results, tc, &message, &mut body);
+            check_result_paths(
+                ctx,
+                &results,
+                tc,
+                &message,
+                AssertMeta::TYPE_CHECK,
+                &mut body,
+            );
         }
 
         let self_var_id = f
@@ -4062,7 +4069,10 @@ fn assume_wf_item(item: &WfItem) -> Option<BoogieCmd> {
         | WfItem::Assume(fact)
         | WfItem::TypeFact(fact) => Some(BoogieCmd::Assume(fact.clone())),
         WfItem::Reveal(cmd) => Some(BoogieCmd::Reveal(cmd.clone())),
-        WfItem::Reads(..) | WfItem::ReadsOnly(..) | WfItem::Isolated(_) => None,
+        WfItem::AssertOnly(..)
+        | WfItem::Reads(..)
+        | WfItem::ReadsOnly(..)
+        | WfItem::Isolated(_) => None,
         WfItem::Guarded(cond, inner) => {
             let then_cmds: Vec<_> = inner.iter().filter_map(assume_wf_item).collect();
             (!then_cmds.is_empty()).then(|| BoogieCmd::If {
@@ -4537,16 +4547,8 @@ fn lower_rhs_with_alloc(
                     pb.ctx.active_type_param_tags.insert(tp.id, tag);
                     pb.ctx.active_type_param_tys.insert(tp.id, arg.clone());
                 }
-                for req in &callee.requires {
-                    let cond = lower_call_requires(pb.ctx, callee, &req.expr, &c_env);
-                    let meta = pb.ctx.alloc_assert(
-                        rhs_expr.span,
-                        Some(req.expr.span),
-                        "a precondition for this constructor call could not be proved",
-                        "precondition violation",
-                    );
-                    out.push(BoogieCmd::Assert(meta, cond));
-                }
+                let call_span = pb.ctx.call_token(rhs_expr.span);
+                assert_call_requires(pb.ctx, callee, &c_env, None, call_span, false, out);
                 check_callee_reads(pb, callee, &c_env, rhs_expr.span, out);
                 check_recursive_call_decreases(pb.ctx, callee, &c_env, None, rhs_expr.span, out);
                 havoc_call_heap(pb, &pre_h_e, out);
@@ -4844,7 +4846,7 @@ fn emit_array_write_checks(
     for (d, (idx_sp, li)) in idx_spans.iter().zip(lowered_indices).enumerate() {
         let meta_bounds =
             pb.ctx
-                .alloc_assert(*idx_sp, None, "index out of range", "well-formedness");
+                .alloc_assert(*idx_sp, None, array_index_error(dims, d), "well-formedness");
         out.push(BoogieCmd::Assert(
             meta_bounds,
             BoogieExpr::and(
@@ -8541,23 +8543,24 @@ fn check_assigned_type(
         // As in CheckWellformedWithResult, each possible function value
         // must satisfy the target precondition on the path that selects it.
         let results = body_results(ctx, val, coerced);
-        check_result_paths(ctx, &results, fits, &message, out);
+        check_result_paths(ctx, &results, fits, &message, AssertMeta::TYPE_CHECK, out);
     } else {
         let meta = ctx.alloc_assert(val.display_span(), None, message, AssertMeta::TYPE_CHECK);
         out.push(BoogieCmd::Assert(meta, fits));
     }
 }
 
-fn check_result_paths(
+pub(super) fn check_result_paths(
     ctx: &mut LowerCtx<'_>,
     results: &[BodyResult],
     fits: BoogieExpr,
     message: &str,
+    kind: &'static str,
     out: &mut Vec<BoogieCmd>,
 ) {
     let mut parts = Vec::with_capacity(results.len());
     for result in results {
-        let meta = ctx.alloc_assert(result.at, None, message, AssertMeta::TYPE_CHECK);
+        let meta = ctx.alloc_assert(result.at, None, message, kind);
         parts.push(BoogieCmd::Assert(meta, result.when_reached(fits.clone())));
     }
     push_goal(ctx, fits, parts, out);
@@ -9690,7 +9693,7 @@ impl LowerCtx<'_> {
                     }
                 } else if selected(meta.span) {
                     Check::Keep
-                } else if meta.kind == AssertMeta::READS_CHECK_ONLY {
+                } else if AssertMeta::is_non_subsuming(meta.kind) {
                     Check::Remove
                 } else {
                     Check::Assume
@@ -10583,13 +10586,14 @@ fn emit_invariant_checks(
     pb: &mut ProcBuilder<'_, '_>,
     inv: &SpecClauseHir,
     message: &str,
+    kind: &'static str,
     out: &mut Vec<BoogieCmd>,
 ) {
     let check = lower_assert_expr(pb.ctx, &inv.expr, &pb.env, Some(default_fuel()));
     let error = GoalError {
         at: None,
         message,
-        kind: AssertMeta::INVARIANT,
+        kind,
     };
     let mut goal = split_goal(pb.ctx, &inv.expr, check);
     if !goal.is_split {
@@ -10676,6 +10680,7 @@ fn lower_while_iter_branch(
             pb,
             inv,
             "this invariant could not be proved to be maintained by the loop",
+            AssertMeta::INVARIANT,
             &mut iter_cmds,
         );
     }
@@ -10856,6 +10861,31 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     } else {
         spec.invariants
     };
+    let carried = spec.body.map_or_else(
+        || {
+            let frame = pb.ctx.bodyless_loops.get(&spec.span);
+            CarriedLoopState {
+                modified: frame.into_iter().flat_map(|f| &f.locals).copied().collect(),
+                has_back_edge: true,
+            }
+        },
+        |stmts| collect_loop_carried_state(pb.ctx.bodyless_loops, stmts, &pb.loop_labels),
+    );
+    let guard_is_false = spec
+        .cond
+        .is_some_and(|c| matches!(c.kind, TypedExprKind::BoolLit(false)));
+    // Boogie uses its plain assertion diagnostic when a loop has no back edge.
+    let (entry_message, entry_kind) = if carried.has_back_edge && !guard_is_false {
+        (
+            "this loop invariant could not be proved on entry",
+            AssertMeta::INVARIANT,
+        )
+    } else {
+        (
+            "loop invariant violation",
+            AssertMeta::INVARIANT_NO_BACK_EDGE,
+        )
+    };
     let prev_ghost = pb.ctx.in_ghost_wf;
     pb.ctx.in_ghost_wf = true;
     let mut entry_checks = Vec::new();
@@ -10866,12 +10896,7 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
         invariants
     };
     for inv in checked {
-        emit_invariant_checks(
-            pb,
-            inv,
-            "this loop invariant could not be proved on entry",
-            &mut entry_checks,
-        );
+        emit_invariant_checks(pb, inv, entry_message, entry_kind, &mut entry_checks);
     }
     pb.ctx.in_ghost_wf = prev_ghost;
     let use_invariants = invariants_with_calls_guard(pb, &entry_checks);
@@ -10892,15 +10917,8 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     }
     let initial = measure.as_ref().map(|m| m.save(pb, "decr_init", out));
 
-    let modified_ids = spec.body.map_or_else(
-        || {
-            let frame = pb.ctx.bodyless_loops.get(&spec.span);
-            frame.into_iter().flat_map(|f| &f.locals).copied().collect()
-        },
-        |stmts| collect_loop_carried_modified(pb.ctx.bodyless_loops, stmts, &pb.loop_labels),
-    );
     let mut head = Vec::new();
-    let havoc_vars = havoc_while_state(pb, spec, &modified_ids, out, &mut head);
+    let havoc_vars = havoc_while_state(pb, spec, &carried.modified, out, &mut head);
     iterator::assume_loop_head(pb, spec, &mut head);
     capture_loop_head(pb, spec, &mut head);
 
@@ -11004,17 +11022,24 @@ fn lower_while(pb: &mut ProcBuilder<'_, '_>, spec: &WhileSpec<'_>, out: &mut Vec
     }
 }
 
+#[derive(Default)]
+struct CarriedLoopState {
+    modified: BTreeSet<LocalId>,
+    has_back_edge: bool,
+}
+
 /// The variables whose change in one iteration a later iteration can see. `outer` has the labels
 /// of the loops around this one.
-fn collect_loop_carried_modified(
+fn collect_loop_carried_state(
     loops: &LoopFrames,
     stmts: &[TypedStmt],
     outer: &[String],
-) -> BTreeSet<LocalId> {
+) -> CarriedLoopState {
     let mut top_cur = BTreeSet::new();
-    let mut carried = BTreeSet::new();
+    let mut carried = CarriedLoopState::default();
     if collect_loop_carried_seq(loops, stmts, outer, &mut top_cur, &mut carried) {
-        carried.extend(top_cur);
+        carried.has_back_edge = true;
+        carried.modified.extend(top_cur);
     }
     carried
 }
@@ -11024,7 +11049,7 @@ fn collect_loop_carried_seq(
     stmts: &[TypedStmt],
     outer: &[String],
     cur: &mut BTreeSet<LocalId>,
-    out_carried: &mut BTreeSet<LocalId>,
+    out_carried: &mut CarriedLoopState,
 ) -> bool {
     for stmt in stmts {
         if !collect_loop_carried_stmt(loops, stmt, outer, cur, out_carried) {
@@ -11039,7 +11064,7 @@ fn collect_loop_carried_branch(
     stmt: &TypedStmt,
     outer: &[String],
     cur: &mut BTreeSet<LocalId>,
-    out_carried: &mut BTreeSet<LocalId>,
+    out_carried: &mut CarriedLoopState,
 ) -> bool {
     match &stmt.kind {
         TypedStmtKind::If {
@@ -11095,7 +11120,7 @@ fn collect_loop_carried_stmt(
     stmt: &TypedStmt,
     outer: &[String],
     cur: &mut BTreeSet<LocalId>,
-    out_carried: &mut BTreeSet<LocalId>,
+    out_carried: &mut CarriedLoopState,
 ) -> bool {
     match &stmt.kind {
         TypedStmtKind::Block(xs) | TypedStmtKind::Opaque { body: xs, .. } => {
@@ -11129,7 +11154,8 @@ fn collect_loop_carried_stmt(
                 .as_ref()
                 .map_or(*count > 1, |label| outer.contains(label));
             if !leaves_loop {
-                out_carried.extend(cur.iter().copied());
+                out_carried.has_back_edge = true;
+                out_carried.modified.extend(cur.iter().copied());
             }
             false
         }

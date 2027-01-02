@@ -224,10 +224,19 @@ impl AssertMeta {
     pub const READS_CHECK: &'static str = "reads check";
     /// The kind of a check of the `reads` clause that is not a fact after the check.
     pub const READS_CHECK_ONLY: &'static str = "reads check without a fact";
+    /// An expression check whose successful result is not assumed afterward.
+    pub const WF_CHECK_ONLY: &'static str = "well-formedness check without a fact";
+
+    #[must_use]
+    pub fn is_non_subsuming(kind: &str) -> bool {
+        matches!(kind, Self::WF_CHECK_ONLY | Self::READS_CHECK_ONLY)
+    }
     /// The kind of a check of a postcondition of the procedure.
     pub const POSTCONDITION: &'static str = "postcondition violation";
     /// The kind of a check of a loop invariant.
     pub const INVARIANT: &'static str = "invariant violation";
+    /// An entry check for a loop with no back edge.
+    pub const INVARIANT_NO_BACK_EDGE: &'static str = "invariant violation without a back edge";
 
     #[must_use]
     pub fn is_reads_check(&self) -> bool {
@@ -255,7 +264,10 @@ impl AssertMeta {
     pub fn has_opaque_condition(&self) -> bool {
         matches!(
             self.kind,
-            Self::TYPE_CHECK | Self::LAMBDA_TYPE_CHECK | Self::INVARIANT
+            Self::TYPE_CHECK
+                | Self::LAMBDA_TYPE_CHECK
+                | Self::INVARIANT
+                | Self::INVARIANT_NO_BACK_EDGE
         )
     }
 }

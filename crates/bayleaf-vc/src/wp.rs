@@ -273,7 +273,7 @@ fn definitions(
             let condition = lowered.as_ref();
             if let Some(first) = checks.first() {
                 let is_wf = first.kind == "well-formedness";
-                let is_reads_only = first.kind == AssertMeta::READS_CHECK_ONLY;
+                let is_non_subsuming = AssertMeta::is_non_subsuming(first.kind);
                 if !is_assumed {
                     let flag = format!("bayleaf_fail_{}", first.id);
                     let negated = if let Some(tid) = &first.track_id {
@@ -303,7 +303,7 @@ fn definitions(
                         flag: Some(flag),
                     });
                 }
-                if is_reads_only || (is_wf && contains_quant(assumed, false)) {
+                if is_non_subsuming || (is_wf && contains_quant(assumed, false)) {
                     continue;
                 }
             }
@@ -767,8 +767,8 @@ fn build_backward_wp(
                         return None;
                     }
                     let is_wf = meta.kind == "well-formedness";
-                    let is_reads_only = meta.kind == AssertMeta::READS_CHECK_ONLY;
-                    let assume_after = !(is_reads_only || (is_wf && contains_quant(e, false)));
+                    let is_non_subsuming = AssertMeta::is_non_subsuming(meta.kind);
+                    let assume_after = !(is_non_subsuming || (is_wf && contains_quant(e, false)));
                     // A && (A ==> continuation) is A && continuation.
                     // Emit the assumption only for a non-target assertion.
                     if !is_assumed && target_ids.contains(&meta.id) {
@@ -799,8 +799,9 @@ fn build_backward_wp(
                         }
                     }
                     let is_wf = first_kind == Some("well-formedness");
-                    let is_reads_only = first_kind == Some(AssertMeta::READS_CHECK_ONLY);
-                    let assume_after = !(is_reads_only || (is_wf && contains_quant(whole, false)));
+                    let is_non_subsuming = first_kind.is_some_and(AssertMeta::is_non_subsuming);
+                    let assume_after =
+                        !(is_non_subsuming || (is_wf && contains_quant(whole, false)));
                     if !is_assumed && is_target {
                         saw_target = true;
                         wp = wp_and(guards::for_solver(whole).into_owned(), wp);

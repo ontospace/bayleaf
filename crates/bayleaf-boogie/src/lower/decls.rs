@@ -11,7 +11,8 @@ use crate::ir::ast::{
 };
 use crate::ir::prelude::add_box_pair;
 use crate::lower::expr::{emit_wf_cmds, lower_expr, wf_expr};
-use crate::lower::stmt::{emit_proc_wf, lower_iterator, lower_method_impl};
+use crate::lower::goals::body_results;
+use crate::lower::stmt::{check_result_paths, emit_proc_wf, lower_iterator, lower_method_impl};
 use crate::lower::{
     LowerCtx, conjunction, heap_monotonic_axiom, read_alloc, ref_is_alloc_expr, type_param_mapping,
 };
@@ -3646,36 +3647,7 @@ fn emit_witness_wf_proc(
         bayleaf_resolve::TypedWitness::Star => {}
         bayleaf_resolve::TypedWitness::Expr(w_expr)
         | bayleaf_resolve::TypedWitness::Ghost(w_expr) => {
-            let env = HashMap::new();
-            let mut wf_guards = Vec::new();
-            wf_expr(ctx, w_expr, &env, None, &mut wf_guards);
-            emit_wf_cmds(ctx, wf_guards, &mut cmds);
-            let lw = lower_expr(ctx, w_expr, &env, None);
-            let coerced = ctx.coerce_to_expected_sort(lw, &w_expr.ty, base);
-            if let Some(tc) = ctx.is_constraint(&coerced, base) {
-                let meta = ctx.alloc_assert(
-                    w_expr.span,
-                    None,
-                    if matches!(base, Ty::Nat | Ty::Subset { .. }) {
-                        format!(
-                            "result of operation could not be proved to satisfy subset type constraint for '{base}'"
-                        )
-                    } else {
-                        ctx.type_check_message(&w_expr.ty, base)
-                    },
-                    AssertMeta::TYPE_CHECK,
-                );
-                cmds.push(BoogieCmd::Assert(meta, tc));
-            }
-            if let Some(pfn) = pred_fn {
-                let meta = ctx.alloc_assert(
-                    w_expr.span,
-                    None,
-                    "the given witness expression could not be proved to satisfy constraint",
-                    "witness well-formedness",
-                );
-                cmds.push(BoogieCmd::Assert(meta, BoogieExpr::app(pfn, vec![coerced])));
-            }
+            emit_explicit_witness_checks(ctx, w_expr, base, pred_fn, &mut cmds);
         }
         bayleaf_resolve::TypedWitness::Default => {
             push_default_witness_checks(ctx, display_name, pred_fn, base, span, &mut cmds);
@@ -3714,6 +3686,47 @@ fn emit_witness_wf_proc(
         is_method_or_ctor: false,
         body_start: span,
     });
+}
+
+fn emit_explicit_witness_checks(
+    ctx: &mut LowerCtx<'_>,
+    witness: &TypedExpr,
+    base: &Ty,
+    pred_fn: Option<&str>,
+    cmds: &mut Vec<BoogieCmd>,
+) {
+    let env = HashMap::new();
+    let mut wf_guards = Vec::new();
+    wf_expr(ctx, witness, &env, None, &mut wf_guards);
+    emit_wf_cmds(ctx, wf_guards, cmds);
+    let lw = lower_expr(ctx, witness, &env, None);
+    let results = body_results(ctx, witness, &lw);
+    let coerced = ctx.coerce_to_expected_sort(lw, &witness.ty, base);
+    if let Some(tc) = ctx.is_constraint(&coerced, base) {
+        let meta = ctx.alloc_assert(
+            witness.span,
+            None,
+            if matches!(base, Ty::Nat | Ty::Subset { .. }) {
+                format!(
+                    "result of operation could not be proved to satisfy subset type constraint for '{base}'"
+                )
+            } else {
+                ctx.type_check_message(&witness.ty, base)
+            },
+            AssertMeta::TYPE_CHECK,
+        );
+        cmds.push(BoogieCmd::Assert(meta, tc));
+    }
+    if let Some(pfn) = pred_fn {
+        check_result_paths(
+            ctx,
+            &results,
+            BoogieExpr::app(pfn, vec![coerced]),
+            "the given witness expression could not be proved to satisfy constraint",
+            "witness well-formedness",
+            cmds,
+        );
+    }
 }
 
 fn push_default_witness_checks(
@@ -3830,9 +3843,7 @@ fn emit_const_type_constraint(
                     "result of operation could not be proved to satisfy newtype constraint for '{ty}'"
                 )
             }
-            Ty::Subset { .. } => {
-                format!("value does not satisfy the subset constraints of '{ty}'")
-            }
+            Ty::Nat | Ty::Subset { .. } => ctx.type_check_message(&ctx.own_type(expr), ty),
             _ => format!("constant initializer must satisfy type '{ty}'"),
         };
         let meta = ctx.alloc_assert(expr.span, None, msg, AssertMeta::TYPE_CHECK);

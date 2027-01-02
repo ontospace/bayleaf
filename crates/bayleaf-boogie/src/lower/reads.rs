@@ -288,6 +288,35 @@ fn read_path(e: &TypedExpr) -> Option<String> {
                 bound(end.as_deref())?
             ))
         }
+        TypedExprKind::Let {
+            vars,
+            rhs,
+            body,
+            is_such_that: false,
+            ..
+        } if vars.len() == rhs.len() => {
+            let bindings = vars
+                .iter()
+                .map(|var| format!("{}: {}", var.name, var.ty))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let values = rhs
+                .iter()
+                .map(read_path)
+                .collect::<Option<Vec<_>>>()?
+                .join(", ");
+            Some(format!("var {bindings} := {values}; {}", read_path(body)?))
+        }
+        TypedExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => Some(format!(
+            "if {} then {} else {}",
+            read_path(cond)?,
+            read_path(then_branch)?,
+            read_path(else_branch)?
+        )),
         TypedExprKind::Binary { op, left, right } => {
             let op = match op {
                 BinOp::Add => "+",

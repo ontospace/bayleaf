@@ -37,6 +37,14 @@ pub(crate) fn array_dim_length_fn(dims: usize, dim: usize) -> String {
     }
 }
 
+pub(super) fn array_index_error(dimensions: usize, dimension: usize) -> String {
+    if dimensions > 1 {
+        format!("index {dimension} out of range")
+    } else {
+        "index out of range".to_owned()
+    }
+}
+
 fn normalize_real_lit(raw: &str) -> String {
     let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
     let (sign, rest) = cleaned
@@ -6110,8 +6118,18 @@ pub(crate) fn boogie_expr_mentions_var(expr: &BoogieExpr, name: &str) -> bool {
                 || boogie_expr_mentions_var(k, name)
                 || boogie_expr_mentions_var(v, name)
         }
-        BoogieExpr::Quant { vars, body, .. } => {
-            !vars.iter().any(|(v, _)| v == name) && boogie_expr_mentions_var(body, name)
+        BoogieExpr::Quant {
+            vars,
+            triggers,
+            body,
+            ..
+        } => {
+            !vars.iter().any(|(v, _)| v == name)
+                && (boogie_expr_mentions_var(body, name)
+                    || triggers
+                        .iter()
+                        .flatten()
+                        .any(|term| boogie_expr_mentions_var(term, name)))
         }
         BoogieExpr::Let(bindings, body) => {
             bindings
@@ -6236,6 +6254,29 @@ pub(super) fn close_wf_items(
     guard: Option<&BoogieExpr>,
     out: &mut Vec<WfItem>,
 ) {
+    close_wf_items_scoped(items, qvars, guard, false, out);
+}
+
+fn close_wf_items_scoped(
+    items: Vec<WfItem>,
+    qvars: &[(String, BoogieSort)],
+    guard: Option<&BoogieExpr>,
+    inhabited: bool,
+    out: &mut Vec<WfItem>,
+) {
+    let close = |expr: BoogieExpr| {
+        // After the existence check, an obligation independent of the
+        // selected witnesses must hold outright.
+        if inhabited
+            && qvars
+                .iter()
+                .all(|(name, _)| !boogie_expr_mentions_var(&expr, name))
+        {
+            expr
+        } else {
+            close_over(qvars, guard, expr)
+        }
+    };
     let mut checks = Vec::new();
     fold_isolated_wf_items(items, &mut checks);
     // In a comprehension Dafny checks later reads at the same arbitrary
@@ -6250,17 +6291,13 @@ pub(super) fn close_wf_items(
     for check in flattened {
         if let WfItem::Assigned(at, message, fact) = check {
             let reached = guard_with(earlier.as_ref(), fact.clone());
-            out.push(WfItem::Assert(
-                at,
-                message,
-                close_over(qvars, guard, reached),
-            ));
+            out.push(WfItem::Assert(at, message, close(reached)));
             earlier = Some(match earlier {
                 None => fact,
                 Some(previous) => BoogieExpr::and(previous, fact),
             });
         } else {
-            check.push_mapped(&|g| close_over(qvars, guard, g), out);
+            check.push_mapped(&close, out);
         }
     }
 }
@@ -7773,6 +7810,8 @@ pub enum WfItem {
     /// A recursive call can have several bounds, each with its own location.
     Termination(TerminationSite, BoogieExpr),
     Assert(Span, String, BoogieExpr),
+    /// Well-formedness check with Boogie subsumption disabled.
+    AssertOnly(Span, String, BoogieExpr),
     /// A variable must be initialized before it can be read.
     Assigned(Span, String, BoogieExpr),
     /// A value has a type.
@@ -7805,6 +7844,7 @@ impl WfItem {
     pub(super) fn push_mapped(self, f: &dyn Fn(BoogieExpr) -> BoogieExpr, out: &mut Vec<Self>) {
         match self {
             Self::Assert(sp, msg, g) => out.push(Self::Assert(sp, msg, f(g))),
+            Self::AssertOnly(sp, msg, g) => out.push(Self::AssertOnly(sp, msg, f(g))),
             Self::Assigned(sp, msg, g) => out.push(Self::Assigned(sp, msg, f(g))),
             Self::LambdaType(sp, msg, g) => out.push(Self::LambdaType(sp, msg, f(g))),
             Self::AssertType(sp, msg, g) => out.push(Self::AssertType(sp, msg, f(g))),
@@ -7849,6 +7889,13 @@ impl WfItem {
         match self {
             Self::Assert(sp, msg, g) => {
                 out.push(Self::Assert(
+                    sp,
+                    msg,
+                    BoogieExpr::Let(binds.to_vec(), Box::new(g)),
+                ));
+            }
+            Self::AssertOnly(sp, msg, g) => {
+                out.push(Self::AssertOnly(
                     sp,
                     msg,
                     BoogieExpr::Let(binds.to_vec(), Box::new(g)),
@@ -7943,7 +7990,7 @@ impl WfItem {
             | Self::Assume(g)
             | Self::TypeFact(g) => out.push(Self::Assume(g)),
             Self::Reveal(cmd) => out.push(Self::Reveal(cmd)),
-            Self::Reads(..) | Self::ReadsOnly(..) | Self::Isolated(_) => {}
+            Self::AssertOnly(..) | Self::Reads(..) | Self::ReadsOnly(..) | Self::Isolated(_) => {}
             Self::Guarded(cond, items) => {
                 let mut inner = Vec::new();
                 for item in items {
@@ -8117,6 +8164,11 @@ pub fn emit_wf_cmds(
             | WfItem::Forced(sp, msg, g) => {
                 let mut meta = ctx.alloc_assert(sp, None, msg, "well-formedness");
                 meta.is_forced = is_forced;
+                out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
+            }
+            WfItem::AssertOnly(sp, msg, g) => {
+                let meta =
+                    ctx.alloc_assert(sp, None, msg, crate::ir::ast::AssertMeta::WF_CHECK_ONLY);
                 out.push(crate::ir::ast::BoogieCmd::Assert(meta, g));
             }
             WfItem::LambdaType(sp, msg, g) => {
@@ -8586,6 +8638,23 @@ fn wf_condition_in_stmt<S: BuildHasher + Clone>(
     out.append(&mut items);
 }
 
+/// Well-formedness assertions for a statement condition do not establish
+/// facts for the following statements or the result expression.
+fn forget_condition_checks(items: &mut [WfItem]) {
+    for item in items {
+        match item {
+            WfItem::Assert(sp, msg, goal) => {
+                *item = WfItem::AssertOnly(*sp, std::mem::take(msg), goal.clone());
+            }
+            WfItem::Reads(sp, msg, goal) => {
+                *item = WfItem::ReadsOnly(*sp, std::mem::take(msg), goal.clone());
+            }
+            WfItem::Guarded(_, inner) | WfItem::Isolated(inner) => forget_condition_checks(inner),
+            _ => {}
+        }
+    }
+}
+
 /// Like `wf_stmt_in_expr` for each statement, with the proof that a marker holds for the next one.
 fn wf_stmts_in_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
@@ -8640,7 +8709,7 @@ fn assume_non_precond(item: WfItem, label_guard: Option<&BoogieExpr>, out: &mut 
     match item {
         WfItem::Assert(_, msg, _) | WfItem::Forced(_, msg, _) if msg == CALL_PRECONDITION_ERROR => {
         }
-        WfItem::Reads(..) | WfItem::ReadsOnly(..) => {}
+        WfItem::AssertOnly(..) | WfItem::Reads(..) | WfItem::ReadsOnly(..) => {}
         WfItem::Reveal(cmd) => out.push(WfItem::Reveal(cmd)),
         WfItem::Assert(_, _, cond)
         | WfItem::Assigned(_, _, cond)
@@ -8694,7 +8763,9 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
             by_block: Some(_),
             ..
         } => {
+            let start = out.len();
             wf_condition_in_stmt(ctx, e, env, current_fn, fuel, out);
+            forget_condition_checks(&mut out[start..]);
             let assume_lc = lower_expr(ctx, e, env, fuel.cloned());
             let assume_lc = match label {
                 Some(lbl) => {
@@ -8710,7 +8781,9 @@ fn wf_stmt_in_expr<S: BuildHasher + Clone>(
             error_message,
             ..
         } => {
+            let start = out.len();
             wf_condition_in_stmt(ctx, e, env, current_fn, fuel, out);
+            forget_condition_checks(&mut out[start..]);
             let assert_lc = lower_assert_expr(ctx, e, env, None);
             let assume_lc = lower_expr(ctx, e, env, None);
             let mut goal = split_goal(ctx, e, assert_lc).with_error(error_message.as_deref());
@@ -9589,7 +9662,12 @@ fn wf_let_such_that<S: BuildHasher + Clone>(
         exists_body.clone(),
         fuel,
     );
-    out.push(WfItem::Assert(sp, choice_error(ctx, pred), ex_assert));
+    out.push(WfItem::Assert(
+        sp,
+        choice_error(ctx, pred),
+        ex_assert.clone(),
+    ));
+    out.push(WfItem::Assume(ex_assert));
     if !is_ghost && !ctx.in_ghost_wf && !qvars.is_empty() {
         wf_let_such_that_uniqueness(
             ctx,
@@ -9607,7 +9685,7 @@ fn wf_let_such_that<S: BuildHasher + Clone>(
     }
     let mut b_obs = Vec::new();
     wf_expr_inner(ctx, body, &q_env, current_fn, fuel, &mut b_obs);
-    close_wf_items(b_obs, &qvars, Some(&exists_body), out);
+    close_wf_items_scoped(b_obs, &qvars, Some(&exists_body), true, out);
 }
 
 fn wf_let_tuple<S: BuildHasher + Clone>(
@@ -9804,7 +9882,7 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                 let bounds_d = index_in_range(li, len);
                 out.push(WfItem::Assert(
                     index_check_span(indices, d, expr.span),
-                    "index out of range".to_owned(),
+                    array_index_error(*dims, d),
                     bounds_d.clone(),
                 ));
                 all_bounds = BoogieExpr::and(all_bounds, bounds_d);
@@ -9917,6 +9995,15 @@ fn wf_slice_expr<S: BuildHasher + Clone>(
     }
 }
 
+fn constructor_choices(names: &[&str]) -> String {
+    match names {
+        [first @ .., last] if first.len() > 1 => {
+            format!("'{}', or '{last}'", first.join("', '"))
+        }
+        _ => format!("'{}'", names.join("' or '")),
+    }
+}
+
 fn wf_destructor_expr<S: BuildHasher + Clone>(
     ctx: &mut LowerCtx<'_>,
     expr: &TypedExpr,
@@ -9956,12 +10043,7 @@ fn wf_destructor_expr<S: BuildHasher + Clone>(
         }
         // A pattern reads the field only after the test of the constructor.
         if !ctx.prog.program.ctor_patterns.contains(&expr.span) {
-            let names = match valid_ctors.as_slice() {
-                [first @ .., last] if first.len() > 1 => {
-                    format!("'{}', or '{last}'", first.join("', '"))
-                }
-                _ => format!("'{}'", valid_ctors.join("' or '")),
-            };
+            let names = constructor_choices(&valid_ctors);
             out.push(WfItem::Assert(
                 expr.span,
                 format!(
@@ -11706,14 +11788,18 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                 && dt.ctors.len() > 1
             {
                 let lr = lower_expr(ctx, receiver, env, None);
-                let cond = dt
+                let constructors: Vec<_> = dt
                     .ctors
                     .iter()
+                    .rev()
                     .filter(|c| {
                         updates
                             .iter()
                             .all(|(fname, _)| c.params.iter().any(|p| p.name == *fname))
                     })
+                    .collect();
+                let cond = constructors
+                    .iter()
                     .map(|c| {
                         BoogieExpr::app(
                             format!("is#{}.{}", dt.boogie_name, c.name),
@@ -11722,9 +11808,11 @@ fn wf_expr_inner_rest<S: BuildHasher + Clone>(
                     })
                     .reduce(BoogieExpr::or)
                     .unwrap_or(BoogieExpr::BoolLit(false));
+                let names: Vec<_> = constructors.iter().map(|c| c.name.as_str()).collect();
+                let choices = constructor_choices(&names);
                 out.push(WfItem::Assert(
                     sp,
-                    "datatype update requires a value constructed by a constructor containing the updated fields".to_owned(),
+                    format!("source of datatype update must be constructed by {choices}"),
                     cond,
                 ));
             }

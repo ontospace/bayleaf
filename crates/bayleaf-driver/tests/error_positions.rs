@@ -273,3 +273,107 @@ fn quantified_operands_retain_their_source_range_until_parenthesized() {
         .collect();
     assert_eq!(markers, [18, 3, 28, 6], "{output}");
 }
+
+#[test]
+fn lowering_diagnostics_match_both_resolvers() {
+    let source = r"trait Rule {
+  method M(a: int) returns (r: int) requires a > 0 ensures r > a
+  predicate P(a: int) requires a > 0 ensures P(a)
+}
+class Broken extends Rule {
+  method M(a: int) returns (r:int) requires a > 1 ensures r >= a { r := a; }
+  predicate P(a:int) requires a > 1 { true }
+}
+datatype Value = First(x: int) | Second(y: int) | Third(x: int, z: int)
+method NeedsX(v: Value) { var v2 := v.(x := 42); }
+method Write(a: array2<int>, i: int, j: int) modifies a { a[i,j] := 0; }
+method Breaks(a: int) { while a > 0 invariant a > 0 decreases 1 { break; } }
+method Stops(a: int) { while a > 0 invariant a > 0 decreases 1 { return; } }
+method Never(a: int) { while false invariant a > 0 {} }
+method Runs(a: int) { var i := a; while i > 0 invariant i > 0 { i := i - 1; } }
+method Branches(a: bool, b: bool, c: bool)
+  { while a && b ==> c invariant a && b ==> c decreases 1 { break; } }
+class Sink {
+  constructor (x: int) requires 0 < x && x < 5 {}
+  static method Fail(x: int) { var s := new Sink(x); }
+  static method Succeeds() { var s := new Sink(3); }
+}
+type BadBranch = n: int | n < 3 witness if 2 == 1 then 2 else 3
+type GoodBranch = n: int | n < 3 witness if 2 == 1 then 3 else 2
+class ReadProbe {
+  var next: ReadProbe?
+  function Let(): bool reads {} { (var my := this; my).next == null }
+  function Conditional(c: bool): bool reads {} { (if c then this else this).next == null }
+}
+";
+    let expected = r"<stdin>(6,9): Error: the method must provide an equal or more detailed postcondition than in its parent trait
+<stdin>(6,9): Error: the method must provide an equal or more permissive precondition than in its parent trait
+<stdin>(7,12): Error: the function must provide an equal or more permissive precondition than in its parent trait
+<stdin>(10,38): Error: source of datatype update must be constructed by 'Third' or 'First'
+<stdin>(11,60): Error: index 0 out of range
+<stdin>(11,62): Error: index 1 out of range
+<stdin>(12,48): Error: loop invariant violation
+<stdin>(13,47): Error: loop invariant violation
+<stdin>(14,47): Error: loop invariant violation
+<stdin>(15,58): Error: this loop invariant could not be proved on entry
+ Related message: loop invariant violation
+<stdin>(15,58): Error: this invariant could not be proved to be maintained by the loop
+ Related message: loop invariant violation
+<stdin>(17,44): Error: loop invariant violation
+<stdin>(20,40): Error: a precondition for this call could not be proved
+<stdin>(19,34): Related location: this is the precondition that could not be proved
+<stdin>(20,40): Error: a precondition for this call could not be proved
+<stdin>(19,43): Related location: this is the precondition that could not be proved
+<stdin>(23,62): Error: the given witness expression could not be proved to satisfy constraint
+<stdin>(27,55): Error: insufficient reads clause to read field; Consider adding 'reads var my: ReadProbe := this; my' or 'reads var my: ReadProbe := this; my`next' in the enclosing function specification for resolution
+<stdin>(28,76): Error: insufficient reads clause to read field; Consider adding 'reads if c then this else this' or 'reads if c then this else this`next' in the enclosing function specification for resolution
+
+Dafny program verifier finished with 4 verified, 17 errors
+";
+    let modern = verify(source, &["--show-snippets:false"]);
+    let legacy = verify(
+        source,
+        &[
+            "--show-snippets:false",
+            "--type-system-refresh=false",
+            "--general-newtypes=false",
+            "--general-traits=legacy",
+        ],
+    );
+    assert_eq!(modern, expected);
+    assert_eq!(legacy, expected);
+}
+
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)] // Exact Dafny diagnostic contains a trigger attribute.
+fn connective_well_formedness_scopes_match_both_resolvers() {
+    let source = r"ghost predicate Choice(a: int) { (var x :| x > a; x / a > 0) && 1 / a > 0 }
+ghost predicate ChoiceSafe(a: int) requires a > 0 { (var x :| x > a; x / a > 0) && 1 / a > 0 }
+ghost predicate DependentChoice(a: int) { (var x :| x != a; 1 / (x - a) > 0) && 1 / a > 0 }
+ghost predicate Separate(s: seq<int>) { (assert s[0] > 0; s[0] > 0) }
+ghost predicate SeparateSafe(s: seq<int>) requires |s| > 0 && s[0] > 0 { (assert s[0] > 0; s[0] > 0) }
+";
+    let expected = r"<stdin>(1,52): Error: possible division by zero
+<stdin>(3,43): Error: cannot establish the existence of LHS values that satisfy the such-that predicate. Note, no trigger was found for the such-that predicate, which may be the reason the proof failed. To give a trigger explicitly, use the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.
+<stdin>(3,82): Error: possible division by zero
+<stdin>(4,41): Error: assertion could not be proved
+<stdin>(4,49): Error: index out of range
+<stdin>(4,59): Error: index out of range
+
+Dafny program verifier finished with 2 verified, 6 errors
+";
+    let modern = verify(source, &["--show-snippets:false", "--error-limit", "0"]);
+    let legacy = verify(
+        source,
+        &[
+            "--show-snippets:false",
+            "--error-limit",
+            "0",
+            "--type-system-refresh=false",
+            "--general-newtypes=false",
+            "--general-traits=legacy",
+        ],
+    );
+    assert_eq!(modern, expected);
+    assert_eq!(legacy, expected);
+}
