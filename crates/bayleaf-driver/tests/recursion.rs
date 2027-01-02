@@ -333,16 +333,29 @@ fn recursive_call_bounds_have_their_own_clauses() {
   if n > 0 { Bad(n-1); }
 }
 ";
-    let out = run(source);
-    assert!(
-        out.contains("(4,16): Error: decreases expression must be bounded below by 0"),
-        "{out}"
+    // Legacy keeps n's subset for -n. The refreshed resolver widens it to int.
+    // Both still have to check the lower bound at the same recursive call.
+    let bound = "<stdin>(4,16): Error: decreases expression must be bounded below by 0
+<stdin>(2,12): Related location: this decreases clause was not satisfied
+";
+    assert_eq!(
+        run(source),
+        format!(
+            "<stdin>(2,12): Error: result of operation could not be proved to satisfy subset type constraint for 'nat'
+{bound}
+Dafny program verifier finished with 0 verified, 2 errors
+"
+        )
     );
-    assert!(
-        out.contains("(2,12): Related location: this decreases clause was not satisfied"),
-        "{out}"
+    let (exit, out) = cli(
+        &["verify", "--stdin", "--no-cache", "--show-snippets:false"],
+        Some(source),
     );
-    assert!(out.contains("0 verified, 1 error"), "{out}");
+    assert_eq!(exit, bayleaf_core::ExitValue::VerificationError);
+    assert_eq!(
+        out,
+        format!("{bound}\nDafny program verifier finished with 0 verified, 1 error\n")
+    );
 
     let out = run("function F(n: int): int decreases 0, -n { if n != 0 then F(n-1) else 0 }");
     assert!(

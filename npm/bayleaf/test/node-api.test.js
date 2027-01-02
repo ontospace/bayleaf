@@ -62,7 +62,15 @@ const seqSub = await verifyDafny(
 )
 assert.equal(seqSub.ok, false, JSON.stringify(seqSub))
 assert.equal(seqSub.status, "Error", JSON.stringify(seqSub))
-assert.ok(seqSub.reason?.includes("arguments to -"), JSON.stringify(seqSub))
+assert.equal(
+  seqSub.reason,
+  "<stdin>(2,9): Error: type of - must be of a numeric type, a bitvector type, ORDINAL, char, or a set-like or map-like type (instead got string)\n1 resolution/type errors detected in <stdin>"
+)
+const difference = await verifyDafny(
+  "method Difference(a: int, b: int) returns (r: int) ensures r == a - b { r := a - b; }"
+)
+assert.equal(difference.ok, true, JSON.stringify(difference))
+assert.equal(difference.status, "Correct", JSON.stringify(difference))
 
 // Keep the original assertion text on both branches, including assert-by.
 const custom = await verifyDafny(
