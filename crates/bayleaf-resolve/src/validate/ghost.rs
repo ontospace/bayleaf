@@ -251,7 +251,7 @@ fn check_effect_stmt(sc: SemCtx, stmt: &TypedStmt, diags: &mut Vec<(Span, String
             "expect statement is not allowed in this context (because this is a ghost method or \
              because the statement is guarded by a specification-only expression)"
         }
-        (TypedStmtKind::Return { .. }, Owner::Iterator | Owner::Expr | Owner::GhostFunction(_)) => {
+        (TypedStmtKind::Return { .. }, Owner::Expr | Owner::GhostFunction(_)) => {
             "return statement is allowed only in method"
         }
         (TypedStmtKind::Return { .. }, _) if in_ghost && sc.in_non_ghost_method => {

@@ -4,7 +4,7 @@ use bayleaf_core::Span;
 use bayleaf_syntax::{Expr, TypeVariance};
 
 use crate::model::hir::{ResolvedProgram, TypedExpr, TypedExprKind};
-use crate::model::scope::{LocalScope, Mismatch, ResolverCtx};
+use crate::model::scope::{LocalScope, Mismatch, OrderingPhase, ResolverCtx};
 use crate::model::types::Ty;
 use crate::passes::expr_resolve::{is_assignable_subtype_opts, resolve_expr, resolve_failed_ty};
 use crate::passes::local_types::{
@@ -97,7 +97,12 @@ pub fn report_value(ctx: &mut ResolverCtx, value: &TypedExpr, got: &Ty, want: &T
     if ctx.type_system_refresh
         && let Some(literal) = &literal
     {
-        let want = inferred(want);
+        // A literal is checked against the base pre-type. A named newtype
+        // remains distinct, while a subset such as nat shares its base.
+        let want = match want.unwrap_subset_base() {
+            Ty::Nat => Ty::Int,
+            base => inferred(base),
+        };
         ctx.error(
             value.span,
             format!("{literal} used as if it had type {want}"),
@@ -378,14 +383,15 @@ pub fn retarget(
     };
     for detail in details(&ctx.program, refresh, &got, &want) {
         let text = format!("{message}{detail}");
-        ctx.error(
-            span,
-            if refresh {
-                text
-            } else {
-                without_numbers(&text)
-            },
-        );
+        if refresh {
+            ctx.error(span, text);
+        } else if matches!(target, Target::Assignment { .. })
+            && super::operands::default_number(value)
+        {
+            ctx.operand_error(span, without_numbers(&text), OrderingPhase::DefaultedNumber);
+        } else {
+            ctx.error(span, without_numbers(&text));
+        }
     }
 }
 

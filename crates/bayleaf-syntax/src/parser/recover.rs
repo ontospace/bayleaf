@@ -29,7 +29,10 @@ impl Parser<'_> {
             .is_none_or(|p| self.pos.saturating_sub(p) >= MIN_ERROR_DISTANCE);
         if is_far {
             let sp = self.la_span();
-            self.diagnostics.push(Diagnostic::error(sp, msg));
+            // Coco reports a syntax error at the lookahead position, even
+            // when the entire token spans a longer identifier.
+            let position = Span::new(sp.file, sp.start, sp.start);
+            self.diagnostics.push(Diagnostic::error(position, msg));
         }
         self.last_syn_err = Some(self.pos);
     }

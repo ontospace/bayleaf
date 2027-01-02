@@ -340,13 +340,15 @@ impl Parser<'_> {
             self.advance();
             let attrs = self.parse_attributes();
             let expr = self.parse_expr_with(false, false);
+            let span = start.merge(self.prev_span());
+            self.reported_tokens.record_range(span, start);
             AssignRhs::Expect {
                 attrs,
                 kind,
                 expr,
                 msg: None,
                 op_span,
-                span: start.merge(self.prev_span()),
+                span,
             }
         } else {
             AssignRhs::BindOrReturn(self.parse_expr_with(false, false), op_span)
@@ -944,8 +946,10 @@ impl Parser<'_> {
         } else {
             self.invalid("RevealStmt");
         }
+        let range = start.merge(self.prev_span());
         let end = self.expect(&TokenKind::Semi);
         let span = start.merge(end);
+        self.reported_tokens.record_range(span, range);
         if is_hide {
             Stmt::Hide { targets, span }
         } else {
@@ -1200,10 +1204,12 @@ impl Parser<'_> {
         let mut pat = self.parse_single_pattern();
         while self.eat(&TokenKind::Pipe) {
             let right = self.parse_single_pattern();
+            let span = start.merge(self.prev_span());
+            self.reported_tokens.record_range(span, start);
             pat = Pattern::Or {
                 left: Box::new(pat),
                 right: Box::new(right),
-                span: start.merge(self.prev_span()),
+                span,
             };
         }
         self.leave_depth();

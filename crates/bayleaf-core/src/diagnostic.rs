@@ -179,6 +179,10 @@ fn render_location(
         return;
     }
     let line_str = file.line_text(start_lc.line);
+    // A trailing newline places EOF immediately after the last source line.
+    if line_str.is_empty() && span.start as usize >= file.text.len() {
+        return;
+    }
     let line_num_str = start_lc.line.to_string();
     let gutter_pad = " ".repeat(line_num_str.len());
     let caret_offset = usize::try_from(start_lc.col_zero_based).unwrap_or(0);
@@ -263,6 +267,17 @@ mod tests {
         assert_eq!(
             rendered,
             "tmp.dfy(1,10): Error: closeparen expected\n  |\n1 | method M( { }\n  |           ^\n\n"
+        );
+    }
+
+    #[test]
+    fn end_after_final_newline_has_no_phantom_source_line() {
+        let mut sm = SourceMap::new();
+        let id = sm.add_file("end.dfy", false, "{\n".to_owned());
+        let diag = Diagnostic::error(Span::new(id, 2, 2), "rbrace expected");
+        assert_eq!(
+            diag.render(&sm, false, true),
+            "end.dfy(2,0): Error: rbrace expected\n"
         );
     }
 

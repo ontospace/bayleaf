@@ -323,9 +323,13 @@ impl Parser<'_> {
             self.invalid("FrameExpression");
             return FrameExpr::Expr(Expr::Null(self.la_span()));
         }
+        let start = self.la_span();
         let expr = self.parse_expr_with(allow_lemma, allow_lambda);
         if !self.eat(&TokenKind::Backtick) {
             self.report_at_parenthesis(&expr);
+            if let Expr::SetDisplay { span, .. } = &expr {
+                self.reported_tokens.record_range(*span, start);
+            }
             return FrameExpr::Expr(expr);
         }
         let field = self.parse_ident_or_int();

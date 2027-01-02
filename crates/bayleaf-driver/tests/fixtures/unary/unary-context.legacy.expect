@@ -1,0 +1,61 @@
+unary-context.dfy(3,17): Error: the argument of a unary minus must have numeric or bitvector type (instead got bool)
+  |
+3 |   var q: int := -true;
+  |                  ^^^^
+
+unary-context.dfy(3,13): Error: RHS (of type bool) not assignable to LHS (of type int)
+  |
+3 |   var q: int := -true;
+  |              ^^
+
+unary-context.dfy(6,14): Error: RHS (of type int) not assignable to LHS (of type bool)
+  |
+6 |   var u: bool := -i;
+  |               ^^
+
+unary-context.dfy(7,18): Error: the argument of a unary minus must have numeric or bitvector type (instead got string)
+  |
+7 |   var v: bool := -s;
+  |                   ^
+
+unary-context.dfy(7,14): Error: RHS (of type string) not assignable to LHS (of type bool)
+  |
+7 |   var v: bool := -s;
+  |               ^^
+
+unary-context.dfy(8,13): Error: RHS (of type bool) not assignable to LHS (of type int)
+  |
+8 |   var w: int := !true;
+  |              ^^
+
+unary-context.dfy(5,21): Error: type of left argument to + (int) must agree with the result type (bool)
+  |
+5 |   var t: bool := -(2 + 3);
+  |                      ^
+
+unary-context.dfy(5,21): Error: type of right argument to + (int) must agree with the result type (bool)
+  |
+5 |   var t: bool := -(2 + 3);
+  |                      ^
+
+unary-context.dfy(5,21): Error: type of + must be of a numeric type, a bitvector type, ORDINAL, char, a sequence type, or a set-like or map-like type (instead got bool)
+  |
+5 |   var t: bool := -(2 + 3);
+  |                      ^
+
+unary-context.dfy(5,18): Error: the argument of a unary minus must have numeric or bitvector type (instead got bool)
+  |
+5 |   var t: bool := -(2 + 3);
+  |                   ^
+
+unary-context.dfy(2,14): Error: RHS (of type int) not assignable to LHS (of type bool)
+  |
+2 |   var p: bool := -1;
+  |               ^^
+
+unary-context.dfy(4,14): Error: RHS (of type real) not assignable to LHS (of type bool)
+  |
+4 |   var r: bool := -3.5;
+  |               ^^
+
+12 resolution/type errors detected in unary-context.dfy

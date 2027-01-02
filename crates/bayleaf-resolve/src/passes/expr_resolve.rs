@@ -2319,12 +2319,13 @@ fn resolve_unary_expr(
     } else {
         operand_span(expr)
     };
-    if !ctx.type_system_refresh && !ty_has_proxy(&operand) {
-        super::operands::check_unary(ctx, op, &operand, at);
+    if !ctx.type_system_refresh && !ty_has_proxy(&operand) && !operands::numeric_calculation(&r) {
+        operands::check_unary(ctx, op, &operand, at, false);
     } else {
         ctx.deferred_operands.push(OperandCheck::Unary {
             op,
             operand: operand.clone(),
+            defaulted_number: !ctx.type_system_refresh && operands::default_number(&r),
             span: at,
         });
     }
@@ -4101,19 +4102,23 @@ struct NewObject<'a> {
 
 /// As in Dafny, `new array<int>` is no error, but the type has no constructor.
 fn check_new_array_without_size(ctx: &mut ResolverCtx, dims: usize, new: &NewObject<'_>) {
-    let at = match new.ty {
-        _ if !new.has_args => return,
-        TypeExpr::Named { path, .. } => path.last().map(|last| last.span),
-        _ => None,
-    };
-    let at = at.unwrap_or_else(|| new.ty.span());
+    if !new.has_args {
+        return;
+    }
     let dims = if dims == 1 {
         String::new()
     } else {
         dims.to_string()
     };
-    let message = format!("array type array{dims} does not have an anonymous constructor");
-    ctx.error(at, message);
+    no_anonymous_constructor(ctx, new.ty.span(), "array type", &format!("array{dims}"));
+}
+
+fn no_anonymous_constructor(ctx: &mut ResolverCtx, at: Span, kind: &str, name: &str) {
+    let quote = if ctx.type_system_refresh { "'" } else { "" };
+    ctx.error(
+        at,
+        format!("{kind} {quote}{name}{quote} does not have an anonymous constructor"),
+    );
 }
 
 /// The type must be a class with the wanted constructor or initialization method.
@@ -4166,8 +4171,7 @@ fn check_new_object(
                 "class"
             };
             let at = path.last().map_or_else(|| new.ty.span(), |last| last.span);
-            let message = format!("{kind} {class_name} does not have an anonymous constructor");
-            ctx.error(at, message);
+            no_anonymous_constructor(ctx, at, kind, &class_name);
         }
         return;
     };
@@ -4244,7 +4248,7 @@ fn init_member_error(
 }
 
 /// The error for the number of positional arguments, as in Dafny's `ResolveActualParameters`.
-fn argument_count_error(ctor: &NewObjectCtor, count: usize) -> Option<String> {
+fn argument_count_error(ctor: &NewObjectCtor, count: usize, refresh: bool) -> Option<String> {
     let max = ctor.params.len();
     let min = ctor.params.iter().filter(|p| p.default.is_none()).count();
     if (min..=max).contains(&count) {
@@ -4257,6 +4261,12 @@ fn argument_count_error(ctor: &NewObjectCtor, count: usize) -> Option<String> {
     } else {
         format!("at most {max}")
     };
+    if refresh {
+        return Some(format!(
+            "wrong number of arguments ({} expects {expected}, got {count})",
+            ctor.description
+        ));
+    }
     let params: Vec<String> = (ctor.params.iter())
         .map(|p| format!("{}: {}", p.name, p.ty))
         .collect();
@@ -4281,7 +4291,7 @@ fn resolve_new_object_args(
 ) -> Vec<TypedExpr> {
     let is_named = |arg: &Expr| matches!(arg, Expr::NamedArg { .. });
     let count_error = (!args.iter().any(is_named))
-        .then(|| argument_count_error(ctor, args.len()))
+        .then(|| argument_count_error(ctor, args.len(), ctx.type_system_refresh))
         .flatten();
     let has_count_error = count_error.is_some();
     if let Some(message) = count_error {
@@ -8911,6 +8921,8 @@ fn resolve_binary(
         ctx.finish_partial_resolution();
     }
 
+    let contextual = operands::legacy_result(ctx, op, &r_left, &r_right, hint.as_ref(), span);
+    let inferred_result = contextual.is_some();
     let out_ty = match op {
         BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Explies | BinOp::Equiv => {
             resolve_logical_binary_ty(ctx, &r_left.ty, &r_right.ty, expected)
@@ -8949,7 +8961,8 @@ fn resolve_binary(
         | BinOp::Mod
         | BinOp::BitAnd
         | BinOp::BitOr
-        | BinOp::BitXor => operands::mixed_number_result(ctx, op, &r_left, &r_right, span)
+        | BinOp::BitXor => contextual
+            .or_else(|| operands::mixed_number_result(ctx, op, &r_left, &r_right, span))
             .unwrap_or_else(|| resolve_arith_binary_ty(ctx, op, &r_left.ty, &r_right.ty, span)),
     };
 
@@ -8980,11 +8993,7 @@ fn resolve_binary(
         op,
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
     ) {
-        ctx.deferred_operands.push(OperandCheck::Arithmetic {
-            op,
-            result: out_ty.clone(),
-            span,
-        });
+        operands::require_arithmetic(ctx, op, &out_ty, span, inferred_result);
     }
 
     r_left.ty = ctx.unifier.resolve(&r_left.ty);

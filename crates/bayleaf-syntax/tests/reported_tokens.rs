@@ -20,6 +20,22 @@ fn reported<'a>(src: &'a str, text: &str) -> &'a str {
 }
 
 #[test]
+fn allocation_reports_the_new_keyword() {
+    for text in ["new C()", "new C.Named(1)", "new int[2]", "new array<int>"] {
+        let src = format!("method M() {{ var v := {text}; }}");
+        assert_eq!(reported(&src, text), "new", "{text}");
+    }
+}
+
+#[test]
+fn frames_and_invariants_report_their_delimiter() {
+    let src = "method M() reads {}, (this) { while true invariant (false) { } }";
+    for (expr, token) in [("{}", "{"), ("(this)", "("), ("(false)", "(")] {
+        assert_eq!(reported(src, expr), token, "{expr}");
+    }
+}
+
+#[test]
 fn expressions_are_at_their_operator() {
     for (expr, token) in [
         ("1 + 2 * x", "+"),

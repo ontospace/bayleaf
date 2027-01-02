@@ -2168,6 +2168,11 @@ impl<'a> TypeArgCheck<'a> {
         args: &[TypedExpr],
         end: Option<&str>,
     ) -> Span {
+        if end.is_some()
+            && let Some(open) = self.ctx.call_tokens.get(&call)
+        {
+            return *open;
+        }
         // A default value has the position of its declaration.
         let first = args.iter().find(|a| is_inside(a.span, call));
         let back =

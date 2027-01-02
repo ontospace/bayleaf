@@ -42,6 +42,83 @@ pub(super) fn literal(expr: &TypedExpr) -> bool {
     }
 }
 
+/// In legacy inference a unary operator has the type of its operand.
+/// Numeric literals supply an integer or real family until defaulting.
+pub(super) fn default_number(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Unary { expr, .. } => default_number(expr),
+        TypedExprKind::IntLit(_) | TypedExprKind::RealLit(_) => true,
+        _ => false,
+    }
+}
+
+/// A binary operator has a separate result proxy. A literal-only
+/// calculation has no declared lower bound that could fix this proxy.
+pub(super) fn numeric_calculation(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+            left,
+            right,
+        } => numeric_calculation(left) && numeric_calculation(right),
+        TypedExprKind::Unary { expr, .. } => numeric_calculation(expr),
+        _ => default_number(expr),
+    }
+}
+
+fn inferred_name(ty: &Ty) -> String {
+    if ty.is_string() {
+        "seq<char>".to_owned()
+    } else {
+        ty.to_string()
+    }
+}
+
+/// Legacy inference constrains both arguments against the result of an
+/// arithmetic operator. If neither argument fixes it, a concrete target can
+/// fix the result first. Check each argument before checking the operator.
+pub(super) fn legacy_result(
+    ctx: &mut ResolverCtx,
+    op: BinOp,
+    left: &TypedExpr,
+    right: &TypedExpr,
+    expected: Option<&Ty>,
+    span: Span,
+) -> Option<Ty> {
+    if ctx.type_system_refresh {
+        return None;
+    }
+    let symbol = match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Mod => "%",
+        _ => return None,
+    };
+    let result = operand_type(&ctx.unifier.resolve(expected?));
+    if matches!(result, Ty::Proxy(_) | Ty::Error)
+        || left.ty == result && right.ty == result
+        || !numeric_calculation(left)
+        || !numeric_calculation(right)
+    {
+        return None;
+    }
+    let mut conflict = false;
+    for (position, expression) in [("left", left), ("right", right)] {
+        let operand = operand_type(&resolve_failed_ty(&ctx.unifier, &expression.ty));
+        if is_assignable_subtype(&ctx.program, &operand, &result) {
+            continue;
+        }
+        conflict = true;
+        let shown = inferred_name(&result);
+        ctx.operand_error(span,format!(
+            "type of {position} argument to {symbol} ({operand}) must agree with the result type ({shown})"
+        ), OrderingPhase::LegacyArgument);
+    }
+    conflict.then_some(result)
+}
+
 pub(super) fn different_number_types(left: &Ty, right: &Ty) -> bool {
     matches!(
         (left, right),
@@ -182,15 +259,23 @@ pub fn check_deferred_operands(ctx: &mut ResolverCtx) {
         }
     }
     for (index, check) in checks.into_iter().enumerate() {
+        let phase = if !ctx.type_system_refresh
+            && matches!(
+                check,
+                OperandCheck::Unary {
+                    defaulted_number: true,
+                    ..
+                }
+            ) {
+            OrderingPhase::DefaultedNumber
+        } else {
+            OrderingPhase::Confirmation
+        };
         let start = ctx.diagnostics.len();
         check_operand(ctx, check);
-        if ctx.type_system_refresh {
-            for error in &ctx.diagnostics[start..] {
-                ctx.ordering_phases.insert(
-                    (error.span, error.message.clone()),
-                    (OrderingPhase::Confirmation, index),
-                );
-            }
+        for error in &ctx.diagnostics[start..] {
+            ctx.ordering_phases
+                .insert((error.span, error.message.clone()), (phase, index));
         }
     }
     for map in maps {
@@ -201,8 +286,10 @@ pub fn check_deferred_operands(ctx: &mut ResolverCtx) {
 fn check_operand(ctx: &mut ResolverCtx, check: OperandCheck) {
     let (op, left, right, is_open, span) = match check {
         OperandCheck::Subtraction { .. } => return,
-        OperandCheck::Unary { op, operand, span } => {
-            check_unary(ctx, op, &operand, span);
+        OperandCheck::Unary {
+            op, operand, span, ..
+        } => {
+            check_unary(ctx, op, &operand, span, true);
             return;
         }
         OperandCheck::Arithmetic { op, result, span } => {
@@ -287,7 +374,13 @@ fn numeric_or_bitvector(base: &Ty) -> bool {
     )
 }
 
-pub(super) fn check_unary(ctx: &mut ResolverCtx, op: UnOp, operand: &Ty, span: Span) {
+pub(super) fn check_unary(
+    ctx: &mut ResolverCtx,
+    op: UnOp,
+    operand: &Ty,
+    span: Span,
+    inferred: bool,
+) {
     let ty = resolve_failed_ty(&ctx.unifier, operand);
     let base = ty.unwrap_ghost().unwrap_newtype_and_subset_base();
     let message = match op {
@@ -303,7 +396,31 @@ pub(super) fn check_unary(ctx: &mut ResolverCtx, op: UnOp, operand: &Ty, span: S
             "logical/bitwise negation expects a boolean or bitvector argument"
         }
     };
+    let ty = if inferred && !ctx.type_system_refresh {
+        inferred_name(&ty)
+    } else {
+        ty.to_string()
+    };
     ctx.error(span, format!("{message} (instead got {ty})"));
+}
+
+/// A declared operand can decide the legacy operator before its parent is checked.
+pub(super) fn require_arithmetic(
+    ctx: &mut ResolverCtx,
+    op: BinOp,
+    result: &Ty,
+    span: Span,
+    inferred: bool,
+) {
+    if !ctx.type_system_refresh && !inferred && !super::stmt_resolve::ty_has_proxy(result) {
+        check_arithmetic(ctx, op, result, span);
+    } else {
+        ctx.deferred_operands.push(OperandCheck::Arithmetic {
+            op,
+            result: result.clone(),
+            span,
+        });
+    }
 }
 
 /// Type unification checks that the arguments agree. The common type must
@@ -324,6 +441,9 @@ fn check_arithmetic(ctx: &mut ResolverCtx, op: BinOp, result: &Ty, span: Span) {
         BinOp::Add if !additive && !matches!(base, Ty::Seq(_)) => format!(
             "type of + must be of a numeric type, a bitvector type, ORDINAL, char, a sequence type, or a set-like or map-like type (instead got {ty})"
         ),
+        BinOp::Sub if !additive && !ctx.type_system_refresh => format!(
+            "type of - must be of a numeric type, bitvector type, ORDINAL, char, or a set-like or map-like type (instead got {ty})"
+        ),
         BinOp::Sub if !additive => format!(
             "type of - must be of a numeric type, a bitvector type, ORDINAL, char, or a set-like or map-like type (instead got {ty})"
         ),
@@ -331,6 +451,9 @@ fn check_arithmetic(ctx: &mut ResolverCtx, op: BinOp, result: &Ty, span: Span) {
             "type of * must be of a numeric type, bitvector type, or a set-like type (instead got {ty})"
         ),
         BinOp::Div => format!("arguments to / must be numeric or bitvector types (got {ty})"),
+        BinOp::Mod if !ctx.type_system_refresh => {
+            format!("arguments to % must be integer-numeric or bitvector types (got {ty})")
+        }
         BinOp::Mod => format!("type of % must be integer-numeric or bitvector types (got {ty})"),
         _ => return,
     };

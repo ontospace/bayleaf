@@ -291,7 +291,7 @@ fn check_assign_lhs(
             if rhs_has_forbidden_general_arrow(rhs_expr, rhs_ty, meta, &bctx.pure_lambda_locals) {
                 diags.push((
                     *span,
-                    "To prevent the creation of non-terminating functions, storing functions with read effects into an object's fields is not allowed".to_owned(),
+                    "To prevent the creation of non-terminating functions, storing functions with read effects into memory is disallowed".to_owned(),
                 ));
             } else if ty_contains_arrow_with_ref(rhs_ty) {
                 diags.push((

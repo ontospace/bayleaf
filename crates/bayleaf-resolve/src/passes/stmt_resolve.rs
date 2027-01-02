@@ -436,11 +436,13 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
     }
     body_scope.in_ghost_or_spec = false;
     let fields = ctx.class_decl(it.class_id).map_or(&[][..], |c| &c.fields);
-    body_scope.yield_tys = (it.decl.yields.iter())
-        .filter_map(|y| y.name.as_ref())
-        .filter_map(|name| fields.iter().find(|f| f.name == name.name))
-        .map(|f| f.ty.clone())
-        .collect();
+    body_scope.yield_tys = Some(
+        (it.decl.yields.iter())
+            .filter_map(|y| y.name.as_ref())
+            .filter_map(|name| fields.iter().find(|f| f.name == name.name))
+            .map(|f| f.ty.clone())
+            .collect(),
+    );
     let iter_body = it
         .decl
         .body
@@ -3377,12 +3379,11 @@ fn resolve_yield_values(
     values: &[Expr],
     span: Span,
 ) -> Vec<TypedExpr> {
-    let mut tys = scope.yield_tys.clone();
-    let keyword = super::warnings::keyword(span, "yield");
+    let mut tys = scope.yield_tys.clone().unwrap_or_default();
     if !values.is_empty() && values.len() != tys.len() {
         let (found, expected) = (values.len(), tys.len());
         ctx.error(
-            keyword,
+            span,
             format!(
                 "number of yield parameters does not match declaration (found {found}, expected {expected})"
             ),
@@ -3395,7 +3396,7 @@ fn resolve_yield_values(
     // With one value, the error is at `yield`. With more, it is at the value.
     let is_single = values.len() == 1;
     let resolve = |(i, value): (usize, &Expr)| {
-        let at = if is_single { keyword } else { value.span() };
+        let at = if is_single { span } else { value.span() };
         if let Some(new) = NewParts::of_expr(value) {
             return resolve_new_value(ctx, scope, &new, tys.get(i), Some(at), false);
         }
@@ -3481,6 +3482,12 @@ fn resolve_leaf_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt)
             resolve_return_havoc(ctx, scope, values, *span)
         }
         Stmt::Return { values, span } => {
+            if scope.yield_tys.is_some() {
+                ctx.error(
+                    *span,
+                    "return statement is allowed only in method".to_owned(),
+                );
+            }
             let mut ret_tys: Vec<Ty> = scope.return_vars.iter().map(|r| r.ty.clone()).collect();
             if has_effect_in_list(ctx, values.iter().map(NewParts::of_expr), EFFECT_IN_RETURN) {
                 ret_tys.clear();

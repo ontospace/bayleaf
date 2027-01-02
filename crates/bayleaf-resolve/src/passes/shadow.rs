@@ -691,7 +691,9 @@ impl Order {
     }
 
     fn member(&mut self, decl: &TopDecl) {
-        if self.refresh || !matches!(decl, TopDecl::Const(_)) {
+        // Only the legacy resolver also warns while resolving the body.
+        // Both systems warn when the whole module's members are checked.
+        if !self.refresh && !matches!(decl, TopDecl::Const(_)) {
             self.only_member(Phase::Resolver, decl);
         }
         match decl {

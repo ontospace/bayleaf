@@ -526,7 +526,8 @@ impl Parser<'_> {
     /// Reports `(x)` at its parenthesis, for an invariant, a line of a calculation or a frame.
     pub(super) fn report_at_parenthesis(&mut self, expr: &Expr) {
         if let Expr::Paren(_, span) = expr {
-            self.reported_tokens.record_start(*span);
+            let open = Span::new(span.file, span.start, span.start + 1);
+            self.reported_tokens.record_range(*span, open);
         }
     }
 
@@ -1572,6 +1573,7 @@ impl Parser<'_> {
             self.invalid("Rhs");
         }
         parts.span = start.merge(self.prev_span());
+        self.reported_tokens.record_range(parts.span, start);
         parts
     }
 

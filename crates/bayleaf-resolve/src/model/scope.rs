@@ -207,6 +207,9 @@ pub enum OperandCheck {
     Unary {
         op: UnOp,
         operand: Ty,
+        /// The legacy resolver defaults the operand itself only after
+        /// confirming the types of operators with inferred results.
+        defaulted_number: bool,
         span: Span,
     },
     Arithmetic {
@@ -272,6 +275,8 @@ pub(crate) enum OrderingPhase {
         pass: usize,
         equatable: bool,
     },
+    /// A numeric argument constrained by the destination of its operator.
+    LegacyArgument,
     Guarded,
     /// Result constraints unlocked by guarded operand constraints.
     GuardedResult,
@@ -280,6 +285,8 @@ pub(crate) enum OrderingPhase {
     /// Equality of numeric expressions whose types default only after
     /// matching the operands of an inner arithmetic operation.
     DefaultedEquality,
+    /// A literal that still had only its numeric family when inference ended.
+    DefaultedNumber,
 }
 
 /// Shared resolution state across all compilation units.
@@ -665,7 +672,10 @@ impl ResolverCtx {
     pub(crate) fn operand_error(&mut self, span: Span, msg: String, phase: OrderingPhase) {
         // A confirmation known immediately precedes the next deferred check.
         // Keep that registration order even if a later use fixes an operand type.
-        let index = if self.type_system_refresh && phase == OrderingPhase::Confirmation {
+        let index = if matches!(
+            phase,
+            OrderingPhase::Confirmation | OrderingPhase::DefaultedNumber
+        ) {
             self.deferred_operands.len()
         } else {
             0
@@ -1244,7 +1254,8 @@ pub struct LocalScope {
     pub frames: Vec<HashMap<String, LocalBinding>>,
     pub return_vars: Vec<LocalBinding>,
     /// The types of the yield parameters in the body of an iterator.
-    pub yield_tys: Vec<Ty>,
+    /// Even an iterator that yields no values cannot use a method return.
+    pub yield_tys: Option<Vec<Ty>>,
     pub unannotated_locals: HashSet<LocalId>,
     /// Untyped lambda parameters in the active scopes, including captures.
     pub implicit_lambda_parameters: Vec<LocalId>,
@@ -1283,7 +1294,7 @@ impl LocalScope {
             type_params: HashMap::new(),
             frames: vec![HashMap::new()],
             return_vars: Vec::new(),
-            yield_tys: Vec::new(),
+            yield_tys: None,
             unannotated_locals: HashSet::new(),
             implicit_lambda_parameters: Vec::new(),
             widened_locals: HashMap::new(),

@@ -25,6 +25,39 @@ fn fixture(rel: &str) -> String {
 }
 
 #[test]
+fn member_warnings_follow_the_selected_type_system_and_proof() {
+    for (legacy, count) in [(false, 1), (true, 2)] {
+        let mut flags = vec!["verify", "--stdin", "--allow-warnings", "--no-cache"];
+        if legacy {
+            flags.extend([
+                "--type-system-refresh:false",
+                "--general-newtypes:false",
+                "--general-traits=legacy",
+            ]);
+        }
+        let source =
+            "method {:only \"x\"} Chosen() { assert false; }\nmethod Other() { assert false; }";
+        let (exit, out) = run(&flags, Some(source));
+        assert_eq!(exit, ExitValue::VerificationError, "{out}");
+        assert_eq!(
+            out.matches("Warning: Members with @VerifyOnly").count(),
+            count,
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("Warning: @VerifyOnly on members").count(),
+            count,
+            "{out}"
+        );
+        assert!(out.ends_with("0 verified, 1 error\n"), "{out}");
+        let fixed = source.replacen("assert false", "assert true", 1);
+        let (exit, out) = run(&flags, Some(&fixed));
+        assert_eq!(exit, ExitValue::Success, "{out}");
+        assert!(out.ends_with("1 verified, 0 errors\n"), "{out}");
+    }
+}
+
+#[test]
 fn warn_loops_fixture_matches_oracle() {
     let path = fixture("options/warn/loops.dfy");
     let (exit, out) = run(&["verify", "--allow-warnings", "--no-cache", &path], None);

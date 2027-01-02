@@ -8,22 +8,32 @@ use bayleaf_core::{ExitValue, parse_cli_args};
 use bayleaf_driver::run_with_options;
 
 fn check(name: &str, exit: ExitValue) {
+    check_mode(name, exit, false);
+}
+
+fn check_mode(name: &str, exit: ExitValue, legacy: bool) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/unary")
         .join(format!("{name}.dfy"));
-    let opts = parse_cli_args([
+    let mut args = vec![
         "verify",
         "--allow-warnings",
         "--use-basename-for-filename",
         "--no-cache",
-        path.to_str().expect("fixture path"),
-    ])
-    .expect("verify options");
+    ];
+    let extension = if legacy {
+        args.extend(["--type-system-refresh:false", "--general-newtypes:false"]);
+        "legacy.expect"
+    } else {
+        "expect"
+    };
+    args.push(path.to_str().expect("fixture path"));
+    let opts = parse_cli_args(args).expect("verify options");
     let mut log = Vec::new();
     let actual = run_with_options(&opts, None, &mut log);
     let out = String::from_utf8(log).expect("UTF-8 verification log");
     assert_eq!(actual, exit, "{out}");
-    let expected = std::fs::read_to_string(path.with_extension("expect")).expect("oracle output");
+    let expected = std::fs::read_to_string(path.with_extension(extension)).expect("oracle output");
     assert_eq!(out, expected, "{name}");
 }
 
@@ -35,6 +45,13 @@ fn each_unary_operator_checks_its_resolved_operand() {
 #[test]
 fn literal_recovery_preserves_enclosing_assignment_diagnostics() {
     check("unary-context", ExitValue::DafnyError);
+}
+
+#[test]
+fn legacy_confirms_the_result_before_defaulting_unbound_numbers() {
+    check_mode("unary-context", ExitValue::DafnyError, true);
+    check_mode("interleaved", ExitValue::DafnyError, true);
+    check_mode("constrained", ExitValue::Success, true);
 }
 
 #[test]
