@@ -2,10 +2,11 @@
 
 `KNOWN_BUGS.md` tracks **open** bugs in upstream Dafny so we can file upstream tickets. The empty-iterator example remains as a regression control for the current pin.
 
-Except for the cases dated 2027-01-01, each entry below was tested on 2026-12-27 against the pinned upstream Dafny nightly in [`.dafny-version`](.dafny-version) (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) and audited against `dafny-lang/dafny` `origin/master` (`2f03ebe9`) and existing upstream issues, except the three entries marked `4.11.1+60a6cc8`, which were added and verified on 2026-12-31 against `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc87c54eda7cdecd982ab7fb5ca1f8f7107e`). Six entries fixed upstream were removed (five fixed on nightly, plus `match` statement in an iterator fixed on `origin/master` by [#6886](https://github.com/dafny-lang/dafny/pull/6886) / [#6871](https://github.com/dafny-lang/dafny/issues/6871)). The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`), so the five C# entries were verified from `dafny translate cs` output and `origin/master` source.
+The [current pin](.dafny-version) is `nightly-2026-12-28-60a6cc8`. The January 2027 entries use that pin. Earlier entries were tested on 2026-12-27 against the previous Dafny nightly (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) and audited against `dafny-lang/dafny` `origin/master` (`2f03ebe9`) and existing upstream issues, except the December entries marked `4.11.1+60a6cc8`, which were added and verified on 2026-12-31 against `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc87c54eda7cdecd982ab7fb5ca1f8f7107e`). Six entries fixed upstream were removed (five fixed on nightly, plus `match` statement in an iterator fixed on `origin/master` by [#6886](https://github.com/dafny-lang/dafny/pull/6886) / [#6871](https://github.com/dafny-lang/dafny/issues/6871)). The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`), so the five C# entries were verified from `dafny translate cs` output and `origin/master` source.
 
 | Bug | Kind | bayleaf | Dafny nightly (`4.11.1+97b3bc0`) | Upstream issue |
 | --- | --- | --- | --- | --- |
+| [Timeout on a floating-point maximum with arithmetic solver 6](#timeout-on-a-floating-point-maximum-with-arithmetic-solver-6) | timeout | proves the bound | `4.11.1+60a6cc8` times out | not filed |
 | [False proofs with wide integer constants](#false-proofs-with-wide-integer-constants) | unsound | rejects all 54 false assertions | 15 false assertions accepted in a batched run (`4.11.1+60a6cc8`) | unfiled, solver-sensitive |
 | [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
 | [Postcondition of an iterator whose body has no assertion](#postcondition-of-an-iterator-whose-body-has-no-assertion) | historical false proof | rejects | `4.11.1+60a6cc8` rejects | [#6888](https://github.com/dafny-lang/dafny/issues/6888) |
@@ -686,3 +687,27 @@ module M {
 
 - Dafny 4.11.1+97b3bc0: Reports all 7 basic blocks (including `initialstate`) as potentially unreachable (`Out of 7 basic blocks, 0 are reachable.`).
 - Correct: Only the block in `if i == 5` is unreachable.
+
+## Timeout on a floating-point maximum with arithmetic solver 6
+
+Observed on 2027-01-02 with `nightly-2026-12-28-60a6cc8`. This is a difference in solver time. The reference verifier gave no verdict on the valid function.
+
+Save this file as `maximum.dfy`.
+
+```dafny
+function SpFpMaximum(x:fp64, y:fp64):fp64
+  ensures !x.IsNaN && !y.IsNaN ==> fp64.GreaterOrEqual(SpFpMaximum(x,y),x) && fp64.GreaterOrEqual(SpFpMaximum(x,y),y)
+{
+  if x.IsNaN || fp64.Greater(x,y) || (fp64.Equal(x,y) && !x.IsNegative) then x else y }
+```
+
+```sh
+.dafny-bin/dafny/dafny verify --unicode-char:false --allow-deprecation --solver-option=O:smt.arith.solver=6 maximum.dfy
+bayleaf verify --no-cache --unicode-char:false --allow-deprecation --solver-option=O:smt.arith.solver=6 maximum.dfy
+```
+
+Dafny reported `Verification of 'SpFpMaximum' timed out after 30 seconds.` at `(1,9)` and `0 verified, 0 errors, 1 time out` (exit 4). Bayleaf reported `1 verified, 0 errors` (exit 0).
+
+The postcondition excludes NaNs. For ordered values the function picks the greater operand, and either operand satisfies the bound on a tie, including opposite signed zeros. Bayleaf checks the weakest precondition with an order abstraction that admits every IEEE comparison. Only an unsatisfiable violation query proves the bound. All other answers require the complete IEEE query.
+
+Replace `Greater(x,y)` with `Less(x,y)` in the body. Both verifiers report errors at `(4,74)` and `(4,81)` and finish with `0 verified, 2 errors` (exit 4). The [driver regression](crates/bayleaf-driver/tests/fp_order.rs) checks both variants and both SMT queries with solver 6.
