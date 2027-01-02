@@ -261,6 +261,63 @@ Dafny program verifier finished with 0 verified, 3 errors
     );
 }
 
+/// A sequence in a generic domain contains only elements of T, and can
+/// be nonempty only if T is inhabited. Both nested binders are local.
+fn check_sequence_domain(
+    seq: &bayleaf_boogie::BoogieExpr,
+    tag: &bayleaf_boogie::BoogieExpr,
+    elements: &bayleaf_boogie::BoogieExpr,
+    inhabited: &bayleaf_boogie::BoogieExpr,
+) {
+    use bayleaf_boogie::{BBinOp, BoogieExpr as E, BoogieSort};
+
+    let E::Quant { vars, .. } = elements else {
+        panic!("missing element domain {elements:?}");
+    };
+    let [(index, BoogieSort::Int)] = vars.as_slice() else {
+        panic!("expected one bound index {vars:?}");
+    };
+    let i = E::var(index);
+    assert_ne!(&i, seq);
+    let read = E::app("Seq#Index", vec![seq.clone(), i.clone()]);
+    let len = E::app("Seq#Length", vec![seq.clone()]);
+    let member = |item| E::app("$IsType", vec![item, tag.clone()]);
+    let range = E::and(
+        E::bin(BBinOp::Le, E::int(0), i.clone()),
+        E::bin(BBinOp::Lt, i, len.clone()),
+    );
+    assert_eq!(
+        *elements,
+        E::forall(
+            vars.clone(),
+            vec![vec![read.clone()]],
+            None,
+            E::implies(range, member(read))
+        )
+    );
+
+    let E::Binary(BBinOp::Implies, nonempty, witness) = inhabited else {
+        panic!("missing nonempty condition {inhabited:?}");
+    };
+    assert_eq!(**nonempty, E::bin(BBinOp::Lt, E::int(0), len));
+    let E::Quant {
+        is_forall: false,
+        vars,
+        triggers,
+        body,
+        ..
+    } = witness.as_ref()
+    else {
+        panic!("missing element witness {witness:?}");
+    };
+    let [(name, BoogieSort::Box)] = vars.as_slice() else {
+        panic!("expected one bound element {vars:?}");
+    };
+    assert_eq!(triggers, &Vec::<Vec<E>>::new());
+    assert_ne!(&E::var(name), seq);
+    assert_eq!(**body, member(E::var(name)));
+}
+
 #[test]
 fn sequence_hypotheses_use_rank_without_a_self_matching_length_trigger() {
     use bayleaf_boogie::{BBinOp, BoogieCmd, BoogieExpr, BoogieSort, translate_to_boogie};
@@ -274,9 +331,14 @@ fn sequence_hypotheses_use_rank_without_a_self_matching_length_trigger() {
     let parsed = load_program_with_includes(&mut sm, &[], Some(REVERSE.to_owned()), &opts);
     let resolved = resolve_units(&parsed.units, &opts).expect("resolve");
     let program = translate_to_boogie(&rewrite_program(&resolved, &opts), &opts);
-    let mut found = false;
-    for cmd in program.procs.iter().flat_map(|proc| &proc.body) {
+    let mut forms = Vec::new();
+    for (proc, cmd) in program
+        .procs
+        .iter()
+        .flat_map(|p| p.body.iter().map(move |c| (p, c)))
+    {
         let BoogieCmd::Assume(BoogieExpr::Quant {
+            is_forall: true,
             vars,
             triggers,
             body,
@@ -288,21 +350,53 @@ fn sequence_hypotheses_use_rank_without_a_self_matching_length_trigger() {
         let [(name, BoogieSort::Seq)] = vars.as_slice() else {
             continue;
         };
-        found = true;
+        let [(input, BoogieSort::Seq)] = proc.params.as_slice() else {
+            panic!("missing original sequence {:?}", proc.params);
+        };
+        assert_ne!(name, input);
         let [group] = triggers.as_slice() else {
             panic!("expected only the recursive call trigger, got {triggers:?}");
         };
         let bound = BoogieExpr::var(name);
-        assert!(matches!(group.as_slice(), [BoogieExpr::App(f, args)]
-            if f.ends_with(".Back") && args.last() == Some(&bound)));
-        let BoogieExpr::Binary(BBinOp::Implies, guard, _) = body.as_ref() else {
+        let [BoogieExpr::App(f, args)] = group.as_slice() else {
+            panic!("expected one call {group:?}");
+        };
+        let [_, tag, arg] = args.as_slice() else {
+            panic!("missing type argument {args:?}");
+        };
+        assert!(f.ends_with(".Back"));
+        assert_eq!(arg, &bound);
+        assert!(
+            matches!(tag, BoogieExpr::App(f, ts) if f == "$UnknownType" && matches!(ts.as_slice(), [BoogieExpr::IntLit(_)]))
+        );
+        let BoogieExpr::Binary(BBinOp::Implies, domain, tail) = body.as_ref() else {
+            panic!("missing generic sequence domain {body:?}");
+        };
+        // canCall distributes a conjunction into nested implications. The
+        // actual induction hypothesis keeps the two domain facts together.
+        let (elements, inhabited, hypothesis) =
+            if let BoogieExpr::Binary(BBinOp::And, a, b) = domain.as_ref() {
+                forms.push("hypothesis");
+                (a, b, tail)
+            } else {
+                let BoogieExpr::Binary(BBinOp::Implies, b, hypothesis) = tail.as_ref() else {
+                    panic!("missing canCall domain {tail:?}");
+                };
+                forms.push("canCall");
+                (domain, b, hypothesis)
+            };
+        check_sequence_domain(&bound, tag, elements, inhabited);
+        let BoogieExpr::Binary(BBinOp::Implies, guard, _) = hypothesis.as_ref() else {
             panic!("missing induction guard {body:?}");
         };
         let BoogieExpr::Binary(BBinOp::Lt, smaller, larger) = guard.as_ref() else {
             panic!("missing decrease {guard:?}");
         };
         assert_eq!(**smaller, BoogieExpr::app("Seq#Rank", vec![bound]));
-        assert!(matches!(larger.as_ref(), BoogieExpr::App(f, _) if f == "Seq#Rank"));
+        assert_eq!(
+            **larger,
+            BoogieExpr::app("Seq#Rank", vec![BoogieExpr::var(input)])
+        );
     }
-    assert!(found, "missing automatic induction");
+    assert_eq!(forms, ["canCall", "hypothesis"]);
 }
