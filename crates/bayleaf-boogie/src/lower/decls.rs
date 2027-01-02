@@ -3306,10 +3306,33 @@ fn emit_map_items_tuple_axioms(ctx: &mut LowerCtx<'_>, ctor_name: &str, is_name:
         "Box_Dt",
         vec![BoogieExpr::app(ctor_name, vec![k.clone(), v.clone()])],
     );
-    let lhs_item = BoogieExpr::Select(
-        Box::new(BoogieExpr::app("Map#Items", vec![m.clone()])),
-        Box::new(pair),
-    );
+    let items = BoogieExpr::app("Map#Items", vec![m.clone()]);
+    let lhs_item = BoogieExpr::Select(Box::new(items.clone()), Box::new(pair));
+    // DafnyPrelude supplies a pair in every nonempty map. A cardinality
+    // fact alone does not give the solver a constructor to instantiate
+    // the tuple selectors and the key/value type conditions.
+    let witness = BoogieExpr::Quant {
+        is_forall: false,
+        vars: vec![
+            ("k".to_owned(), BoogieSort::Box),
+            ("v".to_owned(), BoogieSort::Box),
+        ],
+        triggers: Vec::new(),
+        weight: None,
+        body: Box::new(lhs_item.clone()),
+    };
+    ctx.decls.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![("m".to_owned(), BoogieSort::Map)],
+            vec![vec![items.clone()]],
+            None,
+            BoogieExpr::or(
+                BoogieExpr::eq(m.clone(), BoogieExpr::app("Map#Empty", Vec::new())),
+                witness,
+            ),
+        ),
+        uses: uses.clone(),
+    });
     let rhs_kv = BoogieExpr::and(
         BoogieExpr::Select(
             Box::new(BoogieExpr::app("Map#Domain", vec![m.clone()])),
@@ -3341,10 +3364,7 @@ fn emit_map_items_tuple_axioms(ctx: &mut LowerCtx<'_>, ctor_name: &str, is_name:
     let unbox_p = BoogieExpr::app("Unbox_Dt", vec![p.clone()]);
     let proj0 = BoogieExpr::app("_System.Tuple2._0", vec![unbox_p.clone()]);
     let proj1 = BoogieExpr::app("_System.Tuple2._1", vec![unbox_p.clone()]);
-    let lhs_p = BoogieExpr::Select(
-        Box::new(BoogieExpr::app("Map#Items", vec![m.clone()])),
-        Box::new(p),
-    );
+    let lhs_p = BoogieExpr::Select(Box::new(items), Box::new(p));
     let rhs_p = BoogieExpr::and(
         BoogieExpr::app(is_name, vec![unbox_p]),
         BoogieExpr::and(

@@ -446,8 +446,8 @@ impl Parser<'_> {
             *op_span = op_span.merge(self.prev_span());
         }
         let span = start.merge(self.prev_span());
-        if let Some(VarInit::SuchThat { op, .. }) = &init {
-            self.reported_tokens.record(span, *op);
+        if let Some(VarInit::SuchThat { op_span, .. }) = &init {
+            self.reported_tokens.record(span, *op_span);
         }
         self.assign_ops.insert(span, op);
         let stmt = Stmt::VarDecl {

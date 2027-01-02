@@ -96,6 +96,53 @@ lemma Wrong() { assert Value({}) != 5; }
 
 const MISSING: &str =
     "cannot establish the existence of LHS values that satisfy the such-that predicate";
+
+#[test]
+fn map_items_supply_a_typed_pair_only_when_the_map_is_nonempty() {
+    let source = r"method First(cache: map<int,(int,int)>) returns (key: int)
+  requires |cache| > 0
+  ensures key in cache
+{
+  var candidates := cache.Items;
+  var entry :| entry in candidates;
+  key := entry.0;
+}
+";
+    check(
+        source,
+        &[],
+        ExitValue::Success,
+        "\nDafny program verifier finished with 1 verified, 0 errors\n",
+    );
+    check(
+        &source.replace("ensures key in", "ensures key !in"),
+        &[],
+        ExitValue::VerificationError,
+        "<stdin>(4,0): Error: a postcondition could not be proved on this return path\n\
+         <stdin>(3,14): Related location: this is the postcondition that could not be proved\n\
+         \nDafny program verifier finished with 0 verified, 1 error\n",
+    );
+    let options =
+        parse_cli_args(["verify", "--stdin", "--no-cache"]).expect("verification options");
+    let mut out = Vec::new();
+    let empty = source.replace("|cache| > 0", "|cache| == 0");
+    let exit = run_with_options(&options, Some(empty), &mut out);
+    assert_eq!(exit, ExitValue::VerificationError);
+    assert_eq!(
+        String::from_utf8(out).expect("diagnostics"),
+        format!(
+            r"<stdin>(6,12): Error: {MISSING}
+  |
+6 |   var entry :| entry in candidates;
+  |             ^^^^^^^^^^^^^^^^^^^^^^^
+
+
+Dafny program verifier finished with 0 verified, 1 error
+"
+        ),
+    );
+}
+
 const TRIGGER: &str = ". Note, no trigger was found for the such-that predicate, which may be the reason the proof failed. To give a trigger explicitly, use the {:trigger} attribute. For more information, see the section on quantifier instantiation rules in the reference manual.";
 
 #[test]
