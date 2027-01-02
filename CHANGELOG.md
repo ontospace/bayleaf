@@ -1,8 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [0.10.5] - 2027-01-02
 
 - Added `programFacts` to `@ontoapp/bayleaf` and `@ontoapp/bayleaf/node`. It parses a source and returns its members, specifications, loop invariants, `assert`/`assume`/`expect` statements and attributes from the syntax tree. A source with syntax errors returns its diagnostics and no facts.
+- Bundled pinned Z3 4.16.0 statically and hardened raw SMT string and datatype-projection lowering (`raw_string.rs`, `raw_projection.rs`) to avoid shifted `z3-sys` `FuncDecl::kind` enum discriminants.
+- Added the sound `Seq#FromArray` `alloc`-update invariance axiom in the Boogie prelude and aligned `verifier_parity_regressions` and `loop_triggers` expectations with upstream Dafny 4.11.0.
+- Fixed remaining lowering regressions: havoc assignment constraint assumption (`q := *;`), literal unary negation `0`-check guards, empty-type-sound antecedent lifting for `:|` implication witnesses, and on-demand tag-parameterized predicates (`$Is_<dt>$P*`) for generic recursive datatypes.
+- Bumped verification cache salts (`bayleaf-prog-v54`, `bayleaf-member-v16`, `bayleaf-vc-v10-`).
 
 ## [0.10.4] - 2027-01-01
 

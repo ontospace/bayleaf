@@ -1,6 +1,6 @@
 {
   "name": "@ontoapp/bayleaf",
-  "version": "0.10.4",
+  "version": "0.10.5",
   "description": "Bayleaf (pure-Rust Dafny replacement tracking upstream nightly) CLI and WebAssembly module for Cloudflare Workers, Bun, and Node",
   "license": "MIT",
   "type": "module",

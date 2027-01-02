@@ -1,7 +1,7 @@
 {
   "name": "bayleaf-playground",
   "private": true,
-  "version": "0.10.4",
+  "version": "0.10.5",
   "type": "module",
   "scripts": {
     "prepare-assets": "node scripts/prepare-assets.mjs",
