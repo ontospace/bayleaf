@@ -504,6 +504,7 @@ fn execute_program_facts(
 ///
 /// Returns an error if `opts_json` is not valid, or if the parser stops.
 #[napi]
+#[allow(clippy::needless_pass_by_value)] // napi requires owned String arguments across the JS boundary
 pub fn program_facts(
     source: String,
     filename: String,

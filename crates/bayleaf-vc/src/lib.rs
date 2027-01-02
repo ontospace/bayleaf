@@ -1453,7 +1453,7 @@ mod tests {
         }
         let prepared = prepare_vcs_for_ast_subset(&bpl, &opts, &sources, &HashSet::new());
         assert_eq!(prepared.vcs.len(), settings.len());
-        assert!(!prepared.ensure_shared_preamble(&opts).is_empty());
+        assert_ne!(prepared.ensure_shared_preamble(&opts), "");
         for (i, &setting) in settings.iter().enumerate() {
             let (plan, _) = prepared.plan_and_pruned(i).expect("lowered plan");
             assert_eq!(plan.arithmetic_solver, setting);

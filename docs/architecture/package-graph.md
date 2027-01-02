@@ -143,7 +143,7 @@ flowchart TD
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | `crates/bayleaf-cli` | L8 `entrypoints` | 1 | 68 | 0 | 3 | `bayleaf-core`, `bayleaf-driver`, `bayleaf-lsp` |
 | `crates/bayleaf-codegen-wasm` | L8 `entrypoints` | 1 | 264 | 0 | 4 | `bayleaf-codegen`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
-| `crates/bayleaf-napi` | L8 `entrypoints` | 1 | 530 | 0 | 4 | `bayleaf-core`, `bayleaf-driver`, `bayleaf-smt`, `bayleaf-syntax` |
+| `crates/bayleaf-napi` | L8 `entrypoints` | 1 | 531 | 0 | 4 | `bayleaf-core`, `bayleaf-driver`, `bayleaf-smt`, `bayleaf-syntax` |
 | `crates/bayleaf-wasm` | L8 `entrypoints` | 2 | 1915 | 0 | 7 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-prover`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax`, `bayleaf-vc` |
 | `fuzz` | L8 `entrypoints` | 4 | 93 | 0 | 6 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax`, `bayleaf-vc` |
 | `npm/bayleaf` | L8 `entrypoints` | 2 | 512 | 0 | 0 | — |
