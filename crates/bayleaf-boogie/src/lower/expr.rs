@@ -11055,12 +11055,7 @@ fn wf_expr_inner<S: BuildHasher + Clone>(
     }
     let subset = ctx.operation_subset(expr);
     if let Some(ty) = subset
-        && let TypedExprKind::Unary {
-            op: UnOp::Neg,
-            expr: operand,
-        } = &expr.kind
-        && !ctx.prog.program.signed_integers.contains(&operand.span)
-        && !ctx.prog.program.signed_decimals.contains(&expr.span)
+        && let TypedExprKind::Unary { op: UnOp::Neg, .. } = &expr.kind
     {
         // Non-literal negation is the subtraction 0 - operand. The zero
         // has the same inferred type as the result.

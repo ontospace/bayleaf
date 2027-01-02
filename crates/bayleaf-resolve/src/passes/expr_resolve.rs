@@ -6911,6 +6911,22 @@ pub(crate) fn widen_type_args(
             continue;
         }
         let direct = |p: &Ty| matches!(p, Ty::TypeParam { id, .. } if id == tp);
+        if ctx.type_system_refresh
+            && matches!(cur, Ty::Nat | Ty::Subset { .. })
+            && matches!(cur.unwrap_subset_base(), Ty::Int | Ty::Nat | Ty::Real)
+            && !params.iter().any(|p| !direct(p) && ty_mentions_tp(p, *tp))
+        {
+            // A literal and a declared subset have their base type in
+            // common. An invariant argument must retain its exact type.
+            let base = without_constraints(&cur);
+            if params
+                .iter()
+                .zip(args)
+                .any(|(p, a)| direct(p) && inferred_type(ctx, a) == base)
+            {
+                cur = base;
+            }
+        }
         for ((p, a), a_ty) in params.iter().zip(args).zip(&arg_tys) {
             if !direct(p) {
                 // `Cons(n, tail)` with a `nat` and a `Stream<int>` is a `Stream<int>`.
@@ -7092,8 +7108,16 @@ fn resolve_fn_call_target_in_mod(
         && subst_params
             .iter()
             .any(|p| mentions_invariant_tp(&p.ty, &tp_ids));
+    let infer_number = spec.type_args.is_empty()
+        && matches!(&raw_ret, Ty::TypeParam { id, .. } if tp_ids.contains(id))
+        && subst_params.iter().any(|p| p.ty == raw_ret)
+        && spec.expected.is_some_and(|ty| {
+            matches!(ty, Ty::Nat | Ty::Subset { .. })
+                && matches!(ty.unwrap_subset_base(), Ty::Nat | Ty::Int | Ty::Real)
+        });
     if let Some(exp) = spec.expected
         && !has_invariant_param
+        && !infer_number
     {
         let _ = ctx.unifier.unify(&ret_ty, exp);
     }
@@ -7107,6 +7131,13 @@ fn resolve_fn_call_target_in_mod(
         &mapping,
         spec.args,
     );
+    if infer_number
+        && let Some(exp) = spec.expected
+        && !has_invariant_param
+    {
+        let hint = super::local_types::call_result_hint(ctx, &ret_ty, exp);
+        let _ = ctx.unifier.unify(&ret_ty, &hint);
+    }
     let own_start = mapping.len() - tp_ids.len().min(targs.len());
     let owner_args: Vec<Ty> = mapping[..own_start]
         .iter()

@@ -2931,6 +2931,17 @@ impl<'a> LowerCtx<'a> {
         if self.prog.program.nat_synonym_checks.contains(&e.span) {
             return Some(&Ty::Nat);
         }
+        if let TypedExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } = &e.kind
+            && (self.prog.program.signed_integers.contains(&expr.span)
+                || self.prog.program.signed_decimals.contains(&e.span))
+        {
+            // The literal is one value, never a subtraction whose result
+            // has an independent type. Check it at the destination instead.
+            return None;
+        }
         if !self.prog.program.type_system_refresh
             && matches!(
                 e.kind,

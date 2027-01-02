@@ -573,6 +573,20 @@ pub fn inferred_type(ctx: &ResolverCtx, value: &TypedExpr) -> Ty {
     settle(&part_type(ctx, value))
 }
 
+/// A numeric literal supplies a lower bound on an inferred type parameter.
+/// A destination subset constrains the returned value, not each argument.
+/// Newtypes and bitvectors still supply the representation of a literal.
+pub(super) fn call_result_hint(ctx: &ResolverCtx, result: &Ty, target: &Ty) -> Ty {
+    if let Ty::Proxy(id) = ctx.unifier.resolve(result)
+        && let Some(number @ (Ty::Int | Ty::Real)) = ctx.unifier.default_number(id)
+        && number == base_type(target)
+    {
+        number
+    } else {
+        target.clone()
+    }
+}
+
 /// The flexible type of a number, before another value or [`settle`] decides it.
 const FLEXIBLE_INT: Ty = Ty::Proxy(u32::MAX);
 const FLEXIBLE_REAL: Ty = Ty::Proxy(u32::MAX - 1);

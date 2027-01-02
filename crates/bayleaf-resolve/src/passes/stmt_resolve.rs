@@ -3689,7 +3689,8 @@ fn build_var_decl_method_outs(
             if let Some(rt) = inferred_ret {
                 let rt_r = ctx.unifier.resolve(&rt);
                 if ty_has_proxy(&rt_r) {
-                    let _ = ctx.unifier.unify(&rt_r, &resolved_ty);
+                    let hint = super::local_types::call_result_hint(ctx, &rt_r, &resolved_ty);
+                    let _ = ctx.unifier.unify(&rt_r, &hint);
                 }
                 infer_omitted_type_args(ctx, &rt_r, &resolved_ty, false);
             }
@@ -3718,7 +3719,7 @@ fn build_var_decl_method_outs(
             id,
             bv.name.name.clone(),
             ty.clone(),
-            bv.span,
+            bv.name.span,
         ));
         r_vars.push(local_decl(id, bv.name.name.clone(), ty, is_ghost, bv.span));
     }
@@ -4293,7 +4294,8 @@ fn unify_method_assign_outs(
                 {
                     let _ = ctx.unifier.unify(lhs_ty, &Ty::Int);
                 } else {
-                    let _ = ctx.unifier.unify(lhs_ty, &rhs_resolved);
+                    let hint = super::local_types::call_result_hint(ctx, &rhs_resolved, lhs_ty);
+                    let _ = ctx.unifier.unify(&hint, &rhs_resolved);
                 }
             } else {
                 infer_omitted_type_args(ctx, &rhs_resolved, lhs_ty, false);
