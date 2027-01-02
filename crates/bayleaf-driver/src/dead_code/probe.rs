@@ -255,6 +255,7 @@ impl Prober<'_> {
             BoogieCmd::Capture(_)
                 | BoogieCmd::Assert(..)
                 | BoogieCmd::Assume(_)
+                | BoogieCmd::AssumeWhere(_)
                 | BoogieCmd::Assign(_)
                 | BoogieCmd::Havoc(_)
         );
@@ -301,7 +302,9 @@ impl Prober<'_> {
                 }
                 Some(cur)
             }
-            BoogieCmd::Assume(cond) | BoogieCmd::TrackedAssume(_, cond) => {
+            BoogieCmd::Assume(cond)
+            | BoogieCmd::AssumeWhere(cond)
+            | BoogieCmd::TrackedAssume(_, cond) => {
                 self.blocks[cur].is_cut |= matches!(cond, BoogieExpr::BoolLit(false));
                 out.push(cmd.clone());
                 Some(cur)
@@ -599,7 +602,7 @@ impl Renaming<'_> {
         };
         match cmd {
             BoogieCmd::Assert(meta, e) => BoogieCmd::Assert(meta.clone(), self.expr(e)),
-            BoogieCmd::Assume(e) => BoogieCmd::Assume(self.expr(e)),
+            BoogieCmd::Assume(e) | BoogieCmd::AssumeWhere(e) => BoogieCmd::Assume(self.expr(e)),
             BoogieCmd::TrackedAssume(id, e) => BoogieCmd::TrackedAssume(id.clone(), self.expr(e)),
             BoogieCmd::Goal { whole, parts } => BoogieCmd::Goal {
                 whole: self.expr(whole),

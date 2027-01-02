@@ -4122,6 +4122,12 @@ fn finish_translation(mut ctx: LowerCtx<'_>, opts: &DafnyOptions) -> BoogieProgr
     ctx.can_call.complete_procs(&mut ctx.procs);
     for proc in &mut ctx.procs {
         intervals::assume_loop_bounds(proc, opts.disable_nonlinear_arithmetic);
+        for command in &mut proc.body {
+            if let BoogieCmd::AssumeWhere(expr) = command {
+                let expr = std::mem::replace(expr, BoogieExpr::BoolLit(true));
+                *command = BoogieCmd::Assume(expr);
+            }
+        }
         // Instantiate arithmetic definitions only after canCall: the alternative groupings
         // use the same operands and introduce no new source-level calls.
         if !opts.disable_nonlinear_arithmetic {

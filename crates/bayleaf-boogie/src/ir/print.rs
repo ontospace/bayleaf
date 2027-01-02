@@ -251,7 +251,7 @@ fn fmt_cmd(out: &mut String, cmd: &BoogieCmd, indent: usize) {
                 fmt_expr(expr)
             );
         }
-        BoogieCmd::Assume(expr) => {
+        BoogieCmd::Assume(expr) | BoogieCmd::AssumeWhere(expr) => {
             let _ = writeln!(out, "{pad}assume {};", fmt_expr(expr));
         }
         BoogieCmd::TrackedAssume(id, expr) => {

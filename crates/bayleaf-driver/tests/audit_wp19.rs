@@ -245,6 +245,7 @@ fn bug_a_004_027_bounds_of_the_interval_analysis() {
     check(
         INTERVALS,
         &[
+            (2, 60, ASSERTION),
             (4, 55, ASSERTION),
             (8, 55, ASSERTION),
             (9, 55, ASSERTION),
@@ -257,7 +258,60 @@ fn bug_a_004_027_bounds_of_the_interval_analysis() {
             (21, 70, NOT_PROVED),
             (22, 92, ASSERTION),
         ],
-        "11 verified, 11 errors",
+        "10 verified, 12 errors",
+    );
+}
+
+#[test]
+fn inferred_loop_bounds_use_explicit_facts() {
+    check(
+        r"function Check(n: nat): bool { true }
+method Base(a:nat) {
+  var t := a;
+  while t > 0 { t := t-1; }
+  assert t == 0;
+}
+method Domain(a:nat) {
+  var t := a;
+  while t > 0
+    invariant Check(t)
+  { t := t-1; }
+  assert t == 0;
+}
+method Guarded(a:nat) {
+  var t := a;
+  while t > 0
+    invariant t >= 0
+    invariant Check(t)
+  { t := t-1; }
+  assert t == 0;
+}
+method Integer(a:int) requires a >= 0 {
+  var t := a;
+  while t > 0
+    invariant Check(t)
+  { t := t-1; }
+  assert t == 0;
+}
+method Before(a:nat) {
+  var t := a;
+  assert t >= 0;
+  while t > 0
+    invariant Check(t)
+  { t := t-1; }
+  assert t == 0;
+}
+",
+        &[
+            (5, 2, ASSERTION),
+            (
+                10,
+                20,
+                "value does not satisfy the subset constraints of 'nat'",
+            ),
+            (12, 2, ASSERTION),
+        ],
+        "3 verified, 3 errors",
     );
 }
 

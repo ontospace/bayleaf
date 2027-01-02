@@ -1176,6 +1176,7 @@ fn collect_proc_asserts(cmds: &[BoogieCmd], out: &mut Vec<AssertMeta>) {
             BoogieCmd::Capture(_)
             | BoogieCmd::Inline(_)
             | BoogieCmd::Assume(_)
+            | BoogieCmd::AssumeWhere(_)
             | BoogieCmd::TrackedAssume(..)
             | BoogieCmd::Reveal(_)
             | BoogieCmd::Assign(_)

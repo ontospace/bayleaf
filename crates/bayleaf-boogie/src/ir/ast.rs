@@ -324,6 +324,8 @@ pub enum BoogieCmd {
     Inline(Box<InlineSite>),
     Assert(AssertMeta, BoogieExpr),
     Assume(BoogieExpr),
+    /// An implicit declaration constraint, absent from Boogie's interval analysis.
+    AssumeWhere(BoogieExpr),
     /// An assumption tracked by an unsat-core label: lowered as `id ==> expr`.
     TrackedAssume(String, BoogieExpr),
     Reveal(RevealCmd),
@@ -387,6 +389,7 @@ impl BoogieCmd {
             | Self::Inline(_)
             | Self::Assert(..)
             | Self::Assume(_)
+            | Self::AssumeWhere(_)
             | Self::TrackedAssume(..)
             | Self::Reveal(_)
             | Self::Assign(_)

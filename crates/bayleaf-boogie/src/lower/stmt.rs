@@ -1380,6 +1380,7 @@ fn neutralize_asserts(cmds: &mut [BoogieCmd]) {
             BoogieCmd::Capture(_)
             | BoogieCmd::Inline(_)
             | BoogieCmd::Assume(_)
+            | BoogieCmd::AssumeWhere(_)
             | BoogieCmd::TrackedAssume(_, _)
             | BoogieCmd::Reveal(_)
             | BoogieCmd::Assign(_)
@@ -3452,6 +3453,7 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
         }
         pre_cmds.push(assume_heap_pred("$IsHeapAnchor", &ctx.cur_heap));
     }
+    let where_start = pre_cmds.len();
     if let Some(tp) = &m.this_param {
         let t_var = BoogieExpr::var(format!("v_{}", tp.id.0));
         if uses_heap
@@ -3525,6 +3527,12 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
             && let Some(tc) = ctx.type_constraint(&BoogieExpr::var(rname), rty)
         {
             pre_cmds.push(BoogieCmd::Assume(tc));
+        }
+    }
+    for cmd in &mut pre_cmds[where_start..] {
+        if let BoogieCmd::Assume(expr) = cmd {
+            let expr = std::mem::replace(expr, BoogieExpr::BoolLit(true));
+            *cmd = BoogieCmd::AssumeWhere(expr);
         }
     }
     declare_implicit_k_locals(ctx, m, &mut locals, &mut local_tys, &mut env, &mut pre_cmds);

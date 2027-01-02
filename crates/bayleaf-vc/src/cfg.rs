@@ -41,7 +41,7 @@ struct ScopeTarget {
 fn flat_parts(parts: &[BoogieCmd]) -> Vec<FlatCmd> {
     let flat = |cmd: &BoogieCmd| match cmd {
         BoogieCmd::Assert(meta, e) => Some(FlatCmd::Assert(meta.clone(), e.clone())),
-        BoogieCmd::Assume(e) => Some(FlatCmd::Assume(e.clone())),
+        BoogieCmd::Assume(e) | BoogieCmd::AssumeWhere(e) => Some(FlatCmd::Assume(e.clone())),
         BoogieCmd::TrackedAssume(id, e) => Some(FlatCmd::TrackedAssume(id.clone(), e.clone())),
         _ => None,
     };
@@ -230,7 +230,7 @@ impl CfgBuilder {
                 cmds.push(FlatCmd::Goal(whole.clone(), flat_parts(parts)));
                 Some(cur)
             }
-            BoogieCmd::Assume(e) => {
+            BoogieCmd::Assume(e) | BoogieCmd::AssumeWhere(e) => {
                 self.blocks[cur].cmds.push(FlatCmd::Assume(e.clone()));
                 if matches!(e, BoogieExpr::BoolLit(false)) {
                     self.blocks[cur].term = Terminator::Exit;

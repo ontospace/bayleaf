@@ -253,7 +253,10 @@ impl<'a> Graph<'a> {
                 self.blocks[cur].steps.push(Step::Cmd(cmd));
                 cur
             }
-            BoogieCmd::Capture(_) | BoogieCmd::Inline(_) | BoogieCmd::Reveal(_) => cur,
+            BoogieCmd::Capture(_)
+            | BoogieCmd::Inline(_)
+            | BoogieCmd::Reveal(_)
+            | BoogieCmd::AssumeWhere(_) => cur,
             BoogieCmd::Block(cmds) | BoogieCmd::Goal { parts: cmds, .. } => self.seq(cmds, cur),
             BoogieCmd::If {
                 cond,
@@ -876,10 +879,6 @@ impl<'a> Analysis<'a> {
                     self.assume(state, e)
                 }
             }
-            // This also reads the type of a variable, such as `0 <= n` for a `nat`. Boogie does
-            // not: the type is a `where` clause there. But the resolver gives the type `int` to
-            // `i` in `var i := n`, and in Dafny `i` is a `nat` too, so its bound must come from
-            // here.
             Step::Cmd(BoogieCmd::Assume(e)) => self.assume(state, e),
             Step::Cmd(BoogieCmd::Assign(pairs)) => {
                 let mut vars = state?;
@@ -1046,6 +1045,7 @@ impl Thresholds {
                 }
                 BoogieCmd::Label(_, inner) => self.cmds(std::slice::from_ref(inner), opaque),
                 BoogieCmd::Capture(_)
+                | BoogieCmd::AssumeWhere(_)
                 | BoogieCmd::Inline(_)
                 | BoogieCmd::Reveal(_)
                 | BoogieCmd::Havoc(_)

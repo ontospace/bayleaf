@@ -1287,6 +1287,7 @@ pub fn proc_has_split_or_focus(body: &[BoogieCmd]) -> bool {
         BoogieCmd::Capture(_)
         | BoogieCmd::Inline(_)
         | BoogieCmd::Assume(_)
+        | BoogieCmd::AssumeWhere(_)
         | BoogieCmd::TrackedAssume(..)
         | BoogieCmd::Reveal(_)
         | BoogieCmd::Assign(_)
