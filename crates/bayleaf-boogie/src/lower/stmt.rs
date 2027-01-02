@@ -2926,18 +2926,24 @@ impl ProcBuilder<'_, '_> {
                 {
                     self.emit_fallthrough(then_branch.last(), open, then_cmds);
                     let mut other = else_branch.as_deref();
-                    let start = other.map_or(stmt.span, |s| s.span);
+                    let mut start = other.map_or(stmt.span, |s| s.span);
                     if let Some(TypedStmt {
                         kind: TypedStmtKind::Block(body),
                         ..
                     }) = other
                     {
+                        // Use the opening brace, as for the then branch.
+                        start.end = start.start + 1;
                         other = body.last();
                     }
                     self.emit_fallthrough(other, start, else_cmds);
                     return;
                 }
-                TypedStmtKind::While { .. } => at = stmt.span,
+                TypedStmtKind::While { .. } => {
+                    // Loop exit is reported on the while token.
+                    at = stmt.span;
+                    at.end = at.start + 5;
+                }
                 _ => {}
             }
         }
@@ -3886,7 +3892,11 @@ fn lower_method_procs(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
             // Isolation counts the shared exit once. Keep its single check in
             // that mode and when the caller asks for proof dependencies.
             let at = m.body_start.unwrap_or(m.span);
+            // Definite-assignment checks on out parameters run at the
+            // shared exit before ensures. The last branch is then not
+            // the return point. Explicit returns have their own checks.
             if !m.ensures.is_empty()
+                && pb.return_trackers.is_empty()
                 && !is_prefix_lemma
                 && !m.isolate_assertions
                 && !pb.ctx.opts.isolate_assertions
