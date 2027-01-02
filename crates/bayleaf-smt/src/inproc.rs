@@ -1180,7 +1180,7 @@ mod tests {
                             "{settings}: {params}"
                         );
                     } else {
-                        assert!(parsed.options.is_empty());
+                        assert_eq!(parsed.options, [] as [(&str, &str); 0]);
                     }
                 }
             }

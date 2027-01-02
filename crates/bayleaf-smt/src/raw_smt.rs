@@ -14,6 +14,11 @@ use z3::{Config, FuncDecl, FuncInterp, Interp, Model, Params, SatResult, Solver}
 use crate::SolverVerdict;
 use crate::cancel::{current_token, interruptible_until, is_cancelled, with_inherited_token};
 
+#[path = "raw_projection.rs"]
+mod projection;
+#[path = "raw_string.rs"]
+mod string;
+
 /// Optional CLI overrides for [`eval_raw_smt2`].
 ///
 /// Any field set to `Some(_)` overrides the corresponding `(set-option ...)`
@@ -42,6 +47,7 @@ struct ParsedRawSmt {
     seed: Option<u64>,
     want_model: bool,
     saw_check_sat: bool,
+    fragment: projection::Fragment,
     body: String,
 }
 
@@ -75,6 +81,7 @@ pub fn eval_raw_smt2(input: &str, opts: &RawSmtOptions) -> Result<RawSmtOutput, 
     let body = parsed.body;
     let want_model = parsed.want_model;
     let saw_check_sat = parsed.saw_check_sat;
+    let fragment = parsed.fragment;
 
     let mut cfg = Config::new();
     cfg.set_model_generation(true);
@@ -136,7 +143,8 @@ pub fn eval_raw_smt2(input: &str, opts: &RawSmtOptions) -> Result<RawSmtOutput, 
             ));
         }
 
-        Ok(check_raw(&solver, timeout_ms, want_model))
+        let reconstruction = fragment.lower(&solver, logic.as_deref());
+        Ok(check_raw(&solver, timeout_ms, want_model, &reconstruction))
     };
 
     // The Z3 context runs on its own thread. Restore the caller's token there
@@ -150,7 +158,12 @@ pub fn eval_raw_smt2(input: &str, opts: &RawSmtOptions) -> Result<RawSmtOutput, 
     }
 }
 
-fn check_raw(solver: &Solver, timeout_ms: Option<u32>, want_model: bool) -> RawSmtOutput {
+fn check_raw(
+    solver: &Solver,
+    timeout_ms: Option<u32>,
+    want_model: bool,
+    reconstruction: &projection::Reconstruction,
+) -> RawSmtOutput {
     // The solver timeout is cooperative. Repeat interrupts when Z3 misses
     // the first one during setup or moves on to another internal check.
     let deadline = timeout_ms
@@ -175,7 +188,10 @@ fn check_raw(solver: &Solver, timeout_ms: Option<u32>, want_model: bool) -> RawS
         },
         SatResult::Sat => {
             let model = if want_model {
-                solver.get_model().map(|m| format_smt2_model(&m))
+                solver.get_model().map(|m| {
+                    reconstruction.restore(&m);
+                    format_smt2_model(&m)
+                })
             } else {
                 None
             };
@@ -314,6 +330,7 @@ fn parse_raw_smt2(input: &str) -> Result<ParsedRawSmt, String> {
                 break;
             }
             _ => {
+                out.fragment.observe(head, sexp);
                 out.body.push_str(sexp);
             }
         }
