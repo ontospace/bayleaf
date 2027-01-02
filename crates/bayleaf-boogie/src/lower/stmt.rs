@@ -7524,24 +7524,34 @@ fn assert_callee_modifies(
     sp: Span,
     out: &mut Vec<BoogieCmd>,
 ) {
-    for me in &callee.modifies {
-        let (value, ty) = lower_frame_expr(pb.ctx, me, c_env, fuel.cloned());
-        let item = FrameItem {
-            value,
-            ty,
-            field: frame_field(pb.ctx, callee.enclosing_datatype, me),
-        };
-        let callee_this = pb.ctx.cur_this.clone();
-        let callee_this_sort = pb.ctx.cur_this_sort.clone();
-        pb.ctx.cur_this.clone_from(&saved.this);
-        pb.ctx.cur_this_sort.clone_from(&saved.this_sort);
-        let cond = frame_item_modifiable(pb, item, fuel);
-        pb.ctx.cur_this = callee_this;
-        pb.ctx.cur_this_sort = callee_this_sort;
-        let meta = pb
-            .ctx
-            .alloc_assert(sp, Some(me.span), CALL_FRAME_ERROR, "modifies violation");
-        out.push(BoogieCmd::Assert(meta, cond));
+    // A single source clause can expand into multiple frame expressions
+    // (for example, the implicit frame of MoveNext). Its subset check
+    // requires every component, in a single assertion batch.
+    for frame in callee.modifies.chunk_by(|a, b| a.span == b.span) {
+        let mut condition = BoogieExpr::BoolLit(true);
+        for me in frame {
+            let (value, ty) = lower_frame_expr(pb.ctx, me, c_env, fuel.cloned());
+            let item = FrameItem {
+                value,
+                ty,
+                field: frame_field(pb.ctx, callee.enclosing_datatype, me),
+            };
+            let callee_this = pb.ctx.cur_this.clone();
+            let callee_this_sort = pb.ctx.cur_this_sort.clone();
+            pb.ctx.cur_this.clone_from(&saved.this);
+            pb.ctx.cur_this_sort.clone_from(&saved.this_sort);
+            let cond = frame_item_modifiable(pb, item, fuel);
+            pb.ctx.cur_this = callee_this;
+            pb.ctx.cur_this_sort = callee_this_sort;
+            condition = BoogieExpr::and(condition, cond);
+        }
+        let meta = pb.ctx.alloc_assert(
+            sp,
+            frame.first().map(|me| me.span),
+            CALL_FRAME_ERROR,
+            "modifies violation",
+        );
+        out.push(BoogieCmd::Assert(meta, condition));
     }
 }
 

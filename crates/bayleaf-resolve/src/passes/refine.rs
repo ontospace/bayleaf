@@ -38,6 +38,9 @@ pub struct MergeResult {
     pub replacements: Vec<TypeReplacement>,
     /// The assignments that a refining method adds to an inherited body.
     pub added_assignments: Vec<Span>,
+    /// Explicit refinements of iterators. Their new implementations and
+    /// clauses need proofs even though Dafny omits their verification tasks.
+    pub refining_iterators: Vec<(Span, Span)>,
 }
 
 /// The refined module, as the merge sees it.
@@ -870,6 +873,9 @@ impl Merger<'_> {
     }
 
     fn merge_iterator(&mut self, own: &mut IteratorDecl, base: &IteratorDecl) {
+        self.out
+            .refining_iterators
+            .push((own.span, base.span.in_copy(self.copy)));
         let specs = SpecSpans::of(&own.specs);
         for (span, change) in [
             (specs.requires, "add preconditions"),
@@ -889,21 +895,17 @@ impl Merger<'_> {
                 let formals = formals.filter_map(|p| Some(p.name.as_ref()?.name.clone()));
                 Some(BodyMerger::new(self.copy, formals, &mut self.out).merge(&body, inherited))
             }
-            (None, inherited) => {
-                let mut body = inherited.clone();
-                body.respan(0);
-                body
-            }
+            (None, inherited) => self.copy(inherited),
             (body, None) => body,
         };
-        own.specs = self.merge_specs(&base.specs, &own.specs, false);
+        // As for a method, the first body must establish all inherited
+        // postconditions. Only copied statements were proved in the base.
+        own.specs = self.merge_specs(&base.specs, &own.specs, base.body.is_none());
         self.merge_attributes(&mut own.attrs, &base.attrs);
         own.is_refining = false;
         own.type_params = self.copy(&base.type_params);
         own.params = self.copy(&base.params);
         own.yields = self.copy(&base.yields);
-        // Dafny does not verify a refining iterator, also not its new parts.
-        own.span = own.span.in_copy(self.copy);
     }
 
     fn check_type_params(

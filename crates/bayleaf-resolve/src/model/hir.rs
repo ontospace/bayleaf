@@ -1226,6 +1226,9 @@ pub struct ResolvedProgram {
     pub nat_synonym_checks: std::collections::HashSet<Span>,
     /// Functions introduced by a rewriter with no source declaration of their own.
     pub generated_function_spans: std::collections::HashSet<Span>,
+    /// From the declaration of a refining iterator to its inherited
+    /// signature. Its generated Valid predicate belongs to the signature.
+    pub refining_iterator_origins: std::collections::HashMap<Span, Span>,
     /// Opening brace of the then block. The typed body only retains its statements.
     pub then_blocks: std::collections::HashMap<Span, Span>,
     /// Domains reconstructed from printable pre-types of implicit binders.

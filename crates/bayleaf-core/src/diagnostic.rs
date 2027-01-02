@@ -33,6 +33,9 @@ pub struct Diagnostic {
     pub span: Span,
     pub message: String,
     pub related: Vec<RelatedLocation>,
+    /// The compiler reported a synthesized fall-through token. Its
+    /// location is known, but it has no Dafny token for the snippet.
+    pub implicit_exit: bool,
     /// Dafny's identifier, if the message does not say which one it is.
     pub id: Option<&'static str>,
 }
@@ -44,6 +47,7 @@ impl Diagnostic {
             span,
             message,
             related: Vec::new(),
+            implicit_exit: false,
             id: None,
         }
     }
@@ -106,8 +110,11 @@ impl Diagnostic {
             self.severity.as_str(),
             &self.message,
             use_basename,
-            show_snippets,
+            show_snippets && !self.implicit_exit,
         );
+        if show_snippets && self.implicit_exit {
+            out.push_str("No Dafny location information, so snippet can't be generated.\n");
+        }
         for rel in &self.related {
             render_location(
                 &mut out,

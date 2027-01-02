@@ -1,6 +1,6 @@
 # Known bugs of upstream Dafny
 
-`KNOWN_BUGS.md` tracks **open** bugs in upstream Dafny so we can file upstream tickets. Entries are removed once they are fixed upstream.
+`KNOWN_BUGS.md` tracks **open** bugs in upstream Dafny so we can file upstream tickets. The empty-iterator example remains as a regression control for the current pin.
 
 Except for the cases dated 2027-01-01, each entry below was tested on 2026-12-27 against the pinned upstream Dafny nightly in [`.dafny-version`](.dafny-version) (`nightly-2026-12-26-97b3bc0` / `4.11.1+97b3bc0` with Boogie `3.5.8`) and audited against `dafny-lang/dafny` `origin/master` (`2f03ebe9`) and existing upstream issues, except the three entries marked `4.11.1+60a6cc8`, which were added and verified on 2026-12-31 against `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc87c54eda7cdecd982ab7fb5ca1f8f7107e`). Six entries fixed upstream were removed (five fixed on nightly, plus `match` statement in an iterator fixed on `origin/master` by [#6886](https://github.com/dafny-lang/dafny/pull/6886) / [#6871](https://github.com/dafny-lang/dafny/issues/6871)). The `bayleaf` column records the comparison noted when each entry was added unless re-checked. C# execution checks could not be re-run locally because only .NET 8 SDK is installed (`NETSDK1045` targeting `.NET 10.0`), so the five C# entries were verified from `dafny translate cs` output and `origin/master` source.
 
@@ -8,14 +8,14 @@ Except for the cases dated 2027-01-01, each entry below was tested on 2026-12-27
 | --- | --- | --- | --- | --- |
 | [False proofs with wide integer constants](#false-proofs-with-wide-integer-constants) | unsound | rejects all 54 false assertions | 15 false assertions accepted in a batched run (`4.11.1+60a6cc8`) | unfiled, solver-sensitive |
 | [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
-| [Postcondition of an iterator whose body has no assertion](#postcondition-of-an-iterator-whose-body-has-no-assertion) | unsound | same: accepts | reproduces (`verify` accepts `ensures false`; C# run needs .NET 10 SDK) | [#6888](https://github.com/dafny-lang/dafny/issues/6888) |
+| [Postcondition of an iterator whose body has no assertion](#postcondition-of-an-iterator-whose-body-has-no-assertion) | historical false proof | rejects | `4.11.1+60a6cc8` rejects | [#6888](https://github.com/dafny-lang/dafny/issues/6888) |
 | [Precondition of a two-state call at a label](#precondition-of-a-two-state-call-at-a-label) | unsound | different: rejects at precondition | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
-| [Body of a refining iterator](#body-of-a-refining-iterator) | unsound | `verify` same; `run` different: runs the program | reproduces (`verify`: `2 verified, 0 errors`; `run`: fails assertion) | not filed (verified valid) |
+| [Body of a refining iterator](#body-of-a-refining-iterator) | unsound | `verify` and `run` reject | `4.11.1+60a6cc8` accepts in `verify`, rejects in `run` | not filed (verified valid) |
 | [Call of a method with `requires false` and an empty result type](#call-of-a-method-with-requires-false-and-an-empty-result-type) | unsound | different: rejects | reproduces (`1 verified, 0 errors`) | not filed (verified valid) |
 | [Map subtraction with inferred operands](#map-subtraction-with-inferred-operands) | crash | reports a type error at the right operand (exit 2) | invalid Boogie call to `Map#Subtract` on `4.11.1+60a6cc8` (exit 4) | not filed |
 | [Loop without `decreases` whose guard mixes types](#loop-without-decreases-whose-guard-mixes-types) | crash | different: verifies | reproduces (internal error, exit 4: Boogie type errors) | not filed (verified valid) |
 | [Quantifier over `field`](#quantifier-over-field) | crash | different: reports a solver error | reproduces (internal error, exit 4: `Cce+UnreachableException`) | not filed (verified valid) |
-| [Refining iterator that adds `yield ensures`](#refining-iterator-that-adds-yield-ensures) | crash | different: accepts | reproduces (internal error, exit 4: `Cce+UnreachableException`) | not filed (verified valid) |
+| [Refining iterator that adds `yield ensures`](#refining-iterator-that-adds-yield-ensures) | crash | rejects the invalid clause | `4.11.1+60a6cc8` crashes on both controls | not filed (verified valid) |
 | [`new int()` in a method body](#new-int-in-a-method-body) | crash | different: reports resolution error (exit 2) | reproduces on `4.11.1+60a6cc8` (exit 1: `System.NullReferenceException` in `PreTypeResolver.ResolveTypeRhs`) | not filed |
 | [`forall` statement with `ensures` inside an iterator](#forall-statement-with-ensures-inside-an-iterator) | crash | different: verifies (`2 verified, 0 errors`, exit 0) | reproduces on `4.11.1+60a6cc8` (internal error, exit 4: `Object reference not set` in `BoogieGenerator.TrForallProof`) | not filed |
 | [Lemma induction hypothesis trigger over bare parameter](#lemma-induction-hypothesis-trigger-over-bare-parameter) | crash | different: verifies (`14 verified, 0 errors` on corpus file, exit 0) | reproduces on `4.11.1+60a6cc8` (internal error, exit 4: Boogie resolution error `a matching pattern must be more than just a variable by itself`) | not filed |
@@ -94,10 +94,18 @@ method Main() {
 }
 ```
 
-`dafny run a.dfy`
+**Rechecked 2027-01-01** with `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc8`). Save the example as `a.dfy` and run these commands separately.
 
-- Dafny 4.11.1+97b3bc0: Verifier reports `2 verified, 0 errors` (does not check `ensures false`). `AddIteratorImpl` in `BoogieGenerator.Iterators.cs:323` on `origin/master` still emits the Boogie implementation only when `EmitImplementation(iter.Attributes)` is true (`assertionCount > 0`), while `MoveNext` carries `ensures !more ==> false` in `dafny translate cs`. Tracked upstream in [#6888](https://github.com/dafny-lang/dafny/issues/6888). C# execution was not re-run locally because the .NET 10 SDK is not installed (`NETSDK1045`).
-- Correct: An error: the postcondition of the iterator does not hold.
+```sh
+.dafny-bin/dafny/dafny verify a.dfy
+bayleaf verify --no-cache a.dfy
+.dafny-bin/dafny/dafny run --target:py a.dfy
+bayleaf run --no-cache --target:py a.dfy
+```
+
+The earlier nightly `4.11.1+97b3bc0` accepted the postcondition ([#6888](https://github.com/dafny-lang/dafny/issues/6888)). Both commands now reject it in both tools at `(3,0)`, with the related clause at `(2,10)`, exit 4 and `2 verified, 1 error`. An empty body reaches its end immediately. Its first `MoveNext` returns `false`, so the iterator must establish its exit postcondition.
+
+For a valid control, replace `ensures false` with `yield ensures false` followed by `ensures |ys| == 0`, and change `assert more;` to `assert !more;`. Both tools report `3 verified, 0 errors` and print `false` in the Python run. Keeping `assert more;` instead makes the caller fail. No differential exception applies.
 
 ## Precondition of a two-state call at a label
 
@@ -149,10 +157,20 @@ module B refines A {
 }
 ```
 
-`dafny verify a.dfy`
+**Rechecked 2027-01-01** with `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc8`). Save this example as `a.dfy`.
 
-- Dafny 4.11.1+97b3bc0: `dafny verify` reports `2 verified, 0 errors`. `dafny run` reports the assertion failure at line 8 (`assert 1 == 2`, exit 4). `bayleaf run` prints 5. Distinct from [#6787](https://github.com/dafny-lang/dafny/issues/6787), which covers inherited `ensures`/`yield ensures` skipped by `IsInherited`; here `A.I` has no `ensures` clause and `B.I`'s own `assert 1 == 2` is skipped.
-- Correct: An error: `assert 1 == 2` does not hold.
+```sh
+.dafny-bin/dafny/dafny verify --log-format 'text;LogFileName=dafny.txt' a.dfy
+bayleaf verify --no-cache --log-format 'text;LogFileName=bayleaf.txt' a.dfy
+.dafny-bin/dafny/dafny run --target:py a.dfy
+bayleaf run --no-cache --target:py a.dfy
+```
+
+The pinned `verify` exits 0 with `2 verified, 0 errors`. Its log contains only `A.I.Valid` and `B.Main`. Calling `MoveNext` reaches `assert 1 == 2` before the first yield. The same Dafny binary rejects the same file with `run`. Bayleaf rejects it with both commands at `(8,4)`, exit 4 and `2 verified, 1 error`.
+
+Change `1 == 2` to `1 == 1`. Both verifiers report `2 verified, 0 errors`, or `5 verified, 0 errors` with `--isolate-assertions`. Both Python runs report `3 verified, 0 errors` and print `5`.
+
+Bayleaf verifies the refining iterator's generated `Valid` check, its specification and the new body. The first body must also establish inherited exit and yield postconditions, as in [#6787](https://github.com/dafny-lang/dafny/issues/6787). Additional proof tasks appear in the log. The CLI counts successes using the source tasks of the corresponding Dafny command. Failures in any task are errors. The [driver regressions](crates/bayleaf-driver/tests/iterator_obligations.rs) check both outcomes, including the logged successful proof. These inline cases do not require an exception in the differential fixture lists.
 
 ## Call of a method with `requires false` and an empty result type
 
@@ -261,10 +279,14 @@ module B refines A {
 }
 ```
 
-`dafny verify a.dfy`
+**Rechecked 2027-01-01** with `nightly-2026-12-28-60a6cc8` (`4.11.1+60a6cc8`).
 
-- Dafny 4.11.1+97b3bc0: Internal error (exit 4): `Encountered internal compilation exception: Exception of type 'Cce+UnreachableException' was thrown` in `IdentifierExpr.Typecheck`.
-- Correct: No crash. The program verifies, or gets a normal error.
+```sh
+.dafny-bin/dafny/dafny verify a.dfy
+bayleaf verify --no-cache a.dfy
+```
+
+The pinned verifier crashes in `IdentifierExpr.Typecheck` with `Cce+UnreachableException`, exit 4. The inherited body yields 1. Bayleaf reports a failed yield postcondition at `(2,33)`, related to `(5,33)` in the new clause, with `2 verified, 1 error` and exit 4. Replacing `x == 2` with `x == 1` still crashes upstream. Bayleaf then reports `2 verified, 0 errors` and exits 0.
 
 ## `new int()` in a method body
 

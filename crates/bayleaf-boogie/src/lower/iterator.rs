@@ -93,7 +93,10 @@ impl IteratorState {
             .fields
             .iter()
             .filter(|f| !cls.immutable_fields.contains(&f.name) && f.name != "_new")
-            .map(|f| field_of(&new_field, &f.name, &f.ty))
+            .map(|f| TypedExpr {
+                span: f.span,
+                ..field_of(&new_field, &f.name, &f.ty)
+            })
             .collect();
         let yields = mutable
             .as_chunks()
@@ -219,16 +222,20 @@ pub(super) fn lower_yield(
     if !values.is_empty() {
         let update = TypedStmt {
             kind: TypedStmtKind::Assign {
-                lhs: it
-                    .yields
-                    .iter()
-                    .filter_map(|(y, _)| as_lhs(y, span))
-                    .collect(),
+                lhs: it.yields.iter().filter_map(|(y, _)| as_lhs(y)).collect(),
                 rhs: values.iter().cloned().map(TypedAssignRhs::Expr).collect(),
             },
             span,
         };
+        let start = out.len();
         lower_stmt(pb, &update, out);
+        // The implicit targets of yield are declared by the signature,
+        // but an assignment in a new body has not been checked before.
+        if !span.is_copy() && it.yields.iter().any(|(field, _)| field.span.is_copy()) {
+            for cmd in &mut out[start..] {
+                cmd.force_checks();
+            }
+        }
     }
     for (field, history) in &it.yields {
         let appended = TypedExpr {
@@ -267,7 +274,11 @@ pub(super) fn lower_yield(
             };
             split_goal(pb.ctx, &ens.expr, cond)
                 .with_error(ens.error_message.as_deref())
-                .emit(pb.ctx, &error, out, |_| {});
+                .emit(pb.ctx, &error, out, |meta| {
+                    // An inherited yield did not establish a postcondition
+                    // first introduced by this refinement.
+                    meta.is_forced = span.is_copy() && !ens.span.is_copy();
+                });
             let known = lower_expr(pb.ctx, &ens.expr, &pb.env, fuel);
             out.push(BoogieCmd::Assume(known));
         }
@@ -275,7 +286,7 @@ pub(super) fn lower_yield(
     yield_havoc(pb, &it, out);
 }
 
-fn as_lhs(field_read: &TypedExpr, span: Span) -> Option<TypedAssignLhs> {
+fn as_lhs(field_read: &TypedExpr) -> Option<TypedAssignLhs> {
     let TypedExprKind::FieldRead {
         receiver,
         owner,
@@ -290,7 +301,7 @@ fn as_lhs(field_read: &TypedExpr, span: Span) -> Option<TypedAssignLhs> {
         const_id: None,
         field: field.clone(),
         ty: field_read.ty.clone(),
-        span,
+        span: field_read.span,
     })
 }
 
@@ -479,7 +490,11 @@ pub fn lower_iterator(ctx: &mut LowerCtx<'_>, cls: &ClassHir) {
     };
     let mut method = MethodHir {
         name: cls.name.clone(),
-        full_name: cls.name.clone(),
+        full_name: if cls.module_path.is_empty() {
+            cls.name.clone()
+        } else {
+            format!("{}.{}", cls.module_path.join("."), cls.name)
+        },
         kind: MethodKind::Method,
         params: ctor.params.clone(),
         returns: Vec::new(),
@@ -632,7 +647,7 @@ fn in_iterator_proc(
         pb.ctx.push_proc(BoogieProc {
             name: spec.name,
             verbose_name: spec.verbose_name,
-            member_name: cls.name.clone(),
+            member_name: method.full_name.clone(),
             kind: spec.kind,
             file_id: method.file_id,
             is_included: method.is_included,
@@ -646,7 +661,7 @@ fn in_iterator_proc(
             has_call: pb.ctx.has_call,
             proof_deps: Vec::new(),
             is_method_or_ctor: false,
-            body_start: cls.span,
+            body_start: state.body_span,
         });
     }
     ctx.caller = None;
@@ -670,14 +685,30 @@ fn lower_valid_wf(
 ) -> Option<ProcSpec> {
     let this = pb.ctx.cur_this.clone()?;
     let heap = pb.ctx.cur_heap.clone();
+    let signature = pb
+        .ctx
+        .prog
+        .program
+        .refining_iterator_origins
+        .get(&cls.span)
+        .copied()
+        .unwrap_or(cls.span);
     for clause in members.valid_reads.iter().skip(1) {
+        // Immutable fields are functions of this. Only the mutable
+        // fields of the reads frame require a heap read.
+        if let TypedExprKind::FieldRead { field, .. } = &clause.kind
+            && cls.immutable_fields.contains(field)
+        {
+            continue;
+        }
         let readable = in_frame(pb, &this, members.valid_reads, &heap);
-        let meta = pb.ctx.alloc_assert(
-            clause.span,
+        let mut meta = pb.ctx.alloc_assert(
+            signature,
             None,
             "insufficient reads clause to read field",
             "well-formedness",
         );
+        meta.is_forced = signature.is_copy();
         body.push(BoogieCmd::Assert(meta, readable));
     }
     Some(ProcSpec {

@@ -781,14 +781,21 @@ fn verify_boogie_collecting_logs_with_deps(
             .push(vc_idx);
     }
 
+    let compiling = matches!(
+        opts.command,
+        Command::Run | Command::Build | Command::Test | Command::Translate
+    );
     for proc_decl in report_order::in_text_order(&boogie.procs, &rewritten.program, sources) {
-        // Dafny counts successes for source declarations. We still verify generated
-        // functions, keep their resource logs, and report any failures.
+        // Dafny's verify command omits refining iterators. Its compiler
+        // verifies their new declarations. Both paths must run all VCs
+        // here, retain the logs and report failures (see KNOWN_BUGS.md).
+        let program = &rewritten.program;
+        let is_refinement = program
+            .refining_iterator_origins
+            .contains_key(&proc_decl.span);
         let source_checks = usize::from(
-            !rewritten
-                .program
-                .generated_function_spans
-                .contains(&proc_decl.span),
+            !program.generated_function_spans.contains(&proc_decl.span)
+                && (compiling || !is_refinement),
         );
         let member_name = task_names::dafny_member_name(&rewritten.program, &proc_decl.name);
         diag_out.start_member(&member_name);
@@ -819,6 +826,20 @@ fn verify_boogie_collecting_logs_with_deps(
                 ));
             }
             continue;
+        };
+        // The compiler does not count a procedure whose only checks
+        // concern an inherited signature. These still have real VC plans.
+        let source_checks = if is_refinement
+            && compiling
+            && !proc_decl.has_call
+            && vc_idxs
+                .iter()
+                .flat_map(|&i| &vcs[i].assertions)
+                .all(|a| a.span.is_copy())
+        {
+            0
+        } else {
+            source_checks
         };
         // Each isolated assertion is a separate Dafny verification task.
         // Report those tasks in source order, even when an expression's
@@ -897,6 +918,8 @@ fn verify_boogie_collecting_logs_with_deps(
                             }
                             vc_errors += 1;
                             let mut diag = Diagnostic::error(meta.span, meta.diagnostic_message());
+                            diag.implicit_exit =
+                                compiling && meta.is_at_exit() && meta.span == proc_decl.body_start;
                             if let Some(rel) = meta.related {
                                 let rel_msg = meta
                                     .related_message

@@ -277,6 +277,9 @@ fn merge_item(
     }
     (pending.type_replacements).extend(out.replacements.into_iter().map(|r| (child, r)));
     pending.added_assignments.extend(out.added_assignments);
+    ctx.program
+        .refining_iterator_origins
+        .extend(out.refining_iterators);
     inherit_modules(ctx, pending, child, target);
     register(ctx, pending, item, &result, opts);
     merged.insert(child, result);

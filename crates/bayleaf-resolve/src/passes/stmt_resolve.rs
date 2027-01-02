@@ -455,7 +455,13 @@ fn resolve_iterator_body(ctx: &mut ResolverCtx, it: &crate::passes::decl_resolve
         .collect();
     if let Some(ch) = ctx.program.classes.iter_mut().find(|c| c.id == it.class_id) {
         ch.iterator_body = iter_body;
-        ch.iterator_body_span = it.decl.body.as_ref().map(|b| b.span);
+        // A normal fall-through is reported at the opening brace, including
+        // when the entire body is on one line.
+        ch.iterator_body_span = it
+            .decl
+            .body
+            .as_ref()
+            .map(|b| Span::new(b.span.file, b.span.start, b.span.start + 1));
         ch.iterator_yields = iter_yields;
     }
 }
