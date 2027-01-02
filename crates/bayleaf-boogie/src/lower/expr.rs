@@ -500,7 +500,10 @@ fn try_ground_seq_elem(
             if !matches!(expr, BoogieExpr::RealLit(_)) {
                 return None;
             }
-            (SeqLitKey::Real(norm), expr)
+            (
+                SeqLitKey::Real(norm),
+                BoogieExpr::app("LitReal", vec![expr]),
+            )
         }
         TypedExprKind::CharLit(s, raw_unit) => {
             let code = char_lit_code(ctx.opts, s, *raw_unit);
@@ -1604,7 +1607,7 @@ fn lower_literal_or_leaf<S: BuildHasher + Clone>(
             Ty::Fp64 => {
                 BoogieExpr::Fp64Lit(bayleaf_resolve::model::floats::fp_lit_bits64(s, false))
             }
-            _ => lower_real_lit(ctx, s),
+            _ => BoogieExpr::app("LitReal", vec![lower_real_lit(ctx, s)]),
         },
         TypedExprKind::ApproxLit { text, is_neg } => {
             match expr.ty.unwrap_newtype_and_subset_base() {
@@ -2082,9 +2085,9 @@ pub fn lower_expr<S: BuildHasher + Clone>(
             else_branch,
         } => {
             let lc = lower_expr(ctx, cond, env, fuel.clone());
-            let then_raw = lower_expr(ctx, then_branch, env, fuel.clone());
+            let then_raw = unwrap_lit_real(lower_expr(ctx, then_branch, env, fuel.clone()));
             let lt = ctx.coerce_to_expected_sort(then_raw, &then_branch.ty, &expr.ty);
-            let else_raw = lower_expr(ctx, else_branch, env, fuel);
+            let else_raw = unwrap_lit_real(lower_expr(ctx, else_branch, env, fuel));
             let le = ctx.coerce_to_expected_sort(else_raw, &else_branch.ty, &expr.ty);
             BoogieExpr::Ite(Box::new(lc), Box::new(lt), Box::new(le))
         }
@@ -2622,6 +2625,10 @@ fn lower_unary_expr<S: BuildHasher + Clone>(
         UnOp::Neg => match inner.ty.unwrap_newtype_and_subset_base() {
             Ty::Fp32 => BoogieExpr::app("fp32_neg", vec![li]),
             Ty::Fp64 => BoogieExpr::app("fp64_neg", vec![li]),
+            Ty::Real if is_lit_real(&li) => BoogieExpr::app(
+                "LitReal",
+                vec![BoogieExpr::Unary(BUnOp::Neg, Box::new(unwrap_lit_real(li)))],
+            ),
             _ => BoogieExpr::Unary(if is_bv { BUnOp::BvNeg } else { BUnOp::Neg }, Box::new(li)),
         },
         UnOp::BitNot => {
@@ -2946,6 +2953,7 @@ fn lower_collection_or_arith_binary(
             Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Union", vec![ll, lr]),
             Ty::Map(_, _) | Ty::IMap(_, _) => BoogieExpr::app("Map#Merge", vec![ll, lr]),
             Ty::Char => BoogieExpr::app("char#Plus", vec![ll, lr]),
+            _ if matches!(base_lty, Ty::Real) => real_arithmetic(BBinOp::Add, ll, lr),
             _ if matches!(base_lty, Ty::Fp32) => BoogieExpr::app("fp32_add", vec![ll, lr]),
             _ if matches!(base_lty, Ty::Fp64) => BoogieExpr::app("fp64_add", vec![ll, lr]),
             _ => BoogieExpr::bin(BBinOp::Add, unwrap_lit_int(ll), unwrap_lit_int(lr)),
@@ -2955,6 +2963,7 @@ fn lower_collection_or_arith_binary(
             Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Difference", vec![ll, lr]),
             Ty::Map(_, _) | Ty::IMap(_, _) => BoogieExpr::app("Map#Subtract", vec![ll, lr]),
             Ty::Char => BoogieExpr::app("char#Minus", vec![ll, lr]),
+            _ if matches!(base_lty, Ty::Real) => real_arithmetic(BBinOp::Sub, ll, lr),
             _ if matches!(base_lty, Ty::Fp32) => BoogieExpr::app("fp32_sub", vec![ll, lr]),
             _ if matches!(base_lty, Ty::Fp64) => BoogieExpr::app("fp64_sub", vec![ll, lr]),
             _ => BoogieExpr::bin(BBinOp::Sub, unwrap_lit_int(ll), unwrap_lit_int(lr)),
@@ -2964,14 +2973,14 @@ fn lower_collection_or_arith_binary(
             match lty {
                 Ty::Set(_) | Ty::ISet(_) => BoogieExpr::app("Set#Intersection", vec![ll, lr]),
                 Ty::MultiSet(_) => BoogieExpr::app("MultiSet#Intersection", vec![ll, lr]),
-                _ if matches!(base_lty, Ty::Real) => BoogieExpr::bin(BBinOp::Mul, ll, lr),
+                _ if matches!(base_lty, Ty::Real) => real_arithmetic(BBinOp::Mul, ll, lr),
                 _ if matches!(base_lty, Ty::Fp32) => BoogieExpr::app("fp32_mul", vec![ll, lr]),
                 _ if matches!(base_lty, Ty::Fp64) => BoogieExpr::app("fp64_mul", vec![ll, lr]),
                 _ => lower_int_mul(ll, lr, in_lit_unroll),
             }
         }
         BinOp::Div => match base_lty {
-            Ty::Real => BoogieExpr::bin(BBinOp::RealDiv, ll, lr),
+            Ty::Real => real_arithmetic(BBinOp::RealDiv, ll, lr),
             Ty::Fp32 => BoogieExpr::app("fp32_div", vec![ll, lr]),
             Ty::Fp64 => BoogieExpr::app("fp64_div", vec![ll, lr]),
             _ => {
@@ -7459,6 +7468,27 @@ fn lower_int_mod(lhs: BoogieExpr, rhs: BoogieExpr, in_lit_unroll: bool) -> Boogi
 
 fn unwrap_lit_int(expr: BoogieExpr) -> BoogieExpr {
     unwrap_lit_if(expr, |name| name == "LitInt")
+}
+
+fn is_lit_real(expr: &BoogieExpr) -> bool {
+    matches!(expr, BoogieExpr::App(name, _) if name == "LitReal")
+}
+
+fn unwrap_lit_real(expr: BoogieExpr) -> BoogieExpr {
+    unwrap_lit_if(expr, |name| name == "LitReal")
+}
+
+// TranslateBinaryExpr lifts the literal marker to the result only when
+// both operands are marked. This preserves the all-literal recursive
+// definition trigger at a call without marking symbolic arithmetic.
+fn real_arithmetic(op: BBinOp, lhs: BoogieExpr, rhs: BoogieExpr) -> BoogieExpr {
+    let literal = is_lit_real(&lhs) && is_lit_real(&rhs);
+    let value = BoogieExpr::bin(op, unwrap_lit_real(lhs), unwrap_lit_real(rhs));
+    if literal {
+        BoogieExpr::app("LitReal", vec![value])
+    } else {
+        value
+    }
 }
 
 fn unwrap_lit_if(mut expr: BoogieExpr, matches_wrapper: impl FnOnce(&str) -> bool) -> BoogieExpr {
