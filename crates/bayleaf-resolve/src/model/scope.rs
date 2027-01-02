@@ -305,6 +305,9 @@ pub struct ResolverCtx {
     /// and no use that needs a subset type, with their names. A value of such a variable has the
     /// base type.
     pub open_vars: HashMap<LocalId, Span>,
+    /// Empty collection displays with unresolved non-numeric arguments
+    /// before finalization, excluding parameters of the enclosing signature.
+    pub(crate) open_displays: HashSet<Span>,
     /// The open variables whose base type went into the type of another variable.
     pub used_open_vars: RefCell<HashSet<LocalId>>,
     /// See `ResolvedProgram::has_reading_functions`.
@@ -438,6 +441,7 @@ impl ResolverCtx {
             provisional_types: Vec::new(),
             inferred_locals: HashSet::new(),
             open_vars: HashMap::new(),
+            open_displays: HashSet::new(),
             used_open_vars: RefCell::new(HashSet::new()),
             has_reading_functions: std::cell::Cell::new(false),
             kept_vars: HashSet::new(),
@@ -1219,6 +1223,8 @@ pub struct LocalScope {
     /// The types of the yield parameters in the body of an iterator.
     pub yield_tys: Vec<Ty>,
     pub unannotated_locals: HashSet<LocalId>,
+    /// Untyped lambda parameters in the active scopes, including captures.
+    pub implicit_lambda_parameters: Vec<LocalId>,
     pub widened_locals: HashMap<LocalId, Ty>,
     /// The local variables whose uses choose the type arguments of their class.
     pub open_objects: HashSet<LocalId>,
@@ -1255,6 +1261,7 @@ impl LocalScope {
             return_vars: Vec::new(),
             yield_tys: Vec::new(),
             unannotated_locals: HashSet::new(),
+            implicit_lambda_parameters: Vec::new(),
             widened_locals: HashMap::new(),
             open_objects: HashSet::new(),
             object_types: HashMap::new(),

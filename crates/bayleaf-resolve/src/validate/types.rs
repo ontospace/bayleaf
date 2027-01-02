@@ -23,6 +23,7 @@ use crate::model::visitor::{HirVisitor, walk_expr, walk_pattern, walk_stmt};
 #[allow(clippy::too_many_lines)]
 pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opts: &DafnyOptions) {
     let mut diags: Vec<(Span, String)> = Vec::new();
+    let mut displays = HashSet::new();
     for s in &ctx.program.subsets {
         if !is_inc(pending, s.span) {
             let base = ctx.unifier.resolve(&s.base);
@@ -66,6 +67,7 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
             unifier: &ctx.unifier,
             type_system_refresh: ctx.type_system_refresh,
             param_proxies: &param_proxies,
+            displays: &mut displays,
             diags: &mut diags,
         };
         for cl in f.requires.iter().chain(&f.ensures) {
@@ -73,6 +75,9 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
         }
         for r in &f.reads {
             checker.visit_expr(r);
+        }
+        for d in &f.decreases {
+            checker.visit_decreases(d);
         }
         if let Some(b) = &f.body {
             checker.visit_expr(b);
@@ -99,10 +104,14 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
             unifier: &ctx.unifier,
             type_system_refresh: ctx.type_system_refresh,
             param_proxies: &param_proxies,
+            displays: &mut displays,
             diags: &mut diags,
         };
         for cl in m.requires.iter().chain(&m.ensures) {
             checker.visit_expr(&cl.expr);
+        }
+        for d in &m.decreases {
+            checker.visit_decreases(d);
         }
         if let Some(b) = &m.body {
             for s in b {
@@ -116,6 +125,7 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
         unifier: &ctx.unifier,
         type_system_refresh: ctx.type_system_refresh,
         param_proxies: &empty,
+        displays: &mut displays,
         diags: &mut diags,
     };
     let subsets = ctx.program.subsets.iter();
@@ -163,6 +173,7 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
                 unifier: &ctx.unifier,
                 type_system_refresh: ctx.type_system_refresh,
                 param_proxies: &empty,
+                displays: &mut displays,
                 diags: &mut diags,
             };
             checker.visit_expr(init);
@@ -172,12 +183,14 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
     for (sp, msg) in diags {
         ctx.error(sp, msg);
     }
+    ctx.open_displays = displays;
 }
 
 struct PreFinalizeChecker<'a> {
     unifier: &'a TypeUnifier,
     type_system_refresh: bool,
     param_proxies: &'a HashSet<u32>,
+    displays: &'a mut HashSet<Span>,
     diags: &'a mut Vec<(Span, String)>,
 }
 
@@ -280,6 +293,14 @@ impl HirVisitor for PreFinalizeChecker<'_> {
     }
 
     fn visit_expr(&mut self, expr: &TypedExpr) {
+        // The inferred element type can stay open even when a context
+        // determines the result, as with the cardinality of an empty set.
+        // Delay the message until inferred declarations have been checked.
+        if empty_display(expr)
+            && has_non_numeric_proxy_excluding(self.unifier, &expr.ty, self.param_proxies)
+        {
+            self.displays.insert(expr.span);
+        }
         match &expr.kind {
             TypedExprKind::Lambda { params, .. } => {
                 for p in params {
@@ -328,13 +349,6 @@ impl HirVisitor for PreFinalizeChecker<'_> {
                         "the type of this variable or expression is underspecified".to_owned(),
                     ));
                 }
-            }
-            TypedExprKind::Binary { op, left, right }
-                if matches!(op, BinOp::Eq | BinOp::Neq)
-                    && is_pure_empty_collection_expr(left)
-                    && is_pure_empty_collection_expr(right) =>
-            {
-                self.check_ty(&left.ty, left.span);
             }
             _ => {}
         }
@@ -449,13 +463,11 @@ fn has_non_numeric_proxy_excluding(
     }
 }
 
-fn is_pure_empty_collection_expr(expr: &TypedExpr) -> bool {
+fn empty_display(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::SeqDisplay(es)
         | TypedExprKind::MultiSetDisplay(es)
-        | TypedExprKind::SetDisplay { elems: es, .. } => {
-            es.iter().all(is_pure_empty_collection_expr)
-        }
+        | TypedExprKind::SetDisplay { elems: es, .. } => es.is_empty(),
         TypedExprKind::MapDisplay { entries, .. } => entries.is_empty(),
         _ => false,
     }

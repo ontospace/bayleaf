@@ -1232,10 +1232,10 @@ fn resolve_access_or_cast_expr(
         } => {
             let name = &member.name;
             let start = ctx.diagnostics.len();
-            let value = resolve_member_expr(ctx, scope, receiver, name, type_args, *span, expected);
             if !type_args.is_empty() {
                 ctx.member_tokens.insert(*span, member.span);
             }
+            let value = resolve_member_expr(ctx, scope, receiver, name, type_args, *span, expected);
             check_member_type_args(ctx, &value, type_args.len(), None, member.span, start);
             value
         }
@@ -1761,7 +1761,9 @@ pub fn resolve_frame(
     };
     // With `--referrers`, a constant is a location like a variable.
     let objects = objects_of_frame(ctx, &location.ty);
-    if matches!(objects, Ty::Proxy(id) if !ctx.unifier.is_numeric_proxy(id)) {
+    if matches!(objects, Ty::Proxy(id) if !ctx.unifier.is_numeric_proxy(id))
+        && !implicit_lambda_receiver(scope, &location)
+    {
         let _ = ctx.unifier.unify(&objects, &Ty::Object { nullable: true });
     }
     if let TypedExprKind::MemLoc {
@@ -3630,6 +3632,7 @@ fn resolve_lambda_expr(
     span: Span,
 ) -> TypedExpr {
     scope.push_frame();
+    let outer_params = scope.implicit_lambda_parameters.len();
     let mut r_params = Vec::with_capacity(params.len());
     for p in params {
         let id = ctx.alloc_local();
@@ -3641,6 +3644,9 @@ fn resolve_lambda_expr(
             ctx.unifier.fresh_proxy()
         };
         ctx.check_new_name(scope, "bound-variable", &p.name.name, p.name.span);
+        if p.ty.is_none() {
+            scope.implicit_lambda_parameters.push(id);
+        }
         scope.insert(
             p.name.name.clone(),
             LocalBinding {
@@ -3686,6 +3692,7 @@ fn resolve_lambda_expr(
         params: r_params.iter().map(|p| p.ty.clone()).collect(),
         ret: Box::new(ret),
     };
+    scope.implicit_lambda_parameters.truncate(outer_params);
     scope.pop_frame();
     TypedExpr {
         kind: TypedExprKind::Lambda {
@@ -5455,6 +5462,29 @@ fn datatype_member(
     })
 }
 
+fn implicit_lambda_receiver(scope: &LocalScope, rec: &TypedExpr) -> bool {
+    matches!(rec.kind, TypedExprKind::Local(id, _) if scope.implicit_lambda_parameters.contains(&id))
+}
+
+/// Member resolution sees constraints that have already been generated
+/// in the lambda, not the enclosing arrow type or a later binder use.
+fn unresolved_lambda_receiver(
+    ctx: &mut ResolverCtx,
+    scope: &LocalScope,
+    rec: &TypedExpr,
+    ty: &Ty,
+    span: Span,
+) -> bool {
+    if matches!(ty, Ty::Proxy(_)) && implicit_lambda_receiver(scope, rec) {
+        ctx.error(
+            span,
+            "type of the receiver is not fully determined at this program point",
+        );
+        return true;
+    }
+    false
+}
+
 fn resolve_member_on_resolved_rec(
     ctx: &mut ResolverCtx,
     scope: &LocalScope,
@@ -5468,6 +5498,16 @@ fn resolve_member_on_resolved_rec(
     {
         let _ = ctx.unifier.unify(&rec_ty, &Ty::Real);
         rec_ty = Ty::Real;
+    }
+    if matches!(rec_ty, Ty::Proxy(_)) {
+        let member = ctx
+            .member_tokens
+            .get(&span)
+            .copied()
+            .unwrap_or_else(|| last_name_span(span, member_name));
+        if unresolved_lambda_receiver(ctx, scope, &rec, &rec_ty, member) {
+            return err_expr(span);
+        }
     }
     let base_rec_ty = rec_ty.unwrap_newtype_and_subset_base().clone();
 
@@ -6614,6 +6654,9 @@ fn resolve_member_call_on_resolved_rec(
     spec: &CallTargetSpec<'_>,
 ) -> TypedExpr {
     let rec_ty = ctx.unifier.resolve(&rec.ty);
+    if unresolved_lambda_receiver(ctx, scope, &rec, &rec_ty, member.span) {
+        return err_expr(spec.span);
+    }
     if let Some(res) = resolve_arrow_or_bv_member_call(
         ctx,
         scope,
