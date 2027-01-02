@@ -13,7 +13,7 @@ pub use doo::{
 };
 pub use facts::program_facts;
 pub use format::format_dafny_source;
-pub use lexer::lex;
+pub use lexer::{lex, source_ranges};
 pub use loader::{
     LoadResult, LoadedUnit, decode_source_text, has_errors, line_starts, load_program_in_memory,
     load_program_with_includes, read_source_text,

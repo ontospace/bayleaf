@@ -221,6 +221,11 @@ export function solveSmt2(smt2, opts) {
   return runNative("solveSmt2", smt2, opts)
 }
 
+/** List comment and literal ranges with half-open JavaScript offsets. */
+export function sourceRanges(source) {
+  return JSON.parse(loadAddonSync().sourceRanges(source))
+}
+
 /**
  * Parse an in-memory Dafny file and describe its members, specifications, proof statements and
  * attributes. Like `z3Version`, this needs an addon that is already on disk.

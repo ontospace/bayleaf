@@ -513,6 +513,14 @@ pub fn program_facts(
     execute_program_facts(source, filename, opts_json.as_deref()).map_err(Error::from_reason)
 }
 
+/// List lexer ranges in JavaScript UTF-16 coordinates, including comments.
+#[napi]
+#[must_use]
+#[allow(clippy::needless_pass_by_value)] // N-API hands us an owned UTF-8 string.
+pub fn source_ranges(source: String) -> String {
+    bayleaf_syntax::source_ranges(&source)
+}
+
 /// Return the bundled Z3 version string.
 #[napi]
 #[must_use]

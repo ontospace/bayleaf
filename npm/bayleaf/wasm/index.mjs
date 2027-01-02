@@ -178,6 +178,11 @@ export function analyzeProject(files, entryFile = "main.dfy", opts = {}) {
   return JSON.parse(call(glue.analyze_project, [JSON.stringify(files), entryFile, JSON.stringify(opts)]))
 }
 
+/** List comment and literal ranges with half-open JavaScript offsets. */
+export function sourceRanges(source) {
+  return JSON.parse(call(glue.source_ranges, [source]))
+}
+
 /**
  * Parse an in-memory Dafny file and describe its members, specifications, proof statements and
  * attributes.

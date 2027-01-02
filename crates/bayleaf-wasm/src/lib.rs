@@ -668,6 +668,13 @@ pub fn analyze_project(files_json: &str, entry_file: &str, opts_json: &str) -> S
     }
 }
 
+/// List lexer ranges in JavaScript UTF-16 coordinates, including comments.
+#[wasm_bindgen]
+#[must_use]
+pub fn source_ranges(source: &str) -> String {
+    bayleaf_syntax::source_ranges(source)
+}
+
 /// Parse an in-memory Dafny source and describe its members, specifications, proof statements
 /// and attributes. See [`bayleaf_syntax::program_facts`] for the JSON.
 ///

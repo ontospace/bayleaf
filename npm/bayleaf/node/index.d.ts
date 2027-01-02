@@ -139,6 +139,15 @@ export type BayleafProgramFacts = {
   /** All attributes in the source, also those of the members. */
   attributes: BayleafFactsAttribute[]
 }
+/** Exclusive end, in JavaScript UTF-16 code units. */
+export type SourceRange = {
+  kind: "line-comment" | "block-comment" | "string" | "verbatim-string" | "char"
+  start: number
+  end: number
+}
+/** Lex comments and literal ranges, including in incomplete source fragments. */
+export function sourceRanges(source: string): SourceRange[]
+
 /** A source with errors has diagnostics and no facts. */
 export type BayleafProgramFactsResult = BayleafProgramFacts | { ok: false; diagnostics: BayleafDiagnostic[] }
 

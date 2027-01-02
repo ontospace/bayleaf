@@ -10,6 +10,32 @@ pub fn lex(file: FileId, text: &str, unicode_char: bool) -> (Vec<Token>, Vec<Dia
     (lexer.tokens, lexer.diagnostics)
 }
 
+/// Return a JSON array of comment, string, and character ranges in source
+/// order.
+///
+/// The half-open offsets count UTF-16 code units, like JS slice.
+/// This also works on fragments. It makes no claim about syntax validity.
+///
+/// # Panics
+/// If the lexer violates its internal range or character boundary invariants.
+#[must_use]
+pub fn source_ranges(source: &str) -> String {
+    let mut lexer = Lexer::new(FileId(0), source, true);
+    lexer.ranges = Some(Ranges::default());
+    lexer.run();
+    let ranges = lexer.ranges.expect("range collection enabled");
+    format!("[{}]", ranges.json)
+}
+
+/// Only requested by tooling. Translate each byte interval once, including
+/// the gap before it, so strings at the end of a large file cost O(n) total.
+#[derive(Default)]
+struct Ranges {
+    byte: usize,
+    utf16: usize,
+    json: String,
+}
+
 struct Lexer<'a> {
     file: FileId,
     text: &'a str,
@@ -19,6 +45,7 @@ struct Lexer<'a> {
     unicode_char: bool,
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
+    ranges: Option<Ranges>,
 }
 
 impl<'a> Lexer<'a> {
@@ -33,6 +60,38 @@ impl<'a> Lexer<'a> {
             unicode_char,
             tokens: Vec::with_capacity(text.len() / 5 + 1),
             diagnostics: Vec::new(),
+            ranges: None,
+        }
+    }
+
+    fn record_range(&mut self, kind: &'static str, byte_start: usize) {
+        use std::fmt::Write as _;
+
+        if let Some(ranges) = &mut self.ranges {
+            let start = ranges.utf16
+                + self
+                    .text
+                    .get(ranges.byte..byte_start)
+                    .expect("gap on character boundaries")
+                    .encode_utf16()
+                    .count();
+            let end = start
+                + self
+                    .text
+                    .get(byte_start..self.pos)
+                    .expect("token on character boundaries")
+                    .encode_utf16()
+                    .count();
+            if !ranges.json.is_empty() {
+                ranges.json.push(',');
+            }
+            write!(
+                ranges.json,
+                r#"{{"kind":"{kind}","start":{start},"end":{end}}}"#
+            )
+            .expect("write range to String");
+            ranges.byte = self.pos;
+            ranges.utf16 = end;
         }
     }
 
@@ -82,10 +141,13 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
+            let start = self.pos;
+
             // Line comment `//`; a lone CR is a line end too.
             if b == b'/' && self.peek(1) == Some(b'/') {
                 self.pos += 2;
                 self.eat_while(|c| !matches!(c, b'\n' | b'\r'));
+                self.record_range("line-comment", start);
                 continue;
             }
 
@@ -104,18 +166,21 @@ impl<'a> Lexer<'a> {
                         self.pos += 1;
                     }
                 }
+                self.record_range("block-comment", start);
                 continue;
             }
 
             // Verbatim string `@"..."`
             if b == b'@' && self.peek(1) == Some(b'"') {
                 self.lex_verbatim_string();
+                self.record_range("verbatim-string", start);
                 continue;
             }
 
             // Regular string `"..."`
             if b == b'"' {
                 self.lex_string();
+                self.record_range("string", start);
                 continue;
             }
 
@@ -136,7 +201,6 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            let start = self.pos;
             if let Some((len, kind)) = self.match_operator(b) {
                 self.pos += len;
                 self.push(kind, start, self.pos);
@@ -366,6 +430,7 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
             self.push_escape_errors(start, &value);
             let raw_unit = value.utf16_units.and_then(|u| u.first().copied());
+            self.record_range("char", start);
             self.push(TokenKind::CharLit(value.text, raw_unit), start, self.pos);
             return;
         }
@@ -506,6 +571,23 @@ mod tests {
     use bayleaf_core::SourceMap;
 
     use super::*;
+
+    #[test]
+    fn source_ranges_use_utf16_and_distinguish_ticks_and_nested_comments() {
+        let input = "\u{feff}x' /*😀/*x*/y*/\"//\" 'z' //🎨\r\n@\"a\"\"b\nc\" /* end";
+        assert_eq!(
+            source_ranges(input),
+            concat!(
+                r#"[{"kind":"block-comment","start":4,"end":16},"#,
+                r#"{"kind":"string","start":16,"end":20},"#,
+                r#"{"kind":"char","start":21,"end":24},"#,
+                r#"{"kind":"line-comment","start":25,"end":29},"#,
+                r#"{"kind":"verbatim-string","start":31,"end":40},"#,
+                r#"{"kind":"block-comment","start":41,"end":47}]"#
+            )
+        );
+        assert_eq!(source_ranges("'x'longer name'"), "[]");
+    }
 
     #[test]
     fn nested_block_comments_and_unicode_modes() {

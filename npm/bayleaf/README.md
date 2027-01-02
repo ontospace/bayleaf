@@ -68,6 +68,8 @@ A program can also be too large for the 4 GB of WebAssembly memory. Then the fun
 
 ## Program facts
 
+Both the native and WebAssembly packages export `sourceRanges(source)`. The Dafny lexer returns comments, strings, verbatim strings and character literals in source order. Each entry has a `kind` and half-open UTF-16 offsets `start` and `end`. Use `source.slice(start, end)` to read the original text. Ranges also work on incomplete fragments. Use `programFacts` to check whether a source parses.
+
 `programFacts` parses a source and describes it, for tools that look for assumptions and empty proofs. It is in `@ontoapp/bayleaf` and in `@ontoapp/bayleaf/node`. All facts come from the syntax tree, so comments and strings have no effect.
 
 ```ts

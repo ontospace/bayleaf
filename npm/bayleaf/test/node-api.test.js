@@ -7,6 +7,7 @@ import {
   isNativeAddonAvailable,
   programFacts,
   solveSmt2,
+  sourceRanges,
   verifyDafny,
   z3Version,
 } from "../node/index.mjs"
@@ -25,6 +26,18 @@ assert.ok(/\d+\.\d+/.test(z3Ver), `unexpected z3Version(): ${z3Ver}`)
 
 const blVer = bayleafVersion()
 assert.ok(blVer.startsWith(pkg.version), `expected bayleafVersion() to start with ${pkg.version}, got: ${blVer}`)
+
+const fragment = "x' /*🎨 /* nested */ */ print @\"😀\"\"ok\"; // tail\r\n'z' \"/*\""
+assert.deepEqual(
+  sourceRanges(fragment).map(({ kind, start, end }) => [kind, fragment.slice(start, end)]),
+  [
+    ["block-comment", "/*🎨 /* nested */ */"],
+    ["verbatim-string", '@"😀""ok"'],
+    ["line-comment", "// tail"],
+    ["char", "'z'"],
+    ["string", '"/*"'],
+  ]
+)
 
 // programFacts: facts from the syntax tree, and none for a source with errors
 const facts = programFacts('lemma {:axiom} L() requires false /* assume */\nmethod M() { { assume false; } print "assume"; }')
