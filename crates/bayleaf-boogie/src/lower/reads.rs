@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use bayleaf_core::Span;
 use bayleaf_resolve::{DefId, FunctionHir, LocalId, MethodHir, Ty, TypedExpr, TypedExprKind};
+use bayleaf_syntax::{BinOp, FunctionKind, MethodKind};
 
 use super::LowerCtx;
 use super::expr::{
@@ -25,8 +26,9 @@ pub struct ReadsFrame {
     entry_heap: Option<BoogieExpr>,
     /// The frame of `reads *`.
     includes_all: bool,
-    /// Lambda diagnostics refer to the local reads clause.
-    is_lambda: bool,
+    /// The clause to which a failing access belongs. A default argument
+    /// has no such scope.
+    scope: Option<ReadScope>,
 }
 
 /// A function in a frame: all that it reads for an argument (`f.reads`), or all its results.
@@ -217,7 +219,113 @@ fn function_of_reads(frame: &TypedExpr) -> Option<&TypedExpr> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReadScope {
+    Function(FunctionKind),
+    Method(MethodKind),
+    Lambda,
+}
+
+impl ReadScope {
+    fn designator(self) -> &'static str {
+        match self {
+            Self::Function(kind) => match kind {
+                FunctionKind::Function | FunctionKind::FunctionMethod => "function",
+                FunctionKind::Predicate | FunctionKind::PredicateMethod => "predicate",
+                FunctionKind::TwostateFunction => "twostate function",
+                FunctionKind::TwostatePredicate => "twostate predicate",
+                FunctionKind::LeastPredicate => "least predicate",
+                FunctionKind::GreatestPredicate => "greatest predicate",
+            },
+            Self::Method(kind) => match kind {
+                MethodKind::Method => "method",
+                MethodKind::Constructor => "constructor",
+                MethodKind::Lemma => "lemma",
+                MethodKind::TwostateLemma => "twostate lemma",
+                MethodKind::GreatestLemma => "greatest lemma",
+                MethodKind::LeastLemma => "least lemma",
+            },
+            Self::Lambda => "lambda",
+        }
+    }
+}
+
+/// A source-level receiver for ReadFrameSubset advice. Retain an explicit
+/// `this`, while the implicit receiver shares the span of its own field.
+fn read_path(e: &TypedExpr) -> Option<String> {
+    match &e.kind {
+        TypedExprKind::This => Some("this".to_owned()),
+        TypedExprKind::Local(_, name) | TypedExprKind::IntLit(name) => Some(name.clone()),
+        TypedExprKind::FieldRead {
+            receiver, field, ..
+        }
+        | TypedExprKind::DatatypeDestructor {
+            receiver,
+            field_name: field,
+            ..
+        } => {
+            if matches!(receiver.kind, TypedExprKind::This) && e.span == receiver.span {
+                Some(field.clone())
+            } else {
+                Some(format!("{}.{field}", read_path(receiver)?))
+            }
+        }
+        TypedExprKind::Index { receiver, indices } => {
+            let args = indices.iter().map(read_path).collect::<Option<Vec<_>>>()?;
+            Some(format!("{}[{}]", read_path(receiver)?, args.join(", ")))
+        }
+        TypedExprKind::Slice {
+            receiver,
+            start,
+            end,
+        } => {
+            let bound =
+                |arg: Option<&TypedExpr>| arg.map_or_else(|| Some(String::new()), read_path);
+            Some(format!(
+                "{}[{}..{}]",
+                read_path(receiver)?,
+                bound(start.as_deref())?,
+                bound(end.as_deref())?
+            ))
+        }
+        TypedExprKind::Binary { op, left, right } => {
+            let op = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Mod => "%",
+                _ => return None,
+            };
+            let operand = |a: &TypedExpr| {
+                let value = read_path(a)?;
+                Some(if matches!(a.kind, TypedExprKind::Binary { .. }) {
+                    format!("({value})")
+                } else {
+                    value
+                })
+            };
+            Some(format!("{} {op} {}", operand(left)?, operand(right)?))
+        }
+        _ => None,
+    }
+}
+
 impl ReadsFrame {
+    pub(super) fn of_function<S: BuildHasher + Clone>(
+        ctx: &mut LowerCtx<'_>,
+        f: &FunctionHir,
+        env: &HashMap<LocalId, BoogieExpr, S>,
+    ) -> Self {
+        let mut frame = if f.reads_star {
+            Self::all()
+        } else {
+            Self::new(ctx, &f.reads, f.enclosing_datatype, env, None)
+        };
+        frame.scope = Some(ReadScope::Function(f.kind));
+        frame
+    }
+
     pub(super) fn of_lambda<S: BuildHasher + Clone>(
         ctx: &mut LowerCtx<'_>,
         reads: &[TypedExpr],
@@ -225,41 +333,55 @@ impl ReadsFrame {
         fuel: Option<&BoogieExpr>,
     ) -> Self {
         Self {
-            is_lambda: true,
+            scope: Some(ReadScope::Lambda),
             ..Self::new(ctx, reads, None, env, fuel)
         }
     }
 
-    /// The advice in Dafny's ReadFrameSubset for a field access in a lambda.
-    pub(super) fn field_error(&self, receiver: &TypedExpr, field: &str) -> String {
-        fn path(e: &TypedExpr) -> Option<String> {
-            match &e.kind {
-                TypedExprKind::This => Some("this".to_owned()),
-                TypedExprKind::Local(_, name) => Some(name.clone()),
-                TypedExprKind::FieldRead {
-                    receiver, field, ..
-                }
-                | TypedExprKind::DatatypeDestructor {
-                    receiver,
-                    field_name: field,
-                    ..
-                } => Some(format!("{}.{field}", path(receiver)?)),
-                _ => None,
+    /// Dafny's ReadFrameSubset uses the original access path and the
+    /// innermost frame, including a lambda's own frame, in its advice.
+    pub(super) fn access_error(&self, expr: &TypedExpr) -> String {
+        let (kind, receiver, field) = match &expr.kind {
+            TypedExprKind::FieldRead {
+                receiver, field, ..
+            } => ("field", receiver, Some(field)),
+            TypedExprKind::Index { receiver, .. } => ("array element", receiver, None),
+            TypedExprKind::Slice { receiver, .. } => {
+                ("the indicated range of array elements", receiver, None)
             }
-        }
-        let message = "insufficient reads clause to read field";
-        let Some(object) = self.is_lambda.then(|| path(receiver)).flatten() else {
-            return message.to_owned();
+            _ => unreachable!("field or array access"),
         };
-        let extract = if self.items.is_empty() && self.functions.is_empty() {
-            format!(
-                "extracting {object}.{field} to a local variable before the lambda expression, or "
-            )
+        let message = format!("insufficient reads clause to read {kind}");
+        let Some(scope) = self.scope else {
+            let what = if field.is_some() {
+                "Mutable fields"
+            } else {
+                "Array elements"
+            };
+            return format!(
+                "{message}; {what} cannot be accessed within certain scopes, such as default values, the right-hand side of constants, or co-recursive calls"
+            );
+        };
+        let Some(object) = read_path(receiver) else {
+            return message;
+        };
+        let lambda = matches!(scope, ReadScope::Lambda);
+        let extraction = if lambda
+            && self.items.is_empty()
+            && self.functions.is_empty()
+            && let Some(path) = read_path(expr)
+        {
+            format!("extracting {path} to a local variable before the lambda expression, or ")
         } else {
             String::new()
         };
+        let specific = match field {
+            Some(field) if !lambda => format!(" or 'reads {object}`{field}'"),
+            _ => String::new(),
+        };
         format!(
-            "{message}; Consider {extract}adding 'reads {object}' in the enclosing lambda specification for resolution"
+            "{message}; Consider {extraction}adding 'reads {object}'{specific} in the enclosing {} specification for resolution",
+            scope.designator()
         )
     }
 
@@ -312,6 +434,7 @@ impl ReadsFrame {
         let mut frame = Self::new(ctx, &method.reads, method.enclosing_datatype, env, None);
         ctx.cur_heap = heap;
         frame.entry_heap = Some(entry_heap);
+        frame.scope = Some(ReadScope::Method(method.kind));
         Some(Rc::new(frame))
     }
 

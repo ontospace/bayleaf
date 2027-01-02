@@ -9752,13 +9752,6 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                     out,
                 );
             }
-            if let Some(frame) = ctx.cur_reads_frames.clone() {
-                out.push(WfItem::Reads(
-                    expr.span,
-                    "insufficient reads clause to read array element".to_owned(),
-                    frame.includes(ctx, &lr, FrameTarget::WholeObject),
-                ));
-            }
             let mut all_bounds = BoogieExpr::BoolLit(true);
             for (d, idx_e) in indices.iter().enumerate() {
                 let li = lower_expr(ctx, idx_e, env, None);
@@ -9770,6 +9763,13 @@ fn wf_index_expr<S: BuildHasher + Clone>(
                     bounds_d.clone(),
                 ));
                 all_bounds = BoogieExpr::and(all_bounds, bounds_d);
+            }
+            if let Some(frame) = ctx.cur_reads_frames.clone() {
+                out.push(WfItem::Reads(
+                    expr.span,
+                    frame.access_error(expr),
+                    frame.includes(ctx, &lr, FrameTarget::WholeObject),
+                ));
             }
             let val = lower_expr(ctx, expr, env, fuel.cloned());
             let mut guard = BoogieExpr::and(
@@ -9819,42 +9819,55 @@ fn wf_slice_expr<S: BuildHasher + Clone>(
     let end = end.as_deref();
     wf_expr_inner(ctx, receiver, env, current_fn, fuel, out);
     let lr = lower_expr(ctx, receiver, env, None);
-    let len = if matches!(receiver.ty.unwrap_subset_base(), Ty::Array { .. }) {
+    let array = matches!(receiver.ty.unwrap_subset_base(), Ty::Array { .. });
+    let len = if array {
         wf_non_null_assert(receiver.span, lr.clone(), out);
-        if let Some(frame) = ctx.cur_reads_frames.clone() {
-            out.push(WfItem::Reads(
-                expr.span,
-                "insufficient reads clause to read array element".to_owned(),
-                frame.includes(ctx, &lr, FrameTarget::WholeObject),
-            ));
-        }
-        BoogieExpr::app("_System.array.Length", vec![lr])
+        BoogieExpr::app("_System.array.Length", vec![lr.clone()])
     } else {
-        BoogieExpr::app("Seq#Length", vec![lr])
+        BoogieExpr::app("Seq#Length", vec![lr.clone()])
     };
-    if let Some(lo) = start {
-        wf_expr_inner(ctx, lo, env, current_fn, fuel, out);
-        let l_lo = lower_expr(ctx, lo, env, None);
-        out.push(WfItem::Assert(
-            expr.span,
-            "lower bound out of range".to_owned(),
-            BoogieExpr::and(
-                BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), l_lo.clone()),
-                BoogieExpr::bin(BBinOp::Le, l_lo, len.clone()),
-            ),
-        ));
-    }
-    if let Some(hi) = end {
+    let lower = start.map_or_else(
+        || BoogieExpr::int(0),
+        |lo| {
+            wf_expr_inner(ctx, lo, env, current_fn, fuel, out);
+            let l_lo = lower_expr(ctx, lo, env, None);
+            out.push(WfItem::Assert(
+                expr.span,
+                "lower bound out of range".to_owned(),
+                BoogieExpr::and(
+                    BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), l_lo.clone()),
+                    BoogieExpr::bin(BBinOp::Le, l_lo.clone(), len.clone()),
+                ),
+            ));
+            l_lo
+        },
+    );
+    let upper = if let Some(hi) = end {
         wf_expr_inner(ctx, hi, env, current_fn, fuel, out);
         let l_hi = lower_expr(ctx, hi, env, None);
-        let base_cond = start.map_or_else(
-            || BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), l_hi.clone()),
-            |lo| BoogieExpr::bin(BBinOp::Le, lower_expr(ctx, lo, env, None), l_hi.clone()),
-        );
+        let what = if array { "array" } else { "sequence" };
         out.push(WfItem::Assert(
             expr.span,
-            "upper bound out of range".to_owned(),
-            BoogieExpr::and(base_cond, BoogieExpr::bin(BBinOp::Le, l_hi, len)),
+            format!("upper bound below lower bound or above length of {what}"),
+            BoogieExpr::and(
+                BoogieExpr::bin(BBinOp::Le, lower.clone(), l_hi.clone()),
+                BoogieExpr::bin(BBinOp::Le, l_hi.clone(), len),
+            ),
+        ));
+        l_hi
+    } else {
+        len
+    };
+    if array && let Some(frame) = ctx.cur_reads_frames.clone() {
+        // Every index in [lower, upper) must be readable. For a whole-array
+        // frame this reduces to membership whenever the range is non-empty.
+        out.push(WfItem::Reads(
+            expr.span,
+            frame.access_error(expr),
+            BoogieExpr::implies(
+                BoogieExpr::bin(BBinOp::Lt, lower, upper),
+                frame.includes(ctx, &lr, FrameTarget::WholeObject),
+            ),
         ));
     }
 }
@@ -11417,7 +11430,7 @@ fn wf_expr_inner_heap<S: BuildHasher + Clone>(
                 let name = ctx.resolve_field_boogie_name(*owner, &receiver.ty, field);
                 out.push(WfItem::Reads(
                     expr.span,
-                    frame.field_error(receiver, field),
+                    frame.access_error(expr),
                     frame.includes(ctx, &lr, FrameTarget::Field(&name)),
                 ));
             }

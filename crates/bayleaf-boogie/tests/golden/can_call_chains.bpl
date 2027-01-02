@@ -357,7 +357,7 @@ procedure {:verboseName "ReadsCell (well-formedness)"} CheckWellformed$$_module.
   assume ((v_6 != null) && (dtype(v_6) == 0));
   assume ((v_6 == null) || Unbox_Bool(read($Heap, v_6, alloc)));
   assert {:msg "target object could not be proved to be non-null"} (v_6 != null);
-  assert {:msg "insufficient reads clause to read field"} true;
+  assert {:msg "insufficient reads clause to read field; Consider adding 'reads c' or 'reads c`data' in the enclosing predicate specification for resolution"} true;
   res_5 := (LitInt(0) < Unbox_Int(read($Heap, v_6, _module.Cell.data)));
   assume (_module.__default.ReadsCell($Heap, v_6) == res_5);
 }
@@ -487,7 +487,7 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   assume (!((v_83 == null)) ==> _module.__default.ReadsCell#canCall($Heap, v_83));
   if ((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83))) {
     assert {:msg "target object could not be proved to be non-null"} (v_82 != null);
-    assert {:msg "insufficient reads clause to read field"} true;
+    assert {:msg "insufficient reads clause to read field; Consider adding 'reads c' or 'reads c`data' in the enclosing predicate specification for resolution"} true;
   }
   assume (!((v_83 == null)) ==> _module.__default.ReadsCell#canCall($Heap, v_83));
   assume (((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) ==> ((v_82 == null) || Unbox_Bool(read($Heap, v_82, alloc))));
@@ -495,12 +495,12 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   assume (!((v_83 == null)) ==> (_module.__default.ReadsCell#canCall($Heap, v_83) && (_module.__default.ReadsCell($Heap, v_83) ==> ((v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> _module.__default.ReadsCell#canCall($Heap, v_82)))));
   if ((((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.ReadsCell($Heap, v_82))) {
     assert {:msg "target object could not be proved to be non-null"} (v_82 != null);
-    assert {:msg "insufficient reads clause to read field"} true;
+    assert {:msg "insufficient reads clause to read field; Consider adding 'reads c' or 'reads c`data' in the enclosing predicate specification for resolution"} true;
   }
   assume (!((v_83 == null)) ==> (_module.__default.ReadsCell#canCall($Heap, v_83) && (_module.__default.ReadsCell($Heap, v_83) ==> ((v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_82) && (_module.__default.ReadsCell($Heap, v_82) ==> _module.__default.P#canCall(Unbox_Int(read($Heap, v_82, _module.Cell.data)))))))));
   if (((((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.ReadsCell($Heap, v_82)) && _module.__default.P(Unbox_Int(read($Heap, v_82, _module.Cell.data))))) {
     assert {:msg "target object could not be proved to be non-null"} (v_83 != null);
-    assert {:msg "insufficient reads clause to read field"} true;
+    assert {:msg "insufficient reads clause to read field; Consider adding 'reads d' or 'reads d`data' in the enclosing predicate specification for resolution"} true;
   }
   assume (!((v_83 == null)) ==> (_module.__default.ReadsCell#canCall($Heap, v_83) && (_module.__default.ReadsCell($Heap, v_83) ==> ((v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_82) && (_module.__default.ReadsCell($Heap, v_82) ==> (_module.__default.P#canCall(Unbox_Int(read($Heap, v_82, _module.Cell.data))) && (_module.__default.P(Unbox_Int(read($Heap, v_82, _module.Cell.data))) ==> _module.__default.P#canCall(Unbox_Int(read($Heap, v_83, _module.Cell.data)))))))))));
   res_40 := (((((!((v_83 == null)) && _module.__default.ReadsCell($Heap, v_83)) && (v_84 < Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.ReadsCell($Heap, v_82)) && _module.__default.P(Unbox_Int(read($Heap, v_82, _module.Cell.data)))) && _module.__default.P(Unbox_Int(read($Heap, v_83, _module.Cell.data))));
@@ -524,7 +524,7 @@ procedure {:verboseName "TwoState (well-formedness)"} CheckWellformed$$_module._
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> _module.__default.ReadsCell#canCall($Heap, v_85));
   if (((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && _module.__default.ReadsCell($Heap, v_85))) {
     assert {:msg "target object could not be proved to be non-null"} (v_85 != null);
-    assert {:msg "insufficient reads clause to read field"} true;
+    assert {:msg "insufficient reads clause to read field; Consider adding 'reads c' or 'reads c`data' in the enclosing twostate predicate specification for resolution"} true;
   }
   assume ((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) ==> (_module.__default.ReadsCell#canCall($Heap, v_85) && (_module.__default.ReadsCell($Heap, v_85) ==> _module.__default.P#canCall(Unbox_Int(read($Heap, v_85, _module.Cell.data))))));
   if ((((v_86 < Unbox_Int(read($Heap_old, v_85, _module.Cell.data))) && _module.__default.ReadsCell($Heap, v_85)) && _module.__default.P(Unbox_Int(read($Heap, v_85, _module.Cell.data))))) {

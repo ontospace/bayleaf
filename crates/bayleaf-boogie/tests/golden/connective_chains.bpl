@@ -914,13 +914,13 @@ procedure {:verboseName "Heap (well-formedness)"} CheckWellformed$$_module.__def
   assume (forall $idx_0: int :: { Seq#Index(v_76, $idx_0) } (((0 <= $idx_0) && ($idx_0 < Seq#Length(v_76))) ==> (Box_Int(Unbox_Int(Seq#Index(v_76, $idx_0))) == Seq#Index(v_76, $idx_0))));
   if (!((v_75 == null))) {
     assert {:msg "target object could not be proved to be non-null"} (v_75 != null);
-    assert {:msg "insufficient reads clause to read field"} true;
+    assert {:msg "insufficient reads clause to read field; Consider adding 'reads d' or 'reads d`data' in the enclosing predicate specification for resolution"} true;
   }
   if ((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data))))) {
     assert {:msg "target object could not be proved to be non-null"} (v_74 != null);
-    assert {:msg "insufficient reads clause to read field"} true;
+    assert {:msg "insufficient reads clause to read field; Consider adding 'reads c' or 'reads c`data' in the enclosing predicate specification for resolution"} true;
     assert {:msg "target object could not be proved to be non-null"} (v_75 != null);
-    assert {:msg "insufficient reads clause to read field"} true;
+    assert {:msg "insufficient reads clause to read field; Consider adding 'reads d' or 'reads d`data' in the enclosing predicate specification for resolution"} true;
     assert {:msg "possible division by zero"} (Unbox_Int(read($Heap, v_75, _module.Cell.data)) != 0);
   }
   if (((!((v_75 == null)) && (v_77 < Unbox_Int(read($Heap, v_75, _module.Cell.data)))) && (LitInt(0) < Div(Unbox_Int(read($Heap, v_74, _module.Cell.data)), Unbox_Int(read($Heap, v_75, _module.Cell.data)))))) {
@@ -952,7 +952,7 @@ procedure {:verboseName "TwoState (well-formedness)"} CheckWellformed$$_module._
   assert {:msg "receiver could not be proved to be allocated in the state in which its fields are accessed"} ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc)));
   if ((v_80 < Unbox_Int(read($Heap_old, v_78, _module.Cell.data)))) {
     assert {:msg "target object could not be proved to be non-null"} (v_78 != null);
-    assert {:msg "insufficient reads clause to read field"} true;
+    assert {:msg "insufficient reads clause to read field; Consider adding 'reads c' or 'reads c`data' in the enclosing twostate predicate specification for resolution"} true;
     assert {:msg "target object could not be proved to be non-null"} (v_78 != null);
     assert {:msg "receiver could not be proved to be allocated in the state in which its fields are accessed"} ((v_78 == null) || Unbox_Bool(read($Heap_old, v_78, alloc)));
     assert {:msg "possible division by zero"} (Unbox_Int(read($Heap_old, v_78, _module.Cell.data)) != 0);

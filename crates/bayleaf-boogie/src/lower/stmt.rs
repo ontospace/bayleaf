@@ -10,7 +10,7 @@ use bayleaf_resolve::{
     SpecKind, Ty, TypeParamHir, TypedAssignLhs, TypedAssignRhs, TypedDecreases, TypedExpr,
     TypedExprKind, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
 };
-use bayleaf_syntax::BinOp;
+use bayleaf_syntax::{BinOp, FunctionKind};
 
 use crate::ir::ast::{
     AssertMeta, BBinOp, BoogieCmd, BoogieExpr, BoogieProc, BoogieSort, CALL_PRECONDITION,
@@ -1182,13 +1182,15 @@ fn build_reads_frame_set<S: BuildHasher + Clone>(
     let mut set_exprs = Vec::new();
     let mut ref_exprs = Vec::new();
     for r in reads {
-        let lr = lower_expr(ctx, r, env, None);
-        let is_ref = match r.ty.unwrap_newtype_and_subset_base() {
+        // A frame field selects the object, not the (object, field) pair, in
+        // the default decreases tuple (InferDecreasesClause.FrameToObjectSet).
+        let (lr, ty) = lower_frame_expr(ctx, r, env, None);
+        let is_ref = match ty.unwrap_newtype_and_subset_base() {
             Ty::Set(_) | Ty::ISet(_) => {
                 set_exprs.push(lr);
                 continue;
             }
-            _ => ctx.is_ref_ty(&r.ty),
+            _ => ctx.is_ref_ty(&ty),
         };
         if is_ref {
             ref_exprs.push(lr);
@@ -1598,11 +1600,7 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
         &env,
     )
     .map(std::rc::Rc::new);
-    let reads_frame = if f.reads_star {
-        ReadsFrame::all()
-    } else {
-        ReadsFrame::new(ctx, &f.reads, f.enclosing_datatype, &env, None)
-    };
+    let reads_frame = ReadsFrame::of_function(ctx, f, &env);
     ctx.cur_reads_frames = Some(Rc::new(reads_frame));
     if uses_heap {
         ctx.cur_reads_star_star = f.reads_star_star;
@@ -1681,6 +1679,33 @@ pub fn emit_proc_wf(ctx: &mut LowerCtx<'_>, f: &FunctionHir) {
     check_concurrent_fn(ctx, f, &env, &mut body);
     // Dafny does not check the `reads` clause for the `decreases` clause.
     let reads_frames = ctx.cur_reads_frames.take();
+    if f.decreases.is_empty()
+        && !f.reads_star
+        && !matches!(
+            f.kind,
+            FunctionKind::GreatestPredicate | FunctionKind::LeastPredicate
+        )
+    {
+        // The first inferred component is the union of the frame sets and
+        // a display of the singleton receivers. Check the expressions that
+        // compute those objects again, with no read-frame restriction. A
+        // field designator itself is not part of this expression.
+        let mut dec_obs = Vec::new();
+        for frame in &f.reads {
+            let component = match &frame.kind {
+                TypedExprKind::MemLoc {
+                    receiver,
+                    field: Some(_),
+                    ..
+                } => receiver.as_deref(),
+                _ => Some(frame),
+            };
+            if let Some(e) = component {
+                wf_expr(ctx, e, &env, None, &mut dec_obs);
+            }
+        }
+        emit_wf_cmds(ctx, dec_obs, &mut body);
+    }
     for d in &f.decreases {
         if let TypedDecreases::Expr(e) = d {
             let mut dec_obs = Vec::new();

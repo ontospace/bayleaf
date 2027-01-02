@@ -1,5 +1,6 @@
 mod bench;
 mod corpus;
+mod corrected;
 mod diff;
 mod lit;
 mod process;

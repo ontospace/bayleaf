@@ -242,6 +242,7 @@ struct LitVerifyItem {
     file: PathBuf,
     expects_verify_err: bool,
     expected_summary: Option<VerifySummary>,
+    corrected: Option<crate::corrected::Oracle>,
     extra_flags: Vec<String>,
 }
 
@@ -334,6 +335,7 @@ fn collect_lit_verify_items(root: &Path, suites: &[&'static str]) -> (Vec<LitVer
                 file,
                 expects_verify_err,
                 expected_summary,
+                corrected: crate::corrected::lookup(&text, &expect_text),
                 extra_flags,
             });
         }
@@ -385,11 +387,15 @@ fn run_verify_lit_worker(
             .unwrap_or(&item.file)
             .display()
             .to_string();
-        let failure = match res {
-            Err(()) => Some(format!(
+        let failure = match (item.corrected, res) {
+            (_, Err(())) => Some(format!(
                 "exit -1: file wall-clock timeout (>{VERIFY_LIT_FILE_TIMEOUT_SECS}s)"
             )),
-            Ok(out) => {
+            (Some(oracle), Ok(out)) => {
+                (!oracle.matches(&item.file, out.status.code(), &out.stdout, &out.stderr))
+                    .then(|| "exit or diagnostic bytes differ from the corrected oracle".to_owned())
+            }
+            (None, Ok(out)) => {
                 let code = out.status.code().unwrap_or(-1);
                 let ok = if item.expects_verify_err {
                     code == 4

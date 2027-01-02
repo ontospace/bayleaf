@@ -1,0 +1,22 @@
+ReadPreconditionBypass4.dfy(30,2): Error: assertion could not be proved
+   |
+30 |   assert reads2 == {inner1}; // Error: assertion might not hold
+   |   ^^^^^^
+
+ReadPreconditionBypass4.dfy(31,2): Error: assertion could not be proved
+   |
+31 |   assert false; // we don't know what the reads clause is, because the precondition of myf does not hold.
+   |   ^^^^^^
+
+ReadPreconditionBypass4.dfy(44,2): Error: assertion could not be proved
+   |
+44 |   assert reads2 == {inner2}; // Error: assertion might not hold
+   |   ^^^^^^
+
+ReadPreconditionBypass4.dfy(45,2): Error: assertion could not be proved
+   |
+45 |   assert false; // we don't know what the reads clause is, because the precondition of myf does not hold.
+   |   ^^^^^^
+
+
+Dafny program verifier finished with 2 verified, 4 errors

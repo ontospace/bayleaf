@@ -8,6 +8,7 @@ The [current pin](.dafny-version) is `nightly-2026-12-28-60a6cc8`. The January 2
 | --- | --- | --- | --- | --- |
 | [Binding guard over an empty subtype](#binding-guard-over-an-empty-subtype) | unsound | rejects the reachable assertion | `4.11.1+60a6cc8` verifies both assertions | not filed |
 | [Binding guard over a type parameter](#binding-guard-over-a-type-parameter) | unsound | rejects the assertion in the generic lemma | `4.11.1+60a6cc8` verifies a contradiction | not filed |
+| [Read frame outside a function's domain](#read-frame-outside-a-functions-domain) | unsound | rejects the reachable `assert false` | `4.11.1+60a6cc8` verifies it | not filed |
 | [Timeout on a floating-point maximum with arithmetic solver 6](#timeout-on-a-floating-point-maximum-with-arithmetic-solver-6) | timeout | proves the bound | `4.11.1+60a6cc8` times out | not filed |
 | [False proofs with wide integer constants](#false-proofs-with-wide-integer-constants) | unsound | rejects all 54 false assertions | 15 false assertions accepted in a batched run (`4.11.1+60a6cc8`) | unfiled, solver-sensitive |
 | [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
@@ -40,6 +41,44 @@ The [current pin](.dafny-version) is `nightly-2026-12-28-60a6cc8`. The January 2
 | [`find-dead-code`: labeled `break`](#find-dead-code-labeled-break) | rejects a correct program | same: fails | reproduces (exit 2: failed at resolving/translating inlined Dafny code) | not filed (verified valid) |
 | [`find-dead-code`: end of a loop body](#find-dead-code-end-of-a-loop-body) | wrong output | same | reproduces (line 5 reported potentially unreachable) | not filed (verified valid) |
 | [`find-dead-code` with `--loop-unroll`](#find-dead-code-with---loop-unroll) | wrong output | same | reproduces (`Out of 7 basic blocks, 0 are reachable.`) | not filed (verified valid) |
+
+## Read frame outside a function's domain
+
+**Observed 2027-01-02** with `nightly-2026-12-28-60a6cc8`. In the
+[small reproducer](crates/bayleaf-driver/tests/fixtures/read_frame_domain.dfy),
+`Main` calls `Test(false)` and reaches `if !b { assert false; }`.
+The preceding assertion checks a read only when `f.requires(r,b)` holds.
+That implication holds for both values of `b`.
+
+```sh
+src=crates/bayleaf-driver/tests/fixtures/read_frame_domain.dfy
+.dafny-bin/dafny/dafny verify --cores:1 --show-snippets:false "$src"
+bayleaf verify --no-cache --cores:1 --show-snippets:false "$src"
+.dafny-bin/dafny/dafny verify --cores:1 --show-snippets:false --isolate-assertions "$src"
+bayleaf verify --no-cache --cores:1 --show-snippets:false --isolate-assertions "$src"
+```
+
+The pin exits 0 with `4 verified, 0 errors`. Bayleaf exits 4 at (12,10)
+with `3 verified, 1 error`. With isolation both report that location,
+`9 verified, 1 error`, exit 4. Replace `assert false` with `assert q != r`
+and both succeed. The objects come from two different allocations. The
+pin also accepts `assert q == r` in the same branch without isolation.
+
+The pin's solver input defines the read set for the handle even when
+`b` is false. In that case it equates the set with `{r.x}`. Assigning
+`r.x := q` changes this set from `{r}` to `{q}` without changing `q`.
+This conflicts with the frame stability axiom. Bayleaf guards the
+definition by the precondition and still checks the read at every call.
+
+The same unguarded definition occurs in the pinned LitTest
+`HigherOrderIntrinsicSpecification/ReadPreconditionBypass4.dfy`.
+In the ordinary run the pin reports assertions at (30,2), (44,2)
+and (45,2). With `--isolate-assertions` both report (31,2) as well,
+with `12 verified, 4 errors`. Bayleaf reports all four in the ordinary
+run, with `2 verified, 4 errors`. The compatibility harness compares
+the [full corrected output](tools/compat-harness/oracles/read4.corrected),
+empty stderr and exit 4 only if both the input and the upstream
+`.expect` match their pinned bytes. A file name alone selects nothing.
 
 ## False proofs with wide integer constants
 
