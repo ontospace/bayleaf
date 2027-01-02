@@ -48,6 +48,43 @@ lemma C(a:Small, y:real, b:nat) {
 }
 
 #[test]
+fn refreshed_rank_guards_and_confirmations_finish_in_their_own_member() {
+    let source = r"lemma First(x:nat, y:real, flag:bool) {
+  assert x < y;
+  assert y > flag;
+  assert y <= x;
+  assert x >= flag;
+}
+lemma Last(u:int, v:real, ready:bool) {
+  assert u > v;
+  assert ready < v;
+  assert v >= u;
+  assert ready <= u;
+}
+";
+    let orderable = "a numeric type, bitvector type, ORDINAL, char, a sequence type, or a set-like type (instead got bool)";
+    check(
+        source,
+        false,
+        ExitValue::DafnyError,
+        &format!(
+            r"<stdin>(4,11): Error: arguments to <= must have a common supertype (got real and int)
+<stdin>(5,11): Error: arguments to >= must have a common supertype (got int and bool)
+<stdin>(2,11): Error: arguments to < must have a common supertype (got int and real)
+<stdin>(3,11): Error: arguments to > must have a common supertype (got real and bool)
+<stdin>(10,11): Error: arguments to >= must have a common supertype (got real and int)
+<stdin>(11,15): Error: arguments to <= must have a common supertype (got bool and int)
+<stdin>(8,11): Error: arguments to > must have a common supertype (got int and real)
+<stdin>(9,15): Error: arguments to < must have a common supertype (got bool and real)
+<stdin>(11,15): Error: arguments to <= must be of {orderable}
+<stdin>(9,15): Error: arguments to < must be of {orderable}
+10 resolution/type errors detected in <stdin>
+"
+        ),
+    );
+}
+
+#[test]
 fn a_real_literal_can_acquire_a_newtype_but_an_explicit_real_cannot() {
     let source = r"newtype Weight = x:real | x >= 0.0
 lemma C(w:Weight, y:real)

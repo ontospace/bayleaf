@@ -291,7 +291,18 @@ pub fn finish_warnings(
         })
         .collect();
     if let Some(bodies) = errors.get_mut(late.phases.body_range(&ctx.diagnostics)) {
-        bodies.sort_by_key(|(place, _)| *place);
+        if ctx.ordering_phases.is_empty() {
+            bodies.sort_by_key(|(place, _)| *place);
+        } else {
+            // Keep the member order. Within each member, report the guarded
+            // constraints after direct ones and before their confirmations.
+            bodies.sort_by_cached_key(|(place, error)| {
+                let phase = ctx
+                    .ordering_phases
+                    .get(&(error.span, error.message.clone()));
+                (*place, phase.copied())
+            });
+        }
     }
     // The errors keep their order. Each one comes after the warnings about earlier places.
     let mut merged = Vec::with_capacity(ranked.len() + errors.len());

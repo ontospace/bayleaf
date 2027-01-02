@@ -262,6 +262,15 @@ impl TriggerAttrs {
     }
 }
 
+/// In refreshed inference a strict comparison first waits for the rank
+/// constraint. Operand confirmations run after common-supertype inference.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum OrderingPhase {
+    Guarded,
+    Confirmation,
+    GuardedConfirmation,
+}
+
 /// Shared resolution state across all compilation units.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ResolverCtx {
@@ -269,6 +278,7 @@ pub struct ResolverCtx {
     pub unifier: TypeUnifier,
     pub program: ResolvedProgram,
     pub diagnostics: Vec<Diagnostic>,
+    pub(crate) ordering_phases: HashMap<(Span, String), OrderingPhase>,
     pub warnings: Vec<Diagnostic>,
     pub deferred_members: Vec<DeferredMemberCheck>,
     /// Consts whose reads were resolved before the receiver type was known.
@@ -405,6 +415,7 @@ impl ResolverCtx {
             unifier: TypeUnifier::new(),
             program: ResolvedProgram::default(),
             diagnostics: Vec::new(),
+            ordering_phases: HashMap::new(),
             warnings: Vec::new(),
             deferred_members: Vec::new(),
             late_consts: Vec::new(),
@@ -578,6 +589,13 @@ impl ResolverCtx {
 
     pub fn error(&mut self, span: Span, msg: impl Into<String>) {
         self.diagnostics.push(Diagnostic::error(span, msg));
+    }
+
+    pub(crate) fn ordering_error(&mut self, span: Span, msg: String, phase: OrderingPhase) {
+        if self.type_system_refresh {
+            self.ordering_phases.insert((span, msg.clone()), phase);
+        }
+        self.error(span, msg);
     }
 
     /// Reports an error that Dafny finds before it resolves the cases of a `match`.

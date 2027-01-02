@@ -13,8 +13,8 @@ use crate::model::hir::{
     TypedMatchCaseExpr, TypedPattern, VarDeclHir,
 };
 use crate::model::scope::{
-    CastTypes, DeferredMemberCheck, LocalBinding, LocalScope, OperandCheck, PatternPlace,
-    ResolverCtx, TypeDef, ValueDef,
+    CastTypes, DeferredMemberCheck, LocalBinding, LocalScope, OperandCheck, OrderingPhase,
+    PatternPlace, ResolverCtx, TypeDef, ValueDef,
 };
 use crate::model::types::{DefId, LocalId, Ty, arrow_generality};
 use crate::passes::decl_resolve::{check_receiver_type_args, resolve_local_type_expr};
@@ -8252,6 +8252,7 @@ fn check_ordering_operands(
     let rt = resolve_failed_ty(&ctx.unifier, &right.ty);
     let mut ordered = &lt;
     let mut common_error = None;
+    let guarded = matches!(op, BinOp::Lt | BinOp::Gt);
     if !compatible {
         // Pre-type inference gives a literal the other operand's type
         // before checking which literals that type accepts.
@@ -8295,6 +8296,8 @@ fn check_ordering_operands(
                 )
             {
                 common_error = Some(message);
+            } else if guarded {
+                ctx.ordering_error(span, message, OrderingPhase::Guarded);
             } else {
                 ctx.error(span, message);
             }
@@ -8317,11 +8320,16 @@ fn check_ordering_operands(
         } else {
             format!("{lt} and {rt}")
         };
-        ctx.error(
+        ctx.ordering_error(
             span,
             format!(
                 "arguments to {symbol} must be of a numeric type, bitvector type, ORDINAL, char, {seq_clause}or a set-like type (instead got {shown})"
             ),
+            if guarded {
+                OrderingPhase::GuardedConfirmation
+            } else {
+                OrderingPhase::Confirmation
+            },
         );
     }
     if let Some(message) = common_error {
