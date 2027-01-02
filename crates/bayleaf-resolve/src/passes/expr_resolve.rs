@@ -8060,7 +8060,15 @@ fn resolve_binary_operands(
 
     let site = if matches!(
         op,
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+        BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
     ) {
         ConstraintSite::Operand
     } else {
@@ -8262,8 +8270,23 @@ fn check_ordering_operands(
         } else if ctx.type_system_refresh && literal(right) && !is_orderable_operand(ctx, op, &lt) {
             report_value(ctx, right, &rt, &lt);
         } else {
-            let message =
-                format!("arguments to {symbol} must have a common supertype (got {lt} and {rt})");
+            // The refreshed resolver compares pre-types. A subset has its
+            // base's pre-type, whereas a newtype retains its own identity.
+            let shown = |ty: &Ty| {
+                if ctx.type_system_refresh {
+                    match ty.unwrap_subset_base() {
+                        Ty::Nat => Ty::Int.to_string(),
+                        base => base.to_string(),
+                    }
+                } else {
+                    ty.to_string()
+                }
+            };
+            let message = format!(
+                "arguments to {symbol} must have a common supertype (got {} and {})",
+                shown(&lt),
+                shown(&rt)
+            );
             // Legacy numeric proxies are resolved after checking orderability.
             if !ctx.type_system_refresh
                 && matches!(
@@ -8586,18 +8609,6 @@ fn check_rel_binary_operands(
         {
             let lt = resolve_failed_ty(&ctx.unifier, lhs);
             let rt = resolve_failed_ty(&ctx.unifier, rhs);
-            let real_newtype_cmp = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
-                && matches!(
-                    (lt.unwrap_subset_base(), rt.unwrap_subset_base()),
-                    (Ty::Real, _) | (_, Ty::Real)
-                )
-                && matches!(
-                    (
-                        lt.unwrap_newtype_and_subset_base(),
-                        rt.unwrap_newtype_and_subset_base()
-                    ),
-                    (Ty::Real, Ty::Real)
-                );
             let arr_tp_ok = matches!(op, BinOp::Eq | BinOp::Neq)
                 && (tys_arr_tp_compat(&lt, &rt) || tys_eq_compat(&ctx.program, &lt, &rt));
             let legacy_nonref_trait = !ctx.type_system_refresh
@@ -8610,8 +8621,7 @@ fn check_rel_binary_operands(
                         Ty::Datatype { .. } | Ty::Opaque { .. }
                     ) && matches!(lt.unwrap_subset_base(), Ty::Trait { .. }));
             if legacy_nonref_trait
-                || (!real_newtype_cmp
-                    && !arr_tp_ok
+                || (!arr_tp_ok
                     && !is_assignable_subtype(&ctx.program, &lt, &rt)
                     && !is_assignable_subtype(&ctx.program, &rt, &lt)
                     && common_supertype(&ctx.program, &lt, &rt).is_none()
