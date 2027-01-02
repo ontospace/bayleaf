@@ -3744,6 +3744,19 @@ fn emit_const_type_constraint(
     env: &HashMap<LocalId, BoogieExpr>,
     cmds: &mut Vec<BoogieCmd>,
 ) {
+    // Building a display boxes its already checked elements. When there
+    // is no conversion, checking their representation again adds a
+    // spurious verification procedure for an ordinary constant.
+    if matches!(
+        expr.kind,
+        TypedExprKind::SetDisplay { .. }
+            | TypedExprKind::MultiSetDisplay(_)
+            | TypedExprKind::MapDisplay { .. }
+    ) && !ctx.ty_has_refinement_constraint(ty)
+        && ctx.value_constraint(lowered, expr, ty).is_none()
+    {
+        return;
+    }
     if let (TypedExprKind::SeqDisplay(elems), Ty::Seq(inner)) = (&expr.kind, ty) {
         for elem in elems {
             let le = lower_expr(ctx, elem, env, None);
@@ -3766,6 +3779,22 @@ fn emit_const_type_constraint(
         let meta = ctx.alloc_assert(expr.span, None, msg, AssertMeta::TYPE_CHECK);
         cmds.push(BoogieCmd::Assert(meta, tc));
     }
+}
+
+/// Dafny infers a collection of integers for a numeric display, then
+/// checks the conversion to a collection of a narrower type once. In a
+/// display this is precisely the conjunction of the element constraints.
+fn integer_display<'a>(init: &'a TypedExpr, ty: &'a Ty) -> Option<(&'a [TypedExpr], &'a Ty)> {
+    let (items, elem) = match (&init.kind, ty) {
+        (TypedExprKind::SeqDisplay(items), Ty::Seq(elem))
+        | (TypedExprKind::SetDisplay { elems: items, .. }, Ty::Set(elem) | Ty::ISet(elem))
+        | (TypedExprKind::MultiSetDisplay(items), Ty::MultiSet(elem)) => (items, elem.as_ref()),
+        _ => return None,
+    };
+    (matches!(elem, Ty::Nat | Ty::Subset { .. })
+        && matches!(elem.unwrap_subset_base(), Ty::Int | Ty::Nat)
+        && items.iter().all(super::expr::is_number))
+    .then_some((items, elem))
 }
 
 fn emit_const_wf_proc(
@@ -3803,10 +3832,28 @@ fn emit_const_wf_proc(
     let mut wf_guards = Vec::new();
     // A const has no `reads` clause, so its value cannot depend on the heap.
     let reads_frames = ctx.cur_reads_frames.replace(std::rc::Rc::default());
-    wf_expr(ctx, init, &env, None, &mut wf_guards);
+    let numbers = integer_display(init, &c.ty);
+    if let Some((items, _)) = numbers {
+        for item in items {
+            wf_expr(ctx, item, &env, None, &mut wf_guards);
+        }
+    } else {
+        wf_expr(ctx, init, &env, None, &mut wf_guards);
+    }
     ctx.cur_reads_frames = reads_frames;
     emit_wf_cmds(ctx, wf_guards, &mut cmds);
-    emit_const_type_constraint(ctx, init, rhs, &c.ty, &env, &mut cmds);
+    if let Some((items, elem)) = numbers {
+        let source = c.ty.map_children(&mut |_| Ty::Int);
+        let message = ctx.type_check_message(&source, &c.ty);
+        let meta = ctx.alloc_assert(init.display_span(), None, message, AssertMeta::TYPE_CHECK);
+        let checks = items.iter().filter_map(|item| {
+            let value = lower_expr(ctx, item, &env, None);
+            ctx.is_constraint(&value, elem)
+        });
+        cmds.push(BoogieCmd::Assert(meta, conjunction(checks)));
+    } else {
+        emit_const_type_constraint(ctx, init, rhs, &c.ty, &env, &mut cmds);
+    }
     if ctx.has_call || cmds.iter().any(super::stmt::cmd_has_assert) {
         ctx.push_member_proc(BoogieProc {
             name: format!("CheckWellformed$${}", c.boogie_name),

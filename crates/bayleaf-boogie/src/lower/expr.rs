@@ -10242,7 +10242,7 @@ fn mentions_type_param(ty: &Ty) -> bool {
 }
 
 /// A number without variables, such as `-1`.
-fn is_number(e: &TypedExpr) -> bool {
+pub(super) fn is_number(e: &TypedExpr) -> bool {
     match &e.kind {
         TypedExprKind::IntLit(_) => true,
         TypedExprKind::Unary { expr, .. } => is_number(expr),
