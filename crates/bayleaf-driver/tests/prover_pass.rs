@@ -122,3 +122,55 @@ fn cached_vcs_skip_the_prover_child() {
     assert_eq!((cold.len(), proved), (32, 24));
     assert_eq!((warm_hits, warm_calls), (proved, cold.len() - proved));
 }
+
+#[test]
+fn initialized_array_bounds_survive_partial_proof_discharge() {
+    let source = r"method Bound(values: array<nat>) returns (v: int)
+  ensures values.Length == 0 ==> v == -1
+  ensures values.Length > 0 ==> forall i :: 0 <= i < values.Length ==> values[i] <= v
+  ensures values.Length > 0 ==> v in values[..]
+{
+  if values.Length == 0 { return -1; }
+  v := values[0];
+  var count := 1;
+  while count < values.Length
+    invariant 1 <= count <= values.Length
+    invariant v in values[..]
+    invariant forall j :: 0 <= j < count ==> values[j] <= v
+  {
+    if values[count] > v { v := values[count]; }
+    count := count + 1;
+  }
+}
+method Observe() {
+  var a := new nat[][1,2,3,50,5,51];
+  var m := Bound(a);
+  assert m == 51;
+}
+";
+    let opts = parse_cli_args(["verify", "--stdin", "--no-cache"]).expect("options");
+    let check = |input: String, expected: ExitValue, diagnostics: &str| {
+        let mut out = Vec::new();
+        let exit = run_with_options(&opts, Some(input), &mut out);
+        let text = String::from_utf8(out).expect("output");
+        assert_eq!(exit, expected, "{text}");
+        assert_eq!(text, diagnostics);
+    };
+    check(
+        source.to_owned(),
+        ExitValue::Success,
+        "\nDafny program verifier finished with 3 verified, 0 errors\n",
+    );
+    check(
+        source.replace("m == 51", "m == 50"),
+        ExitValue::VerificationError,
+        r"<stdin>(21,2): Error: assertion could not be proved
+   |
+21 |   assert m == 50;
+   |   ^^^^^^
+
+
+Dafny program verifier finished with 2 verified, 1 error
+",
+    );
+}

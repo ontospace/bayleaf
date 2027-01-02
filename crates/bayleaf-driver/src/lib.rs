@@ -711,7 +711,7 @@ fn verify_boogie_collecting_logs_with_deps(
             }
             if plan.assertions.len() > 1 {
                 let mask = bayleaf_prover::prove_assertions(decls, plan, pruned);
-                if mask.iter().all(|&ok| ok) {
+                if mask.len() == plan.assertions.len() && mask.iter().all(|&ok| ok) {
                     return ProverOutcome::AllProved;
                 }
                 if mask.iter().any(|&ok| ok) {

@@ -58,7 +58,7 @@ pub fn plan_has_exists(plan: &VcPlan) -> bool {
 }
 
 /// Whether `e` contains a quantifier, or with `exists_only` specifically an existential one.
-fn contains_quant(e: &BoogieExpr, exists_only: bool) -> bool {
+pub(crate) fn contains_quant(e: &BoogieExpr, exists_only: bool) -> bool {
     any_term(
         e,
         &|term| matches!(term, BoogieExpr::Quant { is_forall, .. } if !exists_only || !is_forall),

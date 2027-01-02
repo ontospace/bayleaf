@@ -439,7 +439,10 @@ impl Writer<'_> {
                 } else if plan.assertions.len() > 1 && plan.resource_limit.is_none() {
                     let (mask, steps) =
                         bayleaf_prover::prove_assertions_with_steps(decls, plan, pruned);
-                    if !mask.is_empty() && mask.iter().all(|&p| p) {
+                    if !mask.is_empty()
+                        && mask.len() == plan.assertions.len()
+                        && mask.iter().all(|&p| p)
+                    {
                         proved_all = true;
                         fast_path_steps = steps;
                     } else if mask.iter().any(|&p| p) {

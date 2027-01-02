@@ -240,7 +240,12 @@ fn solve_without_z3(
                 results[vc_idx] = Some(unsat_result(vc_idx, 0, 0));
             }
             ProverOutcome::Partial(mask) => {
-                if !mask.is_empty() && mask.iter().all(|&ok| ok) {
+                if !mask.is_empty()
+                    && mask.iter().all(|&ok| ok)
+                    && prepared
+                        .plan_and_pruned(vc_idx)
+                        .is_some_and(|(plan, _)| mask.len() == plan.assertions.len())
+                {
                     proved_entries.push((vc_idx, 0));
                     results[vc_idx] = Some(unsat_result(vc_idx, 0, 0));
                 } else if mask.iter().any(|&ok| ok) {

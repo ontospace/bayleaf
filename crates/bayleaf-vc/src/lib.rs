@@ -395,6 +395,17 @@ impl<'a> PreparedVerification<'a> {
         if plan.assertions.len() != proved.len() {
             return;
         }
+        // A discharged assertion can still supply terms used by E-matching in
+        // another assertion. Keep the complete, logged query for quantified
+        // plans so the optimizer cannot remove their instantiation context.
+        if wp::contains_quant(&plan.goal_formula, false)
+            || plan
+                .bool_defs
+                .iter()
+                .any(|(_, term)| wp::contains_quant(term, false))
+        {
+            return;
+        }
         let proved_flags: HashSet<String> = plan
             .assertions
             .iter()
@@ -1703,8 +1714,7 @@ mod tests {
         assert_eq!(generate_vcs(&bpl, &opts, &sm).len(), 0);
     }
 
-    #[test]
-    fn narrow_proved_assertions_keeps_wp_goal() {
+    fn two_assertions() -> (BoogieProgram, DafnyOptions, SourceMap) {
         let opts = DafnyOptions {
             no_cache: true,
             ..DafnyOptions::default()
@@ -1765,6 +1775,12 @@ mod tests {
             is_method_or_ctor: false,
             body_start: Span::dummy(),
         });
+        (bpl, opts, sm)
+    }
+
+    #[test]
+    fn narrow_proved_assertions_keeps_wp_goal() {
+        let (bpl, opts, sm) = two_assertions();
         let mut prepared = prepare_vcs_batched_for_ast(&bpl, &opts, &sm);
         assert_eq!(prepared.vcs.len(), 1);
         assert!(
@@ -1781,5 +1797,41 @@ mod tests {
         let wp_smt2 = prepared.vc_wp_smt2(0, &opts).expect("expected wp smt2");
         assert!(wp_smt2.contains("bayleaf_wp_ok_0"));
         assert!(wp_smt2.contains("(check-sat)"));
+    }
+
+    #[test]
+    fn quantified_plans_keep_the_complete_trigger_context() {
+        let (mut bpl, opts, sm) = two_assertions();
+        let q = BoogieExpr::var("k");
+        let lit = BoogieExpr::app("LitInt", vec![q.clone()]);
+        let property = BoogieExpr::forall(
+            vec![("k".to_owned(), BoogieSort::Int)],
+            vec![vec![lit.clone()]],
+            None,
+            BoogieExpr::eq(lit, q),
+        );
+        let body = &mut bpl.procs.first_mut().expect("one procedure").body;
+        let Some(BoogieCmd::Assert(_, condition)) = body.first_mut() else {
+            panic!("missing assertion")
+        };
+        *condition = BoogieExpr::eq(
+            BoogieExpr::app("LitInt", vec![BoogieExpr::int(2)]),
+            BoogieExpr::int(2),
+        );
+        body.insert(0, BoogieCmd::Assume(property));
+        let mut prepared = prepare_vcs_batched_for_ast(&bpl, &opts, &sm);
+        let before = prepared.vc_smt2(0, &opts).expect("quantified proof");
+        assert!(before.contains("forall"));
+        assert_eq!(
+            prepared
+                .plan_and_pruned(0)
+                .expect("plan")
+                .0
+                .assertions
+                .len(),
+            2
+        );
+        prepared.narrow_proved_assertions(0, &[true, false]);
+        assert_eq!(prepared.vc_smt2(0, &opts).expect("full proof"), before);
     }
 }
