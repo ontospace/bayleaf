@@ -12,6 +12,7 @@ publish = false
 description = "Differential oracle comparing bayleaf against pinned upstream Dafny nightly."
 
 [dependencies]
+bayleaf-core.workspace = true
 
 [lints]
 workspace = true

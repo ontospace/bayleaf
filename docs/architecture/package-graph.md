@@ -11,7 +11,7 @@ Generated from `cargo metadata`, `fuzz/Cargo.toml`, `npm/bayleaf/package.json`,
 | Metric | Value |
 | --- | ---: |
 | packages | 18 |
-| edges | 61 |
+| edges | 62 |
 | cycles | 0 |
 | inversions | 0 |
 | unassigned | 0 |
@@ -135,6 +135,7 @@ flowchart TD
     fuzz --> crates_bayleaf_rewrite
     fuzz --> crates_bayleaf_syntax
     fuzz --> crates_bayleaf_vc
+    tools_compat_harness --> crates_bayleaf_core
 ```
 
 ## Package Inventory
@@ -147,7 +148,7 @@ flowchart TD
 | `crates/bayleaf-wasm` | L8 `entrypoints` | 2 | 1925 | 0 | 7 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-prover`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax`, `bayleaf-vc` |
 | `fuzz` | L8 `entrypoints` | 4 | 93 | 0 | 6 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-syntax`, `bayleaf-vc` |
 | `npm/bayleaf` | L8 `entrypoints` | 2 | 526 | 0 | 0 | — |
-| `tools/compat-harness` | L8 `entrypoints` | 7 | 4562 | 0 | 0 | — |
+| `tools/compat-harness` | L8 `entrypoints` | 8 | 4802 | 0 | 1 | `bayleaf-core` |
 | `crates/bayleaf-driver` | L7 `orchestration` | 24 | 12993 | 2 | 9 | `bayleaf-boogie`, `bayleaf-codegen`, `bayleaf-core`, `bayleaf-prover`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-smt`, `bayleaf-syntax`, `bayleaf-vc` |
 | `crates/bayleaf-lsp` | L7 `orchestration` | 5 | 3008 | 1 | 7 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-smt`, `bayleaf-syntax`, `bayleaf-vc` |
 | `crates/bayleaf-codegen` | L6 `backends` | 29 | 46553 | 2 | 3 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
@@ -158,7 +159,7 @@ flowchart TD
 | `crates/bayleaf-rewrite` | L3 `rewrite` | 4 | 9498 | 5 | 3 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
 | `crates/bayleaf-resolve` | L2 `resolve` | 63 | 60794 | 8 | 2 | `bayleaf-core`, `bayleaf-syntax` |
 | `crates/bayleaf-syntax` | L1 `syntax` | 19 | 14331 | 10 | 1 | `bayleaf-core` |
-| `crates/bayleaf-core` | L0 `core` | 14 | 5122 | 15 | 0 | — |
+| `crates/bayleaf-core` | L0 `core` | 14 | 5122 | 16 | 0 | — |
 
 ## Documented Gaps
 

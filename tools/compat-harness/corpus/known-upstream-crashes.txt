@@ -1,5 +1,5 @@
 # External corpus job IDs confirmed to crash pinned upstream Dafny nightly.
 # One job_id per line (from tools/compat-harness/corpus/jobs/*.tsv).
-# bayleaf is still required NOT to crash on these jobs; only oracle comparison is skipped.
+# Run both tools. The pinned oracle must crash or match Bayleaf exactly. Bayleaf must not crash.
 # Boogie resolution error: "a matching pattern must be more than just a variable by itself: $ih#pattern0#0"
 Dafny-Practice_tmp_tmphnmt4ovh_Pattern Matching.dfy

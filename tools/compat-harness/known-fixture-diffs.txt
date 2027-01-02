@@ -1,7 +1,1 @@
-# Known non-crash fixture diffs vs pinned upstream Dafny nightly (.dafny-version).
-# Burn-down list: do NOT add new regressions here. Entries that start matching
-# are reported as [fixed-known-diff] so they can be removed.
-# Bayleaf crashes and missing files are never downgraded by this list.
-
-# 6 verified, 1 error vs Dafny 5 verified, 1 error (Node.E Id(d) inferred Node instead of Node?)
-crates/bayleaf-driver/tests/fixtures/options/nt.dfy
+# Historical differences are labels only. All unexplained output, count and exit differences fail CI.

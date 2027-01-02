@@ -1,5 +1,5 @@
 # Pre-existing non-crash corpus diffs vs pinned upstream Dafny nightly (.dafny-version).
-# Burn-down list: zero bayleaf crashes are allowed, and any new diff fails CI.
+# Historical labels only. All differences below still fail CI.
 # Entries that start matching are reported as [fixed-known-diff] so they can be removed.
 
 # --- dafnybench ---

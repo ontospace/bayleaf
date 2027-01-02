@@ -35,7 +35,11 @@ pub fn run_verify_corpus(bayleaf: &Path, files: &[PathBuf], compare_dafny: bool)
         let is_std = src.contains("Std.");
         let mut extra = detect_flags_in_source(&src);
         extra.push("--no-cache");
-        extra.push("--verification-time-limit:5");
+        extra.push(if compare_dafny {
+            "--verification-time-limit:15"
+        } else {
+            "--verification-time-limit:5"
+        });
         let f_start = Instant::now();
         let out = Command::new(bayleaf)
             .arg("verify")
@@ -50,7 +54,6 @@ pub fn run_verify_corpus(bayleaf: &Path, files: &[PathBuf], compare_dafny: bool)
 
         let mut ok = out.status.success();
         let stdout_str = String::from_utf8_lossy(&out.stdout);
-        let stderr_str = String::from_utf8_lossy(&out.stderr);
         if ok && is_std && stdout_str.contains("0 verified, 0 errors") {
             ok = false;
             failures.push(format!(
@@ -66,34 +69,14 @@ pub fn run_verify_corpus(bayleaf: &Path, files: &[PathBuf], compare_dafny: bool)
                 .arg(file)
                 .output()
                 .expect("execute dafny");
-            let b_code = out.status.code().unwrap_or(-1);
-            let d_code = d_out.status.code().unwrap_or(-1);
-            let d_stdout = String::from_utf8_lossy(&d_out.stdout);
-            let d_stderr = String::from_utf8_lossy(&d_out.stderr);
-            let (outcome, detail) = crate::diff::compare_verify_outputs(
-                b_code,
-                &stdout_str,
-                &stderr_str,
-                d_code,
-                &d_stdout,
-                &d_stderr,
-            );
-            match outcome {
-                crate::diff::DiffOutcome::Matched => {
-                    ok = true;
-                }
-                crate::diff::DiffOutcome::UpstreamCrash => {
-                    ok = true;
-                    eprintln!("  [upstream_crash] {}: {detail}", file.display());
-                }
-                _ => {
-                    ok = false;
-                    failures.push(format!(
-                        "{} ({}): {detail}",
-                        file.display(),
-                        outcome.as_str()
-                    ));
-                }
+            let (outcome, detail) = crate::diff::compare_commands(&out, &d_out, false);
+            ok = outcome == crate::diff::DiffOutcome::Matched;
+            if !ok {
+                failures.push(format!(
+                    "{} ({}): {detail}",
+                    file.display(),
+                    outcome.as_str()
+                ));
             }
         } else if !ok {
             let msg = stdout_str.lines().take(4).collect::<Vec<_>>().join(" | ");

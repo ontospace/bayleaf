@@ -57,6 +57,9 @@ pub enum DiffOutcome {
     UpstreamCrash,
     ExitDiff,
     CountDiff,
+    OutputDiff,
+    Corrected,
+    UntrackedCrash,
     KnownDiff,
     Timeout,
     Missing,
@@ -70,6 +73,9 @@ impl DiffOutcome {
             Self::UpstreamCrash => "upstream_crash",
             Self::ExitDiff => "exit_diff",
             Self::CountDiff => "count_diff",
+            Self::OutputDiff => "output_diff",
+            Self::Corrected => "corrected",
+            Self::UntrackedCrash => "untracked_crash",
             Self::KnownDiff => "known_diff",
             Self::Timeout => "timeout",
             Self::Missing => "missing",
@@ -77,7 +83,7 @@ impl DiffOutcome {
     }
 
     pub fn is_failure(self) -> bool {
-        matches!(self, Self::BayleafCrash | Self::ExitDiff | Self::CountDiff)
+        !matches!(self, Self::Matched | Self::Corrected | Self::UpstreamCrash)
     }
 }
 
@@ -141,15 +147,24 @@ pub fn is_upstream_crash(exit_code: i32, stdout: &str, stderr: &str) -> bool {
     if !(0..=5).contains(&exit_code) {
         return true;
     }
-    UPSTREAM_CRASH_MARKERS
-        .iter()
-        .any(|marker| stdout.contains(marker) || stderr.contains(marker))
+    stdout.lines().chain(stderr.lines()).any(|line| {
+        // A diagnostic can quote a source line that mentions a crash.
+        let text = line.trim_start();
+        UPSTREAM_CRASH_MARKERS
+            .iter()
+            .any(|marker| text.starts_with(marker))
+            || (!text.contains(" | ")
+                && text.contains("): Error: Internal error occurred during verification"))
+    })
 }
 
 pub fn is_bayleaf_crash(exit_code: i32, stdout: &str, stderr: &str) -> bool {
     !(0..=5).contains(&exit_code)
-        || stdout.contains("panicked at")
-        || stderr.contains("panicked at")
+        || stdout.lines().chain(stderr.lines()).any(|line| {
+            let text = line.trim_start();
+            text.starts_with("panicked at")
+                || (text.starts_with("thread ") && text.contains(" panicked at"))
+        })
 }
 
 pub fn parse_verify_summary(output: &str) -> Option<VerifySummary> {
@@ -197,14 +212,64 @@ pub fn parse_verify_summary(output: &str) -> Option<VerifySummary> {
     last
 }
 
-pub fn compare_verify_outputs(
+pub fn compare_commands(b: &Output, d: &Output, documented_crash: bool) -> (DiffOutcome, String) {
+    let (outcome, detail) = compare_verify_outputs(
+        b.status.code().unwrap_or(-1),
+        &b.stdout,
+        &b.stderr,
+        d.status.code().unwrap_or(-1),
+        &d.stdout,
+        &d.stderr,
+    );
+    if outcome == DiffOutcome::UpstreamCrash
+        && (!documented_crash
+            || !is_upstream_crash(
+                0,
+                &String::from_utf8_lossy(&d.stdout),
+                &String::from_utf8_lossy(&d.stderr),
+            ))
+    {
+        (DiffOutcome::UntrackedCrash, detail)
+    } else {
+        (outcome, detail)
+    }
+}
+
+fn byte_diff(stream: &str, a: &[u8], b: &[u8]) -> Option<String> {
+    if a == b {
+        return None;
+    }
+    let i = a
+        .iter()
+        .zip(b)
+        .position(|(x, y)| x != y)
+        .unwrap_or_else(|| a.len().min(b.len()));
+    let excerpt = |s: &[u8]| {
+        let end = s.len().min(i + 56);
+        format!("{:?}", String::from_utf8_lossy(&s[i..end]))
+    };
+    Some(format!(
+        "{stream} differs at byte {i}: bayleaf ({} bytes) {} vs dafny ({} bytes) {}",
+        a.len(),
+        excerpt(a),
+        b.len(),
+        excerpt(b)
+    ))
+}
+
+fn compare_verify_outputs(
     b_code: i32,
-    b_out: &str,
-    b_err: &str,
+    b_stdout: &[u8],
+    b_stderr: &[u8],
     d_code: i32,
-    d_out: &str,
-    d_err: &str,
+    d_stdout: &[u8],
+    d_stderr: &[u8],
 ) -> (DiffOutcome, String) {
+    // Decoding is for classification and error messages only.
+    let b_out = &*String::from_utf8_lossy(b_stdout);
+    let b_err = &*String::from_utf8_lossy(b_stderr);
+    let d_out = &*String::from_utf8_lossy(d_stdout);
+    let d_err = &*String::from_utf8_lossy(d_stderr);
     if is_bayleaf_crash(b_code, b_out, b_err) {
         let snippet = first_nonempty_line(b_err, b_out);
         return (
@@ -238,6 +303,11 @@ pub fn compare_verify_outputs(
             DiffOutcome::CountDiff,
             format!("summary mismatch (exit {b_code}): bayleaf=({b_s}) vs dafny=({d_s})"),
         );
+    }
+    if let Some(detail) =
+        byte_diff("stdout", b_stdout, d_stdout).or_else(|| byte_diff("stderr", b_stderr, d_stderr))
+    {
+        return (DiffOutcome::OutputDiff, detail);
     }
     (DiffOutcome::Matched, String::new())
 }
@@ -352,7 +422,7 @@ fn load_known_diffs(
     load_allowlist(default_rel, default_manifest_rel)
 }
 
-/// Downgrade only `ExitDiff`/`CountDiff` entries in `known_diffs` to `KnownDiff`.
+/// Label previously reported differences for triage. They still fail the run.
 /// `BayleafCrash` and `Missing` are never downgraded. Returns IDs that now matched.
 fn apply_known_diffs(records: &mut [DiffRecord], known_diffs: &BTreeSet<String>) -> Vec<String> {
     let mut fixed = Vec::new();
@@ -361,7 +431,7 @@ fn apply_known_diffs(records: &mut [DiffRecord], known_diffs: &BTreeSet<String>)
             continue;
         }
         match rec.outcome {
-            DiffOutcome::ExitDiff | DiffOutcome::CountDiff => {
+            DiffOutcome::ExitDiff | DiffOutcome::CountDiff | DiffOutcome::OutputDiff => {
                 rec.outcome = DiffOutcome::KnownDiff;
             }
             DiffOutcome::Matched => fixed.push(rec.id.clone()),
@@ -470,6 +540,9 @@ fn write_json_report(path: &Path, records: &[DiffRecord]) -> std::io::Result<()>
         DiffOutcome::BayleafCrash,
         DiffOutcome::ExitDiff,
         DiffOutcome::CountDiff,
+        DiffOutcome::OutputDiff,
+        DiffOutcome::Corrected,
+        DiffOutcome::UntrackedCrash,
         DiffOutcome::KnownDiff,
         DiffOutcome::UpstreamCrash,
         DiffOutcome::Timeout,
@@ -590,10 +663,13 @@ fn print_diff_summary_with_fixed(
     let upstream_crash = count(DiffOutcome::UpstreamCrash);
     let timeout = count(DiffOutcome::Timeout);
     let missing = count(DiffOutcome::Missing);
-    let failures = bayleaf_crash + exit_diff + count_diff + missing;
+    let output_diff = count(DiffOutcome::OutputDiff);
+    let corrected = count(DiffOutcome::Corrected);
+    let untracked_crash = count(DiffOutcome::UntrackedCrash);
+    let failures = records.iter().filter(|r| r.outcome.is_failure()).count();
 
     println!(
-        "{label}: {matched}/{} matched | bayleaf_crash={bayleaf_crash} exit_diff={exit_diff} count_diff={count_diff} known_diff={known_diff} upstream_crash={upstream_crash} timeout={timeout} missing={missing} in {:.2}s",
+        "{label}: {matched}/{} matched | bayleaf_crash={bayleaf_crash} exit_diff={exit_diff} count_diff={count_diff} output_diff={output_diff} corrected={corrected} untracked_crash={untracked_crash} known_diff={known_diff} upstream_crash={upstream_crash} timeout={timeout} missing={missing} in {:.2}s",
         records.len(),
         elapsed.as_secs_f64()
     );
@@ -601,16 +677,7 @@ fn print_diff_summary_with_fixed(
     for rec in records {
         if rec.outcome.is_failure() {
             eprintln!("  [{}] {}: {}", rec.outcome.as_str(), rec.id, rec.detail);
-        }
-    }
-    for rec in records {
-        if matches!(
-            rec.outcome,
-            DiffOutcome::KnownDiff
-                | DiffOutcome::UpstreamCrash
-                | DiffOutcome::Timeout
-                | DiffOutcome::Missing
-        ) {
+        } else if rec.outcome != DiffOutcome::Matched {
             println!("  [{}] {}: {}", rec.outcome.as_str(), rec.id, rec.detail);
         }
     }
@@ -677,9 +744,15 @@ pub fn run_diff_fixtures(
                         break;
                     };
                     let id = file.to_string_lossy().replace('\\', "/");
-                    let allowlisted = known_crashes.contains(&id);
-                    let rec =
-                        compare_single_fixture(bayleaf, &oracle, file, &id, allowlisted, timeout);
+                    let documented_crash = known_crashes.contains(&id);
+                    let rec = compare_single_fixture(
+                        bayleaf,
+                        &oracle,
+                        file,
+                        &id,
+                        documented_crash,
+                        timeout,
+                    );
                     results.lock().expect("lock results").push(rec);
                 }
             });
@@ -716,7 +789,7 @@ fn compare_single_fixture(
     oracle: &Path,
     file: &Path,
     id: &str,
-    allowlisted: bool,
+    documented_crash: bool,
     timeout: Duration,
 ) -> DiffRecord {
     let b_args = vec![
@@ -756,18 +829,10 @@ fn compare_single_fixture(
             ),
         );
     }
-    if allowlisted {
-        return DiffRecord::simple(
-            id.to_owned(),
-            DiffOutcome::UpstreamCrash,
-            "allowlisted in known-upstream-crashes.txt (bayleaf did not crash)".to_owned(),
-        );
-    }
-
     let d_args = vec![
         "verify".to_owned(),
         "--allow-warnings".to_owned(),
-        file.to_string_lossy().into_owned(),
+        id.to_owned(),
     ];
     let d_res = run_cmd_with_timeout(oracle, &d_args, None, timeout);
     let d_out = match d_res {
@@ -784,11 +849,12 @@ fn compare_single_fixture(
             return DiffRecord::simple(id.to_owned(), outcome, detail);
         }
     };
-    let d_code = d_out.status.code().unwrap_or(-1);
-    let d_stdout = String::from_utf8_lossy(&d_out.stdout);
-    let d_stderr = String::from_utf8_lossy(&d_out.stderr);
-    let (outcome, detail) =
-        compare_verify_outputs(b_code, &b_stdout, &b_stderr, d_code, &d_stdout, &d_stderr);
+    let source = match fs::read(file) {
+        Ok(s) => s,
+        Err(e) => return DiffRecord::simple(id.to_owned(), DiffOutcome::Missing, e.to_string()),
+    };
+    let (outcome, detail) = crate::verification_oracle::compare(&source, id, &b_out, &d_out)
+        .unwrap_or_else(|| compare_commands(&b_out, &d_out, documented_crash));
     DiffRecord::simple(id.to_owned(), outcome, detail)
 }
 
@@ -1022,13 +1088,13 @@ fn run_tsv_jobs(
                     let Some(job) = jobs.get(idx) else {
                         break;
                     };
-                    let allowlisted = known_crashes.contains(&job.id);
+                    let documented_crash = known_crashes.contains(&job.id);
                     let rec = run_single_tsv_job(
                         bayleaf,
                         oracle,
                         base,
                         job,
-                        allowlisted,
+                        documented_crash,
                         opts.cold,
                         timeout,
                     );
@@ -1068,7 +1134,7 @@ fn run_single_tsv_job(
     oracle: &Path,
     base: &Path,
     job: &TsvJob,
-    allowlisted: bool,
+    documented_crash: bool,
     cold: bool,
     timeout: Duration,
 ) -> DiffRecord {
@@ -1136,19 +1202,6 @@ fn run_single_tsv_job(
             speedup: None,
         };
     }
-    if allowlisted {
-        return DiffRecord {
-            id: job.id.clone(),
-            suite: job.suite.clone(),
-            outcome: DiffOutcome::UpstreamCrash,
-            detail: "allowlisted in corpus/known-upstream-crashes.txt (bayleaf did not crash)"
-                .to_owned(),
-            dafny_ms: None,
-            bayleaf_ms: Some(bayleaf_ms),
-            speedup: None,
-        };
-    }
-
     let d_start = Instant::now();
     let d_out = match run_cmd_with_timeout(oracle, &d_args, Some(&cwd), job_timeout) {
         Ok(out) => out,
@@ -1177,11 +1230,7 @@ fn run_single_tsv_job(
         }
     };
     let dafny_ms = d_start.elapsed().as_secs_f64() * 1000.0;
-    let d_code = d_out.status.code().unwrap_or(-1);
-    let d_stdout = String::from_utf8_lossy(&d_out.stdout);
-    let d_stderr = String::from_utf8_lossy(&d_out.stderr);
-    let (outcome, detail) =
-        compare_verify_outputs(b_code, &b_stdout, &b_stderr, d_code, &d_stdout, &d_stderr);
+    let (outcome, detail) = compare_commands(&b_out, &d_out, documented_crash);
     let speedup = if matches!(outcome, DiffOutcome::UpstreamCrash) {
         None
     } else {
@@ -1539,7 +1588,6 @@ pub fn run_diff_mutate(
         return ExitCode::FAILURE;
     };
     let timeout = Duration::from_secs(timeout_secs.max(1));
-    let known_crashes = load_known_upstream_crashes();
 
     let mut files = Vec::new();
     if let Some(dir) = corpus_dir {
@@ -1557,9 +1605,6 @@ pub fn run_diff_mutate(
     let mut pool = Vec::new();
     for file in &files {
         let rel = file.to_string_lossy().replace('\\', "/");
-        if known_crashes.contains(&rel) {
-            continue;
-        }
         let Ok(src) = fs::read_to_string(file) else {
             continue;
         };
@@ -1764,14 +1809,7 @@ fn run_mutant_profile(
         }
     };
 
-    let b_code = b_out.status.code().unwrap_or(-1);
-    let b_stdout = String::from_utf8_lossy(&b_out.stdout);
-    let b_stderr = String::from_utf8_lossy(&b_out.stderr);
-    let d_code = d_out.status.code().unwrap_or(-1);
-    let d_stdout = String::from_utf8_lossy(&d_out.stdout);
-    let d_stderr = String::from_utf8_lossy(&d_out.stderr);
-    let (outcome, detail) =
-        compare_verify_outputs(b_code, &b_stdout, &b_stderr, d_code, &d_stdout, &d_stderr);
+    let (outcome, detail) = compare_commands(&b_out, &d_out, false);
     DiffRecord::simple(id, outcome, detail)
 }
 
@@ -1862,31 +1900,31 @@ mod tests {
 
         let (o, _) = compare_verify_outputs(
             4,
-            "Dafny program verifier finished with 1 verified, 1 error\n",
-            "",
+            b"Dafny program verifier finished with 1 verified, 1 error\n",
+            b"",
             4,
-            "Dafny program verifier finished with 1 verified, 1 error\n",
-            "",
+            b"Dafny program verifier finished with 1 verified, 1 error\n",
+            b"",
         );
         assert_eq!(o, DiffOutcome::Matched);
 
         let (o, _) = compare_verify_outputs(
             4,
-            "Dafny program verifier finished with 1 verified, 1 error\n",
-            "",
+            b"Dafny program verifier finished with 1 verified, 1 error\n",
+            b"",
             4,
-            "Dafny program verifier finished with 0 verified, 2 errors\n",
-            "",
+            b"Dafny program verifier finished with 0 verified, 2 errors\n",
+            b"",
         );
         assert_eq!(o, DiffOutcome::CountDiff);
 
-        let (o, _) = compare_verify_outputs(0, "", "", 4, "", "");
+        let (o, _) = compare_verify_outputs(0, b"", b"", 4, b"", b"");
         assert_eq!(o, DiffOutcome::ExitDiff);
 
-        let (o, _) = compare_verify_outputs(0, "", "", 134, "Unhandled exception", "");
+        let (o, _) = compare_verify_outputs(0, b"", b"", 134, b"Unhandled exception", b"");
         assert_eq!(o, DiffOutcome::UpstreamCrash);
 
-        let (o, _) = compare_verify_outputs(101, "", "panicked at x", 134, "", "");
+        let (o, _) = compare_verify_outputs(101, b"", b"panicked at x", 134, b"", b"");
         assert_eq!(o, DiffOutcome::BayleafCrash);
     }
 
@@ -1974,5 +2012,35 @@ mod tests {
         assert_eq!(slower[0].id, "slow");
         assert_eq!(sub_2x.len(), 1);
         assert_eq!(sub_2x[0].id, "mid");
+    }
+    #[test]
+    fn identical_counts_require_identical_streams() {
+        let out = b"a(2,3): Error\n\nDafny program verifier finished with 0 verified, 1 error\n";
+        for changed in [
+            b"a(2,4): Error\n\nDafny program verifier finished with 0 verified, 1 error\n"
+                .as_slice(),
+            b"a(2,3): Error\nDafny program verifier finished with 0 verified, 1 error\n",
+            &out[..out.len() - 1],
+        ] {
+            let (outcome, message) = compare_verify_outputs(4, out, b"", 4, changed, b"");
+            assert_eq!(outcome, DiffOutcome::OutputDiff);
+            assert!(message.contains("stdout differs at byte"));
+        }
+        let (outcome, message) = compare_verify_outputs(4, out, b"\xfe", 4, out, b"\xff");
+        assert_eq!(outcome, DiffOutcome::OutputDiff);
+        assert!(message.contains("stderr differs at byte 0"));
+        assert_eq!(
+            compare_verify_outputs(0, b" 4 | print \"Stack overflow\";", b"", 0, b"", b"").0,
+            DiffOutcome::OutputDiff
+        );
+        for failed in [
+            DiffOutcome::Timeout,
+            DiffOutcome::Missing,
+            DiffOutcome::KnownDiff,
+            DiffOutcome::OutputDiff,
+            DiffOutcome::UntrackedCrash,
+        ] {
+            assert!(failed.is_failure());
+        }
     }
 }

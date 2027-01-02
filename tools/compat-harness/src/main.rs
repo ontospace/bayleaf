@@ -4,6 +4,7 @@ mod corrected;
 mod diff;
 mod lit;
 mod process;
+mod verification_oracle;
 
 use std::env;
 use std::fs;
