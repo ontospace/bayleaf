@@ -147,3 +147,59 @@ fn field_values_can_store_the_receiver_but_cannot_call_it() {
         ),
     );
 }
+
+#[test]
+fn static_lookup_does_not_publish_an_implicit_receiver() {
+    let source = r"class C {
+  var x: int
+  constructor(n: int)
+    ensures x == n
+  {
+    x := 1;
+    x := F(n);
+  }
+  static function F(n:int):int {n}
+  function Local(n:int):int {n}
+  static function G(c:C):int {0}
+  static method M(n:int) returns(r:int) ensures r==n {r:=n;}
+}
+";
+    for stmt in [
+        "x := F(n);",
+        "x := C.F(n);",
+        "var f := F; x := f(n);",
+        "var v := F(n); x := v;",
+    ] {
+        check(
+            &source.replace("x := F(n);", stmt),
+            ExitValue::Success,
+            "\nDafny program verifier finished with 2 verified, 0 errors\n",
+        );
+    }
+    for (rhs, col) in [
+        ("this.F(n)", 9),
+        ("Local(n)", 9),
+        ("G(this)", 11),
+        ("F(x)", 11),
+    ] {
+        check(
+            &source.replace("F(n);", &format!("{rhs};")),
+            ExitValue::DafnyError,
+            &format!(
+                "<stdin>(7,{col}): Error: {ESCAPE}\n1 resolution/type errors detected in <stdin>\n"
+            ),
+        );
+    }
+    check(
+        &source.replace("F(n);", "this.M(n);"),
+        ExitValue::DafnyError,
+        &format!(
+            "<stdin>(7,4): Error: {ESCAPE}\n<stdin>(7,9): Error: {ESCAPE}\n2 resolution/type errors detected in <stdin>\n"
+        ),
+    );
+    check(
+        &source.replace("F(n);", "F(n + 1);"),
+        ExitValue::VerificationError,
+        "<stdin>(5,2): Error: a postcondition could not be proved on this return path\n<stdin>(4,14): Related location: this is the postcondition that could not be proved\n\nDafny program verifier finished with 1 verified, 1 error\n",
+    );
+}

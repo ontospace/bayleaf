@@ -4525,7 +4525,7 @@ fn resolve_ident_on_this(
                 func: fid,
                 owner_args,
                 type_args: Vec::new(),
-                receiver: Some(Box::new(this_expr)),
+                receiver: (!f.is_static).then(|| Box::new(this_expr)),
                 prefix_k: None,
                 args: Vec::new(),
             },
@@ -6436,15 +6436,22 @@ fn resolve_this_ident_call(
         });
     }
     let mut visited = HashSet::new();
-    if let Some((fid, _)) = lookup_fn_on_ty(ctx, this_ty, &id.name, &mut visited) {
+    if let Some((fid, owner_args)) = lookup_fn_on_ty(ctx, this_ty, &id.name, &mut visited) {
+        // A static member found through the enclosing type has no implicit
+        // receiver. Keep its owner arguments without inventing a use of this.
+        // An explicit receiver still goes through resolve_member_call_expr.
+        let receiver = ctx
+            .function(fid)
+            .filter(|f| !f.is_static)
+            .map(|_| this_expr());
         return Some(resolve_call_target(
             ctx,
             scope,
             &ValueDef::Function(fid),
             CallTargetSpec {
                 target_mod: None,
-                receiver: Some(this_expr()),
-                owner_args: &[],
+                receiver,
+                owner_args: &owner_args,
                 type_args: spec.type_args,
                 args: spec.args,
                 span: spec.span,

@@ -7042,9 +7042,12 @@ fn try_resolve_method_call(
             span,
             ..
         }) => {
-            if ctx
-                .method(m_id)
-                .is_some_and(|decl| decl.this_param.is_some())
+            // A written receiver is observable to the constructor check,
+            // including an explicit this on a static method.
+            if matches!(callee, Expr::Member { .. })
+                || ctx
+                    .method(m_id)
+                    .is_some_and(|decl| decl.this_param.is_some())
             {
                 ctx.this_method_receivers.insert(open, span);
             }
