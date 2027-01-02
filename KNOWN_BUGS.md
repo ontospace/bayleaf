@@ -6,6 +6,7 @@ The [current pin](.dafny-version) is `nightly-2026-12-28-60a6cc8`. The January 2
 
 | Bug | Kind | bayleaf | Dafny nightly (`4.11.1+97b3bc0`) | Upstream issue |
 | --- | --- | --- | --- | --- |
+| [Binding guard over an empty subtype](#binding-guard-over-an-empty-subtype) | unsound | rejects the reachable assertion | `4.11.1+60a6cc8` verifies both assertions | not filed |
 | [Timeout on a floating-point maximum with arithmetic solver 6](#timeout-on-a-floating-point-maximum-with-arithmetic-solver-6) | timeout | proves the bound | `4.11.1+60a6cc8` times out | not filed |
 | [False proofs with wide integer constants](#false-proofs-with-wide-integer-constants) | unsound | rejects all 54 false assertions | 15 false assertions accepted in a batched run (`4.11.1+60a6cc8`) | unfiled, solver-sensitive |
 | [Upper bound for a product of reals](#upper-bound-for-a-product-of-reals) | unsound | different: rejects | reproduces (`2 verified, 0 errors`) | not filed (verified valid) |
@@ -757,3 +758,42 @@ Dafny reported `Verification of 'SpFpMaximum' timed out after 30 seconds.` at `(
 The postcondition excludes NaNs. For ordered values the function picks the greater operand, and either operand satisfies the bound on a tie, including opposite signed zeros. Bayleaf checks the weakest precondition with an order abstraction that admits every IEEE comparison. Only an unsatisfiable violation query proves the bound. All other answers require the complete IEEE query.
 
 Replace `Greater(x,y)` with `Less(x,y)` in the body. Both verifiers report errors at `(4,74)` and `(4,81)` and finish with `0 verified, 2 errors` (exit 4). The [driver regression](crates/bayleaf-driver/tests/fp_order.rs) checks both variants and both SMT queries with solver 6.
+
+## Binding guard over an empty subtype
+
+Observed on 2027-01-02 with `nightly-2026-12-28-60a6cc8`. Save this as `vacant.dfy`.
+
+```dafny
+type Empty = v: int | false witness *
+lemma EmptyChoice() {
+  if x: Empty :| x in [0] { assert false; }
+  else { assert false; }
+}
+```
+
+```sh
+.dafny-bin/dafny/dafny verify vacant.dfy
+bayleaf verify --no-cache vacant.dfy
+```
+
+Dafny exits 0 and prints the following summary.
+
+```text
+Dafny program verifier finished with 1 verified, 0 errors
+```
+
+The expected result is a verification failure on the reachable `else` branch. Bayleaf exits 4 and prints the following diagnostic.
+
+```text
+vacant.dfy(4,9): Error: assertion could not be proved
+  |
+4 |   else { assert false; }
+  |          ^^^^^^
+
+
+Dafny program verifier finished with 0 verified, 1 error
+```
+
+The constraint `false` excludes every integer. The declaration permits an empty type with `witness *`. No value can satisfy the guard, so the first assertion is unreachable and the second assertion always fails. The pinned Boogie output assumes the subtype constraint on a fresh variable before the choice, which makes both branches unreachable. Bayleaf checks the domain as part of the witness condition and requires absence of a witness on the false branch.
+
+Change only the second assertion to `assert true;`. Both verifiers exit 0 with `1 verified, 0 errors`. The [binding guard tests](crates/bayleaf-driver/tests/binding_guards.rs) check both versions.

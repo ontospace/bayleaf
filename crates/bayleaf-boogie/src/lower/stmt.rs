@@ -9935,19 +9935,34 @@ fn lower_if_stmt(
     fuel: Option<BoogieExpr>,
     out: &mut Vec<BoogieCmd>,
 ) {
-    let lcond = cond.map(|c| {
-        pb.emit_wf(c, out);
-        lower_expr(pb.ctx, c, &pb.env, fuel)
-    });
     let mut t_cmds = Vec::new();
-    for s in then_branch {
+    let mut e_cmds = Vec::new();
+    let mut then_body = then_branch;
+    let lcond = cond.and_then(|c| {
+        pb.emit_wf(c, out);
+        let guard = lower_expr(pb.ctx, c, &pb.env, fuel);
+        let Some(witness) = binding_guard(pb, c, &guard, then_branch, &mut t_cmds, out) else {
+            return Some(guard);
+        };
+        // As in Boogie, choose nondeterministically between a satisfying
+        // witness and no possible witness. The quantified guard already
+        // checked the predicate for every typed tuple, so its synthetic
+        // declaration has no further well-formedness obligations.
+        then_body = &then_branch[1..];
+        t_cmds.push(BoogieCmd::Assume(witness.clone()));
+        e_cmds.push(BoogieCmd::Assume(BoogieExpr::not(guard)));
+        e_cmds.push(BoogieCmd::Assume(BoogieExpr::not(witness)));
+        None
+    });
+    for s in then_body {
         lower_stmt(pb, s, &mut t_cmds);
     }
-    let mut e_cmds = Vec::new();
     if let Some(el) = else_branch {
         lower_stmt(pb, el, &mut e_cmds);
     }
-    if lcond.is_none() && !t_cmds.is_empty() && !e_cmds.is_empty() {
+    // Only an unguarded source choice introduces a path split. A binding
+    // guard chooses the value, but the two paths exclude each other.
+    if cond.is_none() && !t_cmds.is_empty() && !e_cmds.is_empty() {
         mark_first_assert_split_here(&mut t_cmds);
         mark_first_assert_split_here(&mut e_cmds);
     }
@@ -9956,6 +9971,71 @@ fn lower_if_stmt(
         then_cmds: t_cmds,
         else_cmds: e_cmds,
     });
+}
+
+/// Choose an arbitrary tuple w before a binding guard. The true edge
+/// executes with w when P(w). The false edge requires !exists x. P(x),
+/// which implies !P(w) and exposes a ground instance of the guard. Keep
+/// domain tests in P so that an empty subtype can take the false branch.
+fn binding_guard(
+    pb: &mut ProcBuilder<'_, '_>,
+    cond: &TypedExpr,
+    guard: &BoogieExpr,
+    then_branch: &[TypedStmt],
+    then_cmds: &mut Vec<BoogieCmd>,
+    out: &mut Vec<BoogieCmd>,
+) -> Option<BoogieExpr> {
+    let TypedExprKind::Quantifier { binders, .. } = &cond.kind else {
+        return None;
+    };
+    let TypedStmtKind::VarDecl {
+        vars,
+        init: Some(TypedVarInit::SuchThat {
+            has_assume: true, ..
+        }),
+    } = &then_branch.first()?.kind
+    else {
+        return None;
+    };
+    let BoogieExpr::Quant {
+        is_forall: false,
+        vars: quantified,
+        body,
+        ..
+    } = guard
+    else {
+        return None;
+    };
+    // wrap_guard_vars_branch reuses the bound IDs. An ordinary existential
+    // and a declaration in its branch have different IDs, even if shadowed.
+    if vars.is_empty()
+        || !binders.iter().map(|b| b.id).eq(vars.iter().map(|v| v.id))
+        || !vars
+            .iter()
+            .map(|v| pb.ctx.sort_of_ty(&v.ty))
+            .eq(quantified.iter().map(|(_, sort)| sort.clone()))
+    {
+        return None;
+    }
+    let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
+    let mut names = Vec::with_capacity(vars.len());
+    let mut bindings = Vec::with_capacity(vars.len());
+    for (v, (q, _)) in vars.iter().zip(quantified) {
+        let name = pb.register_local(v.id, &v.ty);
+        let value = BoogieExpr::var(&name);
+        assume_var_and_alloc_constraints(
+            pb.ctx,
+            uses_heap,
+            &value,
+            &v.ty,
+            &pb.ctx.cur_heap,
+            then_cmds,
+        );
+        bindings.push((q.clone(), value));
+        names.push(name);
+    }
+    out.push(BoogieCmd::Havoc(names));
+    Some(BoogieExpr::Let(bindings, body.clone()))
 }
 
 struct WhileSpec<'a> {
