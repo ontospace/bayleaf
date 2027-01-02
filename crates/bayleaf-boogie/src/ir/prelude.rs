@@ -2227,6 +2227,63 @@ fn add_set_theory(decls: &mut Vec<BoogieDecl>) {
     });
 }
 
+fn add_multiset_update_axioms(decls: &mut Vec<BoogieDecl>) {
+    let name = "MultiSet#UpdateMultiplicity";
+    let params = [
+        ("m", BoogieSort::MultiSet),
+        ("x", BoogieSort::Box),
+        ("n", BoogieSort::Int),
+    ];
+    decls.push(BoogieDecl::Function {
+        name: name.to_owned(),
+        params: params
+            .iter()
+            .map(|(n, s)| ((*n).to_owned(), s.clone()))
+            .collect(),
+        ret: BoogieSort::MultiSet,
+        body: None,
+        uses: vec![name.to_owned()],
+    });
+    let (m, x, n, y) = (bvar("m"), bvar("x"), bvar("n"), bvar("y"));
+    let update = bapp(name, vec![m.clone(), x.clone(), n.clone()]);
+    let mult = |m: BoogieExpr, x: BoogieExpr| BoogieExpr::Select(Box::new(m), Box::new(x));
+    let nonnegative = BoogieExpr::bin(BBinOp::Le, BoogieExpr::int(0), n.clone());
+    let selected = mult(update.clone(), y.clone());
+    let same = BoogieExpr::eq(x.clone(), y.clone());
+    let other = BoogieExpr::neq(x.clone(), y.clone());
+    let mut elements = params.to_vec();
+    elements.push(("y", BoogieSort::Box));
+    push_forall(
+        decls,
+        &elements,
+        vec![vec![selected.clone()]],
+        None,
+        BoogieExpr::implies(
+            nonnegative.clone(),
+            BoogieExpr::and(
+                BoogieExpr::implies(same, BoogieExpr::eq(selected.clone(), n.clone())),
+                BoogieExpr::implies(other, BoogieExpr::eq(selected, mult(m.clone(), y))),
+            ),
+        ),
+        &[name],
+    );
+    let card = |m: BoogieExpr| bapp("MultiSet#Card", vec![m]);
+    let size = card(update);
+    let new_size = BoogieExpr::bin(
+        BBinOp::Add,
+        BoogieExpr::bin(BBinOp::Sub, card(m.clone()), mult(m, x)),
+        n,
+    );
+    push_forall(
+        decls,
+        &params,
+        vec![vec![size.clone()]],
+        None,
+        BoogieExpr::implies(nonnegative, BoogieExpr::eq(size, new_size)),
+        &[name],
+    );
+}
+
 #[allow(clippy::too_many_lines)]
 fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
     let uses = vec!["MultiSet".to_owned()];
@@ -2323,6 +2380,8 @@ fn add_multiset_theory(decls: &mut Vec<BoogieDecl>) {
             },
         });
     }
+
+    add_multiset_update_axioms(decls);
 
     let good_ms = |e: BoogieExpr| BoogieExpr::app("$IsGoodMultiSet", vec![e]);
     let good_uses = vec!["$IsGoodMultiSet".to_owned()];

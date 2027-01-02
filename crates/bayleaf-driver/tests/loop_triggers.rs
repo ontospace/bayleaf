@@ -694,3 +694,51 @@ Dafny program verifier finished with 0 verified, 1 error
 ",
     );
 }
+
+const ORDERED_COPY_PROOF: &str = r"method OrderedCopy(a: array<int>, b: array<int>, positions: seq<int>)
+  requires b.Length == |positions|
+  requires forall k :: 0 <= k < |positions| ==> 0 <= positions[k] < a.Length
+  requires forall k, l :: 0 <= k < l < |positions| ==> positions[k] < positions[l]
+  requires forall k :: 0 <= k < b.Length ==> b[k] == a[positions[k]]
+  ensures forall k, l :: 0 <= k < l < b.Length ==>
+    exists n, m :: 0 <= n < m < a.Length && b[k] == a[n] && b[l] == a[m]
+{
+  forall k, l | 0 <= k < l < b.Length
+    ensures exists n, m :: 0 <= n < m < a.Length && b[k] == a[n] && b[l] == a[m]
+  {
+    var n, m := positions[k], positions[l];
+    assert 0 <= n < m < a.Length;
+    assert b[k] == a[n] && b[l] == a[m];
+  }
+}
+";
+
+#[test]
+fn checked_existential_witness_establishes_its_method_postcondition() {
+    check(
+        ORDERED_COPY_PROOF,
+        ExitValue::Success,
+        "\nDafny program verifier finished with 2 verified, 0 errors\n",
+    );
+}
+
+#[test]
+fn checked_existential_witness_cannot_establish_a_different_postcondition() {
+    check(
+        &ORDERED_COPY_PROOF.replacen("b[l] == a[m]", "b[l] != a[m]", 1),
+        ExitValue::VerificationError,
+        r"<stdin>(8,0): Error: a postcondition could not be proved on this return path
+  |
+8 | {
+  | ^
+
+<stdin>(6,10): Related location: this is the postcondition that could not be proved
+  |
+6 |   ensures forall k, l :: 0 <= k < l < b.Length ==>
+  |           ^^^^^^
+
+
+Dafny program verifier finished with 1 verified, 1 error
+",
+    );
+}

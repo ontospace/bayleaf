@@ -2769,9 +2769,10 @@ fn lower_index_update<S: BuildHasher + Clone>(
             "Map#Build",
             vec![lr, ctx.box_expr(li, k_ty), ctx.box_expr(lv, v_ty)],
         ),
-        Ty::MultiSet(k_ty) => {
-            BoogieExpr::Store(Box::new(lr), Box::new(ctx.box_expr(li, k_ty)), Box::new(lv))
-        }
+        Ty::MultiSet(k_ty) => BoogieExpr::app(
+            "MultiSet#UpdateMultiplicity",
+            vec![lr, ctx.box_expr(li, k_ty), lv],
+        ),
         _ => lr,
     }
 }

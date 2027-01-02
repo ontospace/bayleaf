@@ -90,9 +90,9 @@ impl UnsatCache {
             && opts.solver_log.is_none();
         let mut prefix_key = String::new();
         prefix_key.push_str(if opts.prover_arithmetic_option {
-            "bayleaf-vc-v6-prover-arithmetic-"
+            "bayleaf-vc-v7-prover-arithmetic-"
         } else {
-            "bayleaf-vc-v6-"
+            "bayleaf-vc-v7-"
         });
         prefix_key.push_str(env!("CARGO_PKG_VERSION"));
         prefix_key.push('\0');

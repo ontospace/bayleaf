@@ -1691,10 +1691,26 @@ fn collect_trigger_candidates(
             push_candidate(expr, bound, out);
             collect_trigger_candidates(r, bound, out);
         }
-        // Do not descend into inner quantifiers, lambdas, comprehensions, or stmt-exprs when
-        // finding triggers for an outer quantifier.
-        TypedExprKind::Quantifier { .. }
-        | TypedExprKind::Lambda { .. }
+        TypedExprKind::Quantifier {
+            binders,
+            range,
+            body,
+            ..
+        } => {
+            // A term from an inner quantifier can trigger the outer quantifier
+            // if the term does not depend on any inner binder.
+            let locals = binders.iter().map(|v| v.id).collect();
+            let mut nested = Vec::new();
+            for part in range.as_deref().into_iter().chain([body.as_ref()]) {
+                collect_trigger_candidates(part, bound, &mut nested);
+            }
+            out.extend(
+                nested
+                    .into_iter()
+                    .filter(|(term, _)| !contains_bound_var(term, &locals)),
+            );
+        }
+        TypedExprKind::Lambda { .. }
         | TypedExprKind::SetComprehension { .. }
         | TypedExprKind::StmtExpr { .. }
         | TypedExprKind::BoolLit(_)

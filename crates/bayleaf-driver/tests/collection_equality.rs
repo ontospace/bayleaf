@@ -70,3 +70,58 @@ Dafny program verifier finished with 1 verified, 1 error
 ",
     );
 }
+
+#[test]
+fn multiset_updates_preserve_other_counts_and_adjust_cardinality() {
+    check(
+        r"lemma Updates(s: multiset<int>, key: int, other: int, count: nat)
+  requires key != other
+{
+  var updated := s[key := count];
+  assert updated[key] == count;
+  assert updated[other] == s[other];
+  assert |s[key := count]| - count == |s| - s[key];
+}
+lemma Removes(s: multiset<int>, key: int) {
+  var updated := s[key := 0];
+  assert key !in updated;
+}
+lemma Wrong(s: multiset<int>, key: int, count: nat) {
+  assert s[key := count][key] == count + 1;
+}
+lemma Negative(s: multiset<int>, key: int) {
+  var updated := s[key := -1];
+}
+",
+        ExitValue::VerificationError,
+        r"<stdin>(14,2): Error: assertion could not be proved
+<stdin>(17,26): Error: new number of occurrences could not be proved to be non-negative
+
+Dafny program verifier finished with 2 verified, 2 errors
+",
+    );
+}
+
+#[test]
+fn multiset_updates_preserve_extensionality_without_assuming_equal_sizes() {
+    check(
+        r"lemma Counts(s: multiset<int>, k: int) {
+  var doubled := s[k := s[k] + 2];
+  assert |doubled| == |s| + 2;
+  assert doubled[k := s[k]] == s;
+}
+lemma WrongCard(s: multiset<int>, k: int) {
+  assert |s[k := 0]| == |s|;
+}
+lemma WrongValue(s: multiset<int>, k: int) {
+  assert s[k := s[k] + 1] == s;
+}
+",
+        ExitValue::VerificationError,
+        r"<stdin>(7,2): Error: assertion could not be proved
+<stdin>(10,2): Error: assertion could not be proved
+
+Dafny program verifier finished with 1 verified, 2 errors
+",
+    );
+}

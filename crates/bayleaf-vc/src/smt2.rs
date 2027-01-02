@@ -94,9 +94,6 @@ const SET_THEORY: &str = "\
 const MULTISET_THEORY: &str = "\
 (declare-sort DafnyMultiSet 0)
 (declare-fun MapSelect (DafnyMultiSet DafnyBox) Int)
-(declare-fun MapStore (DafnyMultiSet DafnyBox Int) DafnyMultiSet)
-(assert (forall ((m DafnyMultiSet) (x DafnyBox) (v Int)) (! (= (MapSelect (MapStore m x v) x) v) :weight 0)))
-(assert (forall ((m DafnyMultiSet) (x DafnyBox) (y DafnyBox) (v Int)) (! (or (= x y) (= (MapSelect (MapStore m x v) y) (MapSelect m y))) :weight 0)))
 ";
 
 /// The names of the array functions for the maps that stay arrays.
@@ -1341,7 +1338,14 @@ pub(super) fn write_smt_expr(out: &mut String, expr: &BoogieExpr) {
 /// variable in the pattern can therefore stand for a forbidden expression.
 struct SmtBinding<'a> {
     name: &'a str,
+    canonical_index: Option<usize>,
     forbidden_in_pattern: bool,
+}
+
+// All source and lowered symbols pass through write_smt_sym, which doubles
+// dollars. A single dollar followed by a letter cannot collide with one.
+fn write_quantifier_binder(out: &mut String, index: usize) {
+    let _ = write!(out, "|$bayleaf_bound_{index}|");
 }
 
 fn is_valid_smt_pattern(expr: &BoogieExpr, scope: &[SmtBinding<'_>]) -> bool {
@@ -1495,13 +1499,14 @@ fn write_smt_expr_prefixed<'a>(
             write_smt_expr_prefixed(out, inner, prefix, locals, shadowed);
             out.push(')');
         }
-        BoogieExpr::Var(name) => {
-            if locals.contains(name.as_str()) && !shadowed.iter().any(|bound| bound.name == name) {
-                write_smt_sym_prefixed(out, prefix, name);
-            } else {
-                write_smt_sym(out, name);
-            }
-        }
+        BoogieExpr::Var(name) => match shadowed.iter().rev().find(|bound| bound.name == name) {
+            Some(SmtBinding {
+                canonical_index: Some(index),
+                ..
+            }) => write_quantifier_binder(out, *index),
+            None if locals.contains(name.as_str()) => write_smt_sym_prefixed(out, prefix, name),
+            _ => write_smt_sym(out, name),
+        },
         BoogieExpr::App(name, args) => {
             if args.is_empty() {
                 write_smt_sym(out, name);
@@ -1635,6 +1640,7 @@ fn write_smt_expr_prefixed<'a>(
                 let forbidden_in_pattern = has_forbidden_pattern_node(value, &shadowed[..prev]);
                 shadowed.push(SmtBinding {
                     name,
+                    canonical_index: None,
                     forbidden_in_pattern,
                 });
             }
@@ -1654,24 +1660,25 @@ fn write_smt_expr_prefixed<'a>(
                 return;
             }
             out.push_str(if *is_forall { "(forall (" } else { "(exists (" });
-            for (i, (n, s)) in vars.iter().enumerate() {
+            // Z3's quantifier simplification is sensitive to binder names.
+            // Use the same names for alpha-equivalent assertions and assumptions.
+            let prev = shadowed.len();
+            for (i, (name, sort)) in vars.iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
                 out.push('(');
-                write_smt_sym(out, n);
+                write_quantifier_binder(out, prev + i);
                 out.push(' ');
-                write_smt_sort(out, s);
+                write_smt_sort(out, sort);
                 out.push(')');
-            }
-            out.push_str(") ");
-            let prev = shadowed.len();
-            for (name, _) in vars {
                 shadowed.push(SmtBinding {
                     name,
+                    canonical_index: Some(prev + i),
                     forbidden_in_pattern: false,
                 });
             }
+            out.push_str(") ");
             let valid_triggers: Vec<&[BoogieExpr]> = triggers
                 .iter()
                 .filter_map(|tg| {
@@ -1787,6 +1794,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quantifier_binders_use_their_lexical_position() {
+        let quantified = |outer: &str, inner: &str| {
+            BoogieExpr::forall(
+                vec![(outer.to_owned(), BoogieSort::Int)],
+                vec![vec![BoogieExpr::app("F", vec![BoogieExpr::var(outer)])]],
+                None,
+                BoogieExpr::Quant {
+                    is_forall: false,
+                    vars: vec![(inner.to_owned(), BoogieSort::Int)],
+                    triggers: Vec::new(),
+                    weight: None,
+                    body: Box::new(BoogieExpr::app(
+                        "G",
+                        vec![
+                            BoogieExpr::var(outer),
+                            BoogieExpr::var(inner),
+                            BoogieExpr::var("$bayleaf_bound_0"),
+                        ],
+                    )),
+                },
+            )
+        };
+        let mut from = String::new();
+        write_smt_expr(&mut from, &quantified("k", "n"));
+        let mut to = String::new();
+        write_smt_expr(&mut to, &quantified("i", "x"));
+        assert_eq!(from, to);
+        assert!(to.contains("(G |$bayleaf_bound_0| |$bayleaf_bound_1| |$$bayleaf_bound_0|)"));
+        assert!(to.contains(":pattern ((F |$bayleaf_bound_0|))"));
+    }
+
+    #[test]
     fn trigger_expansion_respects_simultaneous_let_bindings_and_quantifier_shadowing() {
         let bad = BoogieExpr::Ite(
             Box::new(BoogieExpr::var("guard")),
@@ -1819,10 +1858,13 @@ mod tests {
         );
         let mut script = String::new();
         write_smt_expr(&mut script, &expr);
-        assert!(script.contains("(and (Valid x n) (Captured x prior))"));
+        assert!(
+            script
+                .contains("(and (Valid |$bayleaf_bound_4| n) (Captured |$bayleaf_bound_4| prior))")
+        );
         assert!(script.contains(":weight 3"));
-        assert!(script.contains(":pattern ((Valid x n))"));
-        assert!(script.contains(":pattern ((Shadowed x x))"));
+        assert!(script.contains(":pattern ((Valid |$bayleaf_bound_4| n))"));
+        assert!(script.contains(":pattern ((Shadowed |$bayleaf_bound_4| |$bayleaf_bound_4|))"));
         assert!(!script.contains("Sibling"));
         assert_eq!(script.matches(":pattern").count(), 2);
     }
@@ -1898,7 +1940,9 @@ mod tests {
         assert!(out.contains("(declare-const b0_bayleaf_fail_0 Bool)"));
         assert!(out.contains("(declare-const b1_bayleaf_fail_0 Bool)"));
         assert!(out.contains("(assert (= b0_bayleaf_fail_0 (= b0_x__0 g_const)))"));
-        assert!(out.contains("(forall ((x__0 Int)) (= x__0 x__0))"));
+        assert!(out.contains(
+            "(forall ((|$bayleaf_bound_0| Int)) (= |$bayleaf_bound_0| |$bayleaf_bound_0|))"
+        ));
         assert!(out.contains("(assert (=> bayleaf_batch_1 b1_bayleaf_fail_0))"));
         assert_eq!(out.matches("(declare-const g_const Int)").count(), 1);
     }
