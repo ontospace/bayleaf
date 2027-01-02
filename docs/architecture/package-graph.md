@@ -149,7 +149,7 @@ flowchart TD
 | `npm/bayleaf` | L8 `entrypoints` | 2 | 512 | 0 | 0 | — |
 | `tools/compat-harness` | L8 `entrypoints` | 6 | 4491 | 0 | 0 | — |
 | `crates/bayleaf-driver` | L7 `orchestration` | 24 | 12971 | 2 | 9 | `bayleaf-boogie`, `bayleaf-codegen`, `bayleaf-core`, `bayleaf-prover`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-smt`, `bayleaf-syntax`, `bayleaf-vc` |
-| `crates/bayleaf-lsp` | L7 `orchestration` | 5 | 2983 | 1 | 7 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-smt`, `bayleaf-syntax`, `bayleaf-vc` |
+| `crates/bayleaf-lsp` | L7 `orchestration` | 5 | 3008 | 1 | 7 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-resolve`, `bayleaf-rewrite`, `bayleaf-smt`, `bayleaf-syntax`, `bayleaf-vc` |
 | `crates/bayleaf-codegen` | L6 `backends` | 29 | 46553 | 2 | 3 | `bayleaf-core`, `bayleaf-resolve`, `bayleaf-syntax` |
 | `crates/bayleaf-prover` | L6 `backends` | 6 | 5696 | 2 | 3 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-vc` |
 | `crates/bayleaf-smt` | L6 `backends` | 15 | 7227 | 3 | 3 | `bayleaf-boogie`, `bayleaf-core`, `bayleaf-vc` |

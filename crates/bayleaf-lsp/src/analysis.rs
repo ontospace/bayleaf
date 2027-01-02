@@ -55,21 +55,6 @@ pub struct FrontEnd {
     pub outcome: FrontEndOutcome,
 }
 
-/// Cached `(mtime, byte_len)` metadata snapshot used to avoid re-reading unchanged files.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<std::time::SystemTime>,
-    len: u64,
-}
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
-    Some(FileStamp {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-    })
-}
-
 /// One loaded file, in `SourceMap` order after the document itself.
 struct IncludedFile {
     path: PathBuf,
@@ -77,7 +62,6 @@ struct IncludedFile {
     reported_tokens: ReportedTokens,
     /// `false` for a library that is built into the binary.
     on_disk: bool,
-    stamp: Option<FileStamp>,
 }
 
 /// The parsed include closure of a document, kept so that an edit does not parse it again.
@@ -86,7 +70,7 @@ pub struct IncludeSet {
     /// Whether [`Self::is_current`] can see every input.
     checkable: bool,
     files: Vec<IncludedFile>,
-    libraries: Vec<(PathBuf, Option<FileStamp>)>,
+    libraries: Vec<(PathBuf, Option<Vec<u8>>)>,
     units: Vec<LoadedUnit>,
     /// The parser's warnings about the files.
     warnings: Vec<Diagnostic>,
@@ -102,6 +86,16 @@ impl IncludeSet {
         doc_path: &Path,
         opts: &DafnyOptions,
     ) -> Result<Self, Vec<Diagnostic>> {
+        // Snapshot external libraries before parsing, so a change during the
+        // load also invalidates reuse. Directory libraries need a fresh load.
+        let libraries: Vec<_> = opts
+            .libraries
+            .iter()
+            .map(|path| {
+                let bytes = path.is_file().then(|| fs::read(path).ok()).flatten();
+                (path.clone(), bytes)
+            })
+            .collect();
         let loaded = load_program_with_includes(sources, &requested, None, opts);
         if !loaded.diagnostics.is_empty() {
             return Err(loaded.diagnostics);
@@ -123,27 +117,11 @@ impl IncludeSet {
             .map(|f| {
                 let on_disk = !library_ids.contains(&f.id);
                 IncludedFile {
-                    stamp: on_disk.then(|| file_stamp(&f.path)).flatten(),
                     path: f.path.clone(),
                     text: f.text.clone(),
                     reported_tokens: f.reported_tokens.clone(),
                     on_disk,
                 }
-            })
-            .collect();
-        let libraries: Vec<(PathBuf, Option<FileStamp>)> = opts
-            .libraries
-            .iter()
-            .map(|p| {
-                // Only stamp regular files; directory mtime does not track edits inside.
-                let stamp = fs::metadata(p)
-                    .ok()
-                    .filter(fs::Metadata::is_file)
-                    .map(|meta| FileStamp {
-                        modified: meta.modified().ok(),
-                        len: meta.len(),
-                    });
-                (p.clone(), stamp)
             })
             .collect();
         // An include cycle can load the document from disk; the open text replaces that copy.
@@ -163,7 +141,9 @@ impl IncludeSet {
             targets: Vec::new(),
         };
         set.targets = set.include_targets();
-        let paths: HashSet<&Path> = set.files.iter().map(|f| f.path.as_path()).collect();
+        // The loader preserves logical paths for diagnostics. Compare both
+        // sides by physical identity, including symlinks in parent paths.
+        let paths: HashSet<_> = set.files.iter().map(|f| canonical(&f.path)).collect();
         set.checkable &= set.targets.iter().all(|t| paths.contains(t.as_path()));
         Ok(set)
     }
@@ -190,7 +170,7 @@ impl IncludeSet {
             .iter()
             .cloned()
             .chain(nested)
-            .map(|path| canonical(&path))
+            .map(|path| canonical(&without_dot_segments(&path)))
             .collect()
     }
 
@@ -201,15 +181,11 @@ impl IncludeSet {
             && self
                 .libraries
                 .iter()
-                .all(|(p, stamp)| stamp.is_some() && file_stamp(p) == *stamp)
+                .all(|(path, bytes)| bytes.as_ref().is_some_and(|old| fs::read(path).is_ok_and(|new| new == *old)))
             && self.include_targets() == self.targets
+            // Editors and source-control tools can preserve size and mtime.
+            // Only an equal input can justify reusing parsed units and proofs.
             && self.files.iter().filter(|f| f.on_disk).all(|f| {
-                if let Some(prev) = f.stamp
-                    && prev.modified.is_some()
-                    && file_stamp(&f.path) == Some(prev)
-                {
-                    return true;
-                }
                 read_source_text(&f.path).is_ok_and(|text| text == f.text)
             })
     }
@@ -541,6 +517,45 @@ mod tests {
         assert!(sources.files().iter().any(|f| f.text.contains("x + 1")));
     }
 
+    #[test]
+    fn an_edit_that_preserves_length_and_mtime_invalidates_includes() {
+        let dir = TempDir::new();
+        dir.write("value.dfy", "function F(): int { 1 }\n");
+        let path = dir.0.join("value.dfy");
+        let mtime = fs::metadata(&path)
+            .expect("file metadata")
+            .modified()
+            .expect("mtime");
+        let text = "include \"value.dfy\"\nmethod M() { assert F() == 1; }\n";
+        let uri = dir.uri("main.dfy");
+        let front = run_front_end(&uncached(), &uri, text, None);
+        let set = front.includes.expect("includes");
+        assert!(set.is_current());
+        dir.write("value.dfy", "function F(): int { 2 }\n");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open value file")
+            .set_modified(mtime)
+            .expect("restore mtime");
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("file metadata")
+                .modified()
+                .expect("mtime"),
+            mtime
+        );
+        assert!(!set.is_current());
+        let updated = run_front_end(&uncached(), &uri, text, Some(set));
+        let (_, sources) = resolved(&updated);
+        assert!(
+            sources
+                .files()
+                .iter()
+                .any(|file| file.text.contains("{ 2 }"))
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_to_another_file_of_the_set_makes_the_includes_stale() {
@@ -688,9 +703,9 @@ mod tests {
                 let path = entry.expect("entry").path();
                 let text = fs::read_to_string(&path).expect("read entry");
                 let lines: Vec<&str> = text.lines().collect();
-                if lines[0] == "sat" {
+                if lines[0] == "sat-v2" {
                     let other = if lines[2] == "0" { "1" } else { "0" };
-                    fs::write(&path, format!("sat\n{}\n{other}\n", lines[1])).expect("rewrite");
+                    fs::write(&path, format!("sat-v2\n{}\n{other}\n", lines[1])).expect("rewrite");
                     changed += 1;
                 }
             }

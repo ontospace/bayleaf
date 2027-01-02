@@ -489,6 +489,14 @@ mod tests {
         release: Sender<()>,
     }
 
+    impl Drop for Client {
+        fn drop(&mut self) {
+            // A failed assertion cannot join an interactive server blocked
+            // on the next message or a verifier waiting for its release.
+            let _ = self.events.send(Event::InputBroken);
+        }
+    }
+
     impl Client {
         fn send(&self, method: &str, id: Option<i64>, params: Json) {
             self.events
@@ -624,8 +632,10 @@ mod tests {
                         if job.token.is_cancelled() {
                             return None;
                         }
-                        if gate.1.recv_timeout(Duration::from_millis(5)).is_ok() {
-                            break;
+                        match gate.1.recv_timeout(Duration::from_millis(5)) {
+                            Ok(()) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
                         }
                     }
                     Some(Findings {
