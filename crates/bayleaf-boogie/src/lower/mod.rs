@@ -1806,6 +1806,17 @@ impl<'a> LowerCtx<'a> {
         if actual_s == expected_s {
             expr
         } else if expected_s == BoogieSort::Box {
+            // CondApplyBox: passing an already erased value directly to another
+            // erased slot preserves its representation. Do this only for a typed
+            // coercion, never in box_expr itself: the latter also constructs
+            // the guards that check the representation of arbitrary boxes.
+            if let BoogieExpr::App(name, args) = &expr
+                && let [boxed] = args.as_slice()
+                && let Some(suffix) = name.strip_prefix("Unbox_")
+                && self.box_suffix(actual_ty).as_deref() == Some(suffix)
+            {
+                return boxed.clone();
+            }
             self.box_expr(expr, actual_ty)
         } else if actual_s == BoogieSort::Box {
             self.unbox_expr(expr, expected_ty)

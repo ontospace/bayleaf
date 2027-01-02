@@ -168,3 +168,73 @@ Dafny program verifier finished with 1 verified, 1 error
 "
     );
 }
+
+/// A generic call result can pass straight to another boxed slot. Unboxing
+/// a result and constructing a different box loses the link to Map's body.
+#[test]
+fn an_erased_function_result_can_be_a_generic_constructor_argument() {
+    let source = r"codatatype Chain<T> = End | Link(head: T, tail: Chain<T>)
+datatype Func<T> = Mk(T)
+ghost function Call<T>(f: Func<T>, x: T): T
+ghost function Map<T>(f: Func<T>, xs: Chain<T>): Chain<T> {
+  match xs
+  case End => End
+  case Link(x, tail) => Link(Call(f,x), Map(f,tail))
+}
+lemma Law<A>(f:Func<Chain<A>>, x:Chain<A>, xs:Chain<Chain<A>>)
+  ensures Map(f, Link(x, xs)) == Link(Call(f,x), Map(f,xs))
+{}
+";
+    let (code, output) = verify(source);
+    assert_eq!(code, ExitValue::Success, "{output}");
+    assert_eq!(
+        output,
+        "\nDafny program verifier finished with 1 verified, 0 errors\n"
+    );
+    let (code, output) =
+        verify(&source.replace("Link(Call(f,x), Map(f,xs))", "Link(x, Map(f,xs))"));
+    assert_eq!(code, ExitValue::VerificationError, "{output}");
+    assert!(
+        output.contains("<stdin>(11,0): Error: a postcondition could not be proved"),
+        "{output}"
+    );
+    assert!(
+        output.contains("<stdin>(10,30): Related location:"),
+        "{output}"
+    );
+    assert!(output.ends_with("0 verified, 1 error\n"), "{output}");
+}
+
+#[test]
+fn a_checked_generic_call_preserves_its_result_through_a_local() {
+    let source = r"datatype Item = Item(n:int)
+datatype Cell<T> = Cell(x:T)
+ghost function Next<T>(x:T): T
+lemma Twice(seed:Item) {
+  var step := Next(seed);
+  assert Cell(Next(step)) == Cell(Next(Next(seed)));
+}
+";
+    let (code, output) = verify(source);
+    assert_eq!(code, ExitValue::Success, "{output}");
+    assert_eq!(
+        output,
+        "\nDafny program verifier finished with 1 verified, 0 errors\n"
+    );
+    let (code, output) = verify(&source.replace("Next(step)", "step"));
+    assert_eq!(code, ExitValue::VerificationError, "{output}");
+    assert!(
+        output.contains("<stdin>(6,2): Error: assertion could not be proved"),
+        "{output}"
+    );
+    let (code, output) = verify(&source.replace("(x:T): T", "(x:T): T requires false"));
+    assert_eq!(code, ExitValue::VerificationError, "{output}");
+    assert!(
+        output.contains("<stdin>(5,18): Error: function precondition could not be proved"),
+        "{output}"
+    );
+    assert!(
+        output.contains("<stdin>(3,40): Related location:"),
+        "{output}"
+    );
+}

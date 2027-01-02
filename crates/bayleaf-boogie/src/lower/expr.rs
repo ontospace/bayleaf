@@ -10668,7 +10668,9 @@ fn wf_function_call_expr<S: BuildHasher + Clone>(
     out.extend(super::reads::check_function_call(ctx, expr, callee, env));
     if !mapping.is_empty() && ty_contains_type_param(&callee.return_ty) {
         let call_expr = lower_expr(ctx, expr, env, fuel.cloned());
-        if let Some(tc) = ctx.type_constraint(&call_expr, &expr.ty) {
+        // The generic result has the instantiated representation as well
+        // as its refinement. Only a checked call provides this fact.
+        if let Some(tc) = ctx.slot_constraint_at(&call_expr, &expr.ty, 0) {
             let can_call = BoogieExpr::app(format!("{}#canCall", callee.boogie_name), call_args);
             out.push(WfItem::TypeFact(BoogieExpr::implies(can_call, tc)));
         }
