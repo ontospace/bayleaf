@@ -3,6 +3,7 @@ mod bound_inference;
 mod bounds;
 mod call_graph;
 mod casts;
+mod constructor_init;
 mod constructor_variables;
 mod decls;
 mod determinism;

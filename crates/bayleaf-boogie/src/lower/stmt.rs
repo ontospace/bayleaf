@@ -2443,11 +2443,21 @@ fn replace_exact_self_calls(
             }
             replace_exact_self_calls(body, fn_id, param_ids, has_this_param, rep_id);
         }
-        bayleaf_resolve::TypedExprKind::Quantifier { range, body, .. } => {
+        bayleaf_resolve::TypedExprKind::Quantifier {
+            range,
+            body,
+            triggers,
+            ..
+        } => {
             if let Some(r) = range {
                 replace_exact_self_calls(r, fn_id, param_ids, has_this_param, rep_id);
             }
             replace_exact_self_calls(body, fn_id, param_ids, has_this_param, rep_id);
+            // Triggers must mention the same result term as the body. An
+            // untouched recursive call there would use a different fuel layer.
+            for term in triggers.iter_mut().flatten() {
+                replace_exact_self_calls(term, fn_id, param_ids, has_this_param, rep_id);
+            }
         }
         _ => {}
     }
@@ -4314,6 +4324,23 @@ fn assume_frame_preservation(
     )));
 }
 
+/// A call can change the public heap. Before the constructor's `new;`, the
+/// receiver's unallocated row is private storage for its initial field values.
+/// Carry it through the call just as Dafny carries its surrogate field locals.
+/// Once the receiver is published, the normal modifies frame applies instead.
+fn havoc_call_heap(pb: &ProcBuilder<'_, '_>, before: &BoogieExpr, out: &mut Vec<BoogieCmd>) {
+    out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
+    if let Some(this) = &pb.new_object {
+        let fields = BoogieExpr::Select(Box::new(before.clone()), Box::new(this.clone()));
+        let heap = BoogieExpr::Store(
+            Box::new(pb.ctx.cur_heap.clone()),
+            Box::new(this.clone()),
+            Box::new(fields),
+        );
+        out.push(BoogieCmd::Assign(vec![("$Heap".to_owned(), heap)]));
+    }
+}
+
 fn fresh_unallocated_ref(
     pb: &mut ProcBuilder<'_, '_>,
     prefix: &str,
@@ -4463,7 +4490,7 @@ fn lower_rhs_with_alloc(
                 }
                 check_callee_reads(pb, callee, &c_env, rhs_expr.span, out);
                 check_recursive_call_decreases(pb.ctx, callee, &c_env, None, rhs_expr.span, out);
-                out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
+                havoc_call_heap(pb, &pre_h_e, out);
                 out.push(BoogieCmd::Assume(BoogieExpr::and(
                     BoogieExpr::app("$IsGoodHeap", vec![pb.ctx.cur_heap.clone()]),
                     BoogieExpr::app("$HeapSucc", vec![pre_h_e.clone(), pb.ctx.cur_heap.clone()]),
@@ -7619,7 +7646,7 @@ fn prepare_and_havoc_call_heap(
     let heap = pb.ctx.cur_heap.clone();
     let pre_h_e = BoogieExpr::var(pb.bind_local("call_h", BoogieSort::Heap, heap, out));
     assert_callee_modifies(pb, callee, c_env, saved, fuel.as_ref(), sp, out);
-    out.push(BoogieCmd::Havoc(vec!["$Heap".to_owned()]));
+    havoc_call_heap(pb, &pre_h_e, out);
     out.push(assume_heap_pred("$IsHeapAnchor", &pb.ctx.cur_heap));
     let cur_h = pb.ctx.cur_heap.clone();
     let fields = fields_in_modifies(pb.ctx, callee);

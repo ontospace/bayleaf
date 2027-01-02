@@ -567,3 +567,58 @@ fn many_independent_alternative_reads_keep_a_complete_cover() {
         );
     }
 }
+
+/// The result captured for the postcondition must also replace the exact
+/// recursive call in each pattern. Otherwise the fact that LowerThan may
+/// unfold refers to a different term from its use in the asserted body.
+#[test]
+fn a_quantified_trigger_uses_the_same_recursive_result_as_its_body() {
+    let source = "codatatype Stream<T> = Nil | Cons(head: T, tail: Stream)
+datatype Tree = Node(children: Stream<Tree>)
+greatest predicate LowerThan(s: Stream<Tree>, n: nat)
+{
+  match s
+  case Nil => true
+  case Cons(t, tail) =>
+    1 <= n && LowerThan(t.children, n-1) && LowerThan(tail, n)
+}
+ghost function SkinnyFiniteTree(n: nat): Tree
+  ensures forall k: nat :: LowerThan(SkinnyFiniteTree(n).children, k) <==> n <= k
+{
+  if n == 0 then Node(Nil) else Node(Cons(SkinnyFiniteTree(n-1), Nil))
+}
+";
+    let opts = parse_cli_args([
+        "verify",
+        "--stdin",
+        "--no-cache",
+        "--allow-axioms",
+        "--cores:1",
+        "--type-system-refresh:false",
+        "--general-newtypes:false",
+        "--general-traits:datatype",
+        "--show-snippets:false",
+    ])
+    .expect("tree verification options");
+    let verify = |source: String, exit: ExitValue, expected: &str| {
+        let mut out = Vec::new();
+        let code = run_with_options(&opts, Some(source), &mut out);
+        let out = String::from_utf8(out).expect("tree diagnostics");
+        assert_eq!(code, exit, "{out}");
+        assert_eq!(out, expected);
+    };
+    verify(
+        source.to_owned(),
+        ExitValue::Success,
+        "\nDafny program verifier finished with 2 verified, 0 errors\n",
+    );
+    verify(
+        source.replace("n <= k", "n < k"),
+        ExitValue::VerificationError,
+        "<stdin>(13,17): Error: a postcondition could not be proved on this return path
+<stdin>(11,10): Related location: this is the postcondition that could not be proved
+
+Dafny program verifier finished with 1 verified, 1 error
+",
+    );
+}

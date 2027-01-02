@@ -385,6 +385,9 @@ pub struct ResolverCtx {
     pub assume_such_that_spans: HashSet<Span>,
     /// The token at which Dafny reports a call, for the span of each call statement and `new`.
     pub call_tokens: HashMap<Span, Span>,
+    /// Receiver token by call parenthesis. Method resolution folds explicit
+    /// and implicit `this` into the receiver-less form of calls.
+    pub this_method_receivers: HashMap<Span, Span>,
     /// The token of the member name in a field read, destructor, or datatype constructor call,
     /// including uses that do not end with this name (such as `d.F<int>`).
     pub member_tokens: HashMap<Span, Span>,
@@ -484,6 +487,7 @@ impl ResolverCtx {
             declaration_error_count: 0,
             assume_such_that_spans: HashSet::new(),
             call_tokens: HashMap::new(),
+            this_method_receivers: HashMap::new(),
             member_tokens: HashMap::new(),
             let_or_fail_spans: HashSet::new(),
             new_phase_spans: HashSet::new(),

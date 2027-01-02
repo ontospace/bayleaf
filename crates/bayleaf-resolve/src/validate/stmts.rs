@@ -250,6 +250,9 @@ fn check_resolved_stmts(
             validator.visit_decreases(dec);
         }
         if let Some(stmts) = &m.body {
+            if m.kind == MethodKind::Constructor {
+                super::constructor_init::check(ctx, stmts, validator.diags);
+            }
             for s in stmts {
                 validator.visit_stmt(s);
             }

@@ -6370,7 +6370,7 @@ fn resolve_this_ident_call(
     let this_expr = || TypedExpr {
         kind: TypedExprKind::This,
         ty: this_ty.clone(),
-        span: spec.span,
+        span: id.span,
     };
     if matches!(base_this_ty, Ty::BitVec(_))
         && matches!(id.name.as_str(), "RotateLeft" | "RotateRight")

@@ -7026,8 +7026,17 @@ fn try_resolve_method_call(
     let clean_receiver = match receiver {
         Some(TypedExpr {
             kind: TypedExprKind::This,
+            span,
             ..
-        }) => None,
+        }) => {
+            if ctx
+                .method(m_id)
+                .is_some_and(|decl| decl.this_param.is_some())
+            {
+                ctx.this_method_receivers.insert(open, span);
+            }
+            None
+        }
         other => other,
     };
     let mut substs = build_method_type_substs(
