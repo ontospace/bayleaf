@@ -4,6 +4,7 @@ pub mod coinduction;
 pub mod decls;
 pub mod expr;
 mod goals;
+mod ground_integer;
 mod instance;
 mod intervals;
 pub mod lambda_canon;
@@ -31,6 +32,10 @@ use crate::ir::ast::{
 };
 use crate::ir::prelude::{build_core_theory, preprocess_prelude};
 use crate::ir::proof_dep::{ProofDep, ProofDepKind};
+
+/// Width at which numeric terms need the robust arithmetic solver, including
+/// room for products of several terms. See the wide-arithmetic reproducer in KNOWN_BUGS.md.
+pub const WIDE_NUMERAL_DIGITS: usize = 128;
 
 /// The tag of a type parameter or an abstract type, which can be equal to any other type.
 const UNKNOWN_TYPE: &str = "$UnknownType";
@@ -132,6 +137,9 @@ pub struct LowerCtx<'a> {
     pub in_ghost_wf: bool,
     /// The declaration has a `hide` statement: as in Dafny, no predicate is inlined there.
     pub contains_hide: bool,
+    /// The method currently being translated. Declaration axioms and
+    /// function definitions must never use method-local reductions.
+    active_method: Option<DefId>,
     /// See [`BoogieProc::has_call`].
     pub has_call: bool,
     /// The definite-assignment trackers of the fields, in the first division of a constructor.
@@ -764,6 +772,7 @@ impl<'a> LowerCtx<'a> {
             heap_in_scope: false,
             in_ghost_wf: false,
             contains_hide: false,
+            active_method: None,
             has_call: false,
             ctor_defass_fields: BTreeMap::new(),
             ctor_type_facts: Vec::new(),

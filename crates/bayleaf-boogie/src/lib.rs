@@ -10,7 +10,8 @@ pub use ir::print::format_boogie_program;
 pub use ir::proof_dep::{ProofDep, ProofDepKind};
 pub use ir::{ast, prelude, print, proof_dep};
 pub use lower::{
-    ReachabilityLowering, length_limit_axiom, translate_for_reachability, translate_to_boogie,
+    ReachabilityLowering, WIDE_NUMERAL_DIGITS, length_limit_axiom, translate_for_reachability,
+    translate_to_boogie,
 };
 
 #[cfg(test)]

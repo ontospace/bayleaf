@@ -1198,6 +1198,19 @@ fn lower_function_call<S: BuildHasher + Clone>(
         full_args.push(final_arg);
     }
     push_fn_value_args(ctx, f, args, env, fuel, wrap_lit, &mut full_args);
+    // Beta-reduce only a closed, transparent integer call. The separate
+    // well-formedness walk still checks every argument, domain and descent
+    // obligation. Keep the surrounding operator and assertion for the solver.
+    if !is_prefix_call
+        && receiver.is_none()
+        && at_label.is_none()
+        && type_args.is_empty()
+        && owner_args.is_empty()
+        && let Some(values) = full_args.get(usize::from(f.is_recursive)..)
+        && let Some(value) = super::ground_integer::unfold(ctx, f, values)
+    {
+        return value;
+    }
     let res = BoogieExpr::app(callee_name, full_args);
     ctx.coerce_to_expected_sort(res, &f.return_ty, &expr.ty)
 }

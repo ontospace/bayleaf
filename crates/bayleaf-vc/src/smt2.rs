@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use bayleaf_boogie::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort};
+use bayleaf_boogie::{BBinOp, BUnOp, BoogieDecl, BoogieExpr, BoogieSort, WIDE_NUMERAL_DIGITS};
 use bayleaf_core::DafnyOptions;
 
 use crate::prune::PrunedDecls;
@@ -146,24 +146,26 @@ pub(super) fn insert_map_theories(out: &mut String, start: usize) {
 /// changes no formula. It must include local goals and shared declarations.
 fn needs_robust_arithmetic(text: &str) -> bool {
     text.contains("(_ FloatingPoint")
-        || (text.len() >= 128
+        || (text.len() >= WIDE_NUMERAL_DIGITS
             && (
                 // A numeral in a quoted symbol or a long numeric suffix in a
                 // member name does not change the arithmetic of the query.
                 text.as_bytes()
                     .split(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')'))
                     .any(|token| {
-                        if token.len() < 128 {
+                        if token.len() < WIDE_NUMERAL_DIGITS {
                             return false;
                         }
                         let token = token.strip_prefix(b"-").unwrap_or(token);
                         token.iter().all(|b| b.is_ascii_digit() || *b == b'.')
-                            && token.split(|b| *b == b'.').any(|n| n.len() >= 128)
+                            && token
+                                .split(|b| *b == b'.')
+                                .any(|n| n.len() >= WIDE_NUMERAL_DIGITS)
                     })
                     || text.split("(_ bv").skip(1).any(|suffix| {
                         suffix
                             .as_bytes()
-                            .get(..128)
+                            .get(..WIDE_NUMERAL_DIGITS)
                             .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
                     })
             ))

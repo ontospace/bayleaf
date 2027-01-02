@@ -3281,7 +3281,9 @@ pub fn lower_method_impl(ctx: &mut LowerCtx<'_>, m: &MethodHir) {
 
 fn lower_method_impl_inner(ctx: &mut LowerCtx<'_>, m: &MethodHir, skip_wf: bool) {
     ctx.fix_type_params(m.enclosing_datatype, &m.type_params);
+    let previous = ctx.active_method.replace(m.id);
     lower_method_procs(ctx, m, skip_wf);
+    ctx.active_method = previous;
     ctx.release_type_params();
     ctx.caller = None;
     ctx.cur_reads_frames = None;

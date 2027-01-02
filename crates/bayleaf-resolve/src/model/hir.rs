@@ -1271,9 +1271,20 @@ pub struct ResolvedProgram {
     pub warnings: Vec<bayleaf_core::Diagnostic>,
     pub next_local_id: u32,
     pub next_def_id: u32,
+    /// Lexical scopes carrying an explicit fuel setting, including local overrides.
+    pub explicit_fuel_scopes: std::collections::HashSet<Span>,
 }
 
 impl ResolvedProgram {
+    /// A declaration inherits fuel from its enclosing scope. A statement
+    /// override also keeps its enclosing member on the ordinary fuel path.
+    #[must_use]
+    pub fn has_fuel_scope(&self, member: Span) -> bool {
+        self.explicit_fuel_scopes.iter().any(|scope| {
+            scope.file == member.file && scope.start.max(member.start) < scope.end.min(member.end)
+        })
+    }
+
     /// The `{:only}` statements of a member, in source order.
     pub fn assertion_selections(&self, member: Span) -> impl Iterator<Item = (Span, AssertOnly)> {
         self.assert_only

@@ -367,6 +367,9 @@ fn register_module(
     let segs: Vec<String> = m.name.iter().map(|i| i.name.clone()).collect();
     let child_mod = ctx.get_or_create_module(parent_mod, &segs);
     pending.module_spans.declare(m.span, child_mod);
+    if has_attr(&m.attrs, "fuel") {
+        ctx.program.explicit_fuel_scopes.insert(m.span);
+    }
     if let Some(solver) = module_arithmetic_solver(&m.attrs) {
         ctx.program
             .module_arithmetic_solvers
@@ -702,6 +705,9 @@ fn register_class(
     pending: &mut PendingUnits,
 ) {
     check_incompatible_attrs(ctx, &c.attrs);
+    if has_attr(&c.attrs, "fuel") {
+        ctx.program.explicit_fuel_scopes.insert(c.span);
+    }
     let id = ctx.alloc_def();
     let mod_path = ctx.modules[mod_idx].path.clone();
     let boogie_name = make_type_boogie_name(&mod_path, &c.name.name);
@@ -815,6 +821,9 @@ fn register_trait(
     pending: &mut PendingUnits,
 ) {
     check_incompatible_attrs(ctx, &t.attrs);
+    if has_attr(&t.attrs, "fuel") {
+        ctx.program.explicit_fuel_scopes.insert(t.span);
+    }
     let id = ctx.alloc_def();
     let mod_path = ctx.modules[mod_idx].path.clone();
     let boogie_name = make_type_boogie_name(&mod_path, &t.name.name);
@@ -2977,7 +2986,7 @@ fn register_const(
     } else {
         ctx.modules[mod_idx].insert_value(c.name.name.clone(), ValueDef::Const(id));
     }
-    record_verify_only(ctx, &c.attrs, id, file_id);
+    record_verification_scope(ctx, &c.attrs, id, file_id, c.span);
     ctx.push_const(ConstHir {
         id,
         module_path: mod_path,
@@ -3086,7 +3095,7 @@ fn register_function(
     let time_limit = extract_time_limit(&f.attrs, opts);
     let auto_reveal_depth = extract_auto_reveal_depth(&f.attrs);
 
-    record_verify_only(ctx, &f.attrs, id, file_id);
+    record_verification_scope(ctx, &f.attrs, id, file_id, f.span);
     ctx.push_function(FunctionHir {
         id,
         module_path: mod_path,
@@ -3240,7 +3249,7 @@ fn register_method(
     let time_limit = extract_time_limit(&m.attrs, opts);
     let auto_reveal_depth = extract_auto_reveal_depth(&m.attrs);
 
-    record_verify_only(ctx, &m.attrs, id, file_id);
+    record_verification_scope(ctx, &m.attrs, id, file_id, m.span);
     ctx.push_method(MethodHir {
         id,
         module_path: mod_path,
@@ -4816,7 +4825,16 @@ pub fn has_attr(attrs: &[Attribute], name: &str) -> bool {
     attrs.iter().any(|a| a.name == name)
 }
 
-fn record_verify_only(ctx: &mut ResolverCtx, attrs: &[Attribute], id: DefId, file_id: FileId) {
+fn record_verification_scope(
+    ctx: &mut ResolverCtx,
+    attrs: &[Attribute],
+    id: DefId,
+    file_id: FileId,
+    span: Span,
+) {
+    if has_attr(attrs, "fuel") {
+        ctx.program.explicit_fuel_scopes.insert(span);
+    }
     // Matches Dafny's member-level `@VerifyOnly` / `{:only}` detection (including when invalid
     // arguments are supplied; `shadow.rs` emits the corresponding warnings).
     let is_only = attrs.iter().any(|attr| {

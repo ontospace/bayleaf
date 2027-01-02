@@ -95,9 +95,13 @@ The January 2 check used the pinned `4.11.1+60a6cc8`. Counts include four helper
 | --- | --- | --- |
 | Dafny default or 2 | 6, 0 (exit 0) | 5, 1 (exit 4) |
 | Dafny 6 | 5, 1 (exit 4) | 4, 2 (exit 4) |
-| Bayleaf default, 2 or 6 | 5, 1 (exit 4) | 4, 2 (exit 4) |
+| Bayleaf default, 2 or 6 | 6, 0 (exit 0) | 4, 2 (exit 4) |
 
-With default or 2, Dafny accepts both incompatible results for the second addition at `(32,20)`. Its one error in the false version is at `(31,20)`. With solver 6, both verifiers reject both wrong answers. They prove the first correct answer and cannot establish the second. Executing the original functions through the pinned Python backend produced both correct values. The unproved correct claim is a separate limitation of the proof search.
+With default or 2, Dafny accepts both incompatible results for the second addition at `(32,20)`. Its one error in the false version is at `(31,20)`. With solver 6, Dafny rejects both wrong answers but cannot prove the second correct answer. Executing the original functions through the pinned Python backend produced both correct values.
+
+Bayleaf can now unfold a closed integer call with a wide literal argument and a transparent, directly recursive definition. It checks the actual arguments, the preconditions of every call, and strict descent of a nonnegative integer measure. It reduces only the operand. The solver checks the original comparison and all well-formedness obligations. Hidden or fuel-controlled definitions, unsupported operations and reductions that run out of compiler resources retain the ordinary verification path.
+
+The [driver regression](crates/bayleaf-driver/tests/ground_integer.rs) constructs the 54 correct results with native binary64 arithmetic and checks the unchanged 54 mutants. Run `cargo test --release -p bayleaf-driver --test ground_integer`. All 54 correct assertions and 12 helper obligations verify. Each mutant fails at its own assertion. On the correct batch the pinned nightly with module solver 6 left the same 17 calls unresolved as Bayleaf before reduction. Their spacing computations take 969 to 2,045 recursive steps. This incompleteness is separate from the wrong verdicts above.
 
 Bayleaf selects solver 6 for arithmetic with a run of at least 128 decimal digits in a numeral in the retained declarations or local terms of a verification condition. This margin covers products that can exceed the range of finite binary64 values. An independent floating-point safety rule also uses solver 6. A numeric identifier suffix does not trigger the choice. Conditions that need the switch cannot share a batch or a solver preamble with ordinary conditions. The control tests in `bayleaf-vc` inspect both session types. The driver checks that adding an unrelated wide assertion preserves the pinned diagnostics for `ScaleAt` and `Chroma`.
 

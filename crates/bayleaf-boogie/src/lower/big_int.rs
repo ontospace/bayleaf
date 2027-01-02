@@ -1,4 +1,4 @@
-//! A signed integer of any size, with only the operations that the interval analysis needs.
+//! Exact signed integer operations used by interval analysis and closed arithmetic calls.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -122,6 +122,67 @@ impl BigInt {
         }
         Self::new(self.is_negative != other.is_negative, limbs)
     }
+
+    pub(super) const fn limb_count(&self) -> usize {
+        self.limbs.len()
+    }
+
+    /// Euclidean division. Unlike truncation or floor division, the remainder is in
+    /// `[0, |b|)` for **both** signs of the divisor. There is no value at zero.
+    pub(super) fn div_mod(&self, b: &Self) -> Option<(Self, Self)> {
+        if b.is_zero() {
+            return None;
+        }
+        let divisor = b.abs();
+        let (mut q, mut r) = self.unsigned_div_mod(&divisor);
+        if self.is_negative && !r.is_zero() {
+            q = q.add(&Self::from(1));
+            r = divisor.sub(&r);
+        }
+        if self.is_negative != b.is_negative {
+            q = q.neg();
+        }
+        Some((q, r))
+    }
+
+    /// Long division of magnitudes, one base-10^9 digit at a time. At each step
+    /// the previous remainder is smaller than the divisor, so a quotient digit
+    /// fits in one limb. Use native division for a single-limb divisor.
+    fn unsigned_div_mod(&self, divisor: &Self) -> (Self, Self) {
+        let mut q = vec![0; self.limbs.len()];
+        let digits = q.iter_mut().zip(&self.limbs).rev();
+        if let &[d] = divisor.limbs.as_slice() {
+            let mut r = 0;
+            for (slot, limb) in digits {
+                let n = r * LIMB + u64::from(*limb);
+                *slot = low_limb(n / u64::from(d));
+                r = n % u64::from(d);
+            }
+            return (Self::new(false, q), Self::new(false, vec![low_limb(r)]));
+        }
+        let mut r = Self::zero();
+        for (slot, limb) in digits {
+            if *limb != 0 || !r.is_zero() {
+                r.limbs.insert(0, *limb);
+            }
+            if &r < divisor {
+                continue;
+            }
+            let product = |digit| divisor.mul(&Self::new(false, vec![low_limb(digit)]));
+            let (mut lo, mut hi) = (1, LIMB);
+            while hi - lo > 1 {
+                let mid = u64::midpoint(lo, hi);
+                if product(mid) <= r {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            *slot = low_limb(lo);
+            r = r.sub(&product(lo));
+        }
+        (Self::new(false, q), r)
+    }
 }
 
 impl From<i8> for BigInt {
@@ -193,9 +254,31 @@ mod tests {
                 if let Some(product) = a.checked_mul(b) {
                     assert_eq!(big(a).mul(&big(b)), big(product), "{a} * {b}");
                 }
+                let expected = (b != 0).then(|| (big(a.div_euclid(b)), big(a.rem_euclid(b))));
+                assert_eq!(big(a).div_mod(&big(b)), expected, "{a} / {b}");
             }
         }
         assert_eq!(BigInt::parse("007"), Some(big(7)));
         assert!(BigInt::parse("").is_none() && BigInt::parse("-1").is_none());
+    }
+
+    #[test]
+    fn wide_euclidean_division_handles_interior_zeros_and_largest_limbs() {
+        let q = BigInt::parse(&format!(
+            "{}{}{}",
+            "9".repeat(126),
+            "0".repeat(117),
+            "9".repeat(324)
+        ))
+        .expect("wide quotient");
+        let d = BigInt::parse(&format!("1{}1", "0".repeat(630))).expect("wide divisor");
+        for r in [big(0), big(1), d.sub(&big(1))] {
+            for divisor in [&d, &d.neg()] {
+                for quotient in [&q, &q.neg()] {
+                    let n = divisor.mul(quotient).add(&r);
+                    assert_eq!(n.div_mod(divisor), Some((quotient.clone(), r.clone())));
+                }
+            }
+        }
     }
 }

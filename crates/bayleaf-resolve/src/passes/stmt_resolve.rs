@@ -2979,6 +2979,15 @@ fn apply_widened_local_tys_stmts(stmts: &mut [TypedStmt], widened: &HashMap<Loca
 #[allow(clippy::too_many_lines)]
 pub fn resolve_stmt(ctx: &mut ResolverCtx, scope: &mut LocalScope, stmt: &Stmt) -> TypedStmt {
     super::determinism::check_stmt(ctx, scope, stmt);
+    if let Stmt::Assert { attrs, .. }
+    | Stmt::Assume { attrs, .. }
+    | Stmt::Expect { attrs, .. }
+    | Stmt::Forall { attrs, .. }
+    | Stmt::Modify { attrs, .. } = stmt
+        && has_attr(attrs, "fuel")
+    {
+        ctx.program.explicit_fuel_scopes.insert(stmt.span());
+    }
     if super::determinism::is_case_loop(stmt) {
         scope.case_loop = Some(stmt.span());
     }

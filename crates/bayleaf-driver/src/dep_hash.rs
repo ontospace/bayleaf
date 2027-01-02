@@ -58,14 +58,29 @@ impl MemberDepHashes {
             .functions
             .iter()
             .map(|f| {
-                let summary = summarize_function(f, &def_names, &reference_type_ids);
+                let summary = summarize_function(
+                    f,
+                    &def_names,
+                    &reference_type_ids,
+                    prog.has_fuel_scope(f.span),
+                );
                 (f.id, (f, summary))
             })
             .collect();
         let methods: HashMap<DefId, MemberSummary> = prog
             .methods
             .iter()
-            .map(|m| (m.id, summarize_method(m, &def_names, &reference_type_ids)))
+            .map(|m| {
+                (
+                    m.id,
+                    summarize_method(
+                        m,
+                        &def_names,
+                        &reference_type_ids,
+                        prog.has_fuel_scope(m.span),
+                    ),
+                )
+            })
             .collect();
         let consts: HashMap<DefId, (&ConstHir, MemberSummary)> = prog
             .consts
@@ -1632,11 +1647,13 @@ fn summarize_function(
     f: &FunctionHir,
     def_names: &HashMap<DefId, String>,
     reference_type_ids: &BTreeSet<DefId>,
+    has_fuel_scope: bool,
 ) -> MemberSummary {
     let mut summary = summarize(
         def_names,
         |ctx| hash_function_interface(ctx, f),
         |ctx| {
+            ctx.h.update_bool(has_fuel_scope);
             ctx.hash_opt_expr(f.body.as_ref());
             ctx.hash_opt_stmts(f.by_method.as_deref());
         },
@@ -1653,11 +1670,15 @@ fn summarize_method(
     m: &MethodHir,
     def_names: &HashMap<DefId, String>,
     reference_type_ids: &BTreeSet<DefId>,
+    has_fuel_scope: bool,
 ) -> MemberSummary {
     let mut summary = summarize(
         def_names,
         |ctx| hash_method_interface(ctx, m),
-        |ctx| ctx.hash_opt_stmts(m.body.as_deref()),
+        |ctx| {
+            ctx.h.update_bool(has_fuel_scope);
+            ctx.hash_opt_stmts(m.body.as_deref());
+        },
     );
     summary.conservative_all_bodies |= needs_all_bodies(
         m.auto_reveal_depth,
