@@ -148,8 +148,7 @@ fn record_option<'a>(
     // The header supplies solver 2 as a global default. A later setting
     // of 2 can both override a previous choice and rule out a retry with
     // solver 6. Keep that setting even though its value equals the default.
-    let repeated_arith = matches!(key, "smt.arith.solver" | "arith.solver")
-        && std::mem::replace(saw_arith_solver, true);
+    let repeated_arith = key == "smt.arith.solver" && std::mem::replace(saw_arith_solver, true);
     if !matches!(
         key,
         "print-success" | "produce-models" | "produce-unsat-cores" | "type_check" | "model.v2"
@@ -453,9 +452,7 @@ fn vc_tail_has_exists(body: &str) -> bool {
 }
 
 fn has_explicit_arith_solver(options: &[(&str, &str)]) -> bool {
-    options
-        .iter()
-        .any(|(k, _)| matches!(*k, "smt.arith.solver" | "arith.solver"))
+    options.iter().any(|(k, _)| *k == "smt.arith.solver")
 }
 
 fn body_uses_real(body: &str) -> bool {

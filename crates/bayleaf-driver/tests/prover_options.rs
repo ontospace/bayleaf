@@ -1,0 +1,74 @@
+//! Boogie options are interpreted at the first selected verification task.
+use bayleaf_core::{ExitValue, parse_cli_args};
+use bayleaf_driver::run_with_options;
+
+fn verify(source: &str, flags: &[&str]) -> (ExitValue, String) {
+    let mut args = vec!["verify", "--stdin", "--no-cache", "--show-snippets:false"];
+    args.extend_from_slice(flags);
+    let options = parse_cli_args(args).expect("options");
+    let mut output = Vec::new();
+    let code = run_with_options(&options, Some(source.to_owned()), &mut output);
+    (code, String::from_utf8(output).expect("output"))
+}
+
+const METHOD: &str = "method Ready(x: int) { assert x + 1 > x; }";
+
+#[test]
+fn smt_module_names_require_a_prover_option_prefix() {
+    let flags = ["--solver-option=smt.arith.solver=6"];
+    for option in ["arith.solver=6", "smt.arith.solver=6"] {
+        let arg = format!("--solver-option={option}");
+        assert_eq!(
+            verify(METHOD, &[&arg]),
+            (
+                ExitValue::VerificationError,
+                format!(
+                    "<stdin>(1,7): Error: Unrecognised prover option: {option}\n\nDafny program verifier finished with 0 verified, 0 errors\n"
+                )
+            )
+        );
+    }
+    assert_eq!(
+        verify("method Empty() {}", &flags),
+        (
+            ExitValue::Success,
+            "\nDafny program verifier finished with 0 verified, 0 errors\n".to_owned()
+        )
+    );
+    let valid = ["--solver-option=O:smt.arith.solver=6"];
+    assert_eq!(
+        verify(METHOD, &valid),
+        (
+            ExitValue::Success,
+            "\nDafny program verifier finished with 1 verified, 0 errors\n".to_owned()
+        )
+    );
+    assert_eq!(verify(&METHOD.replace("> x", "== x"), &valid), (ExitValue::VerificationError, "<stdin>(1,23): Error: assertion could not be proved\n\nDafny program verifier finished with 0 verified, 1 error\n".to_owned()));
+}
+
+#[test]
+fn prover_namespace_keeps_settings_separate_from_solver_parameters() {
+    for key in [
+        "SOLVER=z3",
+        "USE_WEIGHTS=true",
+        "TIME_LIMIT=30",
+        "VERBOSITY=0",
+        "LOGIC=ALL",
+        "C:-smt2",
+        "BATCH_MODE=false",
+        "MEMORY_LIMIT=0",
+        "FORCE_LOG_STATUS=false",
+        "APPEND_LOG_FILE=false",
+    ] {
+        let flag = format!("--solver-option={key}");
+        assert_eq!(
+            verify(METHOD, &[&flag]),
+            (
+                ExitValue::Success,
+                "\nDafny program verifier finished with 1 verified, 0 errors\n".to_owned()
+            ),
+            "{key}"
+        );
+    }
+    assert_eq!(verify(METHOD, &["--solver-option=SOLVER=no"]), (ExitValue::VerificationError, "<stdin>(1,7): Error: Invalid SOLVER value; must be 'Z3' or 'CVC5' or 'Yices2' or 'noop'\n\nDafny program verifier finished with 0 verified, 0 errors\n".to_owned()));
+}

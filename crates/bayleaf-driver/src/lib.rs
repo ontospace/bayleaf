@@ -678,6 +678,21 @@ fn verify_boogie_collecting_logs_with_deps(
         bayleaf_vc::prepare_vcs_batched_subset(boogie, opts, sources, &skip_proc_names)
     };
     let vc_prepare_us = prof_hdr.map_or(0, |_| t_vc.elapsed().as_micros());
+    if let Some(error) = &opts.solver_option_error
+        && let Some(first) = prepared.vcs.first()
+    {
+        write_diagnostic(
+            &Diagnostic::error(first.span, error),
+            sources,
+            opts,
+            diag_out,
+        );
+        return (
+            ExitValue::VerificationError,
+            format_verify_summary(0, 0),
+            Vec::new(),
+        );
+    }
     let num_vcs = prepared.vcs.len();
     let num_batches = prepared.batches.len();
     let shared_bytes = prepared.shared_preamble.len();

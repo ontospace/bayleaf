@@ -123,6 +123,9 @@ pub struct DafnyOptions {
     pub log_format_error: Option<String>,
     pub solver_path: Option<PathBuf>,
     pub solver_log: Option<PathBuf>,
+    /// A CLI prover option missing the SMT-LIB option prefix. The prover
+    /// reports it at the first selected task, after resolution.
+    pub solver_option_error: Option<String>,
     pub solver_options: Vec<String>,
     pub boogie_options: Vec<String>,
     pub bprint: Option<PathBuf>,
@@ -234,6 +237,7 @@ impl Default for DafnyOptions {
             log_format_error: None,
             solver_path: None,
             solver_log: None,
+            solver_option_error: None,
             solver_options: Vec::new(),
             boogie_options: Vec::new(),
             bprint: None,
@@ -319,6 +323,30 @@ const fn usage_error(message: String) -> CliError {
         message,
         is_usage: true,
     }
+}
+
+/// Boogie's SMT-LIB prover has its own option namespace. These settings
+/// and command-line arguments belong to the prover, not to (set-option).
+#[must_use]
+pub fn is_prover_setting(raw: &str) -> bool {
+    let name = raw.split_once('=').map_or(raw, |(key, _)| key);
+    raw.starts_with("C:")
+        || matches!(
+            name,
+            "PROVER_PATH"
+                | "PROVER_NAME"
+                | "LOG_FILE"
+                | "APPEND_LOG_FILE"
+                | "FORCE_LOG_STATUS"
+                | "MEMORY_LIMIT"
+                | "VERBOSITY"
+                | "TIME_LIMIT"
+                | "BATCH_MODE"
+                | "SOLVER"
+                | "USE_WEIGHTS"
+                | "INSPECTOR"
+                | "LOGIC"
+        )
 }
 
 impl DafnyOptions {
@@ -472,11 +500,33 @@ impl DafnyOptions {
             },
             "solver-path" => opts.solver_path = Some(flag.path()?),
             "solver-log" => opts.solver_log = Some(flag.path()?),
-            "solver-option" => {
+            "solver-option" | "prover-opt" => {
                 let v = flag.value()?;
                 let stripped = v.trim_matches('"');
-                let clean = stripped.strip_prefix("O:").unwrap_or(stripped).to_owned();
-                opts.solver_options.push(clean);
+                if let Some(option) = stripped.strip_prefix("O:") {
+                    // Keep the prefix when a solver parameter happens to have
+                    // the name of a prover setting.
+                    let name = if is_prover_setting(option) {
+                        stripped
+                    } else {
+                        option
+                    };
+                    opts.solver_options.push(name.to_owned());
+                } else if let Some(solver) = stripped.strip_prefix("SOLVER=")
+                    && !["z3", "cvc5", "yices2", "noop"]
+                        .iter()
+                        .any(|name| solver.eq_ignore_ascii_case(name))
+                {
+                    opts.solver_option_error.get_or_insert_with(|| {
+                        "Invalid SOLVER value; must be 'Z3' or 'CVC5' or 'Yices2' or 'noop'"
+                            .to_owned()
+                    });
+                } else if is_prover_setting(stripped) {
+                    opts.solver_options.push(stripped.to_owned());
+                } else {
+                    opts.solver_option_error
+                        .get_or_insert_with(|| format!("Unrecognised prover option: {stripped}"));
+                }
             }
             "boogie" => opts.boogie_options.push(flag.value()?),
             "bprint" => opts.bprint = Some(flag.path()?),
@@ -502,11 +552,6 @@ impl DafnyOptions {
             "dafny-verify" => opts.no_verify = !flag.boolean()?,
             "target" => opts.translate_target = Some(flag.value()?),
             "output" => opts.output_path = Some(flag.path()?),
-            "prover-opt" => {
-                let v = flag.value()?;
-                let clean = v.strip_prefix("O:").unwrap_or(&v).to_owned();
-                opts.solver_options.push(clean);
-            }
             "check" => opts.format_check = flag.boolean()?,
             "report-format" => {
                 let v = flag.value()?;

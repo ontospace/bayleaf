@@ -18,6 +18,7 @@ const MEMBER_CACHE_MAGIC: &[u8] = b"BLMEMB01";
 #[must_use]
 pub fn can_use_program_cache(opts: &DafnyOptions, stdin_override: Option<&str>) -> bool {
     opts.command == Command::Verify
+        && opts.solver_option_error.is_none()
         && opts.log_format_error.is_none()
         && !opts.no_verify
         && !opts.no_cache
@@ -36,6 +37,7 @@ pub fn can_use_program_cache(opts: &DafnyOptions, stdin_override: Option<&str>) 
 #[must_use]
 pub fn can_use_member_cache(opts: &DafnyOptions) -> bool {
     !opts.no_cache
+        && opts.solver_option_error.is_none()
         && !opts.strict_fresh_solver
         && !opts.needs_unsat_cores()
         && opts.solver_log.is_none()

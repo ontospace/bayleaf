@@ -457,7 +457,7 @@ fn write_header_options_inner(
         let trimmed = raw_sopt.trim().trim_matches(|c| c == '"' || c == '\'');
         let sopt = trimmed.strip_prefix("O:").unwrap_or(trimmed);
         if sopt.is_empty()
-            || sopt.starts_with("PROVER_PATH=")
+            || bayleaf_core::config::is_prover_setting(trimmed)
             || sopt.contains('%')
             || sopt.contains('\'')
             || sopt.chars().any(char::is_whitespace)
@@ -465,7 +465,7 @@ fn write_header_options_inner(
             continue;
         }
         if let Some((k, v)) = sopt.split_once('=') {
-            if matches!(k, "smt.arith.solver" | "arith.solver") {
+            if k == "smt.arith.solver" {
                 has_arith_solver_opt = true;
             }
             let _ = writeln!(out, "(set-option :{k} {v})");

@@ -244,6 +244,14 @@ fn solve_queries(
     }
 
     let external_z3 = explicit_external_z3(opts);
+    if let Some(error) = &opts.solver_option_error {
+        return SolveReport {
+            verdict: SolverVerdict::Unknown,
+            results: (0..vcs.len())
+                .map(|idx| VcSolveResult::unsolved(idx, error.clone(), 0))
+                .collect(),
+        };
+    }
     if let Some(ref p) = external_z3
         && !p.exists()
     {
@@ -640,6 +648,7 @@ pub fn can_use_ast_path(opts: &DafnyOptions) -> bool {
 
 fn can_use_inproc_wp(opts: &DafnyOptions) -> bool {
     explicit_external_z3(opts).is_none()
+        && opts.solver_option_error.is_none()
         && !opts.strict_fresh_solver
         && !opts.needs_unsat_cores()
         // The WP, batch and complete scripts all emit this setting. CLI
