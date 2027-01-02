@@ -113,6 +113,66 @@ fn a_negated_strict_comparison_needs_ordered_operands() {
 }
 
 #[test]
+fn real_literal_casts_still_check_exact_representability() {
+    let flags = [
+        "--solver-option=O:smt.arith.solver=6",
+        "--verification-time-limit=9",
+    ];
+    for target in ["fp32", "fp64"] {
+        let cast = |operand| {
+            format!("method Cast() returns (r: {target}) {{\n  r := ({operand} as {target});\n}}\n")
+        };
+        for operand in ["1", "1.0", "-0.5", "(0.25 + 0.25)"] {
+            assert_eq!(
+                verify(&cast(operand), &flags),
+                (
+                    ExitValue::Success,
+                    "\nDafny program verifier finished with 1 verified, 0 errors\n".to_owned()
+                ),
+                "{operand} as {target}"
+            );
+        }
+        for (operand, column) in [("0.1", 12), ("16777217.0", 19)] {
+            if target == "fp64" && operand == "16777217.0" {
+                succeeds(&cast(operand), 1);
+                continue;
+            }
+            assert_eq!(
+                verify(&cast(operand), &flags),
+                (
+                    ExitValue::VerificationError,
+                    format!(
+                        "<stdin>(2,{column}): Error: the real value must be exactly representable as {target} (if you want rounding, use the approximation operator ~)\n\nDafny program verifier finished with 0 verified, 1 error\n"
+                    )
+                ),
+                "{operand} as {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn real_literal_casts_leave_contextual_negative_zero_unchanged() {
+    // The exactness check uses a mathematical real. A literal typed directly
+    // as an IEEE value must retain its sign bit.
+    for target in ["fp32", "fp64"] {
+        let source = format!(
+            "method Zero() returns (r: {target}) {{
+  r := ((-0.0) as {target});
+  var contextual:{target} := -0.0;
+  assert contextual.IsNegative;
+}}
+"
+        );
+        succeeds(&source, 1);
+        rejects(
+            &source.replace("assert contextual", "assert !contextual"),
+            "4,2",
+        );
+    }
+}
+
+#[test]
 fn exact_arithmetic_decides_rounding_after_an_inconclusive_order_check() {
     let source = "method Rounded() {
   var one:fp64 := 1.0;

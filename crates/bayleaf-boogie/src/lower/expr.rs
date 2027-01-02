@@ -10017,6 +10017,9 @@ fn wf_cast_expr<S: BuildHasher + Clone>(
             ));
         }
         (Ty::Real, Ty::Fp32 | Ty::Fp64) => {
+            // Dafny checks the unwrapped real value. LitReal is a trigger marker,
+            // not part of RNE. Keeping it inside to_fp hides exact constants from Z3.
+            let li = unwrap_lit_real(li);
             let prefix = if matches!(to_base, Ty::Fp32) {
                 "fp32"
             } else {
