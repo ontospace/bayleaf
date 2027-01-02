@@ -98,6 +98,32 @@ const MISSING: &str =
     "cannot establish the existence of LHS values that satisfy the such-that predicate";
 
 #[test]
+fn selecting_a_map_item_does_not_prove_an_arbitrary_value_is_in_the_map() {
+    let source = r"method Read(cache: map<int,int>) returns (value:int)
+  requires |cache| > 0
+  ensures value in cache.Values
+{
+  var pair :| pair in cache.Items;
+  value := pair.1;
+}
+";
+    check(
+        source,
+        &[],
+        ExitValue::Success,
+        "\nDafny program verifier finished with 1 verified, 0 errors\n",
+    );
+    check(
+        &source.replace("pair.1;", "pair.1 + 1;"),
+        &[],
+        ExitValue::VerificationError,
+        "<stdin>(4,0): Error: a postcondition could not be proved on this return path\n\
+         <stdin>(3,16): Related location: this is the postcondition that could not be proved\n\
+         \nDafny program verifier finished with 0 verified, 1 error\n",
+    );
+}
+
+#[test]
 fn map_items_supply_a_typed_pair_only_when_the_map_is_nonempty() {
     let source = r"method First(cache: map<int,(int,int)>) returns (key: int)
   requires |cache| > 0

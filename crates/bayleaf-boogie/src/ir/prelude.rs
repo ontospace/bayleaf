@@ -3235,10 +3235,7 @@ fn add_map_theory(decls: &mut Vec<BoogieDecl>) {
     decls.push(BoogieDecl::Axiom {
         expr: BoogieExpr::forall(
             vec![("m".to_owned(), BoogieSort::Map)],
-            vec![
-                vec![BoogieExpr::app("Map#Items", vec![vm.clone()])],
-                vec![items_card.clone()],
-            ],
+            vec![vec![items_card.clone()], vec![card(vm.clone())]],
             None,
             BoogieExpr::eq(items_card, card(vm.clone())),
         ),
