@@ -154,6 +154,12 @@ impl FrameCheck<'_> {
         const LOCATIONS: &str =
             "a set/iset/multiset/seq of objects or single field locations (with `--referrers`)";
         for expr in exprs {
+            // The inferred type of this receiver was never determined. A
+            // fallback used to finish the HIR is not a user-supplied type.
+            if matches!(expr.kind, TypedExprKind::Local(id, _) if self.ctx.open_lambda_parameters.contains(&id))
+            {
+                continue;
+            }
             let is_valid = self.ctx.referrers && matches!(expr.kind, TypedExprKind::MemLoc { .. })
                 || is_empty_display(expr)
                 || self.is_location_or_collection(&expr.ty)

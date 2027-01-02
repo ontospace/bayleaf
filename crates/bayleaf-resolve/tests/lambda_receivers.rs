@@ -5,26 +5,30 @@ use bayleaf_core::{DafnyOptions, SourceMap};
 use bayleaf_resolve::resolve_units;
 use bayleaf_syntax::load_program_with_includes;
 
+fn messages(source: &str, refresh: bool) -> Vec<(u32, String)> {
+    let options = DafnyOptions {
+        type_system_refresh: refresh,
+        general_newtypes: refresh,
+        ..DafnyOptions::default()
+    };
+    let loaded = load_program_with_includes(
+        &mut SourceMap::new(),
+        &[],
+        Some(source.to_owned()),
+        &options,
+    );
+    assert!(loaded.diagnostics.is_empty(), "{source}");
+    resolve_units(&loaded.units, &options)
+        .err()
+        .into_iter()
+        .flatten()
+        .map(|d| (d.span.start, d.message))
+        .collect()
+}
+
 fn check(source: &str, columns: &[u32]) {
     for refresh in [true, false] {
-        let options = DafnyOptions {
-            type_system_refresh: refresh,
-            general_newtypes: refresh,
-            ..DafnyOptions::default()
-        };
-        let loaded = load_program_with_includes(
-            &mut SourceMap::new(),
-            &[],
-            Some(source.to_owned()),
-            &options,
-        );
-        assert!(loaded.diagnostics.is_empty(), "{source}");
-        let actual: Vec<_> = resolve_units(&loaded.units, &options)
-            .err()
-            .into_iter()
-            .flatten()
-            .map(|d| (d.span.start, d.message))
-            .collect();
+        let actual = messages(source, refresh);
         let expected: Vec<_> = columns
             .iter()
             .map(|&col| {
@@ -85,4 +89,54 @@ fn captured_and_shadowed_parameters_have_distinct_types() {
         "function L(): array<int> ~> (array<int> ~> int) { a => (a:array<int>) => a.Length }",
         &[],
     );
+}
+
+#[test]
+fn unresolved_lambda_inputs_are_not_integer_frame_operands() {
+    for refresh in [true, false] {
+        let bound = |name| {
+            format!(
+                "type of bound variable '{name}' could not be determined; please specify the type explicitly"
+            )
+        };
+        let declaration = |ty| {
+            let of = if refresh {
+                format!(" ('{ty}')")
+            } else {
+                String::new()
+            };
+            format!("the type{of} of this variable is underspecified")
+        };
+        for (value, ty) in [
+            ("a => a", "?2 ~> ?2"),
+            ("a reads a => 0", "?3 ~> int"),
+            ("a requires true => 0", "?4 ~> int"),
+        ] {
+            let source = format!("method M() {{ var f := {value}; }}");
+            assert_eq!(
+                messages(&source, refresh),
+                [(17, declaration(ty)), (22, bound("a"))],
+                "{source} refresh={refresh}"
+            );
+        }
+        assert_eq!(
+            messages("method M() { var f := (a,b) reads a,b => a; }", refresh),
+            [
+                (17, declaration("(?3, ?4) ~> ?3")),
+                (36, "the type of this variable is underspecified".to_owned()),
+                (23, bound("a")),
+                (25, bound("b")),
+            ]
+        );
+        let rejected = messages("method M() { var f := (a:int) reads a => 0; }", refresh);
+        let [(36, message)] = rejected.as_slice() else {
+            panic!("wrong frame diagnostics {rejected:?}")
+        };
+        assert!(message.ends_with("(instead got int)"), "{message}");
+    }
+    check(
+        "class C {} method M(o: C) { var f := t requires t == o reads t => 0; }",
+        &[],
+    );
+    check("method M() { var f := (item: int) => item; }", &[]);
 }

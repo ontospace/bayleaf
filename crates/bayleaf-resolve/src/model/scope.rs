@@ -308,6 +308,8 @@ pub struct ResolverCtx {
     /// Empty collection displays with unresolved non-numeric arguments
     /// before finalization, excluding parameters of the enclosing signature.
     pub(crate) open_displays: HashSet<Span>,
+    /// Parameters rejected before finalization defaults unresolved types to int.
+    pub(crate) open_lambda_parameters: HashSet<LocalId>,
     /// The open variables whose base type went into the type of another variable.
     pub used_open_vars: RefCell<HashSet<LocalId>>,
     /// See `ResolvedProgram::has_reading_functions`.
@@ -442,6 +444,7 @@ impl ResolverCtx {
             inferred_locals: HashSet::new(),
             open_vars: HashMap::new(),
             open_displays: HashSet::new(),
+            open_lambda_parameters: HashSet::new(),
             used_open_vars: RefCell::new(HashSet::new()),
             has_reading_functions: std::cell::Cell::new(false),
             kept_vars: HashSet::new(),

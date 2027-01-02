@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 
 use bayleaf_core::{DafnyOptions, Span};
 use bayleaf_syntax::{BinOp, Expr, UnOp};
@@ -24,6 +25,11 @@ use crate::model::visitor::{HirVisitor, walk_expr, walk_pattern, walk_stmt};
 pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opts: &DafnyOptions) {
     let mut diags: Vec<(Span, String)> = Vec::new();
     let mut displays = HashSet::new();
+    let mut lambdas = Lambdas {
+        ctx,
+        declarations: OnceCell::new(),
+        unresolved: HashSet::new(),
+    };
     for s in &ctx.program.subsets {
         if !is_inc(pending, s.span) {
             let base = ctx.unifier.resolve(&s.base);
@@ -68,6 +74,7 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
             type_system_refresh: ctx.type_system_refresh,
             param_proxies: &param_proxies,
             displays: &mut displays,
+            lambdas: &mut lambdas,
             diags: &mut diags,
         };
         for cl in f.requires.iter().chain(&f.ensures) {
@@ -105,6 +112,7 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
             type_system_refresh: ctx.type_system_refresh,
             param_proxies: &param_proxies,
             displays: &mut displays,
+            lambdas: &mut lambdas,
             diags: &mut diags,
         };
         for cl in m.requires.iter().chain(&m.ensures) {
@@ -126,6 +134,7 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
         type_system_refresh: ctx.type_system_refresh,
         param_proxies: &empty,
         displays: &mut displays,
+        lambdas: &mut lambdas,
         diags: &mut diags,
     };
     let subsets = ctx.program.subsets.iter();
@@ -174,27 +183,127 @@ pub fn validate_pre_finalize(ctx: &mut ResolverCtx, pending: &PendingUnits, _opt
                 type_system_refresh: ctx.type_system_refresh,
                 param_proxies: &empty,
                 displays: &mut displays,
+                lambdas: &mut lambdas,
                 diags: &mut diags,
             };
             checker.visit_expr(init);
         }
     }
 
+    ctx.open_lambda_parameters = lambdas.unresolved;
     for (sp, msg) in diags {
         ctx.error(sp, msg);
     }
     ctx.open_displays = displays;
 }
 
-struct PreFinalizeChecker<'a> {
+struct Lambdas<'a> {
+    ctx: &'a ResolverCtx,
+    declarations: OnceCell<HashMap<Span, (Span, Ty)>>,
+    unresolved: HashSet<LocalId>,
+}
+
+/// The annotation on an unresolved declaration reports its first open
+/// type. Dafny reports each other type at its first use in the lambda.
+struct OpenUses<'a> {
+    parameters: HashMap<LocalId, u32>,
+    reported: HashSet<u32>,
+    legacy: bool,
+    unifier: &'a TypeUnifier,
+    diags: &'a mut Vec<(Span, String)>,
+}
+
+impl HirVisitor for OpenUses<'_> {
+    fn visit_expr(&mut self, expr: &TypedExpr) {
+        if let TypedExprKind::Local(id, _) = expr.kind
+            && let Some(&proxy) = self.parameters.get(&id)
+            && self.reported.insert(proxy)
+        {
+            self.diags.push((
+                expr.span,
+                "the type of this variable is underspecified".to_owned(),
+            ));
+        }
+        walk_expr(self, expr);
+        // Legacy resolution checks the tuple constructor after its arguments.
+        if self.legacy && matches!(expr.kind, TypedExprKind::Tuple(_)) {
+            let open = self.unifier.open_variables(&expr.ty);
+            if self.parameters.values().any(|p| open.contains(p)) {
+                self.diags.push((
+                    expr.span,
+                    "the type of this expression is underspecified".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+struct PreFinalizeChecker<'a, 'ctx> {
     unifier: &'a TypeUnifier,
     type_system_refresh: bool,
     param_proxies: &'a HashSet<u32>,
     displays: &'a mut HashSet<Span>,
+    lambdas: &'a mut Lambdas<'ctx>,
     diags: &'a mut Vec<(Span, String)>,
 }
 
-impl PreFinalizeChecker<'_> {
+impl PreFinalizeChecker<'_, '_> {
+    fn check_lambda(&mut self, expr: &TypedExpr) {
+        let TypedExprKind::Lambda {
+            params,
+            requires,
+            reads,
+            body,
+            ..
+        } = &expr.kind
+        else {
+            return;
+        };
+        let mut open = Vec::new();
+        for p in params {
+            if let Ty::Proxy(proxy) = self.unifier.resolve(&p.ty)
+                && !self.unifier.is_numeric_proxy(proxy)
+                && !self.param_proxies.contains(&proxy)
+            {
+                open.push((p, proxy));
+                self.lambdas.unresolved.insert(p.id);
+            } else {
+                self.check_ty(&p.ty, p.span);
+            }
+        }
+        if let Some(&(_, first)) = open.first()
+            && let Some((span, ty)) = self
+                .lambdas
+                .declarations
+                .get_or_init(|| super::constructor_variables::lambda_pretypes(self.lambdas.ctx))
+                .get(&expr.span)
+        {
+            let of = if self.type_system_refresh {
+                format!(" ('{ty}')")
+            } else {
+                String::new()
+            };
+            self.diags.push((
+                *span,
+                format!("the type{of} of this variable is underspecified"),
+            ));
+            let mut uses = OpenUses {
+                parameters: open.iter().map(|(p, id)| (p.id, *id)).collect(),
+                reported: HashSet::from([first]),
+                legacy: !self.type_system_refresh,
+                unifier: self.unifier,
+                diags: self.diags,
+            };
+            uses.visit_expr(body);
+            for spec in requires.iter().chain(reads) {
+                uses.visit_expr(spec);
+            }
+        }
+        for (p, _) in open {
+            self.diags.push((p.span, format!("type of bound variable '{}' could not be determined; please specify the type explicitly", p.name)));
+        }
+    }
+
     fn check_ty(&mut self, ty: &Ty, span: Span) {
         let resolved = self.unifier.resolve(ty);
         if has_non_numeric_proxy_excluding(self.unifier, &resolved, self.param_proxies)
@@ -258,7 +367,7 @@ impl PreFinalizeChecker<'_> {
     }
 }
 
-impl HirVisitor for PreFinalizeChecker<'_> {
+impl HirVisitor for PreFinalizeChecker<'_, '_> {
     fn visit_stmt(&mut self, stmt: &TypedStmt) {
         match &stmt.kind {
             TypedStmtKind::VarDecl { vars, .. } => {
@@ -302,11 +411,7 @@ impl HirVisitor for PreFinalizeChecker<'_> {
             self.displays.insert(expr.span);
         }
         match &expr.kind {
-            TypedExprKind::Lambda { params, .. } => {
-                for p in params {
-                    self.check_ty(&p.ty, p.span);
-                }
-            }
+            TypedExprKind::Lambda { .. } => self.check_lambda(expr),
             TypedExprKind::Quantifier { binders, .. } => {
                 for b in binders {
                     let resolved = self.unifier.resolve(&b.ty);

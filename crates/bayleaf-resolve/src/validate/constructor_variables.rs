@@ -1,22 +1,40 @@
 //! Report unresolved constructor and collection arguments in Dafny's
 //! pre-type allocation order. Constructors and displays share proxies.
 
-use super::visitor::{HirVisitor, walk_expr};
-use crate::model::hir::{TypedExpr, TypedExprKind, VarDeclHir};
+use super::visitor::{HirVisitor, walk_expr, walk_stmt};
+use crate::model::hir::{
+    TypedAssignRhs, TypedExpr, TypedExprKind, TypedStmt, TypedStmtKind, TypedVarInit, VarDeclHir,
+};
 use crate::model::scope::ResolverCtx;
 use crate::model::types::{DefId, Ty};
+use crate::passes::expr_resolve::resolve_failed_ty;
 use bayleaf_core::Span;
-use bayleaf_syntax::BinOp;
+use bayleaf_syntax::{ArrowKind, BinOp};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn errors(
     ctx: &ResolverCtx,
-    mut unresolved: HashSet<Span>,
-    mut reported: HashSet<u32>,
+    unresolved: HashSet<Span>,
+    reported: HashSet<u32>,
 ) -> Vec<(Span, String)> {
     if unresolved.is_empty() && ctx.open_displays.is_empty() {
         return Vec::new();
     }
+    collect(ctx, unresolved, reported, None)
+}
+
+pub(super) fn lambda_pretypes(ctx: &ResolverCtx) -> HashMap<Span, (Span, Ty)> {
+    let mut declarations = HashMap::new();
+    collect(ctx, HashSet::new(), HashSet::new(), Some(&mut declarations));
+    declarations
+}
+
+fn collect(
+    ctx: &ResolverCtx,
+    mut unresolved: HashSet<Span>,
+    mut reported: HashSet<u32>,
+    mut lambdas: Option<&mut HashMap<Span, (Span, Ty)>>,
+) -> Vec<(Span, String)> {
     let mut errors = Vec::new();
     let mut next = HashMap::new();
     let program = &ctx.program;
@@ -61,8 +79,12 @@ pub(super) fn errors(
             displays: Vec::new(),
             numbers: HashMap::new(),
             delayed: HashMap::new(),
+            lambdas: Vec::new(),
         };
         names.visit_member(id);
+        if let Some(declarations) = lambdas.as_deref_mut() {
+            names.lambda_pretypes(declarations);
+        }
         names.report_displays();
     }
     errors
@@ -80,9 +102,30 @@ struct Names<'a> {
     displays: Vec<(Span, Ty)>,
     numbers: HashMap<u32, u32>,
     delayed: HashMap<u32, u32>,
+    lambdas: Vec<(Span, Span, Ty)>,
 }
 
 impl Names<'_> {
+    /// A variable initialized with a lambda first gets an unrestricted
+    /// arrow. Dafny allocates fresh proxies for the contravariant arguments
+    /// and covariant result when it solves the body's subtype constraints.
+    fn lambda_pretypes(&mut self, declarations: &mut HashMap<Span, (Span, Ty)>) {
+        for (expr, var, ty) in self.lambdas.drain(..) {
+            let mut ty = resolve_failed_ty(&self.ctx.unifier, &ty);
+            let Ty::Arrow { kind, params, ret } = &mut ty else {
+                continue;
+            };
+            *kind = ArrowKind::Total;
+            for arg in params.iter().chain([&**ret]) {
+                if let Ty::Proxy(id) = arg {
+                    self.numbers.entry(*id).or_insert(*self.next);
+                }
+                *self.next += 1;
+            }
+            declarations.insert(expr, (var, rename(&ty, &self.numbers)));
+        }
+    }
+
     fn visit_member(&mut self, id: DefId) {
         let ctx = self.ctx;
         if let Some(f) = ctx.function(id) {
@@ -188,14 +231,6 @@ impl Names<'_> {
     }
 
     fn report_displays(&mut self) {
-        fn rename(ty: &Ty, numbers: &HashMap<u32, u32>) -> Ty {
-            if let Ty::Proxy(id) = ty
-                && let Some(n) = numbers.get(id)
-            {
-                return Ty::Proxy(*n);
-            }
-            ty.map_children(&mut |child| rename(child, numbers))
-        }
         self.numbers.extend(self.delayed.drain());
         for (span, ty) in &self.displays {
             let open = self.ctx.unifier.open_variables(ty);
@@ -249,7 +284,34 @@ impl Names<'_> {
     }
 }
 
+fn rename(ty: &Ty, numbers: &HashMap<u32, u32>) -> Ty {
+    if let Ty::Proxy(id) = ty
+        && let Some(n) = numbers.get(id)
+    {
+        return Ty::Proxy(*n);
+    }
+    ty.map_children(&mut |child| rename(child, numbers))
+}
+
 impl HirVisitor for Names<'_> {
+    fn visit_stmt(&mut self, stmt: &TypedStmt) {
+        if let TypedStmtKind::VarDecl {
+            vars,
+            init: Some(TypedVarInit::Assign(values)),
+        } = &stmt.kind
+        {
+            for (var, rhs) in vars.iter().zip(values) {
+                if let TypedAssignRhs::Expr(expr) = rhs
+                    && matches!(expr.kind, TypedExprKind::Lambda { .. })
+                    && self.ctx.inferred_locals.contains(&var.id)
+                {
+                    self.lambdas.push((expr.span, var.span, var.ty.clone()));
+                }
+            }
+        }
+        walk_stmt(self, stmt);
+    }
+
     fn visit_var_decl(&mut self, var: &VarDeclHir) {
         if self.ctx.open_vars.contains_key(&var.id) || self.ctx.inferred_locals.contains(&var.id) {
             *self.next += 1;
@@ -276,6 +338,12 @@ impl HirVisitor for Names<'_> {
                 self.display(expr, 1);
             }
             E::MapDisplay { .. } => self.display(expr, 2),
+            E::Lambda { params, .. } => {
+                for p in params {
+                    *self.next += u32::from(matches!(p.ty, Ty::Proxy(_)));
+                }
+            }
+            E::Tuple(items) => *self.next += u32::try_from(items.len()).unwrap_or_default(),
             _ => {}
         }
         if let E::Binary { left, right, .. } = &expr.kind {
