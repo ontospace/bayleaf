@@ -131,6 +131,7 @@ fn record_option<'a>(
     options: &mut Vec<(&'a str, &'a str)>,
     timeout_ms: &mut u64,
     rlimit: &mut u64,
+    saw_arith_solver: &mut bool,
 ) {
     if key == "timeout" {
         if let Ok(ms) = val.parse::<u64>() {
@@ -144,10 +145,15 @@ fn record_option<'a>(
         }
         return;
     }
+    // The header supplies solver 2 as a global default. A later setting
+    // of 2 can both override a previous choice and rule out a retry with
+    // solver 6. Keep that setting even though its value equals the default.
+    let repeated_arith = matches!(key, "smt.arith.solver" | "arith.solver")
+        && std::mem::replace(saw_arith_solver, true);
     if !matches!(
         key,
         "print-success" | "produce-models" | "produce-unsat-cores" | "type_check" | "model.v2"
-    ) && !is_global_default(key, val)
+    ) && (repeated_arith || !is_global_default(key, val))
     {
         options.push((key, val));
     }
@@ -157,6 +163,7 @@ pub(super) fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
     let mut options = Vec::new();
     let mut timeout_ms = 0_u64;
     let mut rlimit = 0_u64;
+    let mut saw_arith_solver = false;
 
     // Fast path: consume leading set-option/set-info/blank lines and borrow the body zero-copy.
     let mut body_start = 0_usize;
@@ -167,7 +174,14 @@ pub(super) fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
             continue;
         }
         if let Some((key, val)) = parse_option_line(trimmed) {
-            record_option(key, val, &mut options, &mut timeout_ms, &mut rlimit);
+            record_option(
+                key,
+                val,
+                &mut options,
+                &mut timeout_ms,
+                &mut rlimit,
+                &mut saw_arith_solver,
+            );
             body_start += chunk.len();
             continue;
         }
@@ -193,12 +207,20 @@ pub(super) fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
     options.clear();
     timeout_ms = 0;
     rlimit = 0;
+    saw_arith_solver = false;
     let mut body = String::with_capacity(smt2.len());
     let mut assumptions = Vec::new();
     for line in smt2.lines() {
         let trimmed = line.trim();
         if let Some((key, val)) = parse_option_line(trimmed) {
-            record_option(key, val, &mut options, &mut timeout_ms, &mut rlimit);
+            record_option(
+                key,
+                val,
+                &mut options,
+                &mut timeout_ms,
+                &mut rlimit,
+                &mut saw_arith_solver,
+            );
             continue;
         }
         if trimmed == "(check-sat)" {
@@ -1087,6 +1109,49 @@ mod tests {
             assert!(rendered.contains("random_seed 42"), "params={rendered}");
             assert!(rendered.contains("solver2_unknown 0"), "params={rendered}");
             assert!(rendered.contains("timeout 2000"), "params={rendered}");
+        });
+    }
+
+    #[test]
+    fn explicit_arithmetic_solver_wins_even_when_restoring_the_global_default() {
+        use std::fmt::Write;
+
+        with_dafny_z3_context(|| {
+            // The header sets the global solver first. The following
+            // settings come from the caller and are applied in order.
+            let header = "(set-option :smt.arith.solver 2)\n(set-option :timeout 30000)\n";
+            for settings in ["", "2", "6", "62", "26", "626"] {
+                let mut script = header.to_string();
+                for solver in settings.chars() {
+                    writeln!(script, "(set-option :smt.arith.solver {solver})")
+                        .expect("write to string");
+                }
+                script.push_str("(declare-const x Real)\n(assert (> x 0))\n(check-sat)\n");
+                // A comment before the header uses the owned-body parser.
+                for prefix in ["", "; logged script\n"] {
+                    let text = format!("{prefix}{script}");
+                    let parsed = split_smt2_for_inproc(&text);
+                    let params = build_solver_params(&parsed.options).to_string();
+                    assert_eq!(parsed.timeout_ms, 30_000);
+                    if let Some(last) = settings.chars().next_back() {
+                        assert!(
+                            has_explicit_arith_solver(&parsed.options),
+                            "{settings}: {params}"
+                        );
+                        assert!(
+                            params.contains(&format!("arith.solver {last}")),
+                            "{settings}: {params}"
+                        );
+                        assert_eq!(
+                            params.matches("arith.solver ").count(),
+                            1,
+                            "{settings}: {params}"
+                        );
+                    } else {
+                        assert!(!has_explicit_arith_solver(&parsed.options));
+                    }
+                }
+            }
         });
     }
 
