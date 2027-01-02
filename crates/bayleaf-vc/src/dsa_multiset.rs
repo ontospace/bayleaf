@@ -1,9 +1,10 @@
-//! Exact observations of finite integer multisets.
+//! Exact observations of finite multisets.
 //!
 //! The support of a difference, intersection or sum is contained in the
 //! union of its operands' supports. Outside that union both counts are zero.
 //! Projecting onto these keys avoids introducing arbitrary element witnesses
-//! for each nested operation. Symbolic operands keep their quantified theory.
+//! for each nested integer operation. For explicit displays equality can
+//! also be projected with symbolic keys. Other bags retain their axioms.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -155,7 +156,7 @@ impl Literals {
             // Keep binders and triggers intact. Their names can shadow a version.
             _ => return,
         }
-        if let Some(projected) = self.project(expr) {
+        if let Some(projected) = self.project(expr).or_else(|| display_equality(expr)) {
             *expr = projected;
         }
     }
@@ -184,5 +185,111 @@ fn and_all(checks: &mut [Expr]) -> Expr {
             let (a, b) = checks.split_at_mut(checks.len() / 2);
             Expr::and(and_all(a), and_all(b))
         }
+    }
+}
+
+/// Read the boxed keys, with repetitions, only for a complete display.
+fn display(mut expr: &Expr) -> Option<Vec<&Expr>> {
+    let mut keys = Vec::new();
+    while let Expr::App(f, args) = expr {
+        match (f.as_str(), args.as_slice()) {
+            ("MultiSet#Empty", []) => return Some(keys),
+            ("LitMultiSet", [value]) => expr = value,
+            ("MultiSet#UnionOne", [rest, key]) => {
+                keys.push(key);
+                expr = rest;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Use the same boxed equality as the multiset select axiom. Different
+/// symbols can denote the same key, so the solver must decide every alias.
+fn multiplicity(key: &Expr, values: &[Expr]) -> Expr {
+    match values {
+        [] => Expr::int(0),
+        [value] if value == key => Expr::int(1),
+        [value] => Expr::Ite(
+            Box::new(Expr::eq(key.clone(), value.clone())),
+            Box::new(Expr::int(1)),
+            Box::new(Expr::int(0)),
+        ),
+        _ => {
+            let (a, b) = values.split_at(values.len() / 2);
+            Expr::bin(BBinOp::Add, multiplicity(key, a), multiplicity(key, b))
+        }
+    }
+}
+
+/// Equal cardinalities and equal multiplicities on the left support
+/// exhaust the right display, so no other key can distinguish the bags.
+fn display_equality(expr: &Expr) -> Option<Expr> {
+    let Expr::App(name, args) = expr else {
+        return None;
+    };
+    if name != "MultiSet#Equal" {
+        return None;
+    }
+    let [a, b] = args.as_slice() else {
+        return None;
+    };
+    let (a, b) = (display(a)?, display(b)?);
+    if a.is_empty() || a.len() != b.len() {
+        return Some(Expr::eq(count(a.len()), count(b.len())));
+    }
+    // Bound the number of comparison terms by the display nodes, as
+    // for finite-domain instantiation. Each display has an empty bag
+    // and, per entry, a union and a key (plus at least one argument
+    // for a non-nullary application). Keep the full multiset theory if
+    // projecting every multiplicity would exceed this linear budget.
+    let nodes = a.iter().chain(&b).fold(2, |n, key| {
+        n + 2 + usize::from(matches!(key, Expr::App(_, args) if !args.is_empty()))
+    });
+    if a.len().checked_mul(a.len() + b.len())? > nodes {
+        return None;
+    }
+    // Share the original terms once. This let has simultaneous bindings
+    // and a body closed over just these variables, even for nested bags.
+    let (bindings, vars): (Vec<_>, Vec<_>) = a
+        .iter()
+        .chain(&b)
+        .enumerate()
+        .map(|(i, value)| {
+            let name = format!("bayleaf_bag_key_{i}");
+            let var = Expr::var(&name);
+            ((name, (*value).clone()), var)
+        })
+        .unzip();
+    let (left, right) = vars.split_at(a.len());
+    let mut checks = left
+        .iter()
+        .map(|key| Expr::eq(multiplicity(key, left), multiplicity(key, right)))
+        .collect::<Vec<_>>();
+    Some(Expr::Let(bindings, Box::new(and_all(&mut checks))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn symbolic(prefix: &str, n: usize) -> Expr {
+        (0..n).fold(Expr::app("MultiSet#Empty", vec![]), |bag, i| {
+            let key = Expr::app("Box_Int", vec![Expr::var(format!("{prefix}_{i}"))]);
+            Expr::app("MultiSet#UnionOne", vec![bag, key])
+        })
+    }
+
+    #[test]
+    fn large_displays_keep_the_entire_equality() {
+        let equality = |n| Expr::app("MultiSet#Equal", vec![symbolic("x", n), symbolic("y", n)]);
+        let mut small = equality(3);
+        Literals::default().lower(&mut small);
+        assert!(matches!(small, Expr::Let(..)));
+        let original = equality(128);
+        let mut large = original.clone();
+        Literals::default().lower(&mut large);
+        assert_eq!(large, original);
     }
 }
