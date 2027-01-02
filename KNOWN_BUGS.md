@@ -54,6 +54,15 @@ The batch has 12 valid helper obligations and 54 deliberately false assertions. 
 
 Bayleaf also accepted incorrect assertions with the old arithmetic solver. As of 0.10.3, queries with very wide numerals select Z3 arithmetic solver 6 in both private and shared sessions. The same batch returned `12 verified, 54 errors`, including line 79. The assertions and preconditions are unchanged. Recheck this case when updating Dafny or Z3.
 
+On 2027-01-02 we repeated the check with an explicit request for arithmetic solver 2.
+
+```sh
+.dafny-bin/dafny/dafny verify --allow-warnings --solver-option=O:smt.arith.solver=2 crates/bayleaf-driver/tests/fixtures/wide_arithmetic.dfy
+bayleaf verify --no-cache --solver-log=wide.smt2 --allow-warnings --solver-option=O:smt.arith.solver=2 crates/bayleaf-driver/tests/fixtures/wide_arithmetic.dfy
+```
+
+The pinned nightly `4.11.1+60a6cc8` reported `28 verified, 37 errors, 1 time out` (exit 4). The timeout was in `SpRoundedRatio` at `(39,9)`. It omitted the false `Check2Add` assertion at `(79,20)`. Bayleaf reported `12 verified, 54 errors` (exit 4), including that assertion. The SMT log shows that Bayleaf overrides even an explicit request for solver 2 on the affected queries. This preserves the check against false proofs.
+
 ## Upper bound for a product of reals
 
 ```dafny
