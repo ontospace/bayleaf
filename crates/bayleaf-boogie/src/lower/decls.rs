@@ -1087,6 +1087,7 @@ pub fn lower_all_declarations(ctx: &mut LowerCtx<'_>) {
             });
         }
     }
+    ctx.emit_param_datatype_predicates();
     emit_tuples(ctx);
     emit_bv_box_decls(ctx);
     emit_extra_fields(ctx);

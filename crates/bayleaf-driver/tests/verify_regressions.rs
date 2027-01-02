@@ -4936,3 +4936,89 @@ lemma {:induction s, doubled} BadLemma(s: set<int>, doubled: bool)
 ";
     assert_verify_err(&["--no-cache"], unsound_src, "set+bool induction soundness");
 }
+
+#[test]
+fn param_dt_predicates_nested_and_empty_soundness() {
+    let safe_src = r"
+datatype List<T> = Nil | Cons(head: T, tail: List<T>)
+datatype Pair<A, B> = Pair(first: A, second: B)
+datatype PairList<A, B> = PNil | PCons(item: Pair<A, B>, rest: PairList<A, B>)
+type Empty = v: int | false witness *
+
+function foldl<A, B>(f: (B, A) -> B, b: B, xs: List<A>): B {
+  match xs
+  case Nil => b
+  case Cons(head, tail) => foldl(f, f(b, head), tail)
+}
+
+lemma UseNestedSeq<A>(xs: List<seq<A>>)
+  requires xs.Cons? && |xs.head| > 0
+  ensures exists x: A :: x in xs.head
+{
+  assert xs.head[0] in xs.head;
+}
+
+lemma UsePairInt<A>(xs: PairList<A, int>)
+  requires xs.PCons? && xs.item.second >= 0
+  ensures xs.item.second + 1 > 0
+{
+}
+
+lemma EmptyListOnlyNil(xs: List<Empty>)
+  ensures xs == Nil
+{
+}
+";
+    assert_verify_ok(
+        &["--no-cache"],
+        safe_src,
+        "param dt predicates handle nested seq/pair and Empty",
+    );
+
+    let bad_empty_generic = r"
+datatype List<T> = Nil | Cons(head: T, tail: List<T>)
+lemma BadListExists<T>(xs: List<T>)
+  ensures exists x: T :: true
+{
+}
+";
+    assert_verify_err(
+        &["--no-cache"],
+        bad_empty_generic,
+        "generic List<T> does not conjure a T witness",
+    );
+
+    let bad_empty_cons = r"
+datatype List<T> = Nil | Cons(head: T, tail: List<T>)
+type Empty = v: int | false witness *
+lemma BadEmptyListCons(xs: List<Empty>)
+  ensures xs.Cons?
+{
+}
+";
+    assert_verify_err(
+        &["--no-cache"],
+        bad_empty_cons,
+        "List<Empty> cannot satisfy Cons?",
+    );
+
+    let bad_fold = r"
+datatype List<T> = Nil | Cons(head: T, tail: List<T>)
+function foldl<A, B>(f: (B, A) -> B, b: B, xs: List<A>): B {
+  match xs
+  case Nil => b
+  case Cons(head, tail) => foldl(f, f(b, head), tail)
+}
+lemma BadFoldL_Property_inv_f<A, B>(inv: (B, List<A>) -> bool, f: (B, A) -> B, b: B, xs: List<A>)
+  requires forall x, ys, acc :: inv(acc, Cons(x, ys)) ==> inv(f(acc, x), ys)
+  requires inv(b, xs)
+  ensures !inv(foldl(f, b, xs), Nil)
+{
+}
+";
+    assert_verify_err(
+        &["--no-cache", "--induction", "3"],
+        bad_fold,
+        "broken FoldL invariant postcondition fails",
+    );
+}

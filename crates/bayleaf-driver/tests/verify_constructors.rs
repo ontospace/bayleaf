@@ -66,6 +66,18 @@ method M() { var k := new K<int>.I<nat>(-1); }",
         &[],
     ),
     (
+        "class K<Q> { var q: Q constructor I() { q := *; } }",
+        &[(1, 48)],
+    ),
+    (
+        "method M() { var a := new nat[2]; a[0] := *; }",
+        &[],
+    ),
+    (
+        "class K { var q: nat constructor I() { var p: int := -1; var r: int := 0; q, r := p, r; } }",
+        &[(1, 82)],
+    ),
+    (
         "class K { var q: int constructor I(a: int) { q := *; } method N() modifies this { q := *; } method R() { var x: int := *; } }",
         &[],
     ),

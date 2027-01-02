@@ -330,7 +330,7 @@ fn parse_raw_smt2(input: &str) -> Result<ParsedRawSmt, String> {
                 break;
             }
             _ => {
-                out.fragment.observe(head, sexp);
+                out.fragment.observe(&tokens, sexp);
                 out.body.push_str(sexp);
             }
         }

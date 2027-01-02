@@ -15,7 +15,7 @@ use super::{LowerCtx, conjoin};
 use crate::ir::ast::{BBinOp, BoogieDecl, BoogieExpr, BoogieSort};
 
 const TYPE_ARG: &str = "$TypeArg";
-const IS_TYPE: &str = "$IsType";
+pub(super) const IS_TYPE: &str = "$IsType";
 const MAX_DEPTH: usize = 16;
 
 fn trait_predicate(id: DefId) -> String {

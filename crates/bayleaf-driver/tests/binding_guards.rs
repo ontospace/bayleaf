@@ -241,3 +241,32 @@ fn an_ordinary_existential_read_is_not_a_binding_declaration() {
         "{text}"
     );
 }
+
+#[test]
+fn such_that_implication_preserves_empty_type_soundness() {
+    let base = "function Count<T(==)>(a: seq<T>, s: int, t: int, x: T): int
+  requires 0 <= s <= t <= |a|
+{
+  if s == t then 0 else Count(a, s, t - 1, x) + if a[t - 1] == x then 1 else 0
+}
+method PickFromExists<T(==, 00)>(a: seq<T>)
+{
+  ghost var b := exists c :: Count(a, 0, |a|, c) > 0;
+  ghost var w :| b ==> Count(a, 0, |a|, w) > 0;
+}
+";
+    succeeds(base, 2);
+    let possibly_empty = base.replace("<T(==, 00)>", "<T(==)>");
+    let (status, text) = verify(&possibly_empty);
+    assert_eq!(status, ExitValue::VerificationError, "{text}");
+    assert!(
+        text.contains(
+            "cannot establish the existence of LHS values that satisfy the such-that predicate"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("finished with 1 verified, 1 error\n"),
+        "{text}"
+    );
+}

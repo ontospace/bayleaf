@@ -5460,6 +5460,78 @@ fn lower_var_decl_assign_init(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_such_that_exists_assert(
+    pb: &mut ProcBuilder<'_, '_>,
+    typed: &[VarDeclHir],
+    pred: &TypedExpr,
+    q_env: &HashMap<LocalId, BoogieExpr>,
+    qvars: Vec<(String, BoogieSort)>,
+    type_guard: Option<BoogieExpr>,
+    fuel: Option<&BoogieExpr>,
+    q_fuel: Option<BoogieExpr>,
+) -> BoogieExpr {
+    if let TypedExprKind::Binary {
+        op: BinOp::Implies,
+        left: premise,
+        right: conclusion,
+    } = &pred.kind
+    {
+        let lp_premise = lower_expr(pb.ctx, premise, q_env, q_fuel.clone());
+        if qvars
+            .iter()
+            .all(|(name, _)| !crate::lower::expr::boogie_expr_mentions_var(&lp_premise, name))
+        {
+            // Pull a witness-independent antecedent out of the triggered existential so the
+            // vacuous branch only needs domain nonemptiness (preserving empty-type soundness).
+            let lp_conclusion = lower_expr(pb.ctx, conclusion, q_env, q_fuel);
+            let conclusion_body = if let Some(ref tg) = type_guard {
+                BoogieExpr::and(tg.clone(), lp_conclusion)
+            } else {
+                lp_conclusion
+            };
+            let not_premise = BoogieExpr::not(lp_premise);
+            let vacuous = if let Some(tg) = type_guard {
+                let inhabited = BoogieExpr::Quant {
+                    is_forall: false,
+                    vars: qvars.clone(),
+                    triggers: Vec::new(),
+                    weight: None,
+                    body: Box::new(tg),
+                };
+                BoogieExpr::and(not_premise, inhabited)
+            } else {
+                not_premise
+            };
+            let witness = crate::lower::expr::build_exists_with_witness_candidates(
+                pb.ctx,
+                typed,
+                conclusion,
+                &pb.env,
+                qvars,
+                conclusion_body,
+                fuel,
+            );
+            return BoogieExpr::or(vacuous, witness);
+        }
+    }
+    let lp_q = lower_expr(pb.ctx, pred, q_env, q_fuel);
+    let exists_body = if let Some(tg) = type_guard {
+        BoogieExpr::and(tg, lp_q)
+    } else {
+        lp_q
+    };
+    crate::lower::expr::build_exists_with_witness_candidates(
+        pb.ctx,
+        typed,
+        pred,
+        &pb.env,
+        qvars,
+        exists_body,
+        fuel,
+    )
+}
+
 fn lower_var_decl_such_that(
     pb: &mut ProcBuilder<'_, '_>,
     vars: &[VarDeclHir],
@@ -5492,12 +5564,6 @@ fn lower_var_decl_such_that(
     let fuel = Some(default_fuel());
     let q_fuel = quantifier_fuel(pb.ctx, fuel.as_ref());
     if !has_assume && !trivial_auto_init {
-        let lp_q = lower_expr(pb.ctx, pred, &q_env, q_fuel);
-        let exists_body = if let Some(tg) = type_guard {
-            BoogieExpr::and(tg, lp_q)
-        } else {
-            lp_q
-        };
         let meta = pb.ctx.alloc_assert(
             sp,
             None,
@@ -5512,14 +5578,15 @@ fn lower_var_decl_such_that(
                 ..v.clone()
             })
             .collect();
-        let ex_assert = crate::lower::expr::build_exists_with_witness_candidates(
-            pb.ctx,
+        let ex_assert = build_such_that_exists_assert(
+            pb,
             &typed,
             pred,
-            &pb.env,
+            &q_env,
             qvars,
-            exists_body,
+            type_guard,
             fuel.as_ref(),
+            q_fuel,
         );
         out.push(BoogieCmd::Assert(meta, ex_assert));
     }
@@ -5614,7 +5681,6 @@ fn lower_assign_single_rhs_expr(
     unpack: TupleUnpack<'_>,
     rhs_item: Option<&TypedAssignRhs>,
     prefix: &str,
-    sp: Span,
     out: &mut Vec<BoogieCmd>,
 ) -> BoogieExpr {
     let (lv, rspan) = if let Some((tup_var, rhs_sp)) = unpack.tup {
@@ -5629,9 +5695,12 @@ fn lower_assign_single_rhs_expr(
         return coerced;
     } else {
         let tmp = pb.ctx.fresh_var(prefix);
+        let lv = BoogieExpr::var(tmp.clone());
         pb.locals.push((tmp.clone(), pb.ctx.sort_of_ty(ty)));
-        out.push(BoogieCmd::Havoc(vec![tmp.clone()]));
-        (BoogieExpr::var(tmp), sp)
+        out.push(BoogieCmd::Havoc(vec![tmp]));
+        let uses_heap = method_uses_heap(pb.ctx, pb.method.id);
+        assume_var_and_alloc_constraints(pb.ctx, uses_heap, &lv, ty, &pb.ctx.cur_heap, out);
+        return lv;
     };
     if let Some(tc) = pb.ctx.is_constraint(&lv, ty) {
         let meta = pb.ctx.alloc_assert(
@@ -6113,7 +6182,6 @@ fn lower_assign_heap_item(
     l: &TypedAssignLhs,
     unpack: TupleUnpack<'_>,
     rhs_item: Option<&TypedAssignRhs>,
-    sp: Span,
     out: &mut Vec<BoogieCmd>,
 ) {
     let fuel = default_fuel();
@@ -6136,7 +6204,7 @@ fn lower_assign_heap_item(
                 fname,
                 ty,
                 |pb, out| {
-                    lower_assign_single_rhs_expr(pb, ty, unpack, rhs_item, "havoc_field", sp, out)
+                    lower_assign_single_rhs_expr(pb, ty, unpack, rhs_item, "havoc_field", out)
                 },
                 *span,
                 Some(&fuel),
@@ -6161,15 +6229,7 @@ fn lower_assign_heap_item(
                     dims,
                     &elem,
                     |pb, out| {
-                        lower_assign_single_rhs_expr(
-                            pb,
-                            &elem,
-                            unpack,
-                            rhs_item,
-                            "havoc_elem",
-                            sp,
-                            out,
-                        )
+                        lower_assign_single_rhs_expr(pb, &elem, unpack, rhs_item, "havoc_elem", out)
                     },
                     *span,
                     Some(&fuel),
@@ -6188,7 +6248,6 @@ fn lower_assign_target_loop(
     lhs: &[TypedAssignLhs],
     rhs: &[TypedAssignRhs],
     unpacked_tup: Option<&(String, Span)>,
-    sp: Span,
     out: &mut Vec<BoogieCmd>,
 ) {
     let mut pairs = Vec::new();
@@ -6211,7 +6270,7 @@ fn lower_assign_target_loop(
                 out,
             );
         } else {
-            lower_assign_heap_item(pb, l, unpack, rhs.get(idx), sp, out);
+            lower_assign_heap_item(pb, l, unpack, rhs.get(idx), out);
         }
     }
     if !pairs.is_empty() {
@@ -6242,7 +6301,7 @@ fn lower_assign_stmt(
     } else {
         None
     };
-    lower_assign_target_loop(pb, lhs, rhs, unpacked_tup.as_ref(), sp, out);
+    lower_assign_target_loop(pb, lhs, rhs, unpacked_tup.as_ref(), out);
     mark_lhs_defass(pb, lhs, rhs, out);
 }
 

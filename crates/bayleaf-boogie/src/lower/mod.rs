@@ -9,6 +9,7 @@ mod instance;
 mod intervals;
 pub mod lambda_canon;
 mod loop_measure;
+mod param_dt;
 mod reads;
 mod sequence_instances;
 pub mod stmt;
@@ -157,6 +158,8 @@ pub struct LowerCtx<'a> {
     pub type_ctor_decls: std::cell::RefCell<BTreeMap<String, usize>>,
     /// Traits whose predicate occurs in the lowered program.
     tested_traits: std::cell::RefCell<BTreeSet<DefId>>,
+    /// Tag-parameterized datatype predicates emitted for fixed generic parameters.
+    param_dt_preds: std::cell::RefCell<BTreeMap<(DefId, String), param_dt::ParamDtSpec>>,
     /// Set while a type test is lowered: a part that cannot be expressed is then unprovable.
     strict_type_tests: std::cell::Cell<bool>,
     /// Type parameters with one fixed value in the current procedure.
@@ -788,6 +791,7 @@ impl<'a> LowerCtx<'a> {
             type_tags: std::cell::RefCell::new(HashMap::new()),
             type_ctor_decls: std::cell::RefCell::new(BTreeMap::new()),
             tested_traits: std::cell::RefCell::default(),
+            param_dt_preds: std::cell::RefCell::default(),
             strict_type_tests: std::cell::Cell::new(false),
             constant_type_params: HashSet::new(),
             active_type_param_tags: HashMap::new(),
@@ -3648,6 +3652,11 @@ impl<'a> LowerCtx<'a> {
                         .get(&(*id, canonical_ty_list_key(args)))
                 {
                     return BoogieExpr::app(inst_name, vec![expr.clone()]);
+                }
+                if (dt_is_self_recursive(dt) || depth >= 4)
+                    && let Some(param_pred) = self.param_datatype_constraint(expr, dt, args)
+                {
+                    return param_pred;
                 }
                 let mut acc =
                     BoogieExpr::app(format!("$Is_{}", dt.boogie_name), vec![expr.clone()]);
