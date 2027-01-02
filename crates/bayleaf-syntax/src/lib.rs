@@ -1,4 +1,5 @@
 pub mod doo;
+pub mod facts;
 pub mod format;
 pub mod lexer;
 pub mod loader;
@@ -10,6 +11,7 @@ pub use doo::{
     check_doo_compatibility, expand_project_includes, load_doo_bytes, load_doo_path,
     load_project_config, parse_project_config, source_files_in,
 };
+pub use facts::program_facts;
 pub use format::format_dafny_source;
 pub use lexer::lex;
 pub use loader::{

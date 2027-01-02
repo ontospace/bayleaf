@@ -147,6 +147,67 @@ export declare function analyzeProject(
   entryFile?: string,
   opts?: WasmProjectOptions
 ): { ok: boolean; diagnostics: WasmRichDiagnostic[]; symbols: WasmSymbol[] }
+export type WasmFactsTree =
+  | { kind: "bool"; value: boolean }
+  /** `value` is the literal as written, such as `0x1F`, `1_000` or `1.5`. */
+  | { kind: "int" | "real"; value: string }
+  | { kind: "not" | "neg"; operand: WasmFactsTree }
+  | { kind: "binary"; op: string; left: WasmFactsTree; right: WasmFactsTree }
+  /** A chain such as `0 <= x < y`. */
+  | { kind: "chain"; first: WasmFactsTree; rest: { op: string; operand: WasmFactsTree }[] }
+  /** Each other expression, such as a name, a call or a quantifier. */
+  | { kind: "term"; text: string }
+export type WasmFactsExpression = {
+  /** The tokens of the expression, without comments and with uniform spaces. */
+  text: string
+  span: WasmRangeSpan
+  /** The value of `true` or `false`, also with parentheses or `!`. `null` for all others. */
+  literal: boolean | null
+  /** The logical, relational and arithmetic operators, without parentheses. */
+  tree: WasmFactsTree
+}
+export type WasmFactsAttribute = {
+  name: string
+  /** Whether the attribute has the form `@Name`. */
+  at: boolean
+  args: WasmFactsExpression[]
+  /** The full name of the innermost enclosing declaration. */
+  member: string | null
+  span: WasmRangeSpan
+}
+export type WasmFactsMember = {
+  name: string
+  kind:
+    | "method" | "lemma" | "constructor" | "least lemma" | "greatest lemma" | "twostate lemma"
+    | "function" | "predicate" | "least predicate" | "greatest predicate" | "twostate function" | "twostate predicate"
+    | "iterator"
+  span: WasmRangeSpan
+  has_body: boolean
+  attributes: WasmFactsAttribute[]
+  requires: WasmFactsExpression[]
+  ensures: WasmFactsExpression[]
+  decreases: WasmFactsExpression[]
+}
+export type WasmProgramFacts = {
+  ok: true
+  diagnostics: WasmRichDiagnostic[]
+  members: WasmFactsMember[]
+  /** Each `assert`, `assume` and `expect`, also in expressions, after `:-`, and for `:| assume`. */
+  statements: { kind: "assert" | "assume" | "expect"; member: string | null; span: WasmRangeSpan; expression: WasmFactsExpression }[]
+  loops: { member: string | null; span: WasmRangeSpan; has_body: boolean; invariants: WasmFactsExpression[]; decreases: WasmFactsExpression[] }[]
+  blocks: { kind: "forall" | "opaque"; member: string | null; span: WasmRangeSpan; has_body: boolean; ensures: WasmFactsExpression[] }[]
+  /** All attributes in the source, also those of the members. */
+  attributes: WasmFactsAttribute[]
+}
+/** A source with errors has diagnostics and no facts. */
+export type WasmProgramFactsResult = WasmProgramFacts | { ok: false; diagnostics: WasmRichDiagnostic[] }
+
+/** Parse a source and describe it. Does not resolve names or read included files. */
+export declare function programFacts(
+  source: string,
+  filename?: string,
+  opts?: Pick<WasmProjectOptions, "unicode_char">
+): WasmProgramFactsResult
 export declare function compileProjectToBoogie(
   files: WasmVirtualFile[],
   entryFile?: string,

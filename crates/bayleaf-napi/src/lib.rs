@@ -477,6 +477,42 @@ impl SolveCancellation {
     }
 }
 
+fn execute_program_facts(
+    source: String,
+    filename: String,
+    opts_json: Option<&str>,
+) -> std::result::Result<String, String> {
+    let unicode_char = parse_verify_options(opts_json)?
+        .unicode_char
+        .unwrap_or_else(|| DafnyOptions::default().unicode_char);
+    std::thread::Builder::new()
+        .name("bayleaf-napi-facts".to_owned())
+        .stack_size(DEEP_NESTING_STACK_BYTES)
+        .spawn(move || {
+            allow_deep_nesting();
+            bayleaf_syntax::program_facts(&source, &filename, unicode_char)
+        })
+        .map_err(|err| format!("failed to spawn parser thread: {err}"))?
+        .join()
+        .map_err(|_| "parser thread panicked".to_owned())
+}
+
+/// Parse Dafny source code in-memory and return its members, specifications, proof statements
+/// and attributes as a JSON string.
+///
+/// # Errors
+///
+/// Returns an error if `opts_json` is not valid, or if the parser stops.
+#[napi]
+#[allow(clippy::needless_pass_by_value)] // napi requires owned String arguments across the JS boundary
+pub fn program_facts(
+    source: String,
+    filename: String,
+    opts_json: Option<String>,
+) -> Result<String> {
+    execute_program_facts(source, filename, opts_json.as_deref()).map_err(Error::from_reason)
+}
+
 /// Return the bundled Z3 version string.
 #[napi]
 #[must_use]

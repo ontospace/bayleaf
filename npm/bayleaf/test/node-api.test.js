@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import {
   bayleafVersion,
   isNativeAddonAvailable,
+  programFacts,
   solveSmt2,
   verifyDafny,
   z3Version,
@@ -24,6 +25,18 @@ assert.ok(/\d+\.\d+/.test(z3Ver), `unexpected z3Version(): ${z3Ver}`)
 
 const blVer = bayleafVersion()
 assert.ok(blVer.startsWith(pkg.version), `expected bayleafVersion() to start with ${pkg.version}, got: ${blVer}`)
+
+// programFacts: facts from the syntax tree, and none for a source with errors
+const facts = programFacts('lemma {:axiom} L() requires false /* assume */\nmethod M() { { assume false; } print "assume"; }')
+assert.equal(facts.ok, true, JSON.stringify(facts))
+assert.deepEqual(facts.members.map((m) => [m.name, m.has_body]), [["L", false], ["M", true]])
+assert.equal(facts.members[0].attributes[0].name, "axiom")
+assert.equal(facts.members[0].requires[0].literal, false)
+assert.deepEqual(facts.statements.map((s) => [s.kind, s.member, s.expression.literal]), [["assume", "M", false]])
+assert.deepEqual(Object.keys(programFacts("lemma L( {")), ["ok", "diagnostics"])
+const utf16 = 'const c := "\\uD83D"'
+assert.equal(programFacts(utf16, "u.dfy").ok, false)
+assert.equal(programFacts(utf16, "u.dfy", { unicodeChar: false }).ok, true)
 
 // 1. verifyDafny: verified
 const ok = await verifyDafny(

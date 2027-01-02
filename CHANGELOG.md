@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Added `programFacts` to `@ontoapp/bayleaf` and `@ontoapp/bayleaf/node`. It parses a source and returns its members, specifications, loop invariants, `assert`/`assume`/`expect` statements and attributes from the syntax tree. A source with syntax errors returns its diagnostics and no facts.
+
 ## [0.10.4] - 2027-01-01
 
 - Prevented exponential expansion of shared ground terms when a raw SMT query requests a model. Bayleaf now emits scoped SMT-LIB `let` bindings for large terms. The solver verdict and modeled values are unchanged.

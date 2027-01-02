@@ -1263,7 +1263,7 @@ impl Parser<'_> {
 
     fn parse_named_result(&mut self) -> (Ident, TypeExpr) {
         self.advance(); // (
-        self.parse_attributes();
+        self.parse_unused_attributes();
         self.parse_formal_modifiers(FormalsContext {
             incoming: false,
             ghost: false,

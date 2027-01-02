@@ -178,6 +178,14 @@ export function analyzeProject(files, entryFile = "main.dfy", opts = {}) {
   return JSON.parse(call(glue.analyze_project, [JSON.stringify(files), entryFile, JSON.stringify(opts)]))
 }
 
+/**
+ * Parse an in-memory Dafny file and describe its members, specifications, proof statements and
+ * attributes.
+ */
+export function programFacts(source, filename = "model.dfy", opts = {}) {
+  return JSON.parse(call(glue.program_facts, [source, filename, JSON.stringify(opts)]))
+}
+
 /** Compile a multi-file in-memory Dafny project to formatted Boogie 3.5.8 IR. */
 export function compileProjectToBoogie(files, entryFile = "main.dfy", opts = {}) {
   return JSON.parse(call(glue.compile_project_to_boogie, [JSON.stringify(files), entryFile, JSON.stringify(opts)]))
