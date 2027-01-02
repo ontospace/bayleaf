@@ -19,10 +19,10 @@ use crate::model::scope::{
 use crate::model::types::{DefId, LocalId, Ty, arrow_generality};
 use crate::passes::decl_resolve::{check_receiver_type_args, resolve_local_type_expr};
 use crate::passes::local_types::{
-    check_inferred_operand, declare_open_var, deep_base_type, fixed_type_arg, function_type,
-    has_kept_type, inferred_type, is_display_with_type, is_reference, join_display_elements,
-    join_references, join_values, keep_nulls, keep_pattern_types, needs_downcast,
-    resolve_call_args, supplies_lower_bound, variance_of,
+    check_inferred_operand, declare_open_var, deep_base_type, fixed_type_arg, flexible_number,
+    function_type, has_kept_type, inferred_type, is_display_with_type, is_reference,
+    join_display_elements, join_references, join_values, keep_nulls, keep_pattern_types,
+    needs_downcast, resolve_call_args, supplies_lower_bound, variance_of,
 };
 use crate::passes::mismatch::{
     Callee, Target, literal_kind, report, report_value, resolve_value, retarget,
@@ -7309,7 +7309,45 @@ fn resolve_ctor_call_target(
                 &inferred_args(ctx, &targs),
             );
         }
-        widen_type_args(ctx, &tp_ids, &param_tys, &r_args, &targs)
+        let mut inferred = widen_type_args(ctx, &tp_ids, &param_tys, &r_args, &targs);
+        // Dafny resolves the generated prefix body with its original inference pass after
+        // refreshed inference of the source declaration.
+        if ctx.type_system_refresh && !scope.in_prefix_lemma_body {
+            for (index, (id, inferred)) in tp_ids.iter().zip(&mut inferred).enumerate() {
+                if variance_of(&ctx.program, datatype, index) != TypeVariance::Invariant {
+                    continue;
+                }
+                let direct = param_tys
+                    .iter()
+                    .zip(&r_args)
+                    .filter_map(|(param, arg)| match param {
+                        Ty::TypeParam { id: param_id, .. } if param_id == id => Some(arg),
+                        _ => None,
+                    });
+                // Numeric literals can take the contextual refinement when no direct
+                // argument has a type of its own.
+                if !direct
+                    .clone()
+                    .any(|arg| flexible_number(arg, &arg.ty).is_none())
+                {
+                    continue;
+                }
+                let mut direct = direct.map(|arg| inferred_type(ctx, arg));
+                let Some(first) = direct.next() else { continue };
+                let common = direct.try_fold(first, |candidate, other| {
+                    join_types(&ctx.program, true, &candidate, &other)
+                });
+                if let Some(common) = common
+                    && !ty_has_proxy(&common)
+                    && without_constraints(&common) == without_constraints(inferred)
+                {
+                    // The declared result supplies a pre-type. The actual arguments determine
+                    // its refinement, even when an invariant field needs a checked conversion.
+                    *inferred = common;
+                }
+            }
+        }
+        inferred
     } else {
         ctx.explicit_type_args.insert(spec.span);
         targs.iter().map(|t| ctx.unifier.resolve(t)).collect()

@@ -327,3 +327,25 @@ lemma GuardConclusion() {
         4,
     );
 }
+
+#[test]
+fn invariant_constructor_arguments_use_the_inferred_refinement() {
+    check(
+        r"codatatype Stream<T> = Nil | Cons(head: T, tail: Stream<T>)
+datatype List<T> = Empty | Pair(head: T, tail: List<T>)
+datatype Shell<T> = Shell(head: T, other: T)
+ghost function First(n: nat, rest: Stream<int>): Stream<int> { Cons(n, rest) }
+ghost function Reverse(n: nat, rest: Stream<int>): Stream<int> { Cons(tail := rest, head := n) }
+ghost function Wide(n: int, rest: Stream<int>): Stream<int> { Cons(n, rest) }
+ghost function Narrow(n: nat, rest: Stream<nat>): Stream<int> { Cons(n, rest) }
+ghost function Explicit(n: nat, rest: Stream<int>): Stream<int> { Stream<int>.Cons(n, rest) }
+ghost function Cast(n: nat, rest: Stream<int>): Stream<int> { Cons(n as int, rest) }
+ghost function NilTail(n: nat): Stream<int> { Cons(n, Nil) }
+ghost function PairBad(n: nat, rest: List<int>): List<int> { Pair(n, rest) }
+ghost function ShellOK(n: nat, x:int): Shell<int> { Shell(n, x) }
+ghost function CatGood(n: nat, rest: Stream<int>): Stream<int> { Cons(n, Cons(n, Nil)) }
+",
+        &[4, 5, 7, 11],
+        2,
+    );
+}

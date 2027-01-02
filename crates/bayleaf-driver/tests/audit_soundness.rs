@@ -383,10 +383,10 @@ method N4(n: nat, r: real) { var x := Some(n - 1); var y := Some((n, r)); var z 
     );
 }
 
-/// All of these programs verify in Dafny.
+/// Invariant constructor fields keep the explicit subset provided by the head.
 #[test]
 fn par_95_inferred_type_arguments_are_a_common_supertype() {
-    let (exit, out) = verify_src(
+    assert_error_lines(
         r"class C { }
 predicate Same<A(==)>(a: A, b: A) { a == b }
 method CheckEq<T(==)>(x: T, y: T) returns (b: bool) { b := x == y; }
@@ -403,8 +403,8 @@ datatype List<A> = Nil | LCons(head: A, tail: List<A>)
 function MapY<A, B>(xs: List<A>, f: A -> B): List<B> { match xs case Nil => Nil case LCons(x, t) => LCons(f(x), MapY(t, f)) }
 method V3(l: List<nat>, arr: array<nat>) { var m := MapY(l, x => x + 1); var s := MapY<nat, nat>(l, x => x); var t := MapY(LCons(arr[..], Nil), q => |q|); }
 ",
+        &[12],
     );
-    assert_eq!(exit, ExitValue::Success, "{out}");
 }
 
 /// A partial function has a result only where its precondition holds, and Dafny does not check a

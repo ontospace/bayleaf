@@ -1781,6 +1781,7 @@ fn resolve_method_bodies(
             resolve_reads_clauses(ctx, &mut scope, &pm.decl.specs);
         let modifies = resolve_modifies_clauses(ctx, &mut scope, &pm.decl.specs);
 
+        scope.in_prefix_lemma_body = m_k_param.is_some();
         let body = pm.decl.body.as_ref().map(|blk| {
             if skip_lib_body && ctx.library_files.contains(&m.file_id) {
                 Vec::new()

@@ -1230,6 +1230,8 @@ pub struct LocalScope {
     pub in_requires: bool,
     pub in_call_args: bool,
     pub current_method_id: Option<DefId>,
+    /// The body that Dafny resolves again when it generates a prefix lemma.
+    pub in_prefix_lemma_body: bool,
     pub type_params: HashMap<String, u32>,
     pub frames: Vec<HashMap<String, LocalBinding>>,
     pub return_vars: Vec<LocalBinding>,
@@ -1269,6 +1271,7 @@ impl LocalScope {
             in_requires: false,
             in_call_args: false,
             current_method_id: None,
+            in_prefix_lemma_body: false,
             type_params: HashMap::new(),
             frames: vec![HashMap::new()],
             return_vars: Vec::new(),

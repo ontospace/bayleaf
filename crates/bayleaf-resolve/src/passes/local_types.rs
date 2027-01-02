@@ -1202,7 +1202,7 @@ fn can_have_constraint(ty: &Ty) -> bool {
 }
 
 /// The flexible type of a number without variables, such as `-1` or `1 - 2`.
-fn flexible_number(value: &TypedExpr, ty: &Ty) -> Option<Ty> {
+pub(super) fn flexible_number(value: &TypedExpr, ty: &Ty) -> Option<Ty> {
     fn is_number(value: &TypedExpr) -> bool {
         match &value.kind {
             TypedExprKind::IntLit(_) | TypedExprKind::RealLit(_) => true,

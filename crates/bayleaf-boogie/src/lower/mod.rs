@@ -2350,6 +2350,10 @@ impl<'a> LowerCtx<'a> {
         depth: usize,
     ) -> Option<BoogieExpr> {
         let dt = self.datatypes_by_id.get(&to)?;
+        let has_instantiated_predicate = depth == 0
+            && self
+                .instantiated_dt_is
+                .contains_key(&(to, canonical_ty_list_key(args)));
         let own = type_param_mapping(&dt.type_params, own);
         let mapping = type_param_mapping(&dt.type_params, args);
         let mut parts = Vec::new();
@@ -2368,7 +2372,7 @@ impl<'a> LowerCtx<'a> {
                 self.function_field_constraint(&value, &from, &field_to)
             } else if is_recursive || depth > 3 {
                 // The predicate for `dst` has the condition for the fields of its fields.
-                (!self.ty_has_refinement_constraint(dst))
+                (!has_instantiated_predicate && !self.ty_has_refinement_constraint(dst))
                     .then(|| self.unprovable_type_constraint(&value, &field_to))
             } else {
                 self.type_argument_constraint(&value, &from, &field_to, depth + 1)
