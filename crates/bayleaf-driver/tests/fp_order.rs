@@ -215,6 +215,49 @@ Dafny program verifier finished with 0 verified, 2 errors
 }
 
 #[test]
+fn independent_rounding_helpers_report_both_errors_with_solver_six() {
+    let helpers = "function Scale(n: nat): (step: nat)
+ensures step >= 1
+decreases n
+{ if n < 9007199254740992 then 1 else 2 * Scale(n / 2) }
+function Nearest(n: nat, step: nat): nat
+requires step > 0
+{ var lower := n / step;
+  var twice := 2 * (n % step);
+  if twice > step || (twice == step && lower % 2 == 1)
+  then (lower + 1) * step else lower * step }
+";
+    let flags = [
+        "--unicode-char:false",
+        "--allow-deprecation",
+        "--solver-option=O:smt.arith.solver=6",
+    ];
+    assert_eq!(
+        verify(helpers, &flags),
+        (
+            ExitValue::Success,
+            "\nDafny program verifier finished with 2 verified, 0 errors\n".to_owned()
+        )
+    );
+    let wrong = helpers
+        .replace("then 1 else", "then 0 else")
+        .replace("else lower * step", "else -1");
+    assert_eq!(
+        verify(&wrong, &flags),
+        (
+            ExitValue::VerificationError,
+            "<stdin>(4,31): Error: a postcondition could not be proved on this return path
+<stdin>(2,13): Related location: this is the postcondition that could not be proved
+<stdin>(10,31): Error: value does not satisfy the subset constraints of 'nat'
+
+Dafny program verifier finished with 0 verified, 2 errors
+"
+            .to_owned()
+        )
+    );
+}
+
+#[test]
 fn a_selected_missing_solver_cannot_be_bypassed_by_an_order_proof() {
     let path = std::env::temp_dir().join(format!("bayleaf-missing-z3-{}", std::process::id()));
     let source = "method Steps(x:fp64,y:fp64,z:fp64) {

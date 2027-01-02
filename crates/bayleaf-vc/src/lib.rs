@@ -1012,8 +1012,23 @@ fn batch_plans<'a>(
                 .collect()
         })
         .collect();
+    // Recursive definitions add quantified unfolding axioms for each fuel
+    // layer. A selector guards those axioms logically, but their triggers
+    // still participate in search for an unrelated arithmetic obligation.
+    // Keep the two classes in separate batches, retaining the same VC IDs.
+    let layered: Vec<bool> = plans
+        .iter()
+        .map(|(_, pruned)| {
+            pruned.indices.iter().zip(&pruned.decls).any(|(&idx, decl)| {
+                idx >= core_decl_count
+                    && matches!(decl, BoogieDecl::Function { params, .. }
+                        if params.iter().any(|(_, sort)| matches!(sort, bayleaf_boogie::BoogieSort::LayerType)))
+            })
+        })
+        .collect();
     let vc_conflicts = |i: usize, j: usize| -> bool {
-        wf_targets[i].is_some_and(|f| referenced_fns[j].contains(f))
+        layered[i] != layered[j]
+            || wf_targets[i].is_some_and(|f| referenced_fns[j].contains(f))
             || wf_targets[j].is_some_and(|f| referenced_fns[i].contains(f))
     };
 
@@ -1331,15 +1346,8 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn generates_smt2_vcs_for_proc() {
-        let opts = DafnyOptions::default();
-        let sm = SourceMap::new();
-        let mut bpl = BoogieProgram {
-            decls: bayleaf_boogie::build_core_theory(true),
-            ..BoogieProgram::default()
-        };
-        bpl.procs.push(BoogieProc {
+    fn nonnegative_proc() -> BoogieProc {
+        BoogieProc {
             name: "Impl$$Test".to_owned(),
             verbose_name: "Test (correctness)".to_owned(),
             member_name: "Test".to_owned(),
@@ -1385,11 +1393,81 @@ mod tests {
             proof_deps: Vec::new(),
             is_method_or_ctor: false,
             body_start: Span::dummy(),
-        });
+        }
+    }
+
+    #[test]
+    fn generates_smt2_vcs_for_proc() {
+        let opts = DafnyOptions::default();
+        let sm = SourceMap::new();
+        let bpl = BoogieProgram {
+            decls: bayleaf_boogie::build_core_theory(true),
+            procs: vec![nonnegative_proc()],
+            ..BoogieProgram::default()
+        };
         let vcs = generate_vcs(&bpl, &opts, &sm);
         assert_eq!(vcs.len(), 1);
         assert!(vcs[0].smt2.contains("(check-sat)"));
         assert!(vcs[0].smt2.contains("bayleaf_fail_0"));
+    }
+
+    #[test]
+    fn layered_definitions_and_independent_arithmetic_keep_distinct_batches() {
+        let opts = DafnyOptions {
+            no_cache: true,
+            solver_options: vec!["smt.arith.solver=6".to_owned()],
+            ..DafnyOptions::default()
+        };
+        let mut sm = SourceMap::new();
+        let file = sm.add_file("batch.dfy", false, "a\nb\nc\nd\n".to_owned());
+        let core = bayleaf_boogie::build_core_theory(true);
+        let mut bpl = BoogieProgram {
+            core_decl_count: core.len(),
+            decls: core,
+            ..BoogieProgram::default()
+        };
+        bpl.decls.push(BoogieDecl::Function {
+            name: "unfolded".to_owned(),
+            params: vec![("fuel".to_owned(), BoogieSort::LayerType)],
+            ret: BoogieSort::Bool,
+            body: None,
+            uses: Vec::new(),
+        });
+        for idx in 0..4 {
+            let mut proc = nonnegative_proc();
+            proc.name = format!("Impl$$Check{idx}");
+            proc.member_name = format!("Check{idx}");
+            proc.file_id = file;
+            proc.span = Span::new(file, idx * 2, idx * 2 + 1);
+            if let Some(BoogieCmd::Assert(meta, _)) = proc.body.last_mut() {
+                meta.span = proc.span;
+            }
+            if idx % 2 == 0 {
+                proc.params.push(("fuel".to_owned(), BoogieSort::LayerType));
+                proc.body.insert(
+                    0,
+                    BoogieCmd::Assume(BoogieExpr::app("unfolded", vec![BoogieExpr::var("fuel")])),
+                );
+            }
+            bpl.procs.push(proc);
+        }
+        let prepared = prepare_vcs_for_ast_subset(&bpl, &opts, &sm, &HashSet::new());
+        let members: Vec<_> = prepared
+            .batches
+            .iter()
+            .map(|b| b.vc_indices.clone())
+            .collect();
+        assert_eq!(members, [vec![0, 2], vec![1, 3]]);
+        assert_eq!(prepared.vcs.len(), 4);
+        for (idx, vc) in prepared.vcs.iter().enumerate() {
+            assert_eq!(vc.member_name, format!("Check{idx}"));
+            assert_eq!(vc.assertions.len(), 1);
+            assert_eq!(vc.assertions[0].span, bpl.procs[idx].span);
+            let script = prepared
+                .vc_smt2(idx, &opts)
+                .expect("each VC remains available");
+            assert_eq!(script.contains("unfolded"), idx % 2 == 0);
+        }
     }
 
     #[test]
