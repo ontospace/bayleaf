@@ -4211,6 +4211,37 @@ fn add_heap_and_array_theory(d: &mut Vec<BoogieDecl>) {
         uses: from_arr_uses.clone(),
     });
 
+    // Updating `alloc` never alters array elements (`FDim(alloc) == 0 != 1`)
+    // or `_System.array.Length`.
+    let h_alloc = BoogieExpr::var("h");
+    let v_alloc = BoogieExpr::var("v");
+    let upd_alloc = BoogieExpr::app(
+        "update",
+        vec![
+            h_alloc.clone(),
+            va.clone(),
+            BoogieExpr::var("alloc"),
+            v_alloc,
+        ],
+    );
+    let from_upd_alloc = BoogieExpr::app("Seq#FromArray", vec![upd_alloc, va.clone()]);
+    d.push(BoogieDecl::Axiom {
+        expr: BoogieExpr::forall(
+            vec![
+                ("h".to_owned(), BoogieSort::Heap),
+                ("v".to_owned(), BoogieSort::Box),
+                ("a".to_owned(), BoogieSort::Ref),
+            ],
+            vec![vec![from_upd_alloc.clone()]],
+            None,
+            BoogieExpr::eq(
+                from_upd_alloc,
+                BoogieExpr::app("Seq#FromArray", vec![h_alloc, va.clone()]),
+            ),
+        ),
+        uses: from_arr_uses.clone(),
+    });
+
     let h0 = BoogieExpr::var("h0");
     let h1 = BoogieExpr::var("h1");
     let fa0 = BoogieExpr::app("Seq#FromArray", vec![h0.clone(), va.clone()]);

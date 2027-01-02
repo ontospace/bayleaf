@@ -67,7 +67,7 @@ fn error_limit_defaults_to_five_per_procedure_and_supports_zero() {
     );
     assert_eq!(exit_unlim, ExitValue::VerificationError, "out={out_unlim}");
     assert!(
-        out_unlim.contains("Dafny program verifier finished with 4 verified, 154 errors"),
+        out_unlim.contains("Dafny program verifier finished with 4 verified, 153 errors"),
         "out={out_unlim}"
     );
 }

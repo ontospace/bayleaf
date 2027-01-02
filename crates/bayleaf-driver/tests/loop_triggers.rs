@@ -480,9 +480,13 @@ Dafny program verifier finished with 1 verified, 1 error
         ExitValue::Success,
         "\nDafny program verifier finished with 2 verified, 0 errors\n",
     );
-    // In Boogie's combined proof the first universal also becomes a
-    // premise for the second postcondition. Its proof is incomplete.
-    check(&shared, ExitValue::VerificationError, unproved);
+    // `out` is freshly allocated (`new bool[10]`), so `Seq#FromArray`'s
+    // `alloc`-update invariance axiom now closes this previously incomplete proof.
+    check(
+        &shared,
+        ExitValue::Success,
+        "\nDafny program verifier finished with 2 verified, 0 errors\n",
+    );
     // Changing the low bit claim is wrong even without the second post.
     let wrong = |text: &str| text.replace("bits[k] ==", "bits[k] !=");
     check(
