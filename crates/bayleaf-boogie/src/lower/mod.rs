@@ -152,6 +152,8 @@ pub struct LowerCtx<'a> {
     constant_type_params: HashSet<u32>,
     pub active_type_param_tags: HashMap<u32, BoogieExpr>,
     pub active_type_param_tys: HashMap<u32, Ty>,
+    /// Whether lowering a precondition instantiated a quantified variable's domain.
+    instantiated_binder: bool,
     /// The procedures that assume a value for [`CTOR_THIS`]; it is null in all others.
     pub(super) ctor_this_procs: HashSet<String>,
     /// Class and trait type parameters, with the declaring type and the position in its list.
@@ -777,6 +779,7 @@ impl<'a> LowerCtx<'a> {
             constant_type_params: HashSet::new(),
             active_type_param_tags: HashMap::new(),
             active_type_param_tys: HashMap::new(),
+            instantiated_binder: false,
             ctor_this_procs: HashSet::new(),
             class_type_params: collect_class_type_params(&prog.program),
             class_tags_from_this: std::cell::Cell::new(false),

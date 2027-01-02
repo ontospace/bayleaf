@@ -148,6 +148,70 @@ lemma Direct(d:nat){
 }
 
 #[test]
+fn a_named_predicate_keeps_the_callers_quantifier_domain() {
+    // The CLI cannot read consumed stdin a second time for a snippet.
+    let opts = parse_cli_args([
+        "verify",
+        "--allow-warnings",
+        "--no-cache",
+        "--show-snippets:false",
+        "--stdin",
+    ])
+    .expect("parse verify args");
+    for (lambda, valid) in [
+        ("(p:Pair) => Mk(p.b,p.a)", true),
+        ("(p:Pair) => Mk(p.b,p.b)", false),
+        ("(k:int) => k+5", true),
+        ("(k:int) => k-k", false),
+    ] {
+        let source = format!(
+            r"datatype Pair = Mk(a:int,b:int)
+ghost predicate Distinct<T(!new)>(f:T->T) {{
+  forall i:T,j:T :: i != j ==> f(i) != f(j)
+}}
+function Require<U(!new)>(f:U->U):bool
+  requires Distinct(f)
+{{ true }}
+function Use(): bool {{ Require({lambda}) }}
+"
+        );
+        let mut output = Vec::new();
+        let exit = run_with_options(&opts, Some(source), &mut output);
+        let (expected, text) = if valid {
+            (
+                bayleaf_core::ExitValue::Success,
+                "\nDafny program verifier finished with 1 verified, 0 errors\n",
+            )
+        } else {
+            (
+                bayleaf_core::ExitValue::VerificationError,
+                "<stdin>(8,30): Error: function precondition could not be proved\n\
+                 <stdin>(6,19): Related location: this proposition could not be proved\n\
+                 <stdin>(3,2): Related location: this proposition could not be proved\n\
+                 \nDafny program verifier finished with 0 verified, 1 error\n",
+            )
+        };
+        assert_eq!(exit, expected, "{lambda}");
+        assert_eq!(String::from_utf8(output).expect("UTF-8"), text, "{lambda}");
+    }
+}
+
+#[test]
+fn a_partial_callback_must_cover_the_entire_instantiated_domain() {
+    let source = r"ghost predicate Total<V(!new)>(f:V --> V) {
+  forall x:V :: f.requires(x)
+}
+function Consume<U(!new)>(f:U --> U):bool
+  requires Total(f)
+{ true }
+function Use():bool { Consume((x:nat) requires x >= 0 => x) }
+";
+    check(source, &[], 2);
+    check(&source.replace("x >= 0", "x > 0"), &[7], 1);
+    check(&source.replace("x:nat", "x:int"), &[7], 1);
+}
+
+#[test]
 fn permuting_all_fields_is_injective() {
     check(
         r"datatype Pair = P(a:int,b:int)

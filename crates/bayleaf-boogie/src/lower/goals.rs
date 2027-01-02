@@ -404,29 +404,27 @@ pub(super) fn precondition_parts(
         ctx.cur_this = env.get(&this.id).cloned();
         ctx.cur_this_sort = Some(ctx.sort_of_ty(&this.ty));
     }
-    // Inline the instantiated precondition only if its bound variable
-    // domain changed. Keep every implicit parameter guard from #pre.
-    let specialize = !type_args.is_empty() && callee.requires.iter().any(|req| {
-        expr_any(&req.expr, &mut |e| matches!(&e.kind,
-            TypedExprKind::Quantifier { binders, .. } if binders.iter().any(|b|
-                matches!(&b.ty, Ty::TypeParam { id, .. } if ctx.active_type_param_tys.contains_key(id)))))
-    });
-    let mut whole = specialize.then(|| {
-        this.into_iter()
-            .chain(&callee.params)
-            .filter_map(|p| ctx.type_constraint(env.get(&p.id)?, &p.ty))
-            .fold(BoogieExpr::BoolLit(true), BoogieExpr::and)
-    });
+    // A binder may occur inside a predicate inlined while lowering a
+    // clause. The erased #pre cannot represent the instantiated domain.
+    let previous = std::mem::take(&mut ctx.instantiated_binder);
+    let mut clauses = Vec::new();
     let mut parts = Vec::new();
     for requires in &callee.requires {
         let check = lower_assert_expr(ctx, &requires.expr, &env, None);
-        whole = whole.map(|prior| BoogieExpr::and(prior, check.clone()));
-        parts.extend(
-            split_goal(ctx, &requires.expr, check)
-                .with_error(requires.error_message.as_deref())
-                .parts,
-        );
+        let goal =
+            split_goal(ctx, &requires.expr, check).with_error(requires.error_message.as_deref());
+        clauses.push(goal.whole);
+        parts.extend(goal.parts);
     }
+    let specialize = std::mem::replace(&mut ctx.instantiated_binder, previous);
+    let mut whole = (specialize && !type_args.is_empty()).then(|| {
+        // Keep every implicit parameter guard from #pre.
+        this.into_iter()
+            .chain(&callee.params)
+            .filter_map(|p| ctx.type_constraint(env.get(&p.id)?, &p.ty))
+            .chain(clauses)
+            .fold(BoogieExpr::BoolLit(true), BoogieExpr::and)
+    });
     ctx.active_type_param_tags = caller_tags;
     ctx.active_type_param_tys = caller_tys;
     (ctx.cur_this, ctx.cur_this_sort) = caller_this;

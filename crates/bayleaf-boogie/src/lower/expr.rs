@@ -1333,7 +1333,7 @@ pub(crate) fn lower_triggers<S: BuildHasher + Clone>(
 }
 
 pub(super) fn lower_quantifier_domain<S: BuildHasher>(
-    ctx: &LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_>,
     binders: &[VarDeclHir],
     q_env: &mut HashMap<LocalId, BoogieExpr, S>,
 ) -> (Vec<(String, BoogieSort)>, Option<BoogieExpr>) {
@@ -1348,6 +1348,7 @@ pub(super) fn lower_quantifier_domain<S: BuildHasher>(
             Ty::TypeParam { id, .. } => ctx.active_type_param_tys.get(id),
             _ => None,
         };
+        ctx.instantiated_binder |= actual.is_some();
         let ty = actual.unwrap_or(&b.ty);
         let bsort = ctx.sort_of_ty(ty);
         let bv = BoogieExpr::var(&bname);
@@ -2489,7 +2490,10 @@ fn inline_predicate<S: BuildHasher + Clone>(
     for (i, tp) in f.type_params.iter().enumerate() {
         let ta = type_args.get(i).cloned().unwrap_or(Ty::Int);
         let tag = ctx.type_tag_expr(&ta);
-        bound_tp_tags.push((tp.id, tag, ta));
+        // A predicate in a generic contract may receive the enclosing
+        // function's type parameter. Bind it to the actual argument now,
+        // before entering the predicate's own type parameter scope.
+        bound_tp_tags.push((tp.id, tag, ctx.substitute_active_tys(&ta).into_owned()));
     }
 
     let next_this = if !f.is_static
