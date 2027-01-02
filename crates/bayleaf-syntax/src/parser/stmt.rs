@@ -754,11 +754,13 @@ impl Parser<'_> {
         {
             self.sem_err(at, "'modifies' clauses are not allowed on refining loops");
         }
+        let span = start.merge(self.prev_span());
+        self.reported_tokens.record_range(span, start);
         Stmt::While {
             cond,
             specs,
             body,
-            span: start.merge(self.prev_span()),
+            span,
         }
     }
 

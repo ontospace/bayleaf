@@ -1923,7 +1923,10 @@ pub fn check_value(ctx: &mut ResolverCtx, scope: &mut LocalScope, value: &TypedE
     let got = ctx.unifier.resolve(&value.ty);
     let is_chosen = matches!(want, Ty::Proxy(_));
     let want = apply_mod_opaque_substs(ctx, scope.mod_idx, &ctx.unifier.resolve(want));
-    if let TypedExprKind::Local(id, _) = &value.kind
+    // An open type argument gets its type from this value. It does not fix the type of the
+    // local that supplies it: later assignments can widen the local and the call together.
+    if !is_chosen
+        && let TypedExprKind::Local(id, _) = &value.kind
         && matches!(
             want.unwrap_subset_base(),
             Ty::Class { .. } | Ty::Array { .. }
