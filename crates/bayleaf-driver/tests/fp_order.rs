@@ -269,3 +269,60 @@ fn a_selected_missing_solver_cannot_be_bypassed_by_an_order_proof() {
     assert!(out.contains("Z3 executable not found"), "{out}");
     assert!(out.ends_with("0 verified, 1 error\n"), "{out}");
 }
+
+#[test]
+fn mixed_float_postconditions_keep_both_proofs_and_diagnostics() {
+    let source =
+        "method Carry(m: map<fp64,bool>, x: fp64, y: fp64) returns (out: map<fp64,bool>, z: fp64)
+  requires forall k: fp64 :: k in m ==> m[k]
+  ensures forall k: fp64 :: k in out ==> out[k]
+  ensures !x.IsNaN ==> fp64.GreaterOrEqual(z,x)
+{
+  out := m;
+  z := x;
+}
+";
+    let flags = [
+        "--unicode-char:false",
+        "--allow-deprecation",
+        "--solver-option=O:smt.arith.solver=6",
+    ];
+    let ok = (
+        ExitValue::Success,
+        "\nDafny program verifier finished with 2 verified, 0 errors\n".to_owned(),
+    );
+    let path = std::env::temp_dir().join(format!("bayleaf-fp-mixed-{}.smt2", std::process::id()));
+    let log = format!("--solver-log={}", path.display());
+    let mut logged = flags.to_vec();
+    logged.push(&log);
+    assert_eq!(verify(source, &logged), ok);
+    let smt = std::fs::read_to_string(&path).expect("solver log");
+    std::fs::remove_file(path).expect("remove solver log");
+    assert_eq!(
+        smt.matches("; --- Impl$$_module.__default.Carry").count(),
+        2
+    );
+    let other = source
+        .replace("fp64", "fp32")
+        .replace("Carry", "Transfer")
+        .replace("k in out ==> out[k]", "!(k in out) || out[k]");
+    assert_eq!(verify(&other, &flags), ok);
+    for (mutation, related) in [
+        (source.replace("out := m;", "out := m[y := false];"), "3,10"),
+        (source.replace("z := x;", "z := y;"), "4,42"),
+    ] {
+        assert_eq!(
+            verify(&mutation, &flags),
+            (
+                ExitValue::VerificationError,
+                format!(
+                    "<stdin>(5,0): Error: a postcondition could not be proved on this return path
+<stdin>({related}): Related location: this is the postcondition that could not be proved
+
+Dafny program verifier finished with 1 verified, 1 error
+"
+                )
+            )
+        );
+    }
+}

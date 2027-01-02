@@ -57,14 +57,27 @@ pub fn plan_has_exists(plan: &VcPlan) -> bool {
 
 /// Whether `e` contains a quantifier, or with `exists_only` specifically an existential one.
 fn contains_quant(e: &BoogieExpr, exists_only: bool) -> bool {
-    let has = |sub: &BoogieExpr| contains_quant(sub, exists_only);
+    any_term(
+        e,
+        &|term| matches!(term, BoogieExpr::Quant { is_forall, .. } if !exists_only || !is_forall),
+    )
+}
+
+fn contains_fp_bound(e: &BoogieExpr) -> bool {
+    any_term(e, &|term| {
+        matches!(term, BoogieExpr::App(name, _) if matches!(name.as_str(),
+            "fp32_lt" | "fp32_le" | "fp32_gt" | "fp32_ge" |
+            "fp64_lt" | "fp64_le" | "fp64_gt" | "fp64_ge"))
+    })
+}
+
+fn any_term(e: &BoogieExpr, test: &impl Fn(&BoogieExpr) -> bool) -> bool {
+    if test(e) {
+        return true;
+    }
+    let has = |sub: &BoogieExpr| any_term(sub, test);
     match e {
-        BoogieExpr::Quant {
-            is_forall,
-            triggers,
-            body,
-            ..
-        } => !(exists_only && *is_forall) || has(body) || triggers.iter().flatten().any(has),
+        BoogieExpr::Quant { triggers, body, .. } => has(body) || triggers.iter().flatten().any(has),
         BoogieExpr::BoolLit(_)
         | BoogieExpr::IntLit(_)
         | BoogieExpr::RealLit(_)
@@ -145,6 +158,8 @@ impl PartsPlan {
 struct Goal {
     block: usize,
     quantified_invariant: bool,
+    quantified_fp_postcondition: bool,
+    fp_bound: bool,
     checks: Vec<AssertMeta>,
     /// `None` for a check that is the literal `true` and is not kept as a dummy goal.
     flag: Option<String>,
@@ -237,6 +252,8 @@ fn definitions(
                         goals.push(Goal {
                             block: bb_id,
                             quantified_invariant: false,
+                            quantified_fp_postcondition: false,
+                            fp_bound: false,
                             checks: vec![meta.clone()],
                             flag,
                         });
@@ -272,6 +289,10 @@ fn definitions(
                         block: bb_id,
                         quantified_invariant: first.kind == AssertMeta::INVARIANT
                             && contains_quant(assumed, false),
+                        quantified_fp_postcondition: first.is_at_exit()
+                            && matches!(condition, BoogieExpr::Quant { vars, .. }
+                                if vars.iter().any(|(_, s)| matches!(s, BoogieSort::Fp32 | BoogieSort::Fp64))),
+                        fp_bound: first.is_at_exit() && contains_fp_bound(condition),
                         checks,
                         flag: Some(flag),
                     });
@@ -376,6 +397,16 @@ fn plans_of_part(
             {
                 loop_blocks(dsa, group)
             }
+            Division::Parts
+                if focus.is_none()
+                    && all_track_ids.is_empty()
+                    && group.iter().any(|g| g.quantified_fp_postcondition)
+                    && group
+                        .iter()
+                        .any(|g| !g.quantified_fp_postcondition && g.fp_bound) =>
+            {
+                separate_postconditions(group)
+            }
             Division::Parts | Division::Assertions => vec![group],
             Division::AssertionsOfParts => group.into_iter().map(|g| vec![g]).collect(),
         };
@@ -416,6 +447,31 @@ fn plans_of_part(
         }
     }
     plans
+}
+
+impl Goal {
+    fn at_exit(&self) -> bool {
+        self.checks.first().is_some_and(AssertMeta::is_at_exit)
+    }
+}
+
+/// When one postcondition quantifies over floats, the native solver may
+/// otherwise try to instantiate it for every alternative failing bound.
+/// Give each exit obligation its own backward slice while preserving earlier
+/// facts, source order and the original group of visible definitions.
+fn separate_postconditions(group: Vec<Goal>) -> Vec<Vec<Goal>> {
+    let mut batches: Vec<Vec<Goal>> = Vec::new();
+    for goal in group {
+        if !goal.at_exit()
+            && let Some(last) = batches.last_mut()
+            && !last.last().is_some_and(Goal::at_exit)
+        {
+            last.push(goal);
+        } else {
+            batches.push(vec![goal]);
+        }
+    }
+    batches
 }
 
 /// Separate entry, loop-body blocks leading to an induction check, and exit.
