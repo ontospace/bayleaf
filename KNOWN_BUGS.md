@@ -63,6 +63,43 @@ bayleaf verify --no-cache --solver-log=wide.smt2 --allow-warnings --solver-optio
 
 The pinned nightly `4.11.1+60a6cc8` reported `28 verified, 37 errors, 1 time out` (exit 4). The timeout was in `SpRoundedRatio` at `(39,9)`. It omitted the false `Check2Add` assertion at `(79,20)`. Bayleaf reported `12 verified, 54 errors` (exit 4), including that assertion. The SMT log shows that Bayleaf overrides even an explicit request for solver 2 on the affected queries. This preserves the check against false proofs.
 
+### Two additions with opposite claims
+
+This smaller reproduction keeps the relevant helper definitions and the two additions from the batch. The first is a control with `1 + 2 = 3`. The second has `-3.5 + 2 = -1.5`. The false version claims both results are zero. The correct version gives the exact answers in units of `2^-1074`. Run the following from the repository root.
+
+```sh
+work=$(mktemp -d)
+python3 - "$work" <<'PYTHON'
+import sys
+from pathlib import Path
+rows = Path("crates/bayleaf-driver/tests/fixtures/wide_arithmetic.dfy").read_text().splitlines()
+for mode in ("default", "2", "6"):
+    body = rows[:14] + rows[22:38]
+    if mode != "default":
+        body[0] = f"module {{:z3ArithmeticSolver {mode}}} NativeFloat {{"
+    for label, answers in (("false", (0, 0)), ("true", (3 << 1074, -3 << 1073))):
+        checks = [rows[i].replace("== 0;", f"== {n};") for i, n in zip((74, 78), answers)]
+        Path(sys.argv[1], f"wide-add-{label}-{mode}.dfy").write_text("\n".join(body + checks + ["}"]) + "\n")
+PYTHON
+for input in "$work"/wide-add-*.dfy; do
+  echo "$input"
+  .dafny-bin/dafny/dafny verify --allow-warnings --cores=1 "$input"
+  bayleaf verify --no-cache --allow-warnings --cores=1 "$input"
+done
+```
+
+The January 2 check used the pinned `4.11.1+60a6cc8`. Counts include four helper obligations. The first number is verified and the second is errors.
+
+| Verifier and module arithmetic setting | Correct results | Both results zero |
+| --- | --- | --- |
+| Dafny default or 2 | 6, 0 (exit 0) | 5, 1 (exit 4) |
+| Dafny 6 | 5, 1 (exit 4) | 4, 2 (exit 4) |
+| Bayleaf default, 2 or 6 | 5, 1 (exit 4) | 4, 2 (exit 4) |
+
+With default or 2, Dafny accepts both incompatible results for the second addition at `(32,20)`. Its one error in the false version is at `(31,20)`. With solver 6, both verifiers reject both wrong answers. They prove the first correct answer and cannot establish the second. Executing the original functions through the pinned Python backend produced both correct values. The unproved correct claim is a separate limitation of the proof search.
+
+Bayleaf selects solver 6 for arithmetic with a run of at least 128 decimal digits in a numeral in the retained declarations or local terms of a verification condition. This margin covers products that can exceed the range of finite binary64 values. An independent floating-point safety rule also uses solver 6. A numeric identifier suffix does not trigger the choice. Conditions that need the switch cannot share a batch or a solver preamble with ordinary conditions. The control tests in `bayleaf-vc` inspect both session types. The driver checks that adding an unrelated wide assertion preserves the pinned diagnostics for `ScaleAt` and `Chroma`.
+
 ## Upper bound for a product of reals
 
 ```dafny

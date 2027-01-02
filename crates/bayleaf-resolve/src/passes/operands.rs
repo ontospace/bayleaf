@@ -5,12 +5,163 @@ use super::subtraction;
 use bayleaf_core::Span;
 use bayleaf_syntax::{BinOp, UnOp};
 
-use crate::model::hir::ResolvedProgram;
-use crate::model::scope::{OperandCheck, ResolverCtx};
+use crate::model::hir::{ResolvedProgram, TypedExpr, TypedExprKind};
+use crate::model::scope::{OperandCheck, OrderingPhase, ResolverCtx};
 use crate::model::types::Ty;
 use crate::passes::expr_resolve::{is_assignable_subtype, resolve_failed_ty};
 use crate::passes::local_types::{deep_base_type, is_reference, needs_downcast};
 use crate::passes::mismatch::{has_other_arguments, inferred, nullable};
+
+/// Confirm a literal after the pre-type of the other operand is known. For
+/// fixed scalar types the confirmation belongs to the enclosing declaration.
+pub(super) fn confirm_literal(ctx: &mut ResolverCtx, kind: String, target: &Ty, span: Span) {
+    if matches!(target, Ty::Int | Ty::Nat | Ty::Real | Ty::Bool) {
+        let target = if *target == Ty::Nat { &Ty::Int } else { target };
+        ctx.operand_error(
+            span,
+            format!("{kind} used as if it had type {target}"),
+            OrderingPhase::Confirmation,
+        );
+    } else {
+        ctx.deferred_operands.push(OperandCheck::Literal {
+            kind,
+            target: target.clone(),
+            span,
+        });
+    }
+}
+
+pub(super) fn literal(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::IntLit(_) | TypedExprKind::RealLit(_) => true,
+        TypedExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => literal(expr),
+        _ => false,
+    }
+}
+
+pub(super) fn different_number_types(left: &Ty, right: &Ty) -> bool {
+    matches!(
+        (left, right),
+        (Ty::Int | Ty::Nat, Ty::Real | Ty::Bool)
+            | (Ty::Real, Ty::Int | Ty::Nat | Ty::Bool)
+            | (Ty::Bool, Ty::Int | Ty::Nat | Ty::Real)
+    )
+}
+
+/// The refreshed resolver leaves the subtype constraint for the right
+/// operand of subtraction guarded until it can rule out a map. A concrete
+/// equality operand can already fix the result while the left pre-type is
+/// still open. Report the actual failing constraint at the minus sign.
+fn guarded_difference(
+    ctx: &mut ResolverCtx,
+    difference: &TypedExpr,
+    other: &TypedExpr,
+    operand: &Ty,
+    result: &Ty,
+) -> bool {
+    let TypedExprKind::Binary {
+        op: BinOp::Sub,
+        left,
+        ..
+    } = &difference.kind
+    else {
+        return false;
+    };
+    if !literal(left) || literal(other) || matches!(operand, Ty::Bool) || matches!(result, Ty::Bool)
+    {
+        return false;
+    }
+    ctx.operand_error(
+        difference.span,
+        format!(
+            "type of left argument to - ({operand}) must agree with the result type ({result})"
+        ),
+        OrderingPhase::GuardedResult,
+    );
+    true
+}
+
+pub(super) fn number_equality_error(
+    ctx: &mut ResolverCtx,
+    left: &TypedExpr,
+    right: &TypedExpr,
+    lt: &Ty,
+    rt: &Ty,
+    span: Span,
+) {
+    if ctx.type_system_refresh
+        && (guarded_difference(ctx, left, right, lt, rt)
+            || guarded_difference(ctx, right, left, rt, lt))
+    {
+        return;
+    }
+    let message = format!("arguments must have comparable types (got {lt} and {rt})");
+    if !ctx.type_system_refresh
+        && matches!(left.ty, Ty::Proxy(_))
+        && matches!(right.ty, Ty::Proxy(_))
+    {
+        ctx.operand_error(span, message, OrderingPhase::DefaultedEquality);
+    } else if ctx.type_system_refresh || literal(left) || literal(right) {
+        ctx.operand_error(span, message, OrderingPhase::Confirmation);
+    } else {
+        ctx.equatable_error(span, message);
+    }
+}
+
+/// In a sum or product, a declared operand fixes the result type before
+/// numeric literals default. Keep that type after reporting a conflict so
+/// that the enclosing expression is checked against the same constraints.
+pub(super) fn mixed_number_result(
+    ctx: &mut ResolverCtx,
+    op: BinOp,
+    left: &TypedExpr,
+    right: &TypedExpr,
+    span: Span,
+) -> Option<Ty> {
+    let symbol = match op {
+        BinOp::Add => "+",
+        // The guarded right-operand rule for subtraction has its own
+        // diagnostic in resolve_arith_binary_ty.
+        BinOp::Sub if !ctx.type_system_refresh => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        _ => return None,
+    };
+    let family = |ty: &Ty| match resolve_failed_ty(&ctx.unifier, ty) {
+        Ty::Int | Ty::Nat => Some(Ty::Int),
+        Ty::Real => Some(Ty::Real),
+        _ => None,
+    };
+    if !matches!(left.ty, Ty::Int | Ty::Nat | Ty::Real | Ty::Proxy(_)) {
+        return None;
+    }
+    let (lhs, rhs) = (family(&left.ty)?, family(&right.ty)?);
+    if lhs == rhs {
+        return None;
+    }
+    let (position, operand, result, ty) = if literal(left) && !literal(right) {
+        ("left", lhs, rhs, &right.ty)
+    } else {
+        ("right", rhs, lhs, &left.ty)
+    };
+    let message = format!(
+        "type of {position} argument to {symbol} ({operand}) must agree with the result type ({result})"
+    );
+    if literal(right) {
+        let phase = if ctx.type_system_refresh {
+            OrderingPhase::Guarded
+        } else {
+            OrderingPhase::Confirmation
+        };
+        ctx.operand_error(span, message, phase);
+    } else {
+        ctx.error(span, message);
+    }
+    Some(ty.clone())
+}
 
 /// All uses of a number have contributed their types by now. In particular,
 /// `!1` can acquire a bitvector type from a later use of its result.

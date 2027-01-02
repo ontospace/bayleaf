@@ -55,6 +55,29 @@ fn can_call_chains_lower_to_the_golden_text() {
 }
 
 #[test]
+fn conversions_to_real_remove_only_the_integer_literal_marker() {
+    let actual = lower(
+        r"method Check(i: int) {
+  assert (0 as real) == 0.0;
+  assert (-2 as real) == -2.0;
+  assert ((1 + 2) as real) == 3.0;
+  assert (3.0 as int) == 3;
+  assert ((i + 1) as real) == (i as real) + 1.0;
+}",
+    );
+    assert!(
+        actual.contains("Real#FromInt(0) == LitReal(0.0)"),
+        "{actual}"
+    );
+    assert!(actual.contains("Real#FromInt((1 + 2))"), "{actual}");
+    assert!(!actual.contains("Real#FromInt(LitInt("), "{actual}");
+    assert!(
+        actual.contains("Real#Floor(LitReal(3.0)) == LitInt(3)"),
+        "{actual}"
+    );
+}
+
+#[test]
 fn collection_comparisons_use_the_values_inside_literal_markers() {
     let actual = lower(
         r"predicate Compare(s: seq<int>, t: set<int>, b: multiset<int>, m: map<int,int>, k: int)

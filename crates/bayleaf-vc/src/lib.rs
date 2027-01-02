@@ -281,6 +281,7 @@ pub struct PreparedVerification<'a> {
     shared_indices: Vec<usize>,
     shared_set: HashSet<usize>,
     eligible_shared: Vec<bool>,
+    shared_robust: bool,
     plans: Vec<(VcPlan, PrunedDecls<'a>)>,
     decl_cache: DeclSmtCache<'a>,
     /// Made only for the first condition that needs its parts.
@@ -305,6 +306,7 @@ impl<'a> PreparedVerification<'a> {
             shared_indices: Vec::new(),
             shared_set: HashSet::new(),
             eligible_shared: Vec::new(),
+            shared_robust: false,
             plans,
             decl_cache,
             trigger_index: OnceLock::new(),
@@ -355,8 +357,12 @@ impl<'a> PreparedVerification<'a> {
         }
         self.lazy_preamble
             .get_or_init(|| {
-                let robust = smt2::robust_batch(&self.plans, &self.decl_cache);
-                emit_shared_preamble(&self.shared_indices, &self.decl_cache, opts, robust)
+                emit_shared_preamble(
+                    &self.shared_indices,
+                    &self.decl_cache,
+                    opts,
+                    self.shared_robust,
+                )
             })
             .as_str()
     }
@@ -588,6 +594,7 @@ impl<'a> PreparedVerification<'a> {
 
 fn compute_shared_decls(
     plans: &[(VcPlan, PrunedDecls<'_>)],
+    robust: &[bool],
     opts: &DafnyOptions,
 ) -> (Vec<usize>, HashSet<usize>, Vec<bool>) {
     let custom_opts = !opts.solver_options.is_empty()
@@ -602,11 +609,16 @@ fn compute_shared_decls(
     let compatible = |p: &VcPlan| {
         p.arithmetic_solver.is_none() && p.resource_limit.is_none() && !plan_has_exists(p)
     };
-    let candidate_idxs: Vec<usize> = plans
+    let mut candidate_idxs: Vec<usize> = plans
         .iter()
         .enumerate()
         .filter_map(|(i, (p, pruned))| (pruned.indices.len() >= 16 && compatible(p)).then_some(i))
         .collect();
+    // The one reusable preamble has a fixed arithmetic solver. Share it
+    // within the larger compatible group and emit the others independently.
+    let robust_count = candidate_idxs.iter().filter(|&&i| robust[i]).count();
+    let shared_robust = robust_count > candidate_idxs.len() / 2;
+    candidate_idxs.retain(|&i| robust[i] == shared_robust);
     if candidate_idxs.len() < 2 {
         return nothing_shared();
     }
@@ -659,8 +671,12 @@ fn compute_shared_decls(
     };
     let eligible: Vec<bool> = plans
         .iter()
-        .map(|(p, pruned)| {
-            if pruned.indices.len() < shared_set.len() || !compatible(p) {
+        .enumerate()
+        .map(|(i, (p, pruned))| {
+            if robust[i] != shared_robust
+                || pruned.indices.len() < shared_set.len()
+                || !compatible(p)
+            {
                 return false;
             }
             is_sorted_subset(&pruned.indices, &shared_vec)
@@ -949,19 +965,23 @@ fn batch_plans<'a>(
     opts: &DafnyOptions,
     text: ScriptText,
 ) -> PreparedVerification<'a> {
+    let robust = smt2::robust_plans(&plans, decls.len());
     let (shared_indices, shared_set, eligible_shared) = if plans.len() >= 3 {
-        compute_shared_decls(&plans, opts)
+        compute_shared_decls(&plans, &robust, opts)
     } else {
         (Vec::new(), HashSet::new(), Vec::new())
     };
+    let shared_robust = eligible_shared
+        .iter()
+        .zip(&robust)
+        .any(|(&ok, &wide)| ok && wide);
     let shared_preamble = if text == ScriptText::Nothing
         || shared_indices.is_empty()
         || eligible_shared.iter().filter(|&&ok| ok).count() < 3
     {
         String::new()
     } else {
-        let robust = smt2::robust_batch(&plans, &decl_cache);
-        emit_shared_preamble(&shared_indices, &decl_cache, opts, robust)
+        emit_shared_preamble(&shared_indices, &decl_cache, opts, shared_robust)
     };
 
     let has_exists: Vec<bool> = plans
@@ -988,7 +1008,7 @@ fn batch_plans<'a>(
             .entry((
                 plan.time_limit,
                 plan.resource_limit,
-                plan.arithmetic_solver,
+                (plan.arithmetic_solver, robust[idx]),
                 kind_bucket,
             ))
             .or_default()
@@ -1168,6 +1188,7 @@ fn batch_plans<'a>(
         shared_indices,
         shared_set,
         eligible_shared,
+        shared_robust,
         plans,
         decl_cache,
         trigger_index: OnceLock::new(),
@@ -1471,6 +1492,76 @@ mod tests {
                 last.expect("arithmetic solver"),
                 format!("(set-option :smt.arith.solver {})", setting.unwrap_or(2))
             );
+        }
+    }
+
+    #[test]
+    fn wide_and_ordinary_conditions_use_independent_batches_and_preambles() {
+        use bayleaf_boogie::BBinOp;
+        let opts = DafnyOptions::default();
+        let mut sources = SourceMap::new();
+        let file = sources.add_file("wide.dfy", false, "x\n".repeat(8));
+        let mut bpl = BoogieProgram::default();
+        let mut template = nonnegative_proc();
+        template.kind = "well-formedness";
+        let mut facts = BoogieExpr::BoolLit(true);
+        for i in 0..18 {
+            let name = format!("fact{i}");
+            facts = BoogieExpr::and(facts, BoogieExpr::var(&name));
+            bpl.decls.push(BoogieDecl::Const {
+                name,
+                sort: BoogieSort::Bool,
+                unique: false,
+                uses: Vec::new(),
+            });
+        }
+        template.body.insert(0, BoogieCmd::Assume(facts));
+        for wide_majority in [false, true] {
+            bpl.procs.clear();
+            let wide = |i: usize| (i < 5) == wide_majority;
+            for i in 0..8_u32 {
+                let mut proc = template.clone();
+                proc.name = format!("CheckWellformed$$P{i}");
+                proc.member_name = format!("P{i}");
+                proc.file_id = file;
+                proc.span = Span::new(file, i * 2, i * 2 + 1);
+                if wide(i as usize) {
+                    proc.body.insert(
+                        0,
+                        BoogieCmd::Assume(BoogieExpr::bin(
+                            BBinOp::Le,
+                            BoogieExpr::var("x"),
+                            BoogieExpr::IntLit("7".repeat(330)),
+                        )),
+                    );
+                }
+                bpl.procs.push(proc);
+            }
+            let prepared = prepare_vcs_for_ast_subset(&bpl, &opts, &sources, &HashSet::new());
+            let setting = |wide: bool| {
+                format!(
+                    "(set-option :smt.arith.solver {})",
+                    if wide { 6 } else { 2 }
+                )
+            };
+            assert!(
+                prepared
+                    .ensure_shared_preamble(&opts)
+                    .contains(&setting(wide_majority))
+            );
+            for i in 0..8 {
+                assert_eq!(
+                    prepared.vc_delta_smt2(i).is_some(),
+                    wide(i) == wide_majority
+                );
+            }
+            assert!(prepared.batches.iter().any(|b| b.vc_indices.len() > 1));
+            for batch in &prepared.batches {
+                let group = wide(batch.vc_indices[0]);
+                assert!(batch.vc_indices.iter().all(|&i| wide(i) == group));
+                let script = prepared.batch_smt2(batch, &opts).expect("batch script");
+                assert!(script.contains(&setting(group)));
+            }
         }
     }
 

@@ -896,7 +896,10 @@ fn lower_cast_expr(ctx: &LowerCtx<'_>, li: BoogieExpr, from_ty: &Ty, to_ty: &Ty)
         from_ty.unwrap_newtype_and_subset_base(),
         to_ty.unwrap_newtype_and_subset_base(),
     ) {
-        (Ty::Int | Ty::Nat | Ty::BitVec(0), Ty::Real) => BoogieExpr::app("Real#FromInt", vec![li]),
+        // ConvertExpression removes LitInt before converting an integer to a real.
+        (Ty::Int | Ty::Nat | Ty::BitVec(0), Ty::Real) => {
+            BoogieExpr::app("Real#FromInt", vec![unwrap_lit_int(li)])
+        }
         (Ty::Real, Ty::Int | Ty::Nat) => BoogieExpr::app("Real#Floor", vec![li]),
         (Ty::Char, Ty::Int | Ty::Nat) => BoogieExpr::app("char#ToInt", vec![li]),
         (Ty::Char, Ty::Real) => BoogieExpr::app(

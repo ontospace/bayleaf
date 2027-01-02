@@ -27,6 +27,7 @@ use crate::passes::local_types::{
 use crate::passes::mismatch::{
     Callee, Target, literal_kind, report, report_value, resolve_value, retarget,
 };
+use crate::passes::operands;
 use crate::passes::stmt_resolve::ty_has_proxy;
 use crate::passes::subtraction::may_be_map;
 
@@ -139,11 +140,7 @@ fn resolve_constrained_expr(
                         if ctx.type_system_refresh
                             && let Some(kind) = literal_kind(&resolved)
                         {
-                            ctx.deferred_operands.push(OperandCheck::Literal {
-                                kind,
-                                target: want.clone(),
-                                span: resolved.span,
-                            });
+                            operands::confirm_literal(ctx, kind, &want, resolved.span);
                             resolved.ty = want.clone();
                         }
                     }
@@ -8035,7 +8032,17 @@ fn resolve_binary_operands(
         let rl = resolve_expr(ctx, scope, left, exp_left.as_ref());
         return (rl, rr);
     }
-    let resolve_rhs_first = hint.is_none()
+    let equality = matches!(op, BinOp::Eq | BinOp::Neq);
+    let prefer_context = |mut expr: &Expr| {
+        while let Expr::Paren(inner, _) = expr {
+            expr = inner;
+        }
+        is_numeric_lit_expr(expr) || (equality && matches!(expr, Expr::BoolLit(..)))
+    };
+    let number_context = matches!(op, BinOp::Add | BinOp::Mul | BinOp::Div)
+        || (op == BinOp::Sub && !ctx.type_system_refresh);
+    let resolve_rhs_first = (hint.is_none()
+        || (number_context && matches!(hint, Some(Ty::Int | Ty::Nat | Ty::Real))))
         && !matches!(
             op,
             BinOp::In
@@ -8047,14 +8054,21 @@ fn resolve_binary_operands(
                 | BinOp::BvRotateLeft
                 | BinOp::BvRotateRight
         )
-        && is_numeric_lit_expr(left)
-        && !is_numeric_lit_expr(right);
+        && prefer_context(left)
+        && !prefer_context(right);
 
     if resolve_rhs_first {
-        let rr = resolve_expr(ctx, scope, right, None);
+        let rr = resolve_constrained_expr(ctx, scope, right, hint, ConstraintSite::Operand);
         let exp_left = ctx.unifier.resolve(&rr.ty);
         let hint = (!independent_order(op, &exp_left)).then_some(&exp_left);
-        let rl = resolve_expr(ctx, scope, left, hint);
+        // A number on the left has the same operand constraint as a number
+        // on the right. A failed literal check still fixes the result type.
+        let site = if matches!(exp_left, Ty::Int | Ty::Nat | Ty::Real | Ty::Bool) {
+            ConstraintSite::Operand
+        } else {
+            ConstraintSite::Value(None)
+        };
+        let rl = resolve_constrained_expr(ctx, scope, left, hint, site);
         return (rl, rr);
     }
 
@@ -8133,7 +8147,23 @@ fn resolve_binary_operands(
             _ => Some(rl.ty.clone()),
         }
     };
-    let rr = resolve_constrained_expr(ctx, scope, right, exp_right.as_ref(), site);
+    // Two unconstrained numbers first acquire their own numeric families.
+    // Only a concrete operand provides a contextual type for a literal.
+    let numeric_proxy = matches!(rl_resolved, Ty::Proxy(id) if ctx.unifier.is_numeric_proxy(id));
+    let exp_right = if numeric_proxy
+        && prefer_context(right)
+        && (equality || matches!(site, ConstraintSite::Operand))
+    {
+        None
+    } else {
+        exp_right.as_ref()
+    };
+    let site = if equality && matches!(rl_resolved, Ty::Int | Ty::Nat | Ty::Real | Ty::Bool) {
+        ConstraintSite::Operand
+    } else {
+        site
+    };
+    let rr = resolve_constrained_expr(ctx, scope, right, exp_right, site);
     (rl, rr)
 }
 
@@ -8333,7 +8363,7 @@ fn check_ordering_operands(
         );
     }
     if let Some(message) = common_error {
-        ctx.error(span, message);
+        ctx.operand_error(span, message, OrderingPhase::Confirmation);
     }
 }
 
@@ -8566,6 +8596,17 @@ fn check_rel_binary_operands(
     span: Span,
 ) {
     let (lhs, rhs) = (&left.ty, &right.ty);
+    // The legacy resolver tests for datatype ranks before adding a strict
+    // comparison. It first solves pending constraints for open operand
+    // types, including numeric literals inferred from the other operand.
+    if !ctx.type_system_refresh
+        && matches!(op, BinOp::Lt | BinOp::Gt)
+        && [left, right]
+            .iter()
+            .any(|e| matches!(e.ty, Ty::Proxy(_)) || operands::literal(e))
+    {
+        ctx.finish_partial_resolution();
+    }
     if matches!(op, BinOp::Eq | BinOp::Neq) {
         bind_numbers_to_base(ctx, lhs, rhs);
         bind_numbers_to_base(ctx, rhs, lhs);
@@ -8638,6 +8679,10 @@ fn check_rel_binary_operands(
             {
                 if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
                     check_ordering_operands(ctx, op, left, right, span, false);
+                } else if matches!(op, BinOp::Eq | BinOp::Neq)
+                    && operands::different_number_types(&lt, &rt)
+                {
+                    operands::number_equality_error(ctx, left, right, &lt, &rt, span);
                 } else {
                     ctx.error(span, format!("type mismatch: expected '{lt}', got '{rt}'"));
                 }
@@ -8738,6 +8783,12 @@ fn resolve_binary(
     let (mut r_left, mut r_right) =
         resolve_binary_operands(ctx, scope, op, left, right, hint.as_ref());
 
+    // Legacy inference partially solves the constraints collected so far
+    // to distinguish map subtraction from the uniform operator.
+    if !ctx.type_system_refresh && op == BinOp::Sub {
+        ctx.finish_partial_resolution();
+    }
+
     let out_ty = match op {
         BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Explies | BinOp::Equiv => {
             resolve_logical_binary_ty(ctx, &r_left.ty, &r_right.ty, expected)
@@ -8776,7 +8827,8 @@ fn resolve_binary(
         | BinOp::Mod
         | BinOp::BitAnd
         | BinOp::BitOr
-        | BinOp::BitXor => resolve_arith_binary_ty(ctx, op, &r_left.ty, &r_right.ty, span),
+        | BinOp::BitXor => operands::mixed_number_result(ctx, op, &r_left, &r_right, span)
+            .unwrap_or_else(|| resolve_arith_binary_ty(ctx, op, &r_left.ty, &r_right.ty, span)),
     };
 
     if matches!(

@@ -77,6 +77,32 @@ fn literal_arithmetic_and_a_symbolic_product_preserve_their_values() {
 }
 
 #[test]
+fn integer_to_real_conversions_preserve_sign_and_value() {
+    let body = "method Sample(i: int) {
+  assert ((i + 1) as real) == (i as real) + 1.0;
+  assert (-2 as real) == -2.0;
+}
+";
+    check(
+        body,
+        ExitValue::Success,
+        "\nDafny program verifier finished with 2 verified, 0 errors\n",
+    );
+    check(
+        &body.replace("== -2.0", "== 2.0"),
+        ExitValue::VerificationError,
+        r"<stdin>(6,2): Error: assertion could not be proved
+  |
+6 |   assert (-2 as real) == 2.0;
+  |   ^^^^^^
+
+
+Dafny program verifier finished with 1 verified, 1 error
+",
+    );
+}
+
+#[test]
 fn fractional_base_still_rejects_a_rounded_result() {
     check(
         "method Sample() { assert Raise(1.5, 4) == 5.0625; }\n",

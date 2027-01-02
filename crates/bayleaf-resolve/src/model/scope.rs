@@ -266,9 +266,20 @@ impl TriggerAttrs {
 /// constraint. Operand confirmations run after common-supertype inference.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum OrderingPhase {
+    /// Each partial pass of legacy inference solves subtype constraints
+    /// before it checks equality of the operand types.
+    Legacy {
+        pass: usize,
+        equatable: bool,
+    },
     Guarded,
+    /// Result constraints unlocked by guarded operand constraints.
+    GuardedResult,
     Confirmation,
     GuardedConfirmation,
+    /// Equality of numeric expressions whose types default only after
+    /// matching the operands of an inner arithmetic operation.
+    DefaultedEquality,
 }
 
 /// Shared resolution state across all compilation units.
@@ -279,6 +290,7 @@ pub struct ResolverCtx {
     pub program: ResolvedProgram,
     pub diagnostics: Vec<Diagnostic>,
     pub(crate) ordering_phases: HashMap<(Span, String), OrderingPhase>,
+    legacy_pass: Option<usize>,
     pub warnings: Vec<Diagnostic>,
     pub deferred_members: Vec<DeferredMemberCheck>,
     /// Consts whose reads were resolved before the receiver type was known.
@@ -416,6 +428,7 @@ impl ResolverCtx {
             program: ResolvedProgram::default(),
             diagnostics: Vec::new(),
             ordering_phases: HashMap::new(),
+            legacy_pass: None,
             warnings: Vec::new(),
             deferred_members: Vec::new(),
             late_consts: Vec::new(),
@@ -588,14 +601,49 @@ impl ResolverCtx {
     }
 
     pub fn error(&mut self, span: Span, msg: impl Into<String>) {
-        self.diagnostics.push(Diagnostic::error(span, msg));
+        if let Some(pass) = self.legacy_pass {
+            self.operand_error(
+                span,
+                msg.into(),
+                OrderingPhase::Legacy {
+                    pass,
+                    equatable: false,
+                },
+            );
+        } else {
+            self.diagnostics.push(Diagnostic::error(span, msg));
+        }
+    }
+
+    pub(crate) fn equatable_error(&mut self, span: Span, msg: String) {
+        let pass = *self.legacy_pass.get_or_insert(0);
+        self.operand_error(
+            span,
+            msg,
+            OrderingPhase::Legacy {
+                pass,
+                equatable: true,
+            },
+        );
+    }
+
+    pub(crate) fn finish_partial_resolution(&mut self) {
+        if let Some(pass) = &mut self.legacy_pass {
+            *pass += 1;
+        }
     }
 
     pub(crate) fn ordering_error(&mut self, span: Span, msg: String, phase: OrderingPhase) {
         if self.type_system_refresh {
-            self.ordering_phases.insert((span, msg.clone()), phase);
+            self.operand_error(span, msg, phase);
+        } else {
+            self.error(span, msg);
         }
-        self.error(span, msg);
+    }
+
+    pub(crate) fn operand_error(&mut self, span: Span, msg: String, phase: OrderingPhase) {
+        self.ordering_phases.insert((span, msg.clone()), phase);
+        self.diagnostics.push(Diagnostic::error(span, msg));
     }
 
     /// Reports an error that Dafny finds before it resolves the cases of a `match`.

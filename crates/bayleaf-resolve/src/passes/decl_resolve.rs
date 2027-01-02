@@ -494,7 +494,11 @@ fn isolates_assertions(attrs: &[Attribute]) -> bool {
 /// A nonliteral selects 0. A missing argument or Int32 overflow uses the default.
 fn module_arithmetic_solver(attrs: &[Attribute]) -> Option<u32> {
     let attr = attrs.iter().rfind(|a| a.name == "z3ArithmeticSolver")?;
-    let Expr::IntLit(raw, _) = attr.args.first()? else {
+    let mut first = attr.args.first()?;
+    while let Expr::Paren(inner, _) | Expr::As { expr: inner, .. } = first {
+        first = inner;
+    }
+    let Expr::IntLit(raw, _) = first else {
         return Some(0);
     };
     let digits = raw.replace('_', "");

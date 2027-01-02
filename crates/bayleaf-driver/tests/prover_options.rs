@@ -143,13 +143,21 @@ Dafny program verifier finished with 0 verified, 5 errors\n"
 #[test]
 fn solver_attribute_uses_the_last_literal_in_the_signed_integer_range() {
     for (arguments, expected) in [
-        (" 2} {:z3ArithmeticSolver 0x6", "6"),
-        (" true", "0"),
-        (" -1", "0"),
-        (" 2_147_483_648", "2"),
-        ("", "2"),
+        (&["2", "0x6"][..], "6"),
+        (&["(6)"], "6"),
+        (&["((0x6 as int))"], "6"),
+        (&["6 as real"], "6"),
+        (&["true"], "0"),
+        (&["-1"], "0"),
+        (&["2_147_483_648"], "2"),
+        (&[""], "2"),
     ] {
-        let source = format!("module {{:z3ArithmeticSolver{arguments}}} M {{ {METHOD} }}");
+        let attributes = arguments
+            .iter()
+            .map(|arg| format!("{{:z3ArithmeticSolver {arg}}}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let source = format!("module {attributes} M {{ {METHOD} }}");
         let (code, out, settings) = arithmetic_query(&source, &[], false);
         assert_eq!(code, ExitValue::Success, "{out}");
         assert_eq!(settings.last().expect("arithmetic solver"), expected);

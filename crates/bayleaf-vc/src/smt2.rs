@@ -147,10 +147,30 @@ pub(super) fn insert_map_theories(out: &mut String, start: usize) {
 fn needs_robust_arithmetic(text: &str) -> bool {
     text.contains("(_ FloatingPoint")
         || (text.len() >= 128
-            && text
-                .as_bytes()
-                .split(|b| !b.is_ascii_digit())
-                .any(|digits| digits.len() >= 128))
+            && (
+                // A numeral in a quoted symbol or a long numeric suffix in a
+                // member name does not change the arithmetic of the query.
+                text.as_bytes()
+                    .split(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')'))
+                    .any(|token| {
+                        if token.len() < 128 {
+                            return false;
+                        }
+                        let token = token.strip_prefix(b"-").unwrap_or(token);
+                        token.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+                            && token.split(|b| *b == b'.').any(|n| n.len() >= 128)
+                    })
+                    || text.split("(_ bv").skip(1).any(|suffix| {
+                        suffix
+                            .as_bytes()
+                            .get(..128)
+                            .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+                    })
+            ))
+}
+
+fn float_sort(sort: &BoogieSort) -> bool {
+    matches!(sort, BoogieSort::Fp32 | BoogieSort::Fp64)
 }
 
 fn robust_term(term: &BoogieExpr) -> bool {
@@ -163,8 +183,8 @@ fn robust_term(term: &BoogieExpr) -> bool {
         | E::BvZeroExtend(_, x)
         | E::BvExtract(_, _, x)
         | E::IntToBv(_, x)
-        | E::BvToInt(x)
-        | E::ConstArray(_, _, x) => robust_term(x),
+        | E::BvToInt(x) => robust_term(x),
+        E::ConstArray(a, b, x) => float_sort(a) || float_sort(b) || robust_term(x),
         E::App(_, xs) => xs.iter().any(robust_term),
         E::Binary(_, x, y) | E::Select(x, y) => robust_term(x) || robust_term(y),
         E::Ite(x, y, z) | E::Store(x, y, z) => robust_term(x) || robust_term(y) || robust_term(z),
@@ -175,32 +195,47 @@ fn robust_term(term: &BoogieExpr) -> bool {
             vars,
             ..
         } => {
-            vars.iter()
-                .any(|(_, sort)| matches!(sort, BoogieSort::Fp32 | BoogieSort::Fp64))
+            vars.iter().any(|(_, sort)| float_sort(sort))
                 || triggers.iter().flatten().any(robust_term)
                 || robust_term(body)
         }
     }
 }
 
-pub(crate) fn robust_batch(plans: &[(VcPlan, PrunedDecls<'_>)], cache: &DeclSmtCache<'_>) -> bool {
-    let mut seen = HashSet::new();
-    plans.iter().any(|(plan, p)| {
-        // An annotated module cannot use the default shared preamble.
-        if plan.arithmetic_solver.is_some() {
-            return false;
+fn robust_decl(decl: &BoogieDecl) -> bool {
+    match decl {
+        BoogieDecl::Sort(_) => false,
+        BoogieDecl::Const { sort, .. } => float_sort(sort),
+        BoogieDecl::Function {
+            params, ret, body, ..
+        } => {
+            float_sort(ret)
+                || params.iter().any(|(_, ty)| float_sort(ty))
+                || body.as_ref().is_some_and(robust_term)
         }
-        p.indices
-            .iter()
-            .any(|&i| seen.insert(i) && needs_robust_arithmetic(cache.get(i)))
-            || plan
-                .dsa_vars
+        BoogieDecl::Axiom { expr, .. }
+        | BoogieDecl::GatedAxiom { expr, .. }
+        | BoogieDecl::Definition { expr, .. } => robust_term(expr),
+    }
+}
+
+/// Check the retained declarations and local terms *before* merging any
+/// queries. Inspect a declaration once, without materializing SMT text.
+pub(crate) fn robust_plans(plans: &[(VcPlan, PrunedDecls<'_>)], decl_count: usize) -> Vec<bool> {
+    let mut seen = vec![None; decl_count];
+    plans
+        .iter()
+        .map(|(plan, p)| {
+            p.indices
                 .iter()
-                .any(|(_, sort)| matches!(sort, BoogieSort::Fp32 | BoogieSort::Fp64))
-            || plan.bool_defs.iter().any(|(_, x)| robust_term(x))
-            || robust_term(&plan.goal_formula)
-            || plan.wp_goal.as_ref().is_some_and(robust_term)
-    })
+                .zip(&p.decls)
+                .any(|(&i, decl)| *seen[i].get_or_insert_with(|| robust_decl(decl)))
+                || plan.dsa_vars.iter().any(|(_, sort)| float_sort(sort))
+                || plan.bool_defs.iter().any(|(_, x)| robust_term(x))
+                || robust_term(&plan.goal_formula)
+                || plan.wp_goal.as_ref().is_some_and(robust_term)
+        })
+        .collect()
 }
 
 fn select_arithmetic_solver(out: &mut String, force: bool) {
@@ -1924,6 +1959,27 @@ mod tests {
         assert_eq!(query.matches(":smt.arith.solver 6").count(), 2);
         assert!(robust_term(&BoogieExpr::IntLit(n)));
         assert!(!robust_term(&BoogieExpr::int(42)));
+    }
+
+    #[test]
+    fn a_numeric_suffix_is_not_a_wide_literal() {
+        let digits = "2".repeat(140);
+        let mut script = format!(
+            "(set-option :smt.arith.solver 2)\n(declare-const x{digits} Int)\n(assert (> x{digits} 10))\n"
+        );
+        select_arithmetic_solver(&mut script, false);
+        assert!(script.contains(":smt.arith.solver 2)"));
+        assert!(needs_robust_arithmetic(&format!("(- {digits})")));
+        assert!(needs_robust_arithmetic(&format!("0.{digits}")));
+        assert!(needs_robust_arithmetic(&format!("(_ bv{digits} 512)")));
+        assert!(!needs_robust_arithmetic(&format!("|{digits}|")));
+        let constant = BoogieDecl::Definition {
+            name: "Large".to_owned(),
+            expr: BoogieExpr::IntLit(digits),
+            uses: Vec::new(),
+            track_id: None,
+        };
+        assert!(robust_decl(&constant));
     }
 
     #[test]

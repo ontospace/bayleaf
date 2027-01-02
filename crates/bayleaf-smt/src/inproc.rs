@@ -108,6 +108,9 @@ fn with_z3_context_models<R: Send + Sync>(models: bool, f: impl FnOnce() -> R + 
 #[derive(Debug)]
 pub(super) struct ParsedSmt2<'a> {
     pub(super) options: Vec<(&'a str, &'a str)>,
+    /// A script can select the same arithmetic solver as the global context.
+    /// In that case no extra Z3 parameter is needed, but the choice still binds.
+    arithmetic_solver_set: bool,
     pub(super) body: Cow<'a, str>,
     assumptions: Vec<&'a str>,
     pub(super) timeout_ms: u64,
@@ -145,9 +148,8 @@ fn record_option<'a>(
         }
         return;
     }
-    // The header supplies solver 2 as a global default. A later setting
-    // of 2 can both override a previous choice and rule out a retry with
-    // solver 6. Keep that setting even though its value equals the default.
+    // A later setting of 2 can override a previous choice even though
+    // its value equals the global default.
     let repeated_arith = key == "smt.arith.solver" && std::mem::replace(saw_arith_solver, true);
     if !matches!(
         key,
@@ -195,6 +197,7 @@ pub(super) fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
     {
         return ParsedSmt2 {
             options,
+            arithmetic_solver_set: saw_arith_solver,
             body: Cow::Borrowed(borrowed_body),
             assumptions: Vec::new(),
             timeout_ms,
@@ -235,6 +238,7 @@ pub(super) fn split_smt2_for_inproc(smt2: &str) -> ParsedSmt2<'_> {
 
     ParsedSmt2 {
         options,
+        arithmetic_solver_set: saw_arith_solver,
         body: Cow::Owned(body),
         assumptions,
         timeout_ms,
@@ -449,10 +453,6 @@ fn vc_tail_has_exists(body: &str) -> bool {
         .and_then(|pos| body.get(pos..))
         .unwrap_or(body);
     vc_tail.contains("(exists ")
-}
-
-fn has_explicit_arith_solver(options: &[(&str, &str)]) -> bool {
-    options.iter().any(|(k, _)| *k == "smt.arith.solver")
 }
 
 fn body_uses_real(body: &str) -> bool {
@@ -1053,7 +1053,9 @@ impl Backend for InProcVc<'_> {
     }
 
     fn has_other_arith(&self) -> bool {
-        body_uses_real(&self.parsed.body) && !has_explicit_arith_solver(&self.parsed.options)
+        // Boogie sets the implementation's solver even in an unannotated
+        // module. Only scripts that leave the choice open can try another.
+        !self.parsed.arithmetic_solver_set && body_uses_real(&self.parsed.body)
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -1162,9 +1164,10 @@ mod tests {
                     let parsed = split_smt2_for_inproc(&text);
                     let params = build_solver_params(&parsed.options).to_string();
                     assert_eq!(parsed.timeout_ms, 30_000);
+                    assert!(parsed.arithmetic_solver_set, "{settings}: {params}");
                     if let Some(last) = settings.chars().next_back() {
                         assert!(
-                            has_explicit_arith_solver(&parsed.options),
+                            parsed.options.iter().any(|(k, _)| *k == "smt.arith.solver"),
                             "{settings}: {params}"
                         );
                         assert!(
@@ -1177,7 +1180,7 @@ mod tests {
                             "{settings}: {params}"
                         );
                     } else {
-                        assert!(!has_explicit_arith_solver(&parsed.options));
+                        assert!(parsed.options.is_empty());
                     }
                 }
             }
@@ -1196,6 +1199,7 @@ mod tests {
         let parsed = split_smt2_for_inproc(smt2);
         assert!(matches!(parsed.body, Cow::Borrowed(_)));
         assert_eq!(parsed.timeout_ms, 5000);
+        assert!(!parsed.arithmetic_solver_set);
         assert_eq!(parsed.options, [] as [(&str, &str); 0]);
         assert!(!parsed.body.contains("(check-sat)"));
     }

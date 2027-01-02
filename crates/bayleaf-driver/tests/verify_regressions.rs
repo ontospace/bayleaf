@@ -3012,6 +3012,44 @@ method IssueTitle(markdown: string) returns (res: Option<string>)
     assert!(out_s.contains("2 verified, 0 errors"), "out={out_s}");
 }
 
+/// Pinned Dafny cannot complete these valid implications with its default
+/// arithmetic solver. Solver 6 proves both, and the false variants still fail.
+fn check_real_postconditions(src: &str, wrong: &str, diagnostic: &str) {
+    assert_ne!(src, wrong);
+    let selected =
+        |n: u32, text: &str| format!("module {{:z3ArithmeticSolver {n}}} Selected {{{text}}}");
+    let (exit, out_s) = verify_src(&[], &selected(6, src));
+    assert_eq!(exit, ExitValue::Success, "out={out_s}");
+    assert_eq!(
+        out_s,
+        "\nDafny program verifier finished with 3 verified, 0 errors\n"
+    );
+    for program in [
+        src,
+        &selected(2, src),
+        wrong,
+        &selected(2, wrong),
+        &selected(6, wrong),
+    ] {
+        let (exit, out) = verify_src(&["--show-snippets:false"], program);
+        assert_eq!(exit, ExitValue::VerificationError, "{program}\n{out}");
+        assert_eq!(out, diagnostic, "{program}");
+    }
+
+    // Only the new method needs the wide-integer safety setting. Its
+    // siblings must still produce Dafny's ordinary arithmetic diagnostic.
+    let wide = format!(
+        "method Large(x: int) {{ assert x + {} > x; }}",
+        "9".repeat(330)
+    );
+    let combined = format!("{src}{wide}\n");
+    for program in [&combined, &selected(2, &combined)] {
+        let (exit, out) = verify_src(&["--cores=1", "--show-snippets:false"], program);
+        assert_eq!(exit, ExitValue::VerificationError, "{out}");
+        assert_eq!(out, diagnostic.replace("2 verified", "3 verified"));
+    }
+}
+
 #[test]
 fn real_division_scale_at_ensures_verifies() {
     let src = r"
@@ -3029,9 +3067,17 @@ lemma ScaleAtEnsures(eye: real, depth: real)
 {
 }
 ";
-    let (exit, out_s) = verify_src(&[], src);
-    assert_eq!(exit, ExitValue::Success, "out={out_s}");
-    assert!(out_s.contains("3 verified, 0 errors"), "out={out_s}");
+    // eye == depth == 1 gives exactly 0.5.
+    check_real_postconditions(
+        src,
+        &src.replace(">= 0.5", "> 0.5"),
+        "\
+<stdin>(13,0): Error: a postcondition could not be proved on this return path
+<stdin>(12,100): Related location: this is the postcondition that could not be proved
+
+Dafny program verifier finished with 2 verified, 1 error
+",
+    );
 }
 
 #[test]
@@ -3053,9 +3099,17 @@ lemma ChromaEnsures(colour: seq<real>)
 {
 }
 ";
-    let (exit, out_s) = verify_src(&[], src);
-    assert_eq!(exit, ExitValue::Success, "out={out_s}");
-    assert!(out_s.contains("3 verified, 0 errors"), "out={out_s}");
+    // The entries of [1.0, 1.0, 1.0] have normalized sum 3.
+    check_real_postconditions(
+        src,
+        &src.replace("== (3 as real)", "== (2 as real)"),
+        "\
+<stdin>(15,0): Error: a postcondition could not be proved on this return path
+<stdin>(13,128): Related location: this is the postcondition that could not be proved
+
+Dafny program verifier finished with 2 verified, 1 error
+",
+    );
 }
 
 #[test]
