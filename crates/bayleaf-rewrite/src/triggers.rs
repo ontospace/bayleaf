@@ -2664,7 +2664,23 @@ fn contains_bound_var(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
 }
 
 fn uses_arith_on_bound(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
+    // Integer Mul, Div and Mod are prelude functions. Prefer a non-arithmetic
+    // head to the operation itself, but keep selectors such as a[2*i] on
+    // equal footing with b[i]. An interpreted subterm (2*i + 1) still counts.
+    if is_integer_arithmetic_application(expr) {
+        return contains_bound_var(expr, bound);
+    }
     uses_arith_on_bound_inner(expr, bound, true)
+}
+
+fn is_integer_arithmetic_application(expr: &TypedExpr) -> bool {
+    matches!(
+        expr.kind,
+        TypedExprKind::Binary {
+            op: BinOp::Mul | BinOp::Div | BinOp::Mod,
+            ..
+        }
+    ) && matches!(expr.ty.unwrap_newtype_and_subset_base(), Ty::Int | Ty::Nat)
 }
 
 fn uses_matching_loop_arith(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool {
@@ -2675,17 +2691,22 @@ fn uses_matching_loop_arith(expr: &TypedExpr, bound: &HashSet<LocalId>) -> bool 
 fn uses_arith_on_bound_inner(
     expr: &TypedExpr,
     bound: &HashSet<LocalId>,
-    include_div_mod: bool,
+    selecting_trigger: bool,
 ) -> bool {
     let rec =
-        |e: &TypedExpr, b: &HashSet<LocalId>| uses_arith_on_bound_inner(e, b, include_div_mod);
+        |e: &TypedExpr, b: &HashSet<LocalId>| uses_arith_on_bound_inner(e, b, selecting_trigger);
     match &expr.kind {
+        TypedExprKind::Binary { left, right, .. }
+            if selecting_trigger && is_integer_arithmetic_application(expr) =>
+        {
+            rec(left, bound) || rec(right, bound)
+        }
         TypedExprKind::Binary {
             op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod),
             left,
             right,
         } if is_numeric_arith_ty(&expr.ty)
-            && (include_div_mod || !matches!(op, BinOp::Div | BinOp::Mod)) =>
+            && (selecting_trigger || !matches!(op, BinOp::Div | BinOp::Mod)) =>
         {
             contains_bound_var(left, bound)
                 || contains_bound_var(right, bound)
@@ -4495,6 +4516,25 @@ mod tests {
             canonical_expr_key(&groups[0][0]),
             canonical_expr_key(&apply(1, vec![local(0)]))
         );
+    }
+
+    #[test]
+    fn integer_prelude_applications_do_not_disqualify_enclosing_triggers() {
+        let bound: HashSet<LocalId> = std::iter::once(LocalId(0)).collect();
+        let arith = |op, left| {
+            expr(TypedExprKind::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(expr(TypedExprKind::IntLit("2".to_owned()))),
+            })
+        };
+        for op in [BinOp::Mul, BinOp::Div, BinOp::Mod] {
+            let arg = arith(op, local(0));
+            assert!(uses_arith_on_bound(&arg, &bound));
+            assert!(!uses_arith_on_bound(&apply(1, vec![arg]), &bound));
+            let offset = arith(op, arith(BinOp::Add, local(0)));
+            assert!(uses_arith_on_bound(&apply(1, vec![offset]), &bound));
+        }
     }
 
     #[test]

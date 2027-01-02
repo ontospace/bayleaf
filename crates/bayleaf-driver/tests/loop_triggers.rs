@@ -190,6 +190,51 @@ fn lowered(source: &str) -> String {
 }
 
 #[test]
+fn product_index_and_plain_index_both_instantiate_the_loop_invariant() {
+    let source = r"method Interleave(s: seq<int>, x: int) returns (v: seq<int>)
+  ensures |v| == 2 * |s|
+  ensures forall i :: 0 <= i < |s| ==> v[2*i] == x && v[2*i + 1] == s[i]
+{
+  v := [];
+  for i := 0 to |s|
+    invariant 0 <= i <= |s|
+    invariant |v| == 2 * i
+    invariant forall j :: 0 <= j < i ==> v[2*j] == x && v[2*j + 1] == s[j]
+  {
+    v := v + [x, s[i]];
+  }
+}
+";
+    let program = lowered(source);
+    let pattern = program
+        .lines()
+        .find(|line| line.contains("maintained by the loop") && line.contains("forall "))
+        .and_then(|line| line.split_once(" } ("))
+        .expect("quantified maintenance check")
+        .0;
+    assert_eq!(pattern.matches("{ Seq#Index(").count(), 2, "{pattern}");
+    assert!(pattern.contains(", Mul("), "{pattern}");
+    check(
+        source,
+        ExitValue::Success,
+        "\nDafny program verifier finished with 2 verified, 0 errors\n",
+    );
+    check(
+        &source.replace("[x, s[i]]", "[x, x]"),
+        ExitValue::VerificationError,
+        r"<stdin>(9,14): Error: this invariant could not be proved to be maintained by the loop
+ Related message: loop invariant violation
+  |
+9 |     invariant forall j :: 0 <= j < i ==> v[2*j] == x && v[2*j + 1] == s[j]
+  |               ^^^^^^
+
+
+Dafny program verifier finished with 1 verified, 1 error
+",
+    );
+}
+
+#[test]
 fn lifted_array_reads_keep_every_distinct_trigger_pair() {
     let program = lowered(PREFIX);
     let entry = program
